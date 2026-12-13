@@ -56,7 +56,10 @@ pub fn reason(e: Error) -> &'static str {
             "writer lock unavailable, close the desktop app or other writer and check state directory access"
         }
         Error::Publish => {
-            "update not published, check free space and permissions, then reload before retrying"
+            "update not published and nothing changed, check free space and permissions, then reload with show before retrying"
+        }
+        Error::Durability => {
+            "update may be visible but not durably saved, reload with show to see the current revision before any retry"
         }
         Error::Io => "session files unreadable, check file permissions",
     }
@@ -160,4 +163,31 @@ pub fn run(root: &Path, command: &Meeting, report: &mut Report) -> Result<Value>
     };
     describe(report, &metadata);
     Ok(json!(metadata))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_failure_has_distinct_guidance() {
+        let all = [
+            Error::Workspace,
+            Error::Invalid,
+            Error::Input,
+            Error::Limit,
+            Error::Original,
+            Error::Conflict,
+            Error::HumanOnly,
+            Error::Unreviewed,
+            Error::Lock,
+            Error::Publish,
+            Error::Durability,
+            Error::Io,
+        ];
+        let texts: std::collections::HashSet<_> = all.into_iter().map(reason).collect();
+        assert_eq!(texts.len(), 12);
+        assert!(reason(Error::Durability).contains("reload"));
+        assert!(reason(Error::Publish).contains("nothing changed"));
+    }
 }

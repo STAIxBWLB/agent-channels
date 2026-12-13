@@ -70,5 +70,7 @@ example. Tests materialize these in a fresh temporary workspace.
   coordination with the desktop store remains a prerequisite for desktop
   adoption.
 - Failure guidance separates workspace access, damaged session state, lock
-  contention and publication failures. After a conflict or publication
-  failure, run `show` again and retry with the new revision and hash.
+  contention, a failure before publication (nothing changed) and uncertain
+  durability (the update may already be visible but a directory sync failed).
+  After a conflict, publication or durability failure, run `show` again and
+  retry only with the revision and hash it reports.

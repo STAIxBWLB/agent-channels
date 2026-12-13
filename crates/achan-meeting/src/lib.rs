@@ -34,8 +34,11 @@ pub enum Error {
     Workspace,
     /// The writer lock cannot be taken.
     Lock,
-    /// A new state or checkpoint file cannot be published.
+    /// A new state or checkpoint file was not published. Nothing changed.
     Publish,
+    /// The update was published but syncing its directory failed. It may be
+    /// visible now and lost after a crash. Reload before any retry.
+    Durability,
     Io,
 }
 
@@ -96,24 +99,42 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(&fs::read(path)?).map_err(|_| Error::Invalid)
 }
 
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 fn write_json(path: &Path, value: &impl Serialize, create: bool) -> Result<()> {
+    publish(path, &encode(value)?, create, sync_dir)
+}
+
+/// Failures before the atomic rename are `Publish`: the target is untouched.
+/// A failure syncing the directory afterwards is `Durability`: the new bytes
+/// may already be visible, so callers must reload instead of assuming either.
+fn publish(
+    path: &Path,
+    bytes: &[u8],
+    create: bool,
+    sync: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     let parent = path.parent().ok_or(Error::Invalid)?;
-    let bytes = encode(value)?;
-    let publish = || -> std::io::Result<()> {
+    let stage = || -> std::io::Result<NamedTempFile> {
         let mut tmp = NamedTempFile::new_in(parent)?;
-        tmp.write_all(&bytes)?;
+        tmp.write_all(bytes)?;
         tmp.as_file().sync_all()?;
-        if create {
-            tmp.persist_noclobber(path)
-        } else {
-            tmp.persist(path)
-        }
-        .map_err(|e| e.error)?;
-        #[cfg(unix)]
-        File::open(parent)?.sync_all()?;
-        Ok(())
+        Ok(tmp)
     };
-    publish().map_err(|_| Error::Publish)
+    let tmp = stage().map_err(|_| Error::Publish)?;
+    if create {
+        tmp.persist_noclobber(path)
+    } else {
+        tmp.persist(path)
+    }
+    .map_err(|_| Error::Publish)?;
+    sync(parent).map_err(|_| Error::Durability)
 }
 
 impl Store {
@@ -212,15 +233,12 @@ impl Store {
             original_path,
             extra: Default::default(),
         };
-        let staging = tempdir_in(root.parent().ok_or(Error::Invalid)?)?;
-        let originals = staging.path().join("originals");
-        fs::create_dir(&originals)?;
-        let mut file = File::create_new(originals.join(format!("{}.txt", source.id)))?;
-        file.write_all(source.original_text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(unix)]
-        File::open(&originals)?.sync_all()?;
+        let parent = root.parent().ok_or(Error::Invalid)?;
+        let staging = tempdir_in(parent).map_err(|_| Error::Publish)?;
+        self.stage(staging.path(), &source).map_err(|e| match e {
+            Error::Durability | Error::Io => Error::Publish,
+            e => e,
+        })?;
         let session = Session {
             id,
             revision: new_id(),
@@ -235,11 +253,24 @@ impl Store {
             output_links: vec![],
             extra: Default::default(),
         };
-        write_json(&staging.path().join("state.json"), &session, true)?;
-        fs::rename(staging.path(), root.join(&session.id))?;
-        #[cfg(unix)]
-        File::open(&root)?.sync_all()?;
+        write_json(&staging.path().join("state.json"), &session, true).map_err(|e| match e {
+            Error::Durability => Error::Publish,
+            e => e,
+        })?;
+        fs::rename(staging.path(), root.join(&session.id)).map_err(|_| Error::Publish)?;
+        sync_dir(&root).map_err(|_| Error::Durability)?;
         Ok(session.metadata())
+    }
+
+    fn stage(&self, dir: &Path, source: &Source) -> Result<()> {
+        let originals = dir.join("originals");
+        fs::create_dir(&originals)?;
+        let mut file = File::create_new(originals.join(format!("{}.txt", source.id)))?;
+        file.write_all(source.original_text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        sync_dir(&originals)?;
+        Ok(())
     }
 
     fn verify(&self, id: &str, draft: &Draft) -> Result<()> {
@@ -393,5 +424,38 @@ impl Store {
         }
         self.verify(id, &v.draft)?;
         Ok(v.content_hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_before_rename_is_publish_and_leaves_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, b"old").unwrap();
+        assert_eq!(
+            publish(&path, b"new", true, |_| Ok(())),
+            Err(Error::Publish)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        let missing = dir.path().join("absent/state.json");
+        assert_eq!(
+            publish(&missing, b"new", false, |_| Ok(())),
+            Err(Error::Publish)
+        );
+    }
+
+    #[test]
+    fn sync_failure_after_rename_is_uncertain_durability() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, b"old").unwrap();
+        let failed = publish(&path, b"new", false, |_| Err(ErrorKind::Other.into()));
+        assert_eq!(failed, Err(Error::Durability));
+        // The replacement is already visible, so retrying blindly is unsafe.
+        assert_eq!(fs::read(&path).unwrap(), b"new");
     }
 }
