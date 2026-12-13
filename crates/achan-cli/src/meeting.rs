@@ -59,7 +59,7 @@ pub fn reason(e: Error) -> &'static str {
             "update not published and nothing changed, check free space and permissions, then reload with show before retrying"
         }
         Error::Durability => {
-            "update may be visible but not durably saved, reload with show to see the current revision before any retry"
+            "update may be visible but not durably saved, an import may already have created its session, reload with list or show before any retry"
         }
         Error::Io => "session files unreadable, check file permissions",
     }
@@ -188,6 +188,7 @@ mod tests {
         let texts: std::collections::HashSet<_> = all.into_iter().map(reason).collect();
         assert_eq!(texts.len(), 12);
         assert!(reason(Error::Durability).contains("reload"));
+        assert!(reason(Error::Durability).contains("already"));
         assert!(reason(Error::Publish).contains("nothing changed"));
     }
 }
