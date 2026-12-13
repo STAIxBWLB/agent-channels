@@ -1,0 +1,24 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: 2
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.93.0 --profile minimal --component rustfmt,clippy
+      - run: cargo +1.93.0 fmt --all --check
+      - run: cargo +1.93.0 clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo +1.93.0 test --locked --offline --workspace -- --test-threads=2
+
+  windows-core:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.93.0 --profile minimal
+      - run: cargo +1.93.0 build --locked -p achan-core
+      - run: cargo +1.93.0 test --locked -p achan-core -- --test-threads=2

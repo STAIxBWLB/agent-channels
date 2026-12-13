@@ -1,0 +1,574 @@
+use achan_core::{Ledger, Log, Manifest};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+use tempfile::TempDir;
+
+const BODY: &str = "SYNTHETIC_BODY";
+const NATIVE_ID: &str = "synthetic-id:0042";
+const SECRET: &str = "SYNTHETIC_SECRET";
+const CONFIG: &str = include_str!("fixtures/workspace.config.yaml");
+
+fn fixture() -> TempDir {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("workspace.config.yaml"), CONFIG).unwrap();
+    fs::write(root.path().join(SECRET), BODY).unwrap();
+    root
+}
+
+fn achan(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_achan"));
+    cmd.current_dir(root)
+        .env("LC_ALL", "C")
+        .env("COLUMNS", "80")
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env_remove("NO_COLOR");
+    cmd
+}
+
+fn check(out: Output, code: i32) -> String {
+    for stream in [&out.stdout, &out.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(
+            !text.contains(BODY) && !text.contains(SECRET) && !text.contains(NATIVE_ID),
+            "sensitive output"
+        );
+    }
+    assert_eq!(out.status.code(), Some(code));
+    if code == 0 {
+        assert!(out.stderr.is_empty());
+    }
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut result = BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            result.extend(snapshot(&path));
+            result.insert(path, vec![]);
+        } else {
+            result.insert(path.clone(), fs::read(path).unwrap());
+        }
+    }
+    result
+}
+
+#[test]
+fn race_two_processes_and_replay_by_hash() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let mut children = Vec::new();
+    for _ in 0..2 {
+        children.push(
+            achan(root)
+                .args(["drop", "import", SECRET, "--channel", "incoming", "--json"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+    }
+    let mut results: Vec<_> = children
+        .into_iter()
+        .map(|p| check(p.wait_with_output().unwrap(), 0))
+        .collect();
+    results.sort();
+    assert_eq!(
+        results,
+        [
+            "{\"outcome\":\"duplicate\"}\n",
+            "{\"outcome\":\"imported\"}\n"
+        ]
+    );
+    fs::write(root.join("renamed"), BODY).unwrap();
+    let before = snapshot(root);
+    let replay = check(
+        achan(root)
+            .args(["drop", "import", "renamed", "--channel", "incoming"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(replay.contains("Already recorded"));
+    assert_eq!(snapshot(root), before);
+    let bytes = fs::read(root.join("inbox/_state/index.jsonl")).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains(SECRET));
+    assert!(!String::from_utf8_lossy(&bytes).contains(BODY));
+    let ledger = Ledger::parse(&bytes, Log::Receipts).unwrap();
+    assert_eq!(ledger.rows().len(), 1);
+    let row = &ledger.rows()[0];
+    for key in [
+        "schema",
+        "run_id",
+        "ts",
+        "event",
+        "item_id",
+        "channel",
+        "provider",
+        "kind",
+        "status",
+        "dedupe_key",
+        "source",
+        "dest",
+    ] {
+        assert!(row[key].is_string(), "{key}");
+    }
+    assert_eq!(row["event"], "intake");
+    assert_eq!(
+        fs::read_dir(root.join("inbox/items/pending"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert!(!root.join("inbox/_state/sync-cursors.jsonl").exists());
+}
+
+#[test]
+fn provider_identity_and_configured_layout() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::write(
+        root.join("workspace.config.yaml"),
+        CONFIG
+            .replace("items/pending", "queue")
+            .replace("manifest.yaml", "item.yml")
+            .replace("raw_dir: raw", "raw_dir: files")
+            .replace("_state/index.jsonl", "history/rows.jsonl"),
+    )
+    .unwrap();
+    let source = "inbox/drop/cloud/drive/자료.txt";
+    fs::create_dir_all(root.join("inbox/drop/cloud/drive")).unwrap();
+    for (id, content, expected) in [
+        (NATIVE_ID, BODY, "imported"),
+        ("other", BODY, "imported"),
+        (NATIVE_ID, "changed", "duplicate"),
+    ] {
+        fs::write(root.join(source), content).unwrap();
+        let out = check(
+            achan(root)
+                .args([
+                    "drop",
+                    "import",
+                    source,
+                    "--channel",
+                    "cloud",
+                    "--provider-id",
+                    id,
+                    "--json",
+                ])
+                .output()
+                .unwrap(),
+            0,
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["outcome"],
+            expected
+        );
+    }
+    let bytes = fs::read(root.join("inbox/history/rows.jsonl")).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains(SECRET));
+    assert!(!String::from_utf8_lossy(&bytes).contains(BODY));
+    let log = Ledger::parse(&bytes, Log::Receipts).unwrap();
+    assert_eq!(log.rows().len(), 2);
+    for (row, native) in log.rows().iter().zip([NATIVE_ID, "other"]) {
+        let expected = format!("sandbox:{native}");
+        assert_eq!(row["dedupe_key"], expected);
+        let item = root
+            .join("inbox/queue")
+            .join(row["item_id"].as_str().unwrap());
+        let manifest = Manifest::parse(&fs::read(item.join("item.yml")).unwrap()).unwrap();
+        assert_eq!(
+            manifest.data()["dedupe_key"].as_str(),
+            Some(expected.as_str())
+        );
+        assert_eq!(manifest.data()["source"]["message_id"], native);
+        assert_eq!(manifest.data()["kind"], "document");
+        assert_eq!(manifest.data()["metadata"]["source_kind"], "drive");
+        assert_eq!(
+            fs::read_to_string(item.join("files/자료.txt")).unwrap(),
+            BODY
+        );
+    }
+}
+
+#[test]
+fn diagnostics_are_read_only_with_untrusted_records_and_parse_errors() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let state = root.join("inbox/_state");
+    let pending = root.join("inbox/items/pending/legacy-001");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&pending).unwrap();
+    let files = [
+        (
+            state.join("index.jsonl"),
+            include_str!("fixtures/receipts.jsonl"),
+        ),
+        (
+            state.join("sync-cursors.jsonl"),
+            include_str!("fixtures/cursors.jsonl"),
+        ),
+        (
+            pending.join("manifest.yaml"),
+            include_str!("fixtures/manifest.yaml"),
+        ),
+        (root.join("workspace.config.yaml"), CONFIG),
+    ];
+    for (file, text) in &files {
+        fs::write(file, text).unwrap();
+    }
+    for bad in 0..=files.len() {
+        if bad < files.len() {
+            fs::write(&files[bad].0, format!("[{SECRET},{BODY}")).unwrap();
+        }
+        let ok = bad == files.len();
+        let before = snapshot(root);
+        for command in ["status", "doctor"] {
+            let code = i32::from(!ok && command == "doctor");
+            let text = check(achan(root).arg(command).output().unwrap(), code);
+            assert!(text.contains(if ok { "Inbox" } else { "Attention" }));
+            let json = check(
+                achan(root)
+                    .args([command, "--json", "--color=always"])
+                    .output()
+                    .unwrap(),
+                code,
+            );
+            assert!(!json.as_bytes().contains(&27));
+            let doc: Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(doc["ok"], ok);
+            if ok {
+                assert_eq!(
+                    doc["counts"],
+                    serde_json::json!({"pending":1,"receipts":4,"cursors":3})
+                );
+            }
+        }
+        assert_eq!(snapshot(root), before);
+        if !ok {
+            fs::write(&files[bad].0, files[bad].1).unwrap();
+        }
+    }
+}
+
+#[test]
+fn standard_streams_color_help_and_usage() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let before = snapshot(root);
+    let golden = " achan Status\n\n> Inbox\n  Pending:   0\n  Receipts:  0\n  Cursors:   0\n";
+    let plain = check(
+        achan(root)
+            .env("NO_COLOR", "1")
+            .env("FORCE_COLOR", "1")
+            .args(["status", "--color=auto"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(plain, golden);
+    {
+        let mut cmd = achan(root);
+        let out = check(cmd.args(["status", "--color=always"]).output().unwrap(), 0);
+        assert!(
+            out.contains("[1;34m achan Status")
+                && out.contains("[1;35m> Inbox")
+                && out.contains("[34mPending:")
+        );
+    }
+    assert!(
+        check(
+            achan(root)
+                .env("FORCE_COLOR", "1")
+                .arg("doctor")
+                .output()
+                .unwrap(),
+            0
+        )
+        .as_bytes()
+        .contains(&27)
+    );
+    for args in [
+        vec!["help"],
+        vec!["--help"],
+        vec!["help", "drop", "import"],
+        vec!["doctor", "-h"],
+    ] {
+        let help = check(achan(root).args(args).output().unwrap(), 0);
+        assert!(help.lines().all(|line| line.len() <= 80));
+    }
+    for (args, code) in [
+        (vec!["drop", "import", SECRET, "--channel", SECRET], 1),
+        (vec!["status", "--color", SECRET], 2),
+        (vec![SECRET], 2),
+    ] {
+        let out = achan(root).args(args).output().unwrap();
+        assert!(out.stderr.starts_with(b"achan: "));
+        assert!(check(out, code).is_empty());
+    }
+    assert_eq!(snapshot(root), before);
+}
+
+#[test]
+fn legacy_native_key_blocks_reimport_and_bad_tail_blocks_writes() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let state = root.join("inbox/_state");
+    fs::create_dir_all(&state).unwrap();
+    let log = state.join("index.jsonl");
+    let row = r#"{"schema":"inbox-receipt/v1","event":"ingest","provider":"sandbox","item_id":"stable","dedupe_key":"older"}"#;
+    fs::write(&log, row).unwrap();
+    let command = || {
+        achan(root)
+            .args([
+                "drop",
+                "import",
+                SECRET,
+                "--channel",
+                "cloud",
+                "--provider-id",
+                "older",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    assert!(check(command(), 0).contains("duplicate"));
+    let qualified = row.replace(r#""dedupe_key":"older""#, r#""dedupe_key":"sandbox:older""#);
+    fs::write(&log, &qualified).unwrap();
+    assert!(check(command(), 0).contains("duplicate"));
+    assert_eq!(fs::read_to_string(&log).unwrap(), qualified);
+    let corrupt = format!("{row}\n{{{SECRET}");
+    fs::write(&log, &corrupt).unwrap();
+    assert!(check(command(), 1).is_empty());
+    assert_eq!(fs::read_to_string(log).unwrap(), corrupt);
+    assert!(!root.join("inbox/items").exists());
+}
+
+#[test]
+fn refuse_redirected_workspace_and_traversal_before_creating_state() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let outside = tempfile::tempdir().unwrap();
+    for config in [
+        CONFIG.replace(
+            "root: inbox",
+            &format!("root: '{}'", outside.path().display()),
+        ),
+        CONFIG.replace("items/pending", "../escape"),
+        CONFIG.replace("manifest.yaml", "../escape"),
+        CONFIG.replace("_state/index.jsonl", "_state/sync-cursors.jsonl"),
+    ] {
+        fs::write(root.join("workspace.config.yaml"), config).unwrap();
+        let before = snapshot(root);
+        let out = achan(root)
+            .args(["drop", "import", SECRET, "--channel", "incoming"])
+            .output()
+            .unwrap();
+        assert!(check(out, 1).is_empty());
+        assert_eq!(before, snapshot(root));
+        assert!(snapshot(outside.path()).is_empty());
+    }
+}
+
+fn import_file(root: &Path) -> String {
+    check(
+        achan(root)
+            .args(["drop", "import", SECRET, "--channel", "incoming", "--json"])
+            .output()
+            .unwrap(),
+        0,
+    )
+}
+
+#[test]
+fn settled_items_survive_missing_receipts_and_renamed_directories() {
+    for state in ["done", "failed", "duplicate", "rejected"] {
+        let tmp = fixture();
+        let root = tmp.path();
+        let terminal = if state == "done" {
+            root.join("inbox/items/done")
+        } else {
+            fs::write(
+                root.join("workspace.config.yaml"),
+                CONFIG.replace(
+                    "  paths:",
+                    &format!("  paths:\n    {state}: archive/{state}"),
+                ),
+            )
+            .unwrap();
+            root.join("inbox/archive").join(state)
+        };
+        assert!(import_file(root).contains("imported"));
+        let pending = root.join("inbox/items/pending");
+        let item = fs::read_dir(&pending).unwrap().next().unwrap().unwrap();
+        fs::create_dir_all(&terminal).unwrap();
+        let moved = terminal.join(item.file_name());
+        fs::rename(item.path(), &moved).unwrap();
+        fs::remove_file(root.join("inbox/_state/index.jsonl")).unwrap();
+        if state != "done" {
+            // Force a match on key alone, independent of generated IDs.
+            let manifest = moved.join("manifest.yaml");
+            let data = fs::read_to_string(&manifest)
+                .unwrap()
+                .replace(item.file_name().to_str().unwrap(), "old-item");
+            fs::write(manifest, data).unwrap();
+            fs::rename(moved, terminal.join("old-item-copy-2")).unwrap();
+        }
+        let before = snapshot(root);
+        assert!(import_file(root).contains("duplicate"), "{state}");
+        assert_eq!(before, snapshot(root));
+        assert!(snapshot(&pending).is_empty());
+    }
+}
+
+#[test]
+fn keyless_legacy_intake_is_not_repaired_twice() {
+    let tmp = fixture();
+    let root = tmp.path();
+    import_file(root);
+    let log = root.join("inbox/_state/index.jsonl");
+    let mut row: Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
+    row.as_object_mut().unwrap().remove("dedupe_key");
+    for event in ["ingest", "intake"] {
+        row["event"] = event.into();
+        fs::write(&log, row.to_string()).unwrap();
+        let before = snapshot(root);
+        assert!(import_file(root).contains("duplicate"));
+        assert_eq!(before, snapshot(root));
+    }
+    fs::remove_file(&log).unwrap();
+    let before = snapshot(root);
+    let report = check(achan(root).args(["doctor", "--json"]).output().unwrap(), 1);
+    assert!(report.contains("no intake receipt"));
+    assert_eq!(before, snapshot(root));
+    assert!(import_file(root).contains("recovered"));
+}
+
+#[test]
+fn unrelated_orphan_is_reported_but_does_not_block_writing() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("inbox/items/pending/orphan")).unwrap();
+    assert!(import_file(root).contains("imported"));
+    let report = check(achan(root).arg("doctor").output().unwrap(), 1);
+    assert!(report.contains("no manifest"));
+}
+
+#[cfg(unix)]
+#[test]
+fn replacement_preserves_existing_log_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = fixture();
+    let root = tmp.path();
+    let log = root.join("inbox/_state/index.jsonl");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, "").unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o640)).unwrap();
+    import_file(root);
+    assert_eq!(
+        fs::metadata(log).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
+#[test]
+fn legacy_qualified_manifest_alone_blocks_reimport_without_disclosing_id() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let item = root.join("inbox/items/done/legacy-001");
+    fs::create_dir_all(&item).unwrap();
+    let manifest = include_str!("fixtures/manifest.yaml")
+        .replace("provider: local", "provider: sandbox")
+        .replace("channel: incoming", "channel: cloud")
+        .replace("status: pending", "status: done")
+        .replace("legacy-key", "sandbox:synthetic-id:0042");
+    fs::write(item.join("manifest.yaml"), &manifest).unwrap();
+    for json in [false, true] {
+        let run = |name: &str| {
+            let mut cmd = achan(root);
+            if json {
+                cmd.arg("--json");
+            }
+            cmd.args([
+                "drop",
+                "import",
+                name,
+                "--channel",
+                "cloud",
+                "--provider-id",
+                NATIVE_ID,
+            ])
+            .output()
+            .unwrap()
+        };
+        let text = check(run(SECRET), 0);
+        assert!(text.contains(if json {
+            "duplicate"
+        } else {
+            "Already recorded"
+        }));
+        assert!(check(run("missing"), 1).is_empty());
+    }
+    assert_eq!(
+        fs::read_to_string(item.join("manifest.yaml")).unwrap(),
+        manifest
+    );
+    assert!(!root.join("inbox/items/pending").exists());
+    assert!(!root.join("inbox/_state/index.jsonl").exists());
+}
+
+#[test]
+fn standalone_drop_already_carried_by_a_bundle_is_not_restaged() {
+    for state in ["pending", "done"] {
+        let tmp = fixture();
+        let root = tmp.path();
+        let item = root.join("inbox/items").join(state).join("legacy-001");
+        fs::create_dir_all(item.join("raw")).unwrap();
+        fs::create_dir_all(root.join("inbox/_state")).unwrap();
+        fs::write(root.join("inbox/_state/achan.lock"), []).unwrap();
+        let manifest = include_str!("fixtures/manifest.yaml")
+            .replace("status: pending", &format!("status: {state}"))
+            .replace("kind: file", "kind: bundle")
+            .replace("legacy-key", "local:bundle-01")
+            .replace(
+                "files: []",
+                "files:
+  - path: raw/message.txt
+    role: primary
+    sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  - path: raw/attachment.txt
+    role: attachment
+    sha256: 73be31e6b025a82989f67ae920444e8f50bfa510021fbfce80fd29a739f3dc00",
+            );
+        fs::write(item.join("manifest.yaml"), manifest).unwrap();
+        fs::write(item.join("raw/message.txt"), []).unwrap();
+        fs::write(item.join("raw/attachment.txt"), "carried attachment").unwrap();
+        fs::write(root.join(SECRET), "carried attachment").unwrap();
+        let before = snapshot(root);
+        assert!(import_file(root).contains("duplicate"), "{state}");
+        assert_eq!(snapshot(root), before);
+        // An explicit native ID still takes precedence over the content hash.
+        let output = achan(root)
+            .args([
+                "drop",
+                "import",
+                SECRET,
+                "--channel",
+                "incoming",
+                "--provider-id",
+                NATIVE_ID,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(check(output, 0).contains("imported"));
+    }
+}

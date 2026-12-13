@@ -1,0 +1,13 @@
+# Preserve the original comment and extensions.
+schema: inbox-item/v1
+id: legacy-001
+status: pending
+channel: incoming
+provider: local
+kind: file
+received_at: '2026-01-01T00:00:00+09:00'
+dedupe_key: legacy-key
+source: {original_name: '자료.txt'}
+files: []
+metadata:
+  extension: [false, null, '001', SYNTHETIC_BODY]
