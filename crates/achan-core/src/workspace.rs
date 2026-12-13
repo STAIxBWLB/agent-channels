@@ -103,7 +103,7 @@ fn log(path: &Path, kind: Log) -> Result<Ledger> {
 
 impl Workspace {
     pub fn load(root: &Path) -> Result<Self> {
-        let root = root.canonicalize()?;
+        let root = root.canonicalize().map_err(|_| Error::Config)?;
         let bytes = fs::read(root.join("workspace.config.yaml")).map_err(|_| Error::Config)?;
         let Config { inbox } = serde_norway::from_slice(&bytes).map_err(|_| Error::Config)?;
         let dir = if let Ok(tail) = inbox.root.strip_prefix("~") {

@@ -104,7 +104,7 @@ fn print_report(args: &Args, report: Report) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(_) => {
-            diagnostic(Some(args), "cannot format report");
+            diagnostic(Some(args), "cannot format report, retry with --json");
             ExitCode::FAILURE
         }
     }
@@ -177,16 +177,16 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
 
 fn reason(error: Error) -> &'static str {
     match error {
-        Error::Config => "invalid workspace configuration",
-        Error::Receipt => "invalid receipt log",
-        Error::Cursor => "invalid cursor log",
-        Error::Manifest => "invalid item manifest",
+        Error::Config => "invalid workspace configuration, check workspace.config.yaml",
+        Error::Receipt => "invalid receipt log, check each JSONL row",
+        Error::Cursor => "invalid cursor log, check each JSONL row",
+        Error::Manifest => "invalid item manifest, check its schema and item ID",
         Error::Input => "invalid drop, check the input file and provider ID",
         Error::Channel => "unknown channel, check inbox.channels",
         Error::MissingManifest => "pending item has no manifest, check its directory",
         Error::MissingReceipt => "pending item has no intake receipt, replay its drop",
-        Error::Conflict => "inconsistent pending item",
-        Error::Io => "file operation failed",
+        Error::Conflict => "inconsistent pending item, compare its manifest and files",
+        Error::Io => "file operation failed, check file access and free space",
     }
 }
 
