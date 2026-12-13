@@ -8,7 +8,7 @@ The invariants below come from issues #1 (umbrella) and #2 (C1). A later phase s
 - Important: a manifest, receipt or cursor written in a form the `inbox-item/v1`, `inbox-receipt/v1` or `sync-cursor/v1` consumers cannot read.
 - Important: a write outside the workspace lock, through a symlink or path traversal, or from a diagnostic command.
 - Important: message bodies, secrets or source text in console output, errors or logs.
-- Important: an approval or send that an agent or MCP call can perform, or one not bound to the prepared fingerprint.
+- Important: an approval or send that an agent or MCP call can perform, one not bound to the prepared fingerprint, or a delivery that skips quiet hours, the metadata check or the configured CC.
 - Important: real messages, accounts, hostnames or person names in fixtures, code or documents.
 - Error messages: a new or changed error names the cause and the next step. Where a path, ID or secret must stay out, it names the cause class and how to check it.
 - Check that tests run offline on synthetic fixtures and that each claimed criterion has a deterministic test.
