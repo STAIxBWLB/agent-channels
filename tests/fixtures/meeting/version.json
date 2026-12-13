@@ -1,0 +1,31 @@
+{
+  "id": "66fc57db2dcc0e57d7735ee88e9217bb2bbe693a782ffb76f31172522271edf9",
+  "revision": "rev-1",
+  "reason": "Review confirmed",
+  "createdAt": "2026-01-01T00:00:00+00:00",
+  "actor": "user",
+  "draft": {
+    "title": "SYNTHETIC_SOURCE",
+    "date": null,
+    "provider": null,
+    "context": null,
+    "sources": [
+      {
+        "id": "note-1",
+        "name": "SYNTHETIC_SOURCE.txt",
+        "kind": "note",
+        "originalText": "SYNTHETIC_SOURCE 회의\nDraft minutes.",
+        "text": "SYNTHETIC_SOURCE 회의\nDraft minutes.",
+        "originalHash": "8d631dd62fdf2e1cbfdd1c24a16167b13a97d988095d7d1dc8beb03c9a90db19",
+        "importedAt": "2026-01-01T00:00:00+00:00",
+        "originalPath": null
+      }
+    ],
+    "participants": [],
+    "findings": [],
+    "suggestions": [],
+    "participantsReviewed": true,
+    "noteReviewed": true
+  },
+  "contentHash": "e6ff5c00b69072319ca102280b45901b03ebbbebe2e4b978aae61ef23c0f4ed6"
+}

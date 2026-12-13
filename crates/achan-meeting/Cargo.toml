@@ -1,0 +1,15 @@
+[package]
+name = "achan-meeting"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+achan-core = { path = "../achan-core" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+sha2 = "0.10"
+tempfile.workspace = true
+uuid = { version = "1", features = ["v4"] }

@@ -1,0 +1,16 @@
+[
+  {
+    "id": "example-1",
+    "revision": "rev-3",
+    "before": "SYNTHETIC_SOURCE",
+    "after": "SYNTHETIC_CORRECTION",
+    "reason": "SYNTHETIC_REASON",
+    "scope": {
+      "kind": "general",
+      "value": ""
+    },
+    "enabled": true,
+    "sourceSessionId": "legacy",
+    "sourceVersionId": "66fc57db2dcc0e57d7735ee88e9217bb2bbe693a782ffb76f31172522271edf9"
+  }
+]

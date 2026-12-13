@@ -1,0 +1,141 @@
+use achan_meeting::{Error, Kind, MAX_BYTES, Metadata, Result, Store};
+use clap::Subcommand;
+use serde_json::{Value, json};
+use staix_cli_output::Report;
+use std::{
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+#[derive(Subcommand)]
+pub enum Meeting {
+    Import {
+        #[arg(default_value = "-")]
+        file: PathBuf,
+        #[arg(long, default_value="note", value_parser=["note","transcript"])]
+        kind: String,
+    },
+    List,
+    Show {
+        id: String,
+    },
+    Path {
+        id: String,
+    },
+    Version {
+        id: String,
+        version: String,
+    },
+    Examples,
+    Suggest {
+        id: String,
+    },
+    Decide {
+        id: String,
+    },
+    Confirm {
+        id: String,
+    },
+}
+
+pub fn reason(e: Error) -> &'static str {
+    match e {
+        Error::Invalid => "invalid review data, check workspace configuration and session fields",
+        Error::Input => "invalid input, use UTF-8 text or a workspace TXT or Markdown file",
+        Error::Limit => "source exceeds 2 MiB, import a smaller file",
+        Error::Original => "original changed, restore its preserved bytes",
+        Error::Conflict => "review changed, reload the revision and source hash",
+        Error::HumanOnly => "human review required, use the meeting review surface",
+        Error::Unreviewed => "incomplete review, resolve required suggestions first",
+        Error::Io => "review unavailable, check session ID and file access",
+    }
+}
+
+fn describe(report: &mut Report, m: &Metadata) {
+    report.section("Session", None).kv(
+        &[
+            ("ID", m.id.clone()),
+            ("Revision", m.revision.clone()),
+            ("Pending", m.pending.to_string()),
+            ("Versions", m.versions.to_string()),
+            ("Confirmed", m.confirmed.to_string()),
+        ],
+        2,
+        &Default::default(),
+    );
+    for source in &m.sources {
+        report.kv(
+            &[("Source", &source.id), ("Text SHA-256", &source.text_hash)],
+            2,
+            &Default::default(),
+        );
+    }
+}
+
+pub fn run(root: &Path, command: &Meeting, report: &mut Report) -> Result<Value> {
+    let store = Store::open(root)?;
+    report.header("achan", "Meeting", None);
+    let metadata = match command {
+        Meeting::Import { file, kind } => {
+            let kind = if kind == "note" {
+                Kind::Note
+            } else {
+                Kind::Transcript
+            };
+            if file == Path::new("-") {
+                store.import(io::stdin().lock(), kind)?
+            } else {
+                store.import_file(file, kind)?
+            }
+        }
+        Meeting::Show { id } => store.show(id)?,
+        Meeting::List => {
+            let list = store.list()?;
+            for item in &list {
+                describe(report, item);
+            }
+            return Ok(json!({"sessions":list}));
+        }
+        Meeting::Path { id } => {
+            let path = store.path(id)?;
+            report
+                .section("Session", None)
+                .kv(&[("Path", &path)], 2, &Default::default());
+            return Ok(json!({"path":path}));
+        }
+        Meeting::Version { id, version } => {
+            let hash = store.version(id, version)?;
+            report.section("Version", None).kv(
+                &[("Content SHA-256", &hash)],
+                2,
+                &Default::default(),
+            );
+            return Ok(json!({"contentHash":hash}));
+        }
+        Meeting::Examples => {
+            let count = store.examples()?;
+            report.section("Examples", None).kv(
+                &[("Enabled", count.to_string())],
+                2,
+                &Default::default(),
+            );
+            return Ok(json!({"enabled":count}));
+        }
+        Meeting::Suggest { id } => {
+            // Keep passages out of argv, shell history and parser errors.
+            let mut bytes = Vec::new();
+            io::stdin()
+                .lock()
+                .take((4 * MAX_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > 4 * MAX_BYTES {
+                return Err(Error::Invalid);
+            }
+            let request = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+            store.suggest(id, request)?
+        }
+        Meeting::Decide { .. } | Meeting::Confirm { .. } => return Err(Error::HumanOnly),
+    };
+    describe(report, &metadata);
+    Ok(json!(metadata))
+}
