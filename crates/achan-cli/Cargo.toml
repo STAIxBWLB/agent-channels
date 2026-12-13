@@ -1,0 +1,24 @@
+[package]
+name = "achan-cli"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "achan"
+path = "src/main.rs"
+
+[dependencies]
+achan-core = { path = "../achan-core" }
+clap = { version = "4", features = ["derive"] }
+serde_json.workspace = true
+staix-cli-output = { git = "https://github.com/STAIxBWLB/cli-output.git", tag = "v0.1.7" }
+terminal_size = "0.4"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[test]]
+name = "cli"
+path = "../../tests/cli.rs"

@@ -1,0 +1,4 @@
+{"schema":"inbox-receipt/v1","event":"ingest","item_id":"legacy-001","dedupe_key":"legacy-key","note":"SYNTHETIC_BODY"}
+{"schema":"inbox-receipt/v1","event":"reroute","item_id":"legacy-001","extra":{"count":9007199254740993}}
+{"event":"legacy/custom","item_id":"0002","note":"SYNTHETIC_SECRET"}
+{"schema":"inbox-receipt/v1","event":"digest","item_id":"legacy-003","extra":[1,null]}

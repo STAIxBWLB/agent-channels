@@ -1,0 +1,283 @@
+use crate::{
+    Error, Ledger, Manifest, Result, Workspace,
+    workspace::{check_path, single},
+};
+use chrono::Local;
+use serde::Serialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::Path,
+};
+use tempfile::{NamedTempFile, tempdir_in};
+
+pub struct Drop<'a> {
+    pub file: &'a Path,
+    pub channel: &'a str,
+    pub provider_id: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Imported,
+    Recovered,
+    Duplicate,
+}
+
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn create_dir(dir: &Path) -> Result<()> {
+    if !dir.try_exists()? {
+        let parent = dir.parent().ok_or(Error::Config)?;
+        create_dir(parent)?;
+        fs::create_dir_all(dir)?;
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+fn save(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = File::create_new(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+impl Workspace {
+    pub fn import(&self, input: Drop<'_>) -> Result<Outcome> {
+        self.import_checked(input, |_| Ok(()))
+    }
+
+    // The test callback can interrupt the real writer, without a runtime
+    // environment switch or a second, simulated implementation.
+    fn import_checked(
+        &self,
+        input: Drop<'_>,
+        step: impl Fn(&str) -> Result<()>,
+    ) -> Result<Outcome> {
+        let channel = self.channels.get(input.channel).ok_or(Error::Input)?;
+        if !single(input.channel)
+            || channel.provider.trim().is_empty()
+            || channel.kind.trim().is_empty()
+            || input.provider_id.is_some_and(|s| s.trim().is_empty())
+            || !input.file.symlink_metadata()?.is_file()
+        {
+            return Err(Error::Input);
+        }
+        let name = input
+            .file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| single(n))
+            .ok_or(Error::Input)?;
+        create_dir(&self.state)?;
+        step("state")?;
+        let lock_path = self.state.join("achan.lock");
+        check_path(&lock_path)?;
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        lock.lock()?;
+        step("lock")?;
+
+        let (receipts, _, items) = self.read()?;
+        let bytes = fs::read(input.file)?;
+        let digest = hash(&bytes);
+        let key = match input.provider_id {
+            Some(id) => format!(
+                "provider:{}",
+                hash(&serde_json::to_vec(&(&channel.provider, id)).map_err(|_| Error::Input)?)
+            ),
+            None => format!("sha256:{digest}"),
+        };
+        // Recognize older native keys stored unprefixed, scoped to the provider.
+        let matches = |candidate: &str, provider: &str| {
+            candidate == key
+                || (provider == channel.provider
+                    && input.provider_id.is_some_and(|id| {
+                        !candidate.starts_with("provider:")
+                            && !candidate.starts_with("sha256:")
+                            && (candidate == id
+                                || candidate
+                                    .strip_prefix(provider)
+                                    .and_then(|s| s.strip_prefix(':'))
+                                    == Some(id))
+                    }))
+        };
+        if receipts.rows().iter().any(|r| {
+            matches(
+                r["dedupe_key"].as_str().unwrap_or_default(),
+                r["provider"].as_str().unwrap_or_default(),
+            )
+        }) {
+            return Ok(Outcome::Duplicate);
+        }
+        let mut found = items
+            .iter()
+            .filter(|m| matches(m.field("dedupe_key"), m.field("provider")));
+        let staged;
+        let (item, outcome) = if let Some(item) = found.next() {
+            if found.next().is_some() || item.field("status") != "pending" {
+                return Err(Error::Conflict);
+            }
+            // Restore the receipt from the published manifest, never from
+            // a possibly renamed or modified second copy of a provider drop.
+            self.verify_raw(item)?;
+            sync_dir(&self.pending)?;
+            (item, Outcome::Recovered)
+        } else {
+            let now = Local::now();
+            let id = self
+                .template
+                .replace("{date}", &now.format("%y%m%d").to_string())
+                .replace("{channel}", input.channel)
+                .replace("{slug}", &hash(key.as_bytes())[..24]);
+            if !single(&id)
+                || self.pending.join(&id).try_exists()?
+                || receipts.rows().iter().any(|row| row["item_id"] == id)
+            {
+                return Err(Error::Conflict);
+            }
+            let source = input.file.canonicalize()?;
+            let source_kind = channel
+                .drop_paths
+                .iter()
+                .find_map(|p| {
+                    source
+                        .strip_prefix(self.root.join(p))
+                        .ok()?
+                        .parent()?
+                        .iter()
+                        .next()?
+                        .to_str()
+                })
+                .unwrap_or_default();
+            let kind = channel
+                .source_kinds
+                .get(source_kind)
+                .unwrap_or(&channel.kind);
+            let data = json!({
+                "schema": "inbox-item/v1", "id": id, "status": "pending",
+                "channel": input.channel, "provider": channel.provider, "kind": kind,
+                "received_at": now.to_rfc3339(), "dedupe_key": key,
+                "source": {"uri": "", "original_name": name, "message_id": input.provider_id.unwrap_or_default(), "thread_id": ""},
+                "files": [{"path": format!("{}/{name}", self.raw), "role": "primary",
+                    "mime": "application/octet-stream", "sha256": digest}],
+                "metadata": {"source_kind": source_kind, "processing_hints": {}}
+            });
+            let yaml = serde_norway::to_string(&data).map_err(|_| Error::Manifest)?;
+            staged = Manifest::parse(yaml.as_bytes())?;
+            self.stage(&staged, name, &bytes, &step)?;
+            (&staged, Outcome::Imported)
+        };
+        self.record(&receipts, item, &step)?;
+        Ok(outcome)
+    }
+
+    fn verify_raw(&self, item: &Manifest) -> Result<()> {
+        let files = item.data()["files"].as_sequence().ok_or(Error::Manifest)?;
+        if files.is_empty() {
+            return Err(Error::Conflict);
+        }
+        for file in files {
+            let path = Path::new(file["path"].as_str().ok_or(Error::Manifest)?);
+            if !path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err(Error::Conflict);
+            }
+            let raw = self.pending.join(item.field("id")).join(path);
+            check_path(&raw)?;
+            if file["sha256"].as_str() != Some(&hash(&fs::read(raw)?)) {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    fn stage(
+        &self,
+        item: &Manifest,
+        name: &str,
+        bytes: &[u8],
+        step: &impl Fn(&str) -> Result<()>,
+    ) -> Result<()> {
+        create_dir(&self.pending)?;
+        step("pending")?;
+        // Keep private scratch files out of the item tree, even after abrupt exit.
+        let stage = tempdir_in(&self.state)?;
+        step("staging directory")?;
+        let raw = stage.path().join(&self.raw);
+        fs::create_dir(&raw)?;
+        step("raw directory")?;
+        save(&raw.join(name), bytes)?;
+        step("raw file")?;
+        sync_dir(&raw)?;
+        save(&stage.path().join(&self.manifest), item.as_bytes())?;
+        step("manifest")?;
+        sync_dir(stage.path())?;
+        fs::rename(stage.path(), self.pending.join(item.field("id")))?;
+        step("publish item")?;
+        sync_dir(&self.pending)?;
+        sync_dir(&self.state)?;
+        step("sync pending")
+    }
+
+    fn record(
+        &self,
+        receipts: &Ledger,
+        item: &Manifest,
+        step: &impl Fn(&str) -> Result<()>,
+    ) -> Result<()> {
+        let id = item.field("id");
+        let dest = self.pending.join(id);
+        let row = json!({
+            "schema": "inbox-receipt/v1", "event": "intake", "run_id": format!("intake:{id}"),
+            "ts": item.field("received_at"), "item_id": id, "channel": item.field("channel"),
+            "provider": item.field("provider"), "kind": item.field("kind"), "status": "pending",
+            "dedupe_key": item.field("dedupe_key"), "source": "drop",
+            "dest": dest.strip_prefix(&self.workspace).map_err(|_| Error::Config)?
+        });
+        let parent = self.receipts.parent().ok_or(Error::Config)?;
+        create_dir(parent)?;
+        step("receipt directory")?;
+        let mut next = NamedTempFile::new_in(parent)?;
+        step("receipt temp")?;
+        let original = receipts.as_bytes();
+        next.write_all(original)?;
+        if !original.is_empty() && !original.ends_with(b"\n") {
+            next.write_all(b"\n")?;
+        }
+        step("receipt prefix")?;
+        serde_json::to_writer(&mut next, &row).map_err(|_| Error::Io)?;
+        next.write_all(b"\n")?;
+        step("receipt row")?;
+        next.as_file().sync_all()?;
+        step("sync receipt")?;
+        next.persist(&self.receipts).map_err(|_| Error::Io)?;
+        step("publish receipt")?;
+        sync_dir(parent)?;
+        step("sync state")
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/interrupt.rs"]
+mod interrupt;

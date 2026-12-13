@@ -1,0 +1,3 @@
+{"schema":"sync-cursor/v1","channel":"cloud","source_kind":"drive","high_water":{"drive":"0002"},"seen_ids":["SYNTHETIC_SECRET"]}
+{"schema":"sync-cursor/v1","channel":"incoming","custom":{"nested":["SYNTHETIC_BODY",null]}}
+{"schema":"sync-cursor/v1","channel":"cloud","source_kind":"drive","high_water":{"drive":"0003"},"custom":123456789012345678901234567890}

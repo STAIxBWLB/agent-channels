@@ -1,0 +1,295 @@
+use achan_core::{Drop, Error, Outcome, Workspace};
+use clap::{Parser, Subcommand};
+use serde_json::json;
+use staix_cli_output::{
+    Counts, ErrorOptions, MarkerName, Report, ascii_markers, error_spans, paint, resolve_color,
+    stream_env, stream_width,
+};
+use std::{
+    env,
+    io::{self, IsTerminal},
+    path::PathBuf,
+    process::ExitCode,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "achan",
+    disable_help_subcommand = true,
+    disable_help_flag = true
+)]
+struct Args {
+    #[arg(long, global = true, default_value = ".")]
+    workspace: PathBuf,
+    #[arg(long, global = true)]
+    json: bool,
+    #[arg(long, global = true)]
+    ascii: bool,
+    #[arg(long, global = true, default_value = "auto", value_parser = ["auto", "always", "never"])]
+    color: String,
+    #[arg(short, long, global = true)]
+    help: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Status,
+    Doctor,
+    Drop {
+        #[command(subcommand)]
+        action: Option<Action>,
+    },
+    Help {
+        topic: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Action {
+    Import {
+        file: Option<PathBuf>,
+        #[arg(long)]
+        channel: Option<String>,
+        #[arg(long)]
+        provider_id: Option<String>,
+    },
+}
+
+fn variable(name: &str) -> Option<String> {
+    env::var(name).ok()
+}
+
+fn columns(tty: bool) -> Option<usize> {
+    stream_width(
+        tty,
+        terminal_size::terminal_size().map(|(w, _)| w.0 as usize),
+        variable,
+    )
+}
+
+fn color(args: &Args, tty: bool) -> bool {
+    !args.json
+        && resolve_color(Some(&args.color), &stream_env(tty, variable), "achan").unwrap_or(false)
+}
+
+fn diagnostic(args: Option<&Args>, why: &str) {
+    let tty = io::stderr().is_terminal();
+    let options = ErrorOptions {
+        tty,
+        ascii: ascii_markers(variable, args.is_some_and(|a| a.ascii)),
+        next: None,
+    };
+    let colored = args.is_some_and(|a| color(a, tty));
+    if let Ok(lines) = error_spans("achan", "command failed", why, &options, columns(tty)) {
+        for line in lines {
+            if let Ok(text) = paint(&line, colored, &Default::default()) {
+                eprintln!("{text}");
+            }
+        }
+    }
+}
+
+fn usage() -> ExitCode {
+    diagnostic(None, "invalid arguments");
+    eprintln!("Usage: achan <command> [options]\nRun 'achan help' for details.");
+    ExitCode::from(2)
+}
+
+fn print_report(args: &Args, report: Report) -> ExitCode {
+    match report.render(color(args, io::stdout().is_terminal())) {
+        Ok(lines) => {
+            println!("{}", lines.join("\n"));
+            ExitCode::SUCCESS
+        }
+        Err(_) => {
+            diagnostic(Some(args), "cannot format report");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
+    let commands = [
+        ("drop import", "Copy a local file into the pending inbox."),
+        ("status", "Count pending items, receipts and cursors."),
+        ("doctor", "Check inbox records without writing."),
+    ];
+    report.header("achan", "Help", None);
+    let mut lines = Vec::new();
+    if topic.is_empty() {
+        lines.push("Commands".to_owned());
+        report.section("Commands", None);
+        for (cmd, text) in commands {
+            lines.push(format!("  {cmd:<13}{text}"));
+            let _ = report.line(lines.last().unwrap());
+        }
+    } else {
+        let topic = if topic == "drop" {
+            "drop import"
+        } else {
+            topic
+        };
+        let Some((cmd, text)) = commands.iter().find(|(cmd, _)| *cmd == topic) else {
+            return usage();
+        };
+        let (form, example) = if topic == "drop import" {
+            (
+                " <file> --channel <name> [--provider-id <id>]",
+                " note.txt --channel incoming",
+            )
+        } else {
+            ("", "")
+        };
+        let mut flags = vec![
+            "  --workspace <dir>           Workspace root (default current directory)",
+            "  --json                      Write one uncolored JSON document",
+            "  --ascii                     Use ASCII markers",
+            "  --color=auto|always|never   Select color output",
+            "  -h, --help                  Show help",
+        ];
+        if topic == "drop import" {
+            flags.push("  --channel <name>            Configured inbox channel");
+            flags.push("  --provider-id <id>          Native ID for deduplication");
+        }
+        for (title, content) in [
+            ("Usage", vec![format!("  achan {cmd}{form} [options]")]),
+            ("Description", vec![format!("  {text}")]),
+            ("Flags", flags.into_iter().map(str::to_owned).collect()),
+            ("Examples", vec![format!("  achan {cmd}{example}")]),
+        ] {
+            report.section(title, None);
+            lines.push(title.to_owned());
+            for row in content {
+                let _ = report.line(&row);
+                lines.push(row);
+            }
+        }
+    }
+    if args.json {
+        println!("{}", json!({"help":lines}));
+        ExitCode::SUCCESS
+    } else {
+        print_report(args, report)
+    }
+}
+
+fn reason(error: Error) -> &'static str {
+    match error {
+        Error::Config => "invalid workspace configuration",
+        Error::Receipt => "invalid receipt log",
+        Error::Cursor => "invalid cursor log",
+        Error::Manifest => "invalid item manifest",
+        Error::Input => "invalid drop or channel",
+        Error::Conflict => "inconsistent pending item",
+        Error::Io => "file operation failed",
+    }
+}
+
+fn main() -> ExitCode {
+    // Never render parser errors. They quote untrusted argument values.
+    let Ok(args) = Args::try_parse() else {
+        return usage();
+    };
+    let mut report = Report::new(
+        columns(io::stdout().is_terminal()),
+        ascii_markers(variable, args.ascii),
+        Default::default(),
+    );
+    let cmd = args.command.as_ref();
+    if let Some(Command::Help { topic }) = cmd {
+        return help(&args, report, &topic.join(" "));
+    }
+    if args.help {
+        return help(
+            &args,
+            report,
+            match cmd {
+                Some(Command::Status) => "status",
+                Some(Command::Doctor) => "doctor",
+                Some(Command::Drop { .. }) => "drop import",
+                _ => "",
+            },
+        );
+    }
+    let workspace = || Workspace::load(&args.workspace);
+    let (result, failed) = match cmd {
+        Some(Command::Drop {
+            action:
+                Some(Action::Import {
+                    file: Some(file),
+                    channel: Some(channel),
+                    provider_id,
+                }),
+        }) => {
+            let input = Drop {
+                file,
+                channel,
+                provider_id: provider_id.as_deref(),
+            };
+            let outcome = match workspace().and_then(|ws| ws.import(input)) {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    diagnostic(Some(&args), reason(e));
+                    return ExitCode::FAILURE;
+                }
+            };
+            report.bullet(
+                MarkerName::Ok,
+                match outcome {
+                    Outcome::Imported => "Imported one pending item",
+                    Outcome::Recovered => "Restored the intake receipt",
+                    Outcome::Duplicate => "Already recorded",
+                },
+                false,
+            );
+            (json!({"outcome": outcome}), false)
+        }
+        Some(Command::Status | Command::Doctor) => {
+            let doctor = matches!(cmd, Some(Command::Doctor));
+            report.header("achan", if doctor { "Doctor" } else { "Status" }, None);
+            let snapshot = workspace().and_then(|ws| ws.inspect());
+            let failed = snapshot.is_err();
+            let value = match snapshot {
+                Ok(counts) => {
+                    report.section("Inbox", None).kv(
+                        &[
+                            ("Pending", counts.pending.to_string()),
+                            ("Receipts", counts.receipts.to_string()),
+                            ("Cursors", counts.cursors.to_string()),
+                        ],
+                        2,
+                        &Default::default(),
+                    );
+                    json!({"ok":true, "counts": counts})
+                }
+                Err(e) => {
+                    report
+                        .section("Attention", None)
+                        .bullet(MarkerName::Fail, reason(e), false);
+                    json!({"ok":false, "error": reason(e)})
+                }
+            };
+            if doctor {
+                report.summary(&Counts {
+                    failed: i64::from(failed),
+                    ok: i64::from(!failed),
+                    ..Default::default()
+                });
+            }
+            (value, failed && doctor)
+        }
+        _ => return usage(),
+    };
+    if args.json {
+        println!("{result}");
+    } else if print_report(&args, report) != ExitCode::SUCCESS {
+        return ExitCode::FAILURE;
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}

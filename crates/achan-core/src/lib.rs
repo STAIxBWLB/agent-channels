@@ -1,0 +1,27 @@
+//! Local intake only. Errors intentionally carry no paths, payloads or parser text.
+mod codec;
+mod import;
+mod workspace;
+
+pub use codec::{Ledger, Log, Manifest};
+pub use import::{Drop, Outcome};
+pub use workspace::{Report, Workspace};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Config,
+    Manifest,
+    Receipt,
+    Cursor,
+    Input,
+    Conflict,
+    Io,
+}
+
+impl From<std::io::Error> for Error {
+    fn from(_: std::io::Error) -> Self {
+        Self::Io
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
