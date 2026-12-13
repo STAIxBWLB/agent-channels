@@ -203,7 +203,11 @@ impl Workspace {
 
     // Terminal directories remain authoritative even when a ledger was lost.
     // Copies can have a different directory name and older, partial manifests.
-    pub(crate) fn settled(&self, id: &str, matches: impl Fn(&str, &str) -> bool) -> Result<bool> {
+    pub(crate) fn settled(
+        &self,
+        id: &str,
+        matches: impl Fn(&serde_norway::Value) -> bool,
+    ) -> Result<bool> {
         for dir in &self.terminal {
             if !dir.try_exists()? {
                 continue;
@@ -233,11 +237,7 @@ impl Workspace {
                 }
                 let doc: serde_norway::Value =
                     serde_norway::from_slice(&fs::read(file)?).map_err(|_| Error::Manifest)?;
-                if doc["id"].as_str() == Some(id)
-                    || doc["dedupe_key"].as_str().is_some_and(|key| {
-                        matches(key, doc["provider"].as_str().unwrap_or_default())
-                    })
-                {
+                if doc["id"].as_str() == Some(id) || matches(&doc) {
                     return Ok(true);
                 }
             }

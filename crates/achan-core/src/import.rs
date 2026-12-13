@@ -132,7 +132,24 @@ impl Workspace {
             .replace("{date}", &now.format("%y%m%d").to_string())
             .replace("{channel}", input.channel)
             .replace("{slug}", &hash(key.as_bytes())[..24]);
-        if self.settled(&id, matches)? {
+        // A standalone file may already be part of a provider-keyed bundle.
+        // Prefer exact pending keys below so replay can still repair a receipt.
+        let carried = |doc: &serde_norway::Value| {
+            input.provider_id.is_none()
+                && doc["files"].as_sequence().is_some_and(|files| {
+                    files.iter().any(|file| {
+                        file["sha256"]
+                            .as_str()
+                            .is_some_and(|hash| hash.eq_ignore_ascii_case(&digest))
+                    })
+                })
+        };
+        if self.settled(&id, |doc| {
+            matches(
+                doc["dedupe_key"].as_str().unwrap_or_default(),
+                doc["provider"].as_str().unwrap_or_default(),
+            ) || carried(doc)
+        })? {
             return Ok(Outcome::Duplicate);
         }
         let staged;
@@ -153,6 +170,9 @@ impl Workspace {
             sync_dir(&self.pending)?;
             (item, Outcome::Recovered)
         } else {
+            if items.iter().any(|item| carried(item.data())) {
+                return Ok(Outcome::Duplicate);
+            }
             if !single(&id)
                 || self.pending.join(&id).try_exists()?
                 || receipts.rows().iter().any(|row| row["item_id"] == id)

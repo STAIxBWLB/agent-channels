@@ -524,3 +524,51 @@ fn legacy_qualified_manifest_alone_blocks_reimport_without_disclosing_id() {
     assert!(!root.join("inbox/items/pending").exists());
     assert!(!root.join("inbox/_state/index.jsonl").exists());
 }
+
+#[test]
+fn standalone_drop_already_carried_by_a_bundle_is_not_restaged() {
+    for state in ["pending", "done"] {
+        let tmp = fixture();
+        let root = tmp.path();
+        let item = root.join("inbox/items").join(state).join("legacy-001");
+        fs::create_dir_all(item.join("raw")).unwrap();
+        fs::create_dir_all(root.join("inbox/_state")).unwrap();
+        fs::write(root.join("inbox/_state/achan.lock"), []).unwrap();
+        let manifest = include_str!("fixtures/manifest.yaml")
+            .replace("status: pending", &format!("status: {state}"))
+            .replace("kind: file", "kind: bundle")
+            .replace("legacy-key", "local:bundle-01")
+            .replace(
+                "files: []",
+                "files:
+  - path: raw/message.txt
+    role: primary
+    sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  - path: raw/attachment.txt
+    role: attachment
+    sha256: 73be31e6b025a82989f67ae920444e8f50bfa510021fbfce80fd29a739f3dc00",
+            );
+        fs::write(item.join("manifest.yaml"), manifest).unwrap();
+        fs::write(item.join("raw/message.txt"), []).unwrap();
+        fs::write(item.join("raw/attachment.txt"), "carried attachment").unwrap();
+        fs::write(root.join(SECRET), "carried attachment").unwrap();
+        let before = snapshot(root);
+        assert!(import_file(root).contains("duplicate"), "{state}");
+        assert_eq!(snapshot(root), before);
+        // An explicit native ID still takes precedence over the content hash.
+        let output = achan(root)
+            .args([
+                "drop",
+                "import",
+                SECRET,
+                "--channel",
+                "incoming",
+                "--provider-id",
+                NATIVE_ID,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(check(output, 0).contains("imported"));
+    }
+}
