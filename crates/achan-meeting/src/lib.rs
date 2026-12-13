@@ -30,6 +30,12 @@ pub enum Error {
     Original,
     HumanOnly,
     Unreviewed,
+    /// The workspace root or its configuration cannot be opened.
+    Workspace,
+    /// The writer lock cannot be taken.
+    Lock,
+    /// A new state or checkpoint file cannot be published.
+    Publish,
     Io,
 }
 
@@ -44,6 +50,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Kind {
     Note,
     Transcript,
+}
+
+/// Result of a tolerant scan. Unreadable sessions are only counted, never
+/// named, because their directory names and contents are untrusted.
+#[derive(Default, Serialize)]
+pub struct Listing {
+    pub sessions: Vec<Metadata>,
+    pub unreadable: usize,
 }
 
 pub struct Store {
@@ -84,24 +98,28 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 fn write_json(path: &Path, value: &impl Serialize, create: bool) -> Result<()> {
     let parent = path.parent().ok_or(Error::Invalid)?;
-    let mut tmp = NamedTempFile::new_in(parent)?;
-    tmp.write_all(&encode(value)?)?;
-    tmp.as_file().sync_all()?;
-    if create {
-        tmp.persist_noclobber(path)
-    } else {
-        tmp.persist(path)
-    }
-    .map_err(|_| Error::Io)?;
-    #[cfg(unix)]
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    let bytes = encode(value)?;
+    let publish = || -> std::io::Result<()> {
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        if create {
+            tmp.persist_noclobber(path)
+        } else {
+            tmp.persist(path)
+        }
+        .map_err(|e| e.error)?;
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    };
+    publish().map_err(|_| Error::Publish)
 }
 
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
-        let root = root.canonicalize()?;
-        let workspace = Workspace::load(&root).map_err(|_| Error::Invalid)?;
+        let root = root.canonicalize().map_err(|_| Error::Workspace)?;
+        let workspace = Workspace::load(&root).map_err(|_| Error::Workspace)?;
         Ok(Self { root, workspace })
     }
 
@@ -120,7 +138,7 @@ impl Store {
     }
 
     fn lock(&self) -> Result<File> {
-        self.workspace.lock().map_err(|_| Error::Io)
+        self.workspace.lock().map_err(|_| Error::Lock)
     }
 
     pub fn import(&self, input: impl Read, kind: Kind) -> Result<Metadata> {
@@ -282,7 +300,22 @@ impl Store {
         Ok(session)
     }
 
-    fn save(&self, mut session: Session) -> Result<Metadata> {
+    /// Publish under the lock only if the stored revision and every original
+    /// hash still match what the caller loaded. This guards against a writer
+    /// that bypassed the lock before this point, but it cannot serialize such
+    /// a writer: one that publishes after this check can still be overwritten.
+    fn save(&self, mut session: Session, expected: &str) -> Result<Metadata> {
+        let current = self.load(&session.id)?;
+        let originals = |s: &Session| {
+            s.draft
+                .sources
+                .iter()
+                .map(|x| (x.id.clone(), x.original_hash.clone()))
+                .collect::<Vec<_>>()
+        };
+        if current.revision != expected || originals(&current) != originals(&session) {
+            return Err(Error::Conflict);
+        }
         session.revision = new_id();
         session.updated_at = now();
         let path = self.checked(format!("{SESSIONS}/{}/state.json", session.id))?;
@@ -299,18 +332,31 @@ impl Store {
         Ok(format!("{SESSIONS}/{id}/state.json"))
     }
 
-    pub fn list(&self) -> Result<Vec<Metadata>> {
+    /// Root failures fail the scan. A failing session is counted as
+    /// unreadable so valid siblings stay visible. Direct reads stay strict.
+    pub fn list(&self) -> Result<Listing> {
         let root = self.checked(SESSIONS)?;
-        let mut list = vec![];
+        let mut list = Listing::default();
         if root.try_exists()? {
+            if !root.is_dir() {
+                return Err(Error::Invalid);
+            }
             for entry in fs::read_dir(root)? {
                 let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    list.push(self.show(entry.file_name().to_str().ok_or(Error::Invalid)?)?);
+                let Ok(kind) = entry.file_type() else {
+                    list.unreadable += 1;
+                    continue;
+                };
+                if kind.is_file() {
+                    continue;
+                }
+                match entry.file_name().to_str().map(|id| self.show(id)) {
+                    Some(Ok(meta)) => list.sessions.push(meta),
+                    _ => list.unreadable += 1,
                 }
             }
         }
-        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list.sessions.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(list)
     }
 

@@ -60,6 +60,7 @@ impl Store {
         let _lock = self.lock()?;
         let mut session = self.load(id)?;
         check(&session, &suggestion)?;
+        let expected = session.revision.clone();
         let context_hash = Some(session.draft.context_hash()?);
         session.draft.suggestions.push(Correction {
             id: suggestion.id,
@@ -81,7 +82,7 @@ impl Store {
         });
         session.confirmed_version_id = None;
         session.draft.note_reviewed = false;
-        self.save(session)
+        self.save(session, &expected)
     }
 
     pub fn review(
@@ -138,7 +139,7 @@ impl Store {
                 session.versions.push(version);
             }
         }
-        self.save(session)
+        self.save(session, revision)
     }
 
     // As in the desktop store, a retry after publishing just the checkpoint

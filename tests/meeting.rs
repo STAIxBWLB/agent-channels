@@ -100,10 +100,11 @@ fn run(root: &Path, args: &[&str], input: &[u8], ok: bool, json: bool) -> String
     assert_eq!(out.status.success(), ok, "{args:?}");
     if ok {
         assert!(out.stderr.is_empty());
+        String::from_utf8(out.stdout).unwrap()
     } else {
         assert!(out.stdout.is_empty());
+        String::from_utf8(out.stderr).unwrap()
     }
-    String::from_utf8(out.stdout).unwrap()
 }
 
 fn suggestion(revision: &str, hash: &str) -> Value {
@@ -412,4 +413,122 @@ fn malformed_suggestion_and_tampered_checkpoint_are_private() {
         false,
     );
     assert_eq!(tree(root), before);
+}
+
+fn damaged_siblings(root: &Path) {
+    let base = root.join(BASE);
+    fs::create_dir_all(base.join("SYNTHETIC_MISSING")).unwrap();
+    fs::create_dir_all(base.join("malformed")).unwrap();
+    fs::write(base.join("malformed/state.json"), "{SYNTHETIC_BAD").unwrap();
+    let tampered = base.join("tampered");
+    fs::create_dir_all(tampered.join("originals")).unwrap();
+    let state = fs::read_to_string(base.join("legacy/state.json"))
+        .unwrap()
+        .replace("\"legacy\"", "\"tampered\"");
+    fs::write(tampered.join("state.json"), state).unwrap();
+    fs::write(tampered.join("originals/note-1.txt"), "SYNTHETIC_TAMPER").unwrap();
+}
+
+#[test]
+fn listing_isolates_damaged_sessions_without_writing_or_disclosing() {
+    let tmp = workspace();
+    let root = tmp.path();
+    legacy(root);
+    damaged_siblings(root);
+    let before = tree(root);
+    let out = run(root, &["list"], &[], true, true);
+    let value: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(value["sessions"][0]["id"], "legacy");
+    assert_eq!(value["partial"], true);
+    assert_eq!(value["unreadable"], 3);
+    let human = run(root, &["list"], &[], true, false);
+    assert!(human.contains("legacy") && human.contains("Unreadable sessions"));
+    for text in [&out, &human] {
+        assert!(!text.contains("tampered") && !text.contains("malformed"));
+        assert!(!text.contains(root.to_str().unwrap()));
+    }
+    assert_eq!(tree(root), before);
+    // A clean scan says so.
+    let clean = workspace();
+    legacy(clean.path());
+    let value: Value =
+        serde_json::from_str(&run(clean.path(), &["list"], &[], true, true)).unwrap();
+    assert_eq!(
+        (value["partial"].clone(), value["unreadable"].clone()),
+        (json!(false), json!(0))
+    );
+}
+
+#[test]
+fn bad_roots_fail_with_root_guidance() {
+    let missing = tempdir().unwrap();
+    let err = run(missing.path(), &["list"], &[], false, true);
+    assert!(err.contains("workspace unavailable"), "{err}");
+    let tmp = workspace();
+    let root = tmp.path();
+    fs::create_dir_all(root.join(".maru/meetings")).unwrap();
+    fs::write(root.join(BASE), "SYNTHETIC_FILE").unwrap();
+    let before = tree(root);
+    let err = run(root, &["list"], &[], false, false);
+    assert!(!err.contains("workspace unavailable"));
+    assert_eq!(tree(root), before);
+}
+
+#[test]
+fn direct_reads_and_mutations_refuse_damaged_state_with_guidance() {
+    let tmp = workspace();
+    let root = tmp.path();
+    legacy(root);
+    damaged_siblings(root);
+    let before = tree(root);
+    let hash = format!("{:x}", Sha256::digest(ORIGINAL));
+    let input = suggestion("rev-2", &hash).to_string();
+    for id in ["malformed", "SYNTHETIC_MISSING"] {
+        let err = run(root, &["show", id], &[], false, true);
+        assert!(err.contains("damaged session state"), "{err}");
+        let err = run(root, &["suggest", id], input.as_bytes(), false, false);
+        assert!(err.contains("damaged session state"), "{err}");
+    }
+    let err = run(root, &["show", "tampered"], &[], false, true);
+    assert!(err.contains("damaged session state") || err.contains("original changed"));
+    assert_eq!(tree(root), before);
+}
+
+#[test]
+fn stale_write_preserves_competing_revision_and_original() {
+    let tmp = workspace();
+    let root = tmp.path();
+    legacy(root);
+    let store = Store::open(root).unwrap();
+    let hash = format!("{:x}", Sha256::digest(ORIGINAL));
+    let proposed = store
+        .suggest(
+            "legacy",
+            serde_json::from_value(suggestion("rev-2", &hash)).unwrap(),
+        )
+        .unwrap();
+    let state = root.join(BASE).join("legacy/state.json");
+    // A writer that ignores the lock publishes between check and update.
+    let competing = fs::read_to_string(&state)
+        .unwrap()
+        .replace(&proposed.revision, "competing-rev");
+    let result = store.review(
+        "legacy",
+        &proposed.revision,
+        Review::Decide {
+            suggestion_id: "change-1".into(),
+            decision: Decision::Accept,
+        },
+        Context::Human(&|_, _, _| {
+            fs::write(&state, &competing).unwrap();
+            true
+        }),
+    );
+    assert_eq!(result.err(), Some(Error::Conflict));
+    assert_eq!(fs::read_to_string(&state).unwrap(), competing);
+    assert_eq!(
+        fs::read(root.join(BASE).join("legacy/originals/note-1.txt")).unwrap(),
+        ORIGINAL
+    );
 }

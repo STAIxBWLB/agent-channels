@@ -40,14 +40,25 @@ pub enum Meeting {
 
 pub fn reason(e: Error) -> &'static str {
     match e {
-        Error::Invalid => "invalid review data, check workspace configuration and session fields",
+        Error::Workspace => "workspace unavailable, check --workspace and workspace.config.yaml",
+        Error::Invalid => {
+            "invalid or damaged session state, check the session ID or restore state.json from backup"
+        }
         Error::Input => "invalid input, use UTF-8 text or a workspace TXT or Markdown file",
         Error::Limit => "source exceeds 2 MiB, import a smaller file",
         Error::Original => "original changed, restore its preserved bytes",
-        Error::Conflict => "review changed, reload the revision and source hash",
+        Error::Conflict => {
+            "review changed by another writer, reload the revision and source hash and retry"
+        }
         Error::HumanOnly => "human review required, use the meeting review surface",
         Error::Unreviewed => "incomplete review, resolve required suggestions first",
-        Error::Io => "review unavailable, check session ID and file access",
+        Error::Lock => {
+            "writer lock unavailable, close the desktop app or other writer and check state directory access"
+        }
+        Error::Publish => {
+            "update not published, check free space and permissions, then reload before retrying"
+        }
+        Error::Io => "session files unreadable, check file permissions",
     }
 }
 
@@ -91,10 +102,21 @@ pub fn run(root: &Path, command: &Meeting, report: &mut Report) -> Result<Value>
         Meeting::Show { id } => store.show(id)?,
         Meeting::List => {
             let list = store.list()?;
-            for item in &list {
+            for item in &list.sessions {
                 describe(report, item);
             }
-            return Ok(json!({"sessions":list}));
+            if list.unreadable > 0 {
+                report.section("Partial scan", None).kv(
+                    &[("Unreadable sessions", list.unreadable.to_string())],
+                    2,
+                    &Default::default(),
+                );
+            }
+            return Ok(json!({
+                "sessions": list.sessions,
+                "partial": list.unreadable > 0,
+                "unreadable": list.unreadable,
+            }));
         }
         Meeting::Path { id } => {
             let path = store.path(id)?;
