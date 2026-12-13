@@ -45,6 +45,8 @@ fn replay_after_every_write_boundary() {
         "receipt temp",
         "receipt prefix",
         "receipt row",
+        #[cfg(unix)]
+        "receipt permissions",
         "sync receipt",
         "publish receipt",
         "sync state",
@@ -72,18 +74,27 @@ fn replay_after_every_write_boundary() {
         assert_eq!(result.status.code(), Some(42), "{stop}");
         assert!(result.stderr.is_empty());
         let ws = Workspace::load(root).unwrap();
-        let before = ws.inspect().unwrap();
-        assert!(before.receipts == 1 || before.pending == 1);
+        let (before, _, pending) = ws.read(false).unwrap();
+        assert!(before.rows().len() == 1 || pending.len() == 1);
+        if before.rows().len() == 1 && pending.len() == 1 {
+            assert!(matches!(ws.inspect(), Err(Error::MissingReceipt)));
+        }
         let outcome = ws.import(request(&file)).unwrap();
         let expected = match stop {
             "publish receipt" | "sync state" => Outcome::Duplicate,
-            "publish item" | "sync pending" | "receipt directory" | "receipt temp"
-            | "receipt prefix" | "receipt row" | "sync receipt" => Outcome::Recovered,
+            "publish item"
+            | "sync pending"
+            | "receipt directory"
+            | "receipt temp"
+            | "receipt prefix"
+            | "receipt row"
+            | "receipt permissions"
+            | "sync receipt" => Outcome::Recovered,
             _ => Outcome::Imported,
         };
         assert_eq!(outcome, expected, "{stop}");
         assert_eq!(ws.import(request(&file)).unwrap(), Outcome::Duplicate);
-        let (log, cursors, items) = ws.read().unwrap();
+        let (log, cursors, items) = ws.read(true).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(cursors.as_bytes(), CURSORS);
         assert!(log.as_bytes().starts_with(format!("{PREFIX}\n").as_bytes()));

@@ -26,6 +26,10 @@ struct Inbox {
 #[derive(Default, Deserialize)]
 struct Paths {
     pending: Option<PathBuf>,
+    done: Option<PathBuf>,
+    failed: Option<PathBuf>,
+    duplicate: Option<PathBuf>,
+    rejected: Option<PathBuf>,
     state: Option<PathBuf>,
     receipts: Option<PathBuf>,
     cursors: Option<PathBuf>,
@@ -55,6 +59,7 @@ pub struct Workspace {
     pub(crate) state: PathBuf,
     pub(crate) receipts: PathBuf,
     cursors: PathBuf,
+    terminal: [PathBuf; 4],
     pub(crate) manifest: String,
     pub(crate) raw: String,
     pub(crate) template: String,
@@ -119,6 +124,29 @@ impl Workspace {
             .paths
             .pending
             .unwrap_or_else(|| "items/pending".into());
+        let terminal = [
+            inbox.paths.done.unwrap_or_else(|| "items/done".into()),
+            inbox.paths.failed.unwrap_or_else(|| "items/failed".into()),
+            inbox
+                .paths
+                .duplicate
+                .unwrap_or_else(|| "items/duplicate".into()),
+            inbox
+                .paths
+                .rejected
+                .unwrap_or_else(|| "items/rejected".into()),
+        ];
+        for path in &terminal {
+            if !relative(path)
+                || path.starts_with(&pending)
+                || pending.starts_with(path)
+                || path.starts_with(&state)
+                || state.starts_with(path)
+            {
+                return Err(Error::Config);
+            }
+            check_path(&dir.join(path))?;
+        }
         let receipts = inbox
             .paths
             .receipts
@@ -160,6 +188,7 @@ impl Workspace {
         }
         Ok(Self {
             pending: dir.join(pending),
+            terminal: terminal.map(|p| dir.join(p)),
             state: dir.join(state),
             receipts: dir.join(receipts),
             cursors: dir.join(cursors),
@@ -172,7 +201,51 @@ impl Workspace {
         })
     }
 
-    pub(crate) fn read(&self) -> Result<(Ledger, Ledger, Vec<Manifest>)> {
+    // Terminal directories remain authoritative even when a ledger was lost.
+    // Copies can have a different directory name and older, partial manifests.
+    pub(crate) fn settled(&self, id: &str, matches: impl Fn(&str, &str) -> bool) -> Result<bool> {
+        for dir in &self.terminal {
+            if !dir.try_exists()? {
+                continue;
+            }
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let ty = entry.file_type()?;
+                if ty.is_symlink() {
+                    return Err(Error::Manifest);
+                }
+                if !ty.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let suffix = name.to_str().and_then(|s| s.strip_prefix(id));
+                if matches!(suffix, Some("" | "-copy"))
+                    || suffix
+                        .and_then(|s| s.strip_prefix("-copy-"))
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return Ok(true);
+                }
+                let file = entry.path().join(&self.manifest);
+                check_path(&file)?;
+                if !file.try_exists()? {
+                    continue;
+                }
+                let doc: serde_norway::Value =
+                    serde_norway::from_slice(&fs::read(file)?).map_err(|_| Error::Manifest)?;
+                if doc["id"].as_str() == Some(id)
+                    || doc["dedupe_key"].as_str().is_some_and(|key| {
+                        matches(key, doc["provider"].as_str().unwrap_or_default())
+                    })
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn read(&self, diagnostic: bool) -> Result<(Ledger, Ledger, Vec<Manifest>)> {
         let receipts = log(&self.receipts, Log::Receipts)?;
         let cursors = log(&self.cursors, Log::Cursors)?;
         let mut items = Vec::new();
@@ -188,6 +261,14 @@ impl Workspace {
                 }
                 let file = entry.path().join(&self.manifest);
                 check_path(&file)?;
+                if !file.try_exists()? {
+                    if diagnostic {
+                        return Err(Error::MissingManifest);
+                    }
+                    // An unrelated orphan cannot match a key. Staging still
+                    // checks the destination exists before publishing.
+                    continue;
+                }
                 let item = Manifest::parse(&fs::read(file).map_err(|_| Error::Manifest)?)?;
                 if entry.file_name() != std::ffi::OsStr::new(item.field("id")) {
                     return Err(Error::Manifest);
@@ -200,7 +281,19 @@ impl Workspace {
 
     /// Snapshot only. Do not create a state directory, lock or repair files.
     pub fn inspect(&self) -> Result<Report> {
-        let (receipts, cursors, items) = self.read()?;
+        let (receipts, cursors, items) = self.read(true)?;
+        let intake_ids: std::collections::HashSet<_> = receipts
+            .rows()
+            .iter()
+            .filter(|r| matches!(r["event"].as_str(), Some("ingest" | "intake")))
+            .filter_map(|r| r["item_id"].as_str())
+            .collect();
+        if items
+            .iter()
+            .any(|item| !intake_ids.contains(item.field("id")))
+        {
+            return Err(Error::MissingReceipt);
+        }
         Ok(Report {
             pending: items.len(),
             receipts: receipts.rows().len(),

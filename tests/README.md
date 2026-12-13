@@ -21,3 +21,15 @@ This separate check requires authorization and a frozen copy. It is outside C1.
   source digests. Any parse error, missing file or mismatch blocks cutover.
 - Share only aggregate pass/fail counts. Keep originals, differences and
   identifiers private. This comparison does not switch writers.
+
+## Writer coordination
+
+Run imports only in an isolated workspace. Every writer must hold the same
+exclusive lock at `inbox.paths.state/achan.lock` throughout the read and publish
+sequence. The importer replaces the receipt log atomically. An independent
+append that bypasses the lock can be lost. Keep the incumbent as the only
+writer in the live workspace during comparison.
+
+After a process crash, replay the original drop. The importer recognizes
+published items and restores a missing receipt. Unpublished temporary copies
+can remain in private state storage. Keep those copies private.

@@ -365,3 +365,104 @@ fn refuse_redirected_workspace_and_traversal_before_creating_state() {
         assert!(snapshot(outside.path()).is_empty());
     }
 }
+
+fn import_file(root: &Path) -> String {
+    check(
+        achan(root)
+            .args(["drop", "import", SECRET, "--channel", "incoming", "--json"])
+            .output()
+            .unwrap(),
+        0,
+    )
+}
+
+#[test]
+fn settled_items_survive_missing_receipts_and_renamed_directories() {
+    for state in ["done", "failed", "duplicate", "rejected"] {
+        let tmp = fixture();
+        let root = tmp.path();
+        let terminal = if state == "done" {
+            root.join("inbox/items/done")
+        } else {
+            fs::write(
+                root.join("workspace.config.yaml"),
+                CONFIG.replace(
+                    "  paths:",
+                    &format!("  paths:\n    {state}: archive/{state}"),
+                ),
+            )
+            .unwrap();
+            root.join("inbox/archive").join(state)
+        };
+        assert!(import_file(root).contains("imported"));
+        let pending = root.join("inbox/items/pending");
+        let item = fs::read_dir(&pending).unwrap().next().unwrap().unwrap();
+        fs::create_dir_all(&terminal).unwrap();
+        let moved = terminal.join(item.file_name());
+        fs::rename(item.path(), &moved).unwrap();
+        fs::remove_file(root.join("inbox/_state/index.jsonl")).unwrap();
+        if state != "done" {
+            // Force a match on key alone, independent of generated IDs.
+            let manifest = moved.join("manifest.yaml");
+            let data = fs::read_to_string(&manifest)
+                .unwrap()
+                .replace(item.file_name().to_str().unwrap(), "old-item");
+            fs::write(manifest, data).unwrap();
+            fs::rename(moved, terminal.join("old-item-copy-2")).unwrap();
+        }
+        let before = snapshot(root);
+        assert!(import_file(root).contains("duplicate"), "{state}");
+        assert_eq!(before, snapshot(root));
+        assert!(snapshot(&pending).is_empty());
+    }
+}
+
+#[test]
+fn keyless_legacy_intake_is_not_repaired_twice() {
+    let tmp = fixture();
+    let root = tmp.path();
+    import_file(root);
+    let log = root.join("inbox/_state/index.jsonl");
+    let mut row: Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
+    row.as_object_mut().unwrap().remove("dedupe_key");
+    for event in ["ingest", "intake"] {
+        row["event"] = event.into();
+        fs::write(&log, row.to_string()).unwrap();
+        let before = snapshot(root);
+        assert!(import_file(root).contains("duplicate"));
+        assert_eq!(before, snapshot(root));
+    }
+    fs::remove_file(&log).unwrap();
+    let before = snapshot(root);
+    let report = check(achan(root).args(["doctor", "--json"]).output().unwrap(), 1);
+    assert!(report.contains("no intake receipt"));
+    assert_eq!(before, snapshot(root));
+    assert!(import_file(root).contains("recovered"));
+}
+
+#[test]
+fn unrelated_orphan_is_reported_but_does_not_block_writing() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("inbox/items/pending/orphan")).unwrap();
+    assert!(import_file(root).contains("imported"));
+    let report = check(achan(root).arg("doctor").output().unwrap(), 1);
+    assert!(report.contains("no manifest"));
+}
+
+#[cfg(unix)]
+#[test]
+fn replacement_preserves_existing_log_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = fixture();
+    let root = tmp.path();
+    let log = root.join("inbox/_state/index.jsonl");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, "").unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o640)).unwrap();
+    import_file(root);
+    assert_eq!(
+        fs::metadata(log).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}

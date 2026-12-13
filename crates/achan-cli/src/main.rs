@@ -181,7 +181,10 @@ fn reason(error: Error) -> &'static str {
         Error::Receipt => "invalid receipt log",
         Error::Cursor => "invalid cursor log",
         Error::Manifest => "invalid item manifest",
-        Error::Input => "invalid drop or channel",
+        Error::Input => "invalid drop, check the input file and provider ID",
+        Error::Channel => "unknown channel, check inbox.channels",
+        Error::MissingManifest => "pending item has no manifest, check its directory",
+        Error::MissingReceipt => "pending item has no intake receipt, replay its drop",
         Error::Conflict => "inconsistent pending item",
         Error::Io => "file operation failed",
     }

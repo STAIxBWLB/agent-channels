@@ -68,12 +68,16 @@ impl Workspace {
         input: Drop<'_>,
         step: impl Fn(&str) -> Result<()>,
     ) -> Result<Outcome> {
-        let channel = self.channels.get(input.channel).ok_or(Error::Input)?;
+        let channel = self.channels.get(input.channel).ok_or(Error::Channel)?;
         if !single(input.channel)
             || channel.provider.trim().is_empty()
             || channel.kind.trim().is_empty()
             || input.provider_id.is_some_and(|s| s.trim().is_empty())
-            || !input.file.symlink_metadata()?.is_file()
+            || !input
+                .file
+                .symlink_metadata()
+                .map_err(|_| Error::Input)?
+                .is_file()
         {
             return Err(Error::Input);
         }
@@ -96,7 +100,7 @@ impl Workspace {
         lock.lock()?;
         step("lock")?;
 
-        let (receipts, _, items) = self.read()?;
+        let (receipts, _, items) = self.read(false)?;
         let bytes = fs::read(input.file)?;
         let digest = hash(&bytes);
         let key = match input.provider_id {
@@ -131,10 +135,26 @@ impl Workspace {
         let mut found = items
             .iter()
             .filter(|m| matches(m.field("dedupe_key"), m.field("provider")));
+        let now = Local::now();
+        let id = self
+            .template
+            .replace("{date}", &now.format("%y%m%d").to_string())
+            .replace("{channel}", input.channel)
+            .replace("{slug}", &hash(key.as_bytes())[..24]);
+        if self.settled(&id, matches)? {
+            return Ok(Outcome::Duplicate);
+        }
         let staged;
         let (item, outcome) = if let Some(item) = found.next() {
             if found.next().is_some() || item.field("status") != "pending" {
                 return Err(Error::Conflict);
+            }
+            // Legacy intake rows may lack a dedupe key.
+            if receipts.rows().iter().any(|row| {
+                row["item_id"] == item.field("id")
+                    && matches!(row["event"].as_str(), Some("intake" | "ingest"))
+            }) {
+                return Ok(Outcome::Duplicate);
             }
             // Restore the receipt from the published manifest, never from
             // a possibly renamed or modified second copy of a provider drop.
@@ -142,12 +162,6 @@ impl Workspace {
             sync_dir(&self.pending)?;
             (item, Outcome::Recovered)
         } else {
-            let now = Local::now();
-            let id = self
-                .template
-                .replace("{date}", &now.format("%y%m%d").to_string())
-                .replace("{channel}", input.channel)
-                .replace("{slug}", &hash(key.as_bytes())[..24]);
             if !single(&id)
                 || self.pending.join(&id).try_exists()?
                 || receipts.rows().iter().any(|row| row["item_id"] == id)
@@ -269,6 +283,14 @@ impl Workspace {
         serde_json::to_writer(&mut next, &row).map_err(|_| Error::Io)?;
         next.write_all(b"\n")?;
         step("receipt row")?;
+        #[cfg(unix)]
+        if self.receipts.try_exists()? {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&self.receipts)?.permissions().mode() & 0o777;
+            next.as_file()
+                .set_permissions(fs::Permissions::from_mode(mode))?;
+            step("receipt permissions")?;
+        }
         next.as_file().sync_all()?;
         step("sync receipt")?;
         next.persist(&self.receipts).map_err(|_| Error::Io)?;

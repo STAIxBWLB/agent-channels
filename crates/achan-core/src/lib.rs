@@ -14,6 +14,9 @@ pub enum Error {
     Receipt,
     Cursor,
     Input,
+    Channel,
+    MissingReceipt,
+    MissingManifest,
     Conflict,
     Io,
 }
