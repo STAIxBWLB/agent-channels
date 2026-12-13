@@ -47,23 +47,23 @@ fn digest_first_refuses_ambiguous_promotion_even_with_only_one_record_left() {
         .to_owned();
     let item = root.join("inbox/items/pending").join(id);
     let manifest = fs::read(item.join("manifest.yaml")).unwrap();
-    assert_eq!(import(root, Some("A")), Err(Error::Conflict));
+    assert_eq!(import(root, Some("A")), Err(Error::AmbiguousIdentity));
     assert_eq!(receipts(root), old);
     assert_eq!(fs::read(item.join("manifest.yaml")).unwrap(), manifest);
     counts(root, 1);
 
     let log = root.join("inbox/_state/index.jsonl");
     fs::remove_file(&log).unwrap();
-    assert_eq!(import(root, Some("A")), Err(Error::Conflict));
+    assert_eq!(import(root, Some("A")), Err(Error::AmbiguousIdentity));
     assert!(!log.exists());
     fs::create_dir(root.join("inbox/items/done")).unwrap();
     let settled = root.join("inbox/items/done/older");
     fs::rename(item, &settled).unwrap();
-    assert_eq!(import(root, Some("A")), Err(Error::Conflict));
+    assert_eq!(import(root, Some("A")), Err(Error::AmbiguousIdentity));
     assert!(!log.exists());
     fs::rename(settled, root.join("offline-copy")).unwrap();
     fs::write(&log, &old).unwrap();
-    assert_eq!(import(root, Some("A")), Err(Error::Conflict));
+    assert_eq!(import(root, Some("A")), Err(Error::AmbiguousIdentity));
     assert_eq!(receipts(root), old);
     assert_eq!(
         fs::read_dir(root.join("inbox/items/pending"))
@@ -101,7 +101,7 @@ fn simultaneous_mixed_identity_replays_publish_once() {
     });
     assert!(matches!(
         results,
-        [Ok(Outcome::Imported), Err(Error::Conflict)]
+        [Ok(Outcome::Imported), Err(Error::AmbiguousIdentity)]
             | [Ok(Outcome::Duplicate), Ok(Outcome::Imported)]
     ));
     counts(tmp.path(), 1);

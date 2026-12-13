@@ -389,6 +389,40 @@ fn import_file(root: &Path) -> String {
 }
 
 #[test]
+fn digest_first_blocks_each_native_id_across_channels_without_changes() {
+    let tmp = fixture();
+    let root = tmp.path();
+    assert!(import_file(root).contains("imported"));
+    let before = snapshot(root);
+    for (channel, id) in [("incoming", "A"), ("incoming", "B"), ("cloud", NATIVE_ID)] {
+        let out = achan(root)
+            .args([
+                "drop",
+                "import",
+                SECRET,
+                "--channel",
+                channel,
+                "--provider-id",
+                id,
+            ])
+            .output()
+            .unwrap();
+        let message = String::from_utf8_lossy(&out.stderr)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(check(out, 1).is_empty());
+        assert!(message.contains("nothing was imported"));
+        assert!(message.contains("without a provider ID has the same bytes"));
+        assert!(message.contains("Check whether this is the same event"));
+        assert!(message.contains("keep the source file"));
+        assert!(message.contains("This version cannot import it"));
+        assert!(!message.contains("pending item"));
+        assert!(snapshot(root) == before, "workspace changed on refusal");
+    }
+}
+
+#[test]
 fn settled_items_survive_missing_receipts_and_renamed_directories() {
     for state in ["done", "failed", "duplicate", "rejected"] {
         let tmp = fixture();

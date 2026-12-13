@@ -217,6 +217,14 @@ fn reason(error: Error) -> &'static str {
         Error::Channel => "unknown channel, check inbox.channels",
         Error::MissingManifest => "pending item has no manifest, check its directory",
         Error::MissingReceipt => "pending item has no intake receipt, replay its drop",
+        Error::AmbiguousIdentity => concat!(
+            "nothing was imported. An earlier import without a provider ID has the same bytes. ",
+            "Check whether this is the same event. If it is a different event, keep the source file. ",
+            "This version cannot import it."
+        ),
+        Error::SourceChanged => {
+            "nothing was imported. The source changed during copying. Wait until the file is stable, then retry."
+        }
         Error::Conflict => "inconsistent pending item, compare its manifest and files",
         Error::Io => "file operation failed, check file access and free space",
     }
@@ -337,4 +345,13 @@ fn main() -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+#[test]
+fn changed_source_advises_retry_only_when_stable() {
+    let text = reason(Error::SourceChanged);
+    assert!(text.contains("nothing was imported"));
+    assert!(text.contains("source changed during copying"));
+    assert!(text.contains("Wait until the file is stable, then retry"));
+    assert!(reason(Error::Conflict).contains("pending item"));
 }

@@ -175,7 +175,7 @@ fn interrupted_or_changed_copy_never_reaches_pending() {
         }
         Ok(())
     });
-    assert_eq!(changed, Err(Error::Conflict));
+    assert_eq!(changed, Err(Error::SourceChanged));
     assert!(!ws.receipts.exists());
     assert_eq!(fs::read_dir(&ws.pending).unwrap().count(), 0);
     assert_eq!(ws.import(request(&file)), Ok(Outcome::Imported));

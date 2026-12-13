@@ -22,6 +22,17 @@ This separate check requires authorization and a frozen copy. It is outside C1.
 - Share only aggregate pass/fail counts. Keep originals, differences and
   identifiers private. This comparison does not switch writers.
 
+## Drops first imported without a provider ID
+
+A digest-only record blocks every later provider ID with the same bytes,
+even on a different channel or with a different provider. The digest cannot
+identify which event supplied the file. The tool has no way to resolve this
+ambiguity yet. Check whether the earlier import represents the same event.
+If the events differ, keep the source file. This version cannot import it.
+
+When a provider ID is available, supply it on the first import. Distinct
+provider events can then carry identical bytes.
+
 ## Writer coordination
 
 Run imports only in an isolated workspace. Every writer must hold the same

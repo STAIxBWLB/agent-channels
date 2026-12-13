@@ -17,6 +17,8 @@ pub enum Error {
     Channel,
     MissingReceipt,
     MissingManifest,
+    AmbiguousIdentity,
+    SourceChanged,
     Conflict,
     Io,
 }

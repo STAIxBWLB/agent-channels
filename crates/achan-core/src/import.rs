@@ -104,8 +104,10 @@ impl Workspace {
         Ok(lock)
     }
 
-    /// A digest-only record cannot establish which provider event it belongs
-    /// to. Refuse to promote it implicitly. Distinct native IDs may share bytes.
+    /// A digest-only record cannot identify a provider event. It blocks every
+    /// later native ID with the same bytes across all channels and providers.
+    /// There is no in-tool resolution. Without such a record, distinct native
+    /// IDs may share bytes.
     /// Drop payloads are streamed with a 64 KiB buffer, including during replay.
     pub fn import(&self, input: Drop<'_>) -> Result<Outcome> {
         self.import_checked(input, |_| Ok(()))
@@ -178,7 +180,7 @@ impl Workspace {
             .any(|r| r["dedupe_key"].as_str().is_some_and(ambiguous))
             || items.iter().any(|m| ambiguous(m.field("dedupe_key")))
         {
-            return Err(Error::Conflict);
+            return Err(Error::AmbiguousIdentity);
         }
         let mut found = items
             .iter()
@@ -204,7 +206,7 @@ impl Workspace {
         if self.settled(&id, |doc| {
             let candidate = doc["dedupe_key"].as_str().unwrap_or_default();
             if ambiguous(candidate) {
-                return Err(Error::Conflict);
+                return Err(Error::AmbiguousIdentity);
             }
             Ok(matches(candidate, doc["provider"].as_str().unwrap_or_default()) || carried(doc))
         })? {
@@ -318,7 +320,7 @@ impl Workspace {
         let mut copy = File::create_new(raw.join(name))?;
         let digest = stream_digest(input, &mut copy, || step("raw chunk"))?;
         if item.data()["files"][0]["sha256"].as_str() != Some(&digest) {
-            return Err(Error::Conflict);
+            return Err(Error::SourceChanged);
         }
         copy.sync_all()?;
         drop(copy);
