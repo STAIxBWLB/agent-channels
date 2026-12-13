@@ -225,7 +225,32 @@ fn invalid_stale_or_agent_requests_leave_the_whole_workspace_unchanged() {
         1
     );
     let after = tree(root);
-    run(root, &["suggest", "legacy"], input.as_bytes(), false, false);
+    let err = run(root, &["suggest", "legacy"], input.as_bytes(), false, false);
+    assert!(err.contains("review changed"), "{err}");
+    let current = serde_json::from_str::<Value>(&result).unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Duplicate suggestion ID against the current revision is a request error.
+    let duplicate = suggestion(&current, &hash).to_string();
+    let err = run(
+        root,
+        &["suggest", "legacy"],
+        duplicate.as_bytes(),
+        false,
+        false,
+    );
+    assert!(err.contains("invalid suggestion request"), "{err}");
+    let mut missing = suggestion(&current, &hash);
+    missing["before"] = "SYNTHETIC_ABSENT".into();
+    let err = run(
+        root,
+        &["suggest", "legacy"],
+        missing.to_string().as_bytes(),
+        false,
+        true,
+    );
+    assert!(err.contains("invalid suggestion request"), "{err}");
     assert_eq!(tree(root), after);
 }
 
@@ -405,13 +430,14 @@ fn malformed_suggestion_and_tampered_checkpoint_are_private() {
     fs::write(path, changed).unwrap();
     let before = tree(root);
     run(root, &["version", "legacy", &version], &[], false, true);
-    run(
+    let err = run(
         root,
         &["suggest", "legacy"],
         b"{SYNTHETIC_BAD_REQUEST",
         false,
         false,
     );
+    assert!(err.contains("invalid suggestion request"), "{err}");
     assert_eq!(tree(root), before);
 }
 
@@ -509,7 +535,9 @@ fn stale_write_preserves_competing_revision_and_original() {
         )
         .unwrap();
     let state = root.join(BASE).join("legacy/state.json");
-    // A writer that ignores the lock publishes between check and update.
+    // A writer that ignores the lock publishes before this review takes it.
+    // review() refuses at its first load. The recheck inside save() is
+    // covered by unit tests in achan-meeting.
     let competing = fs::read_to_string(&state)
         .unwrap()
         .replace(&proposed.revision, "competing-rev");

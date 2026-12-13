@@ -38,17 +38,21 @@ fn unique(text: &str, passage: &str) -> bool {
 }
 
 fn check(session: &Session, s: &Suggestion) -> Result<()> {
-    let source = session.draft.source(&s.source_id)?;
+    // Errors here describe the request, never the stored session.
+    let source = session
+        .draft
+        .source(&s.source_id)
+        .map_err(|_| Error::Request)?;
     if session.revision != s.base_revision || hash(source.text.as_bytes()) != s.base_text_hash {
         return Err(Error::Conflict);
     }
-    safe_id(&s.id)?;
+    safe_id(&s.id).map_err(|_| Error::Request)?;
     if s.reason.trim().is_empty()
         || s.category.trim().is_empty()
         || !unique(&source.text, &s.before)
         || session.draft.suggestions.iter().any(|old| old.id == s.id)
     {
-        return Err(Error::Invalid);
+        return Err(Error::Request);
     }
     Ok(())
 }

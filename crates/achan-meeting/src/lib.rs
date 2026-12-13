@@ -30,6 +30,9 @@ pub enum Error {
     Original,
     HumanOnly,
     Unreviewed,
+    /// A suggestion request is malformed or does not fit the session. The
+    /// stored session is unaffected.
+    Request,
     /// The workspace root or its configuration cannot be opened.
     Workspace,
     /// The writer lock cannot be taken.
@@ -430,6 +433,44 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn store_with_session() -> (tempfile::TempDir, Store, Session) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("workspace.config.yaml"),
+            include_bytes!("../../../tests/fixtures/workspace.config.yaml"),
+        )
+        .unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let id = store.import(&b"SYNTHETIC note"[..], Kind::Note).unwrap().id;
+        let session = store.load(&id).unwrap();
+        (dir, store, session)
+    }
+
+    #[test]
+    fn save_refuses_a_stale_expected_revision() {
+        let (_dir, store, session) = store_with_session();
+        let id = session.id.clone();
+        let stored = store.load(&id).unwrap().revision;
+        assert!(matches!(
+            store.save(session, "stale-rev"),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(store.load(&id).unwrap().revision, stored);
+    }
+
+    #[test]
+    fn save_refuses_changed_original_hashes() {
+        let (_dir, store, mut session) = store_with_session();
+        let id = session.id.clone();
+        let expected = session.revision.clone();
+        session.draft.sources[0].original_hash = hash(b"SYNTHETIC other");
+        assert!(matches!(
+            store.save(session, &expected),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(store.load(&id).unwrap().revision, expected);
+    }
 
     #[test]
     fn failure_before_rename_is_publish_and_leaves_target() {

@@ -44,6 +44,9 @@ pub fn reason(e: Error) -> &'static str {
         Error::Invalid => {
             "invalid or damaged session state, check the session ID or restore state.json from backup"
         }
+        Error::Request => {
+            "invalid suggestion request, the session is unchanged; check the JSON fields, source ID and a passage that occurs exactly once"
+        }
         Error::Input => "invalid input, use UTF-8 text or a workspace TXT or Markdown file",
         Error::Limit => "source exceeds 2 MiB, import a smaller file",
         Error::Original => "original changed, restore its preserved bytes",
@@ -154,9 +157,9 @@ pub fn run(root: &Path, command: &Meeting, report: &mut Report) -> Result<Value>
                 .take((4 * MAX_BYTES + 1) as u64)
                 .read_to_end(&mut bytes)?;
             if bytes.len() > 4 * MAX_BYTES {
-                return Err(Error::Invalid);
+                return Err(Error::Request);
             }
-            let request = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+            let request = serde_json::from_slice(&bytes).map_err(|_| Error::Request)?;
             store.suggest(id, request)?
         }
         Meeting::Decide { .. } | Meeting::Confirm { .. } => return Err(Error::HumanOnly),
@@ -174,6 +177,7 @@ mod tests {
         let all = [
             Error::Workspace,
             Error::Invalid,
+            Error::Request,
             Error::Input,
             Error::Limit,
             Error::Original,
@@ -186,7 +190,7 @@ mod tests {
             Error::Io,
         ];
         let texts: std::collections::HashSet<_> = all.into_iter().map(reason).collect();
-        assert_eq!(texts.len(), 12);
+        assert_eq!(texts.len(), 13);
         assert!(reason(Error::Durability).contains("reload"));
         assert!(reason(Error::Durability).contains("already"));
         assert!(reason(Error::Publish).contains("nothing changed"));
