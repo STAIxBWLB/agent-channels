@@ -10,6 +10,7 @@ name = "achan"
 path = "src/main.rs"
 
 [dependencies]
+achan-meeting = { path = "../achan-meeting" }
 achan-core = { path = "../achan-core" }
 clap = { version = "4", features = ["derive"] }
 serde_json.workspace = true
@@ -17,8 +18,13 @@ staix-cli-output = { git = "https://github.com/STAIxBWLB/cli-output.git", tag = 
 terminal_size = "0.4"
 
 [dev-dependencies]
+sha2 = "0.10"
 tempfile.workspace = true
 
 [[test]]
 name = "cli"
 path = "../../tests/cli.rs"
+
+[[test]]
+name = "meeting"
+path = "../../tests/meeting.rs"

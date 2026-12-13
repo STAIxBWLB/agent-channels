@@ -33,3 +33,25 @@ writer in the live workspace during comparison.
 After a process crash, replay the original drop. The importer recognizes
 published items and restores a missing receipt. Unpublished temporary copies
 can remain in private state storage. Keep those copies private.
+
+## C1A meeting source sessions
+
+Use a synthetic workspace with `workspace.config.yaml` and the same inbox lock
+as C1. Run `cargo test --locked --offline -p achan-cli --test meeting` and
+`cargo test --locked --offline -p achan-meeting`. The legacy fixture contains
+a session, a confirmed revision, immutable original bytes and a correction
+example. Tests materialize these in a fresh temporary workspace.
+
+- `achan meeting import note.md` reads a workspace TXT or Markdown file.
+  `achan meeting import - --kind transcript` reads UTF-8 from stdin. Each
+  import creates a new session and accepts up to 2 MiB.
+- `list`, `show <id>`, `path <id>`, `version <id> <version>` and `examples`
+  only read. Use `--json` for the full revision, source IDs and SHA-256 values.
+- `achan meeting suggest <id>` reads one JSON object from stdin. Supply
+  `id`, `sourceId`, `baseRevision`, `baseTextHash`, `before`, `after`, `category`,
+  `reason`, `evidence` and `required`. Copy the revision and current source
+  text hash from `show`. The passage must occur exactly once.
+- The CLI cannot decide or confirm. A trusted human-facing host must provide
+  the library's verifier for the exact session, revision and action. The host
+  owns authentication. The tests use synthetic verifier callbacks. There is
+  no live identity integration or desktop change in this phase.

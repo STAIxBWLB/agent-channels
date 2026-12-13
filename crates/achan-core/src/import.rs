@@ -57,6 +57,27 @@ fn save(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl Workspace {
+    /// Hold this handle for the entire read/check/publish transaction.
+    pub fn lock(&self) -> Result<File> {
+        self.lock_checked(|| Ok(()))
+    }
+
+    fn lock_checked(&self, state_ready: impl FnOnce() -> Result<()>) -> Result<File> {
+        check_path(&self.state)?;
+        create_dir(&self.state)?;
+        state_ready()?;
+        let lock_path = self.state.join("achan.lock");
+        check_path(&lock_path)?;
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
     pub fn import(&self, input: Drop<'_>) -> Result<Outcome> {
         self.import_checked(input, |_| Ok(()))
     }
@@ -87,17 +108,7 @@ impl Workspace {
             .and_then(|n| n.to_str())
             .filter(|n| single(n))
             .ok_or(Error::Input)?;
-        create_dir(&self.state)?;
-        step("state")?;
-        let lock_path = self.state.join("achan.lock");
-        check_path(&lock_path)?;
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)?;
-        lock.lock()?;
+        let _lock = self.lock_checked(|| step("state"))?;
         step("lock")?;
 
         let (receipts, _, items) = self.read(false)?;

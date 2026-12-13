@@ -1,3 +1,4 @@
+mod meeting;
 use achan_core::{Drop, Error, Outcome, Workspace};
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -35,6 +36,10 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    Meeting {
+        #[command(subcommand)]
+        action: Option<meeting::Meeting>,
+    },
     Status,
     Doctor,
     Drop {
@@ -113,6 +118,7 @@ fn print_report(args: &Args, report: Report) -> ExitCode {
 fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
     let commands = [
         ("drop import", "Copy a local file into the pending inbox."),
+        ("meeting", "Import and inspect meeting source reviews."),
         ("status", "Count pending items, receipts and cursors."),
         ("doctor", "Check inbox records without writing."),
     ];
@@ -126,6 +132,11 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             let _ = report.line(lines.last().unwrap());
         }
     } else {
+        let topic = if topic.starts_with("meeting ") {
+            "meeting"
+        } else {
+            topic
+        };
         let topic = if topic == "drop" {
             "drop import"
         } else {
@@ -139,6 +150,8 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 " <file> --channel <name> [--provider-id <id>]",
                 " note.txt --channel incoming",
             )
+        } else if topic == "meeting" {
+            (" <action> [arguments]", " import note.md")
         } else {
             ("", "")
         };
@@ -153,6 +166,9 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             flags.push("  --channel <name>            Configured inbox channel");
             flags.push("  --provider-id <id>          Native ID for deduplication");
         }
+        if topic == "meeting" {
+            flags.push("  --kind note|transcript      Select the source kind for import");
+        }
         for (title, content) in [
             ("Usage", vec![format!("  achan {cmd}{form} [options]")]),
             ("Description", vec![format!("  {text}")]),
@@ -165,6 +181,22 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 let _ = report.line(&row);
                 lines.push(row);
             }
+        }
+    }
+    if topic == "meeting" || topic.starts_with("meeting ") {
+        report.section("Actions", None);
+        for line in [
+            "  import [file|-]        Read a workspace file or stdin (2 MiB maximum)",
+            "  list                   List session metadata",
+            "  show <id>              Show source IDs and current text hashes",
+            "  path <id>              Print the relative state file path",
+            "  version <id> <version> Verify a checkpoint and show its content hash",
+            "  examples               Count enabled corrections",
+            "  suggest <id>           Read one pending suggestion as JSON from stdin",
+            "  Decisions and confirmation require the human review surface.",
+        ] {
+            let _ = report.line(line);
+            lines.push(line.to_string());
         }
     }
     if args.json {
@@ -209,6 +241,7 @@ fn main() -> ExitCode {
             &args,
             report,
             match cmd {
+                Some(Command::Meeting { .. }) => "meeting",
                 Some(Command::Status) => "status",
                 Some(Command::Doctor) => "doctor",
                 Some(Command::Drop { .. }) => "drop import",
@@ -218,6 +251,15 @@ fn main() -> ExitCode {
     }
     let workspace = || Workspace::load(&args.workspace);
     let (result, failed) = match cmd {
+        Some(Command::Meeting {
+            action: Some(command),
+        }) => match meeting::run(&args.workspace, command, &mut report) {
+            Ok(value) => (value, false),
+            Err(e) => {
+                diagnostic(Some(&args), meeting::reason(e));
+                return ExitCode::FAILURE;
+            }
+        },
         Some(Command::Drop {
             action:
                 Some(Action::Import {
