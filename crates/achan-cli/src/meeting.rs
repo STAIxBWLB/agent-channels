@@ -45,7 +45,7 @@ pub fn reason(e: Error) -> &'static str {
             "invalid or damaged session state, check the session ID or restore state.json from backup"
         }
         Error::Request => {
-            "invalid suggestion request, the session is unchanged; check the JSON fields, source ID and a passage that occurs exactly once"
+            "invalid suggestion request, the session is unchanged; check the JSON fields, suggestion ID, source ID and a passage that occurs exactly once"
         }
         Error::Input => "invalid input, use UTF-8 text or a workspace TXT or Markdown file",
         Error::Limit => "source exceeds 2 MiB, import a smaller file",
@@ -59,7 +59,7 @@ pub fn reason(e: Error) -> &'static str {
             "writer lock unavailable, close the desktop app or other writer and check state directory access"
         }
         Error::Publish => {
-            "update not published and nothing changed, check free space and permissions, then reload with show before retrying"
+            "update not published and nothing changed, fix free space or permissions, then retry"
         }
         Error::Durability => {
             "update may be visible but not durably saved, an import may already have created its session, reload with list or show before any retry"
@@ -194,5 +194,7 @@ mod tests {
         assert!(reason(Error::Durability).contains("reload"));
         assert!(reason(Error::Durability).contains("already"));
         assert!(reason(Error::Publish).contains("nothing changed"));
+        assert!(!reason(Error::Publish).contains("show"));
+        assert!(reason(Error::Request).contains("suggestion ID"));
     }
 }

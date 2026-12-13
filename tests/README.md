@@ -72,5 +72,8 @@ example. Tests materialize these in a fresh temporary workspace.
 - Failure guidance separates workspace access, damaged session state, lock
   contention, a failure before publication (nothing changed) and uncertain
   durability (the update may already be visible but a directory sync failed).
-  After a conflict, publication or durability failure, run `show` again and
-  retry only with the revision and hash it reports.
+  After a publication failure, fix free space or permissions and retry. After
+  a conflict, run `show` again and retry only with the revision and hash it
+  reports. After a durability failure, run `list` or `show` first, because an
+  import may already have created its session. A rejected suggestion request
+  leaves the session unchanged.
