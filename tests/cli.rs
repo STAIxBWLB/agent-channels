@@ -9,6 +9,7 @@ use std::{
 use tempfile::TempDir;
 
 const BODY: &str = "SYNTHETIC_BODY";
+const NATIVE_ID: &str = "synthetic-id:0042";
 const SECRET: &str = "SYNTHETIC_SECRET";
 const CONFIG: &str = include_str!("fixtures/workspace.config.yaml");
 
@@ -34,7 +35,7 @@ fn check(out: Output, code: i32) -> String {
     for stream in [&out.stdout, &out.stderr] {
         let text = String::from_utf8_lossy(stream);
         assert!(
-            !text.contains(BODY) && !text.contains(SECRET),
+            !text.contains(BODY) && !text.contains(SECRET) && !text.contains(NATIVE_ID),
             "sensitive output"
         );
     }
@@ -145,9 +146,9 @@ fn provider_identity_and_configured_layout() {
     let source = "inbox/drop/cloud/drive/자료.txt";
     fs::create_dir_all(root.join("inbox/drop/cloud/drive")).unwrap();
     for (id, content, expected) in [
-        (SECRET, BODY, "imported"),
+        (NATIVE_ID, BODY, "imported"),
         ("other", BODY, "imported"),
-        (SECRET, "changed", "duplicate"),
+        (NATIVE_ID, "changed", "duplicate"),
     ] {
         fs::write(root.join(source), content).unwrap();
         let out = check(
@@ -176,11 +177,18 @@ fn provider_identity_and_configured_layout() {
     assert!(!String::from_utf8_lossy(&bytes).contains(BODY));
     let log = Ledger::parse(&bytes, Log::Receipts).unwrap();
     assert_eq!(log.rows().len(), 2);
-    for row in log.rows() {
+    for (row, native) in log.rows().iter().zip([NATIVE_ID, "other"]) {
+        let expected = format!("sandbox:{native}");
+        assert_eq!(row["dedupe_key"], expected);
         let item = root
             .join("inbox/queue")
             .join(row["item_id"].as_str().unwrap());
         let manifest = Manifest::parse(&fs::read(item.join("item.yml")).unwrap()).unwrap();
+        assert_eq!(
+            manifest.data()["dedupe_key"].as_str(),
+            Some(expected.as_str())
+        );
+        assert_eq!(manifest.data()["source"]["message_id"], native);
         assert_eq!(manifest.data()["kind"], "document");
         assert_eq!(manifest.data()["metadata"]["source_kind"], "drive");
         assert_eq!(
@@ -333,6 +341,10 @@ fn legacy_native_key_blocks_reimport_and_bad_tail_blocks_writes() {
             .unwrap()
     };
     assert!(check(command(), 0).contains("duplicate"));
+    let qualified = row.replace(r#""dedupe_key":"older""#, r#""dedupe_key":"sandbox:older""#);
+    fs::write(&log, &qualified).unwrap();
+    assert!(check(command(), 0).contains("duplicate"));
+    assert_eq!(fs::read_to_string(&log).unwrap(), qualified);
     let corrupt = format!("{row}\n{{{SECRET}");
     fs::write(&log, &corrupt).unwrap();
     assert!(check(command(), 1).is_empty());
@@ -465,4 +477,50 @@ fn replacement_preserves_existing_log_mode() {
         fs::metadata(log).unwrap().permissions().mode() & 0o777,
         0o640
     );
+}
+
+#[test]
+fn legacy_qualified_manifest_alone_blocks_reimport_without_disclosing_id() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let item = root.join("inbox/items/done/legacy-001");
+    fs::create_dir_all(&item).unwrap();
+    let manifest = include_str!("fixtures/manifest.yaml")
+        .replace("provider: local", "provider: sandbox")
+        .replace("channel: incoming", "channel: cloud")
+        .replace("status: pending", "status: done")
+        .replace("legacy-key", "sandbox:synthetic-id:0042");
+    fs::write(item.join("manifest.yaml"), &manifest).unwrap();
+    for json in [false, true] {
+        let run = |name: &str| {
+            let mut cmd = achan(root);
+            if json {
+                cmd.arg("--json");
+            }
+            cmd.args([
+                "drop",
+                "import",
+                name,
+                "--channel",
+                "cloud",
+                "--provider-id",
+                NATIVE_ID,
+            ])
+            .output()
+            .unwrap()
+        };
+        let text = check(run(SECRET), 0);
+        assert!(text.contains(if json {
+            "duplicate"
+        } else {
+            "Already recorded"
+        }));
+        assert!(check(run("missing"), 1).is_empty());
+    }
+    assert_eq!(
+        fs::read_to_string(item.join("manifest.yaml")).unwrap(),
+        manifest
+    );
+    assert!(!root.join("inbox/items/pending").exists());
+    assert!(!root.join("inbox/_state/index.jsonl").exists());
 }

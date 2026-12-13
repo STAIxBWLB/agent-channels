@@ -104,25 +104,16 @@ impl Workspace {
         let bytes = fs::read(input.file)?;
         let digest = hash(&bytes);
         let key = match input.provider_id {
-            Some(id) => format!(
-                "provider:{}",
-                hash(&serde_json::to_vec(&(&channel.provider, id)).map_err(|_| Error::Input)?)
-            ),
+            Some(id) => format!("{}:{id}", channel.provider),
             None => format!("sha256:{digest}"),
         };
-        // Recognize older native keys stored unprefixed, scoped to the provider.
+        // Unqualified legacy IDs require an explicit provider match. Never
+        // reinterpret a qualified key as a different, unqualified ID.
         let matches = |candidate: &str, provider: &str| {
             candidate == key
                 || (provider == channel.provider
-                    && input.provider_id.is_some_and(|id| {
-                        !candidate.starts_with("provider:")
-                            && !candidate.starts_with("sha256:")
-                            && (candidate == id
-                                || candidate
-                                    .strip_prefix(provider)
-                                    .and_then(|s| s.strip_prefix(':'))
-                                    == Some(id))
-                    }))
+                    && !candidate.contains(':')
+                    && input.provider_id == Some(candidate))
         };
         if receipts.rows().iter().any(|r| {
             matches(
