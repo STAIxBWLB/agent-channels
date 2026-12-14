@@ -2,6 +2,10 @@
 // share a role only where the same validation applies to all their values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum Role {
+    Trailer,
+    Info,
+    DocumentId,
+    Integer,
     Catalog,
     Pages,
     Kids,
@@ -71,6 +75,18 @@ use Role::*;
 // Tests enumerate the same table, including roles with no permitted keys.
 type Keys = &'static [(&'static str, Role)];
 pub(super) const DICTIONARIES: &[(Role, Keys)] = &[
+    // lopdf consumes the cross-reference layout and Prev chain. Classify
+    // every remaining entry of both classic and stream trailers.
+    (
+        Trailer,
+        &[
+            ("Root", Catalog),
+            ("Info", Info),
+            ("ID", DocumentId),
+            ("Size", Integer),
+            ("Type", Name("XRef")),
+        ],
+    ),
     (
         Catalog,
         &[

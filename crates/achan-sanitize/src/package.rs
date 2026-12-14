@@ -10,6 +10,21 @@ use zip::ZipArchive;
 
 type Files = BTreeMap<String, Vec<u8>>;
 
+// The ZIP reader can consume or normalize extra records. Check the raw
+// length in each header independently, before relying on the decoded name.
+// No extra field is required by the supported non-ZIP64 package profile.
+fn plain_header(data: &[u8], offset: u64, fixed: usize, name_len_at: usize, name: &[u8]) -> bool {
+    let Some(bytes) = usize::try_from(offset).ok().and_then(|at| data.get(at..)) else {
+        return false;
+    };
+    let Some(header) = bytes.get(..fixed) else {
+        return false;
+    };
+    let lengths = &header[name_len_at..name_len_at + 4];
+    let len = u16::from_le_bytes([lengths[0], lengths[1]]) as usize;
+    lengths[2..] == [0, 0] && bytes.get(fixed..fixed + len) == Some(name)
+}
+
 // One expansion budget for all members and descendants. No member is extracted.
 fn unpack(data: &[u8], budget: &mut u64, report: &mut Report) -> Result<Files> {
     let mut zip = ZipArchive::new(Cursor::new(data)).map_err(|_| Error::Invalid)?;
@@ -43,6 +58,11 @@ fn unpack(data: &[u8], budget: &mut u64, report: &mut Report) -> Result<Files> {
     for i in 0..zip.len() {
         let file = zip.by_index(i).map_err(|_| Error::Invalid)?;
         first = first.min(file.header_start());
+        if !plain_header(data, file.header_start(), 30, 26, file.name_raw())
+            || !plain_header(data, file.central_header_start(), 46, 28, file.name_raw())
+        {
+            report.refuse("unchecked");
+        }
         let name = file.name().to_owned();
         if file.enclosed_name().is_none()
             || file.is_symlink()

@@ -151,7 +151,9 @@ color profiles are outside this policy. No URL is fetched.
   `_rels/.rels`. Relationship files belong to reachable sources. Content
   types must agree with the part table. Orphans, bytes before or after the ZIP,
   archive comments, explicit directory entries and unlisted binary parts
-  (including printer settings) prevent stripping.
+  (including printer settings) prevent stripping. Local and central ZIP
+  headers must agree on member names. Either header carrying extra fields
+  (even timestamp or ZIP64 records) puts the package outside this profile.
 - Internal targets must resolve to package members. External relationships
   can only be hyperlinks with parsed HTTP, HTTPS or mailto URIs.
 - The [namespace table](../crates/achan-sanitize/src/package/namespaces.txt)
@@ -190,8 +192,11 @@ color profiles are outside this policy. No URL is fetched.
 
 ### PDF
 
+- The file must start with `%PDF-` and finish with a matching `startxref`
+  offset and terminal `%%EOF`. A single final LF, CR or CRLF is optional.
+  Bytes before the header or after this boundary block publication.
 - The [role table](../crates/achan-sanitize/src/pdf/roles.rs) controls the
-  catalog, page tree, pages, outlines, destination name trees, links, actions,
+  active trailer (including cross-reference stream trailers), catalog, page tree, pages, outlines, destination name trees, links, actions,
   resources and streams. Indirect objects are checked in each role in which
   they occur. Only link annotations are supported. Only internal `GoTo` and
   HTTP, HTTPS or mailto `URI` actions pass, including additional actions,

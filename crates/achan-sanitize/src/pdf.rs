@@ -22,38 +22,45 @@ fn load(data: &[u8]) -> Result<Document> {
     Ok(doc)
 }
 
+// lopdf accepts leading bytes and searches backwards for an EOF marker.
+// Require a complete final startxref record at the actual file boundary.
+// Earlier incremental revisions precede the final cross-reference section.
+fn framed(data: &[u8], xref: usize) -> Option<()> {
+    data.strip_prefix(b"%PDF-")?;
+    let section = data.get(xref..)?;
+    let end = section
+        .strip_suffix(b"\r\n")
+        .or_else(|| section.strip_suffix(b"\n"))
+        .or_else(|| section.strip_suffix(b"\r"))
+        .unwrap_or(section);
+    let tail = end.strip_suffix(b"%%EOF")?;
+    if tail.windows(5).any(|part| part == b"%%EOF") {
+        return None;
+    }
+    let mut tokens = tail
+        .rsplit(u8::is_ascii_whitespace)
+        .filter(|s| !s.is_empty());
+    let offset = tokens.next()?;
+    if !offset.iter().all(u8::is_ascii_digit)
+        || std::str::from_utf8(offset).ok()?.parse::<usize>().ok()? != xref
+        || tokens.next()? != b"startxref"
+    {
+        return None;
+    }
+    Some(())
+}
+
 pub(super) fn inspect(data: &[u8], report: &mut Report) -> Result<()> {
     let doc = load(data)?;
-    if doc.trailer.has(b"ID") {
-        report.field("document_id")
+    if framed(data, doc.xref_start).is_none() {
+        report.refuse("unchecked");
     }
-    if doc.trailer.has(b"Info") {
-        let info = doc
-            .trailer
-            .get_deref(b"Info", &doc)
-            .and_then(Object::as_dict)
-            .map_err(|_| Error::Invalid)?;
-        for (key, _) in info.iter() {
-            report.field(match key.as_slice() {
-                b"Author" => "author",
-                b"Creator" => "creator",
-                b"Producer" => "producer",
-                b"Title" => "title",
-                b"Subject" => "subject",
-                b"Keywords" => "keywords",
-                b"CreationDate" => "created",
-                b"ModDate" => "modified",
-                _ => "other_property",
-            });
-        }
-    }
-    let root = doc.trailer.get(b"Root").map_err(|_| Error::Invalid)?;
     let mut walker = Walker {
         doc: &doc,
         report,
         seen: BTreeSet::new(),
     };
-    if walker.walk(root, Catalog, 0).is_none() {
+    if walker.dictionary(&doc.trailer, Trailer, 0, false).is_none() {
         walker.report.refuse("unchecked");
     }
     Ok(())
@@ -79,6 +86,29 @@ impl Walker<'_> {
         }
         let depth = depth + 1;
         match role {
+            Integer => return value.as_i64().ok().filter(|n| *n >= 0).map(|_| ()),
+            DocumentId => {
+                self.report.field("document_id");
+                let ids = value.as_array().ok()?;
+                return (ids.len() == 2 && ids.iter().all(|id| id.as_str().is_ok())).then_some(());
+            }
+            Info => {
+                let info = value.as_dict().ok()?;
+                for (key, _) in info.iter() {
+                    self.report.field(match key.as_slice() {
+                        b"Author" => "author",
+                        b"Creator" => "creator",
+                        b"Producer" => "producer",
+                        b"Title" => "title",
+                        b"Subject" => "subject",
+                        b"Keywords" => "keywords",
+                        b"CreationDate" => "created",
+                        b"ModDate" => "modified",
+                        _ => "other_property",
+                    });
+                }
+                return Some(());
+            }
             Scalar => {
                 return matches!(
                     value,

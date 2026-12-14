@@ -948,3 +948,76 @@ fn tagged_pdf_with_composite_font_and_graphics() {
     );
     blocked(vec![("descriptor.pdf", sample(true))]);
 }
+
+#[test]
+fn ac3_pdf_trailer_and_file_boundaries() {
+    let clean = embedded_pdf(|_, _| {});
+    let trailer = embedded_pdf(|doc, _| {
+        doc.trailer.set("Invented", Object::string_literal(MARK));
+    });
+    let classic = embedded_pdf(|doc, _| {
+        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        doc.trailer.set("Invented", Object::string_literal(MARK));
+    });
+    let temp = tempfile::tempdir().unwrap();
+    for eol in [b"".as_slice(), b"\n", b"\r", b"\r\n"] {
+        fs::write(
+            temp.path().join("clean.pdf"),
+            [clean.as_slice(), eol].concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            run(temp.path(), &["inspect", "clean.pdf"], true)["clean"],
+            true
+        );
+    }
+    blocked(vec![
+        ("trailer.pdf", trailer),
+        ("classic.pdf", classic),
+        ("prefix.pdf", [MARK.as_bytes(), &clean].concat()),
+        ("suffix.pdf", [clean.as_slice(), MARK.as_bytes()].concat()),
+        ("second-eof.pdf", [clean.as_slice(), b"\nX\n%%EOF"].concat()),
+    ]);
+}
+
+// Put the extra field on the last member. Local and central headers have
+// independent lengths, so test each in isolation as well as both together.
+fn with_zip_extras(local: bool, central: bool) -> Vec<u8> {
+    let mut bytes = office_parts("docx", "", "", &[]);
+    let mut extra = 0xcafeu16.to_le_bytes().to_vec();
+    extra.extend((MARK.len() as u16).to_le_bytes());
+    extra.extend(MARK.as_bytes());
+    let end = bytes.len() - 22;
+    let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let cd = zip.central_directory_start() as usize;
+    let last = zip.by_index(zip.len() - 1).unwrap();
+    let head = last.header_start() as usize;
+    let directory = last.central_header_start() as usize;
+    let payload = last.data_start() as usize;
+    drop(last);
+    drop(zip);
+    if central {
+        bytes[directory + 30..directory + 32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+        bytes[end + 12..end + 16].copy_from_slice(&((end - cd + extra.len()) as u32).to_le_bytes());
+        bytes.splice(end..end, extra.iter().copied());
+    }
+    if local {
+        bytes[head + 28..head + 30].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+        let offset = bytes.len() - 22 + 16;
+        bytes[offset..offset + 4].copy_from_slice(&((cd + extra.len()) as u32).to_le_bytes());
+        bytes.splice(payload..payload, extra);
+    }
+    bytes
+}
+
+#[test]
+fn ac3_zip_header_extra_fields() {
+    let mut mismatch = with_zip_extras(false, false);
+    mismatch[30] = b'X'; // First local member name only.
+    blocked(vec![
+        ("mismatch.docx", mismatch),
+        ("local.docx", with_zip_extras(true, false)),
+        ("central.docx", with_zip_extras(false, true)),
+        ("both.docx", with_zip_extras(true, true)),
+    ]);
+}
