@@ -53,7 +53,7 @@ pub(crate) struct Channel {
 }
 
 pub struct Workspace {
-    pub(crate) workspace: PathBuf,
+    receipt_prefix: String,
     pub(crate) root: PathBuf,
     pub(crate) pending: PathBuf,
     pub(crate) state: PathBuf,
@@ -186,13 +186,23 @@ impl Workspace {
         for file in [&pending, &state, &receipts, &cursors] {
             check_path(&dir.join(file))?;
         }
+        let pending = dir.join(pending);
+        // A literal backslash on Unix is not a Windows separator. Reject
+        // unrepresentable configured components before any publication.
+        let receipt_prefix = pending
+            .strip_prefix(&root)
+            .map_err(|_| Error::Config)?
+            .iter()
+            .map(|part| part.to_str().filter(|s| single(s)).ok_or(Error::Config))
+            .collect::<Result<Vec<_>>>()?
+            .join("/");
         Ok(Self {
-            pending: dir.join(pending),
+            pending,
             terminal: terminal.map(|p| dir.join(p)),
             state: dir.join(state),
             receipts: dir.join(receipts),
             cursors: dir.join(cursors),
-            workspace: root,
+            receipt_prefix,
             root: dir,
             manifest,
             raw,
@@ -201,12 +211,19 @@ impl Workspace {
         })
     }
 
+    pub(crate) fn receipt_dest(&self, id: &str) -> Result<String> {
+        if !single(id) {
+            return Err(Error::Manifest);
+        }
+        Ok(format!("{}/{id}", self.receipt_prefix))
+    }
+
     // Terminal directories remain authoritative even when a ledger was lost.
     // Copies can have a different directory name and older, partial manifests.
     pub(crate) fn settled(
         &self,
         id: &str,
-        matches: impl Fn(&serde_norway::Value) -> bool,
+        matches: impl Fn(&serde_norway::Value) -> Result<bool>,
     ) -> Result<bool> {
         for dir in &self.terminal {
             if !dir.try_exists()? {
@@ -237,7 +254,7 @@ impl Workspace {
                 }
                 let doc: serde_norway::Value =
                     serde_norway::from_slice(&fs::read(file)?).map_err(|_| Error::Manifest)?;
-                if doc["id"].as_str() == Some(id) || matches(&doc) {
+                if doc["id"].as_str() == Some(id) || matches(&doc)? {
                     return Ok(true);
                 }
             }
@@ -279,8 +296,30 @@ impl Workspace {
         Ok((receipts, cursors, items))
     }
 
-    /// Snapshot only. Do not create a state directory, lock or repair files.
+    /// A publish may land between reading the ledger and scanning pending.
+    /// Retry a suspected missing receipt once under the existing writer lock.
+    /// Opening read-only never creates a directory, a lock file or a ledger.
     pub fn inspect(&self) -> Result<Report> {
+        self.inspect_checked(|| {})
+    }
+
+    pub(crate) fn inspect_checked(&self, before_retry: impl FnOnce()) -> Result<Report> {
+        match self.inspect_once() {
+            Err(Error::MissingReceipt) => before_retry(),
+            result => return result,
+        }
+        let path = self.state.join("achan.lock");
+        check_path(&path)?;
+        let lock = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(Error::MissingReceipt),
+            Err(e) => return Err(e.into()),
+        };
+        lock.lock_shared()?;
+        self.inspect_once()
+    }
+
+    fn inspect_once(&self) -> Result<Report> {
         let (receipts, cursors, items) = self.read(true)?;
         let intake_ids: std::collections::HashSet<_> = receipts
             .rows()

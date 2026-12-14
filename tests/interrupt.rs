@@ -37,6 +37,7 @@ fn replay_after_every_write_boundary() {
         "pending",
         "staging directory",
         "raw directory",
+        "raw chunk",
         "raw file",
         "manifest",
         "publish item",
@@ -108,4 +109,94 @@ fn replay_after_every_write_boundary() {
         );
         ws.verify_raw(&items[0]).unwrap();
     }
+}
+
+#[test]
+fn inspect_rechecks_after_item_publish_before_receipt() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("workspace.config.yaml"),
+        include_bytes!("fixtures/workspace.config.yaml"),
+    )
+    .unwrap();
+    let file = root.join("source");
+    fs::write(&file, b"synthetic").unwrap();
+    let ws = Workspace::load(root).unwrap();
+    let (published, wait_for_item) = channel();
+    let (resume, wait_for_reader) = channel();
+    let timeout = Duration::from_secs(10);
+    std::thread::scope(|scope| {
+        let writer = &ws;
+        let task = scope.spawn(move || {
+            writer.import_checked(request(&file), |step| {
+                if step == "publish item" {
+                    published.send(()).unwrap();
+                    wait_for_reader.recv_timeout(timeout).unwrap();
+                }
+                Ok(())
+            })
+        });
+        wait_for_item.recv_timeout(timeout).unwrap();
+        // The writer still owns the lock. Only release it to finish once the
+        // first read has actually observed the temporarily missing receipt.
+        let report = ws.inspect_checked(|| resume.send(()).unwrap()).unwrap();
+        assert_eq!(task.join().unwrap(), Ok(Outcome::Imported));
+        assert_eq!((report.pending, report.receipts), (1, 1));
+    });
+}
+
+#[test]
+fn interrupted_or_changed_copy_never_reaches_pending() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("workspace.config.yaml"),
+        include_bytes!("fixtures/workspace.config.yaml"),
+    )
+    .unwrap();
+    let file = root.join("source");
+    fs::write(&file, vec![7; CHUNK * 3]).unwrap();
+    let ws = Workspace::load(root).unwrap();
+    let failed = ws.import_checked(request(&file), |step| {
+        if step == "raw chunk" {
+            return Err(Error::Io);
+        }
+        Ok(())
+    });
+    assert_eq!(failed, Err(Error::Io));
+    assert!(!ws.receipts.exists());
+    assert_eq!(fs::read_dir(&ws.pending).unwrap().count(), 0);
+    let changed = ws.import_checked(request(&file), |step| {
+        if step == "raw directory" {
+            fs::write(&file, b"changed after hashing")?;
+        }
+        Ok(())
+    });
+    assert_eq!(changed, Err(Error::SourceChanged));
+    assert!(!ws.receipts.exists());
+    assert_eq!(fs::read_dir(&ws.pending).unwrap().count(), 0);
+    assert_eq!(ws.import(request(&file)), Ok(Outcome::Imported));
+    assert_eq!(ws.import(request(&file)), Ok(Outcome::Duplicate));
+    let report = ws.inspect().unwrap();
+    assert_eq!((report.pending, report.receipts), (1, 1));
+}
+
+#[test]
+fn digest_reader_requests_at_most_one_fixed_chunk() {
+    struct Bounded(usize);
+    impl Read for Bounded {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(buf.len() <= 64 * 1024);
+            let count = self.0.min(buf.len());
+            buf[..count].fill(0);
+            self.0 -= count;
+            Ok(count)
+        }
+    }
+    let n = 4 * CHUNK + 1;
+    let digest = stream_digest(Bounded(n), std::io::sink(), || Ok(())).unwrap();
+    assert_eq!(digest, hash(&vec![0; n]));
 }
