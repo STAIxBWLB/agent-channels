@@ -1,4 +1,5 @@
 mod meeting;
+mod ocr;
 use achan_core::{Drop, Error, Outcome, Workspace};
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -36,6 +37,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    Ocr(ocr::Ocr),
     Meeting {
         #[command(subcommand)]
         action: Option<meeting::Meeting>,
@@ -119,6 +121,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
     let commands = [
         ("drop import", "Copy a local file into the pending inbox."),
         ("meeting", "Import and inspect meeting source reviews."),
+        ("ocr", "Extract local PDF or image lines on macOS."),
         ("status", "Count pending items, receipts and cursors."),
         ("doctor", "Check inbox records without writing."),
     ];
@@ -150,6 +153,8 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 " <file> --channel <name> [--provider-id <id>]",
                 " note.txt --channel incoming",
             )
+        } else if topic == "ocr" {
+            (" <file>", " scan.pdf --pages 1-3 --lang en-US")
         } else if topic == "meeting" {
             (" <action> [arguments]", " import note.md")
         } else {
@@ -165,6 +170,16 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         if topic == "drop import" {
             flags.push("  --channel <name>            Configured inbox channel");
             flags.push("  --provider-id <id>          Native ID for deduplication");
+        }
+        if topic == "ocr" {
+            flags.extend([
+                "  <file>             Workspace-relative PDF, PNG or JPEG",
+                "  --pages 1,3-5      Select pages (default all)",
+                "  --lang ko-KR,en-US Language hints in priority order (default shown)",
+                "  --flag 0.3         Crop scan lines at or below this confidence (0-1)",
+                "  --clip 2:0.2-0.5   Save only a page band, measured from the top",
+                "  Output goes in a new ocr-* directory under --workspace.",
+            ]);
         }
         if topic == "meeting" {
             flags.push("  --kind note|transcript      Select the source kind for import");
@@ -252,6 +267,7 @@ fn main() -> ExitCode {
             report,
             match cmd {
                 Some(Command::Meeting { .. }) => "meeting",
+                Some(Command::Ocr(_)) => "ocr",
                 Some(Command::Status) => "status",
                 Some(Command::Doctor) => "doctor",
                 Some(Command::Drop { .. }) => "drop import",
@@ -261,6 +277,13 @@ fn main() -> ExitCode {
     }
     let workspace = || Workspace::load(&args.workspace);
     let (result, failed) = match cmd {
+        Some(Command::Ocr(command)) => match ocr::run(&args.workspace, command, &mut report) {
+            Ok(value) => (value, false),
+            Err(e) => {
+                diagnostic(Some(&args), e);
+                return ExitCode::FAILURE;
+            }
+        },
         Some(Command::Meeting {
             action: Some(command),
         }) => match meeting::run(&args.workspace, command, &mut report) {

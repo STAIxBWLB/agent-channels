@@ -88,3 +88,31 @@ example. Tests materialize these in a fresh temporary workspace.
   reports. After a durability failure, run `list` or `show` first, because an
   import may already have created its session. A rejected suggestion request
   leaves the session unchanged.
+
+## C2A offline OCR
+
+On macOS run `cargo test --locked --offline -p achan-cli --test ocr -- --test-threads=2`.
+The test generates [synthetic inputs and reference crops](fixtures/ocr/README.md)
+in temporary storage. It runs the CLI with network access denied, checks both
+output streams for markers, and compares the saved text, boxes and PNG pixels.
+On other platforms the test checks help and refusal without file creation.
+
+- Select one-based pages with comma-separated numbers and inclusive ranges.
+  Duplicates run once in document order. A text layer with usable line bounds
+  bypasses Vision for that entire page, including any pictures on it.
+- ImageIO applies image orientation. PDF rendering targets 300 dpi. Both
+  raster paths cap the longer edge at 4096 pixels. Language hints default to
+  `ko-KR,en-US` and apply only to Vision.
+- Each JSON line gives `page`, `source`, `text`, normalized `x,y,w,h`, confidence
+  `conf` rounded to hundredths and up to two alternatives in `alts`.
+  Markdown groups cells that share a visual row from left to right.
+- A scan line at or below `--flag` (default 0.30) also gives a `crop` path.
+  Crops add 1% of the page on each side, clipped at the edges. The two-column
+  sample has obscured strokes to exercise the cutoff across model revisions.
+  The separate threshold-1 case guarantees coverage even on confident scans.
+- Use `--clip PAGE:TOP-BOTTOM` alone for a full-width band. Bounds are fractions
+  down from the top of the displayed page. No recognition runs in this mode.
+- The standalone writer locks the workspace directory and creates a fresh
+  owner-only output directory. It leaves the source and inbox untouched.
+  Handled failures remove the run directory. A killed process can leave a
+  partial directory, so rely only on paths reported by successful commands.

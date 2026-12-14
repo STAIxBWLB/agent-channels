@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "achan-core",
  "achan-meeting",
+ "achan-ocr",
  "clap",
  "serde_json",
  "sha2",
@@ -39,6 +40,14 @@ dependencies = [
  "sha2",
  "tempfile",
  "uuid",
+]
+
+[[package]]
+name = "achan-ocr"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

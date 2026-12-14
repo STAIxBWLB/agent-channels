@@ -17,3 +17,23 @@ achan --help
 ### Suite availability
 
 The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) does not yet include `achan`. If you have Suite installed, check `asuite list` for the IDs supported by your version. Use the source build until a release and catalog entry are available.
+
+## Offline OCR on macOS
+
+Build with Xcode Command Line Tools (including Swift) for macOS 13 or later.
+The installed binary uses PDFKit and Apple Vision locally. Other platforms can
+build the CLI and show OCR help. Running OCR there returns an unsupported error.
+
+Use a workspace-relative PDF, PNG or JPEG in an isolated directory. No inbox
+configuration is needed. See the [synthetic OCR guide](tests/fixtures/ocr/README.md)
+for sample inputs.
+
+```sh
+achan --workspace samples ocr mixed.pdf --pages 1-2 --lang en-US --json
+achan --workspace samples ocr scan.png --clip 1:0.5-1
+```
+
+The report gives counts and a new private directory relative to the workspace.
+Open `draft.ocr.md` for grouped rows, `draft.ocr.jsonl` for the line records and
+`crops/` for review images. Clip mode writes just the requested PNG. Use
+`achan help ocr` for page, language and confidence options.
