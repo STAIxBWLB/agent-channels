@@ -48,3 +48,22 @@ for name in ["text", "mixed"] {
     pdf.endPDFPage()
     pdf.closePDF()
 }
+
+// Exercise column grouping and default confidence selection independently of
+// the frozen text comparison. Strokes cross deliberately ambiguous glyphs.
+canvas.setFillColor(gray: 1, alpha: 1)
+canvas.fill(box)
+canvas.setFillColor(gray: 0, alpha: 1)
+draw(canvas, "ORANGE", 700)
+canvas.saveGState()
+canvas.translateBy(x: 500, y: 0)
+draw(canvas, "YELLOW", 700)
+canvas.restoreGState()
+for n in 1...6 {
+    let y = CGFloat(700 - n * 100)
+    draw(canvas, "Q0Il1O8B  zS5g9", y)
+    canvas.setFillColor(gray: 1, alpha: 1)
+    canvas.fill(CGRect(x: 100, y: y + 7, width: 450, height: CGFloat(2 * n)))
+    canvas.setFillColor(gray: 0, alpha: 1)
+}
+png(canvas.makeImage()!, "columns.png")

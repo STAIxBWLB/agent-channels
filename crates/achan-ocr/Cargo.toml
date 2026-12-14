@@ -1,0 +1,13 @@
+[package]
+name = "achan-ocr"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[build-dependencies]
+serde_json.workspace = true

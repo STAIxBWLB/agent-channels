@@ -10,6 +10,7 @@ name = "achan"
 path = "src/main.rs"
 
 [dependencies]
+achan-ocr = { path = "../achan-ocr" }
 achan-meeting = { path = "../achan-meeting" }
 achan-core = { path = "../achan-core" }
 clap = { version = "4", features = ["derive"] }
@@ -28,3 +29,7 @@ path = "../../tests/cli.rs"
 [[test]]
 name = "meeting"
 path = "../../tests/meeting.rs"
+
+[[test]]
+name = "ocr"
+path = "../../tests/ocr.rs"
