@@ -76,7 +76,7 @@ fn check_dct(doc: &Document, stream: &lopdf::Stream, report: &mut Report) {
             Ok(b"DCTDecode" | b"DCT") if filters.len() == 1 => {
                 super::raster::embedded(&stream.content, "jpeg", report)
             }
-            Ok(b"DCTDecode" | b"DCT") | Err(_) => report.refuse("unchecked"),
+            Ok(b"DCTDecode" | b"DCT" | b"JPXDecode") | Err(_) => report.refuse("unchecked"),
             _ => {}
         }
     }

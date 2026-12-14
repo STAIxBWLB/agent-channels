@@ -139,20 +139,28 @@ support and a failed third check after the candidate was generated.
   annotations other than plain links are refused. Attachments and application
   data in `PieceInfo` block publication (`attachments` and `piece_info`).
   DCTDecode JPEG streams go through the raster inspector. A JPEG in a chain
-  with additional filters is `unchecked`.
+  with additional filters and JPEG 2000 streams (JPXDecode) are `unchecked`.
 - For DOCX, XLSX and PPTX the standard core, extended and custom property parts
   are replaced with empty roots. Other parts are preserved. The check covers
   package structure and metadata, not full document rendering. Review comments,
   tracked changes, signatures and protected documents prevent stripping.
-  People records, workbook paths and local relationship targets block
-  publication (`people`, `local_path`). Thumbnails are always refused.
-- OOXML JPEG and PNG parts and PDF JPEG streams are preserved byte-for-byte.
-  Metadata in them blocks the outer copy with `embedded_metadata`. Unreadable
-  rasters, custom XML stores and embedded Office packages or OLE objects give
-  `unchecked`. This includes bibliography stores and charts with workbooks.
-  Standard `docProps/custom.xml` remains eligible for cleaning.
-  No relationship target is opened. Body text and form values stay outside
-  this check.
+  Word people, PowerPoint authors, Excel pivot cache `refreshedBy` and
+  file-sharing `userName` trigger `people`. Workbook paths and local relationship
+  targets trigger `local_path`. No external target is opened.
+- The raster inspector checks OOXML JPEG and PNG parts, including thumbnails,
+  and PDF JPEG streams. Clean images can stay. Metadata in these images blocks
+  publication with `embedded_metadata`. Unreadable images and unsupported
+  thumbnail or media formats (including audio and video) give `unchecked`.
+- Embedded packages and OLE objects, including charts with embedded workbooks,
+  give `unchecked`. The same applies to custom XML stores except for a narrow
+  Word case. The bibliography `Sources` root must be empty, without text,
+  comments or processing instructions. Only `SelectedStyle`, `StyleName` and
+  `Version` attributes are allowed. Matching item properties may contain only a
+  datastore UUID and bibliography schema references. Populated bibliographies
+  block publication. Standard `docProps/custom.xml` remains eligible for cleaning.
+- Excel `printerSettings*.bin` is preserved without inspection and can contain
+  printer or server names. Review these separately, along with body text and
+  form values.
 - JPEG metadata segments and PNG text, time and EXIF chunks are removed without
   re-encoding pixels. Embedded color profiles remain. Removing EXIF orientation
   may change how a viewer displays a photo.

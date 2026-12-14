@@ -12,4 +12,5 @@ roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 tempfile.workspace = true
+uuid = "1"
 zip.workspace = true

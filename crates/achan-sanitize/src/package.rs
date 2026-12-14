@@ -62,19 +62,79 @@ fn properties(name: &str) -> bool {
     )
 }
 
-fn check_part(name: &str, data: &[u8], report: &mut Report) {
-    if name == "word/people.xml" {
-        report.refuse("people")
+// Word may save an empty bibliography even when the document has no sources.
+// Validate every part independently. A recognized relationship cannot exempt
+// another item in the same package.
+fn empty_bibliography(name: &str, data: &[u8], files: &Files) -> bool {
+    const BIB: &str = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography";
+    const DS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
+    const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    let Ok(doc) = xml(data) else { return false };
+    if doc.root().children().count() != 1 {
+        return false;
     }
-    if name.starts_with("docprops/thumbnail.") {
-        report.refuse("thumbnail")
+    let root = doc.root_element();
+    // Accept only the matching numbered Word part names below.
+    let Some(index) = name
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let item = format!("customXml/item{index}.xml");
+    if name == item {
+        return root.has_tag_name((BIB, "Sources"))
+            && !root.has_children()
+            && root.attributes().all(|a| {
+                a.namespace().is_none()
+                    && matches!(a.name(), "SelectedStyle" | "StyleName" | "Version")
+            });
+    }
+    if !files.contains_key(&item) {
+        return false;
+    }
+    let props = format!("itemProps{index}.xml");
+    if name == format!("customXml/{props}") {
+        return root.has_tag_name((DS, "datastoreItem"))
+            && root.attributes().len() == 1
+            && root
+                .attribute((DS, "itemID"))
+                .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+            && root.children().all(|refs| {
+                refs.has_tag_name((DS, "schemaRefs"))
+                    && refs.attributes().len() == 0
+                    && refs.children().all(|r| {
+                        r.has_tag_name((DS, "schemaRef"))
+                            && !r.has_children()
+                            && r.attributes().len() == 1
+                            && r.attribute((DS, "uri")) == Some(BIB)
+                    })
+            });
+    }
+    const PROPS_REL: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps";
+    name == format!("customXml/_rels/item{index}.xml.rels")
+        && files.contains_key(&format!("customXml/{props}"))
+        && root.has_tag_name((REL, "Relationships"))
+        && root.attributes().len() == 0
+        && root.children().all(|r| {
+            r.has_tag_name((REL, "Relationship"))
+                && !r.has_children()
+                && r.attributes().len() == 3
+                && r.attribute("Id").is_some()
+                && r.attribute("Type") == Some(PROPS_REL)
+                && r.attribute("Target") == Some(props.as_str())
+        })
+}
+
+fn check_part(name: &str, data: &[u8], report: &mut Report) {
+    if matches!(name, "word/people.xml" | "ppt/authors.xml") {
+        report.refuse("people")
     }
     // Nested packages and compound documents can also have generic .bin names.
     const ZIP: &[u8] = &[80, 75, 3, 4];
     const CFB: &[u8] = &[208, 207, 17, 224, 161, 177, 26, 225];
-    if name
-        .split('/')
-        .any(|s| matches!(s, "customxml" | "embeddings"))
+    if name.split('/').any(|s| s == "embeddings")
         || matches!(
             name.rsplit('.').next(),
             Some("docx" | "pptx" | "xlsx" | "doc" | "xls" | "ppt" | "docm" | "xlsm" | "pptm")
@@ -90,12 +150,19 @@ fn check_part(name: &str, data: &[u8], report: &mut Report) {
         Ok(image::ImageFormat::Png) => "png",
         _ if name.ends_with(".png") => "png",
         _ if name.ends_with(".jpg") || name.ends_with(".jpeg") => "jpeg",
+        _ if name.starts_with("docprops/thumbnail.")
+            || name.split('/').any(|part| part == "media") =>
+        {
+            report.refuse("unchecked");
+            return;
+        }
         _ => return,
     };
     super::raster::embedded(data, kind, report);
 }
 
-fn relationship(node: roxmltree::Node<'_, '_>, report: &mut Report) {
+fn relationship(node: roxmltree::Node<'_, '_>, files: &Files, report: &mut Report) {
+    let raw_target = node.attribute("Target").unwrap_or("");
     let ty = node
         .attribute("Type")
         .unwrap_or("")
@@ -104,16 +171,33 @@ fn relationship(node: roxmltree::Node<'_, '_>, report: &mut Report) {
         .unwrap_or("")
         .to_ascii_lowercase();
     match ty.as_str() {
-        "customxml" | "customxmlprops" | "package" | "oleobject" => report.refuse("unchecked"),
+        "customxml" => {
+            let target = raw_target
+                .strip_prefix("../")
+                .or_else(|| raw_target.strip_prefix('/'))
+                .unwrap_or("");
+            if !target.starts_with("customXml/item")
+                || target.starts_with("customXml/itemProps")
+                || !files.contains_key(target)
+            {
+                report.refuse("unchecked");
+            }
+        }
+        "customxmlprops" | "package" | "oleobject" => report.refuse("unchecked"),
         "people" => report.refuse("people"),
-        "thumbnail" => report.refuse("thumbnail"),
+        "thumbnail" => {
+            let target = raw_target.trim_start_matches('/');
+            if !target
+                .to_ascii_lowercase()
+                .starts_with("docprops/thumbnail.")
+                || !files.contains_key(target)
+            {
+                report.refuse("unchecked");
+            }
+        }
         _ => {}
     }
-    let target = node
-        .attribute("Target")
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let target = raw_target.trim().to_ascii_lowercase();
     let external = node
         .attribute("TargetMode")
         .is_some_and(|m| m.eq_ignore_ascii_case("external"));
@@ -165,6 +249,12 @@ fn office(files: &Files, report: &mut Report) -> Result<()> {
     }
     for (name, data) in files {
         let lower = name.to_ascii_lowercase();
+        if lower.split('/').any(|part| part == "customxml") {
+            if report.format != "docx" || !empty_bibliography(name, data, files) {
+                report.refuse("unchecked")
+            }
+            continue;
+        }
         check_part(&lower, data, report);
         if lower.contains("signature") {
             report.refuse("signed")
@@ -194,9 +284,12 @@ fn office(files: &Files, report: &mut Report) -> Result<()> {
                 report.refuse("local_path")
             }
             if tag == "Relationship" && lower.ends_with(".rels") {
-                relationship(node, report)
+                relationship(node, files, report)
             }
-            if matches!(tag, "person" | "presenceInfo") {
+            if matches!(tag, "person" | "presenceInfo" | "authorLst" | "author")
+                || (tag == "pivotCacheDefinition" && node.attribute("refreshedBy").is_some())
+                || (tag == "fileSharing" && node.attribute("userName").is_some())
+            {
                 report.refuse("people")
             }
             if tag.starts_with("comment") || tag == "threadedComment" {

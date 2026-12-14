@@ -551,7 +551,7 @@ fn office_secondary_metadata_blocks_publication() {
         (
             "thumbnail.docx",
             docx("docProps/thumbnail.jpeg", &jpeg(true)),
-            "thumbnail",
+            "embedded_metadata",
         ),
         ("custom.docx", custom, "unchecked"),
         ("embedded.docx", embedded, "unchecked"),
@@ -648,4 +648,173 @@ fn clean_embedded_media_and_ordinary_properties_remain_supported() {
     let report = run(root, &["strip", "plain.pdf", "-o", "verified.pdf"], true);
     assert_eq!(report["clean"], true);
     assert_eq!(run(root, &["inspect", "verified.pdf"], true)["clean"], true);
+}
+
+fn bibliography(store: &str, props: &str) -> Vec<u8> {
+    let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/></Relationships>"#;
+    let link = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="itemProps1.xml"/></Relationships>"#;
+    office_parts(
+        "docx",
+        "",
+        "",
+        &[
+            ("word/_rels/document.xml.rels", rels),
+            ("customXml/item1.xml", store.as_bytes()),
+            ("customXml/itemProps1.xml", props.as_bytes()),
+            ("customXml/_rels/item1.xml.rels", link),
+        ],
+    )
+}
+
+const SOURCES: &str = r#"<b:Sources xmlns:b="http://schemas.openxmlformats.org/officeDocument/2006/bibliography" SelectedStyle="/APA.XSL" StyleName="APA" Version="6"></b:Sources>"#;
+const STORE_PROPS: &str = r#"<ds:datastoreItem xmlns:ds="http://schemas.openxmlformats.org/officeDocument/2006/customXml" ds:itemID="{00000000-0000-4000-8000-000000000001}"><ds:schemaRefs><ds:schemaRef ds:uri="http://schemas.openxmlformats.org/officeDocument/2006/bibliography"/></ds:schemaRefs></ds:datastoreItem>"#;
+
+#[test]
+fn empty_word_bibliography_can_be_preserved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("empty.docx"), bibliography(SOURCES, STORE_PROPS)).unwrap();
+    assert_eq!(run(root, &["inspect", "empty.docx"], true)["clean"], true);
+    let result = run(root, &["strip", "empty.docx", "-o", "copy.docx"], true);
+    assert_eq!(result["clean"], true);
+    assert_eq!(run(root, &["inspect", "copy.docx"], true)["clean"], true);
+    let mut zip = zip::ZipArchive::new(fs::File::open(root.join("copy.docx")).unwrap()).unwrap();
+    for (name, expected) in [
+        ("customXml/item1.xml", SOURCES),
+        ("customXml/itemProps1.xml", STORE_PROPS),
+    ] {
+        assert_eq!(
+            std::io::read_to_string(zip.by_name(name).unwrap()).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn populated_or_unrecognized_bibliographies_are_unchecked() {
+    let with = |content: &str| {
+        bibliography(
+            &SOURCES.replace("</b:Sources>", &format!("{content}</b:Sources>")),
+            STORE_PROPS,
+        )
+    };
+    assert_refused(vec![
+        (
+            "populated.docx",
+            with("<b:Source><b:Author>PRIVATE_MARKER</b:Author></b:Source>"),
+            "unchecked",
+        ),
+        ("text.docx", with("PRIVATE_MARKER"), "unchecked"),
+        ("comment.docx", with("<!--PRIVATE_MARKER-->"), "unchecked"),
+        ("pi.docx", with("<?x PRIVATE_MARKER?>"), "unchecked"),
+        (
+            "attribute.docx",
+            bibliography(&SOURCES.replace("Version", "Author"), STORE_PROPS),
+            "unchecked",
+        ),
+        (
+            "namespace.docx",
+            bibliography(
+                &SOURCES.replace("/bibliography", "/PRIVATE_MARKER"),
+                STORE_PROPS,
+            ),
+            "unchecked",
+        ),
+        (
+            "itemprop.docx",
+            bibliography(
+                SOURCES,
+                &STORE_PROPS.replace(
+                    "<ds:schemaRefs>",
+                    "<ds:Author>PRIVATE_MARKER</ds:Author><ds:schemaRefs>",
+                ),
+            ),
+            "unchecked",
+        ),
+        (
+            "reference.docx",
+            bibliography(
+                SOURCES,
+                &STORE_PROPS.replace("/bibliography", "/PRIVATE_MARKER"),
+            ),
+            "unchecked",
+        ),
+    ]);
+}
+
+#[test]
+fn powerpoint_modern_authors_are_people() {
+    let authors =
+        br#"<authorLst><author name="PRIVATE_MARKER" userId="PRIVATE_MARKER"/></authorLst>"#;
+    let ppt = office_parts("pptx", "", "", &[("ppt/authors.xml", authors)]);
+    assert_refused(vec![("authors.pptx", ppt, "people")]);
+}
+
+#[test]
+fn pivot_cache_refresher_is_a_person() {
+    let cache = br#"<pivotCacheDefinition refreshedBy="PRIVATE_MARKER"/>"#;
+    let book = office_parts(
+        "xlsx",
+        "",
+        "",
+        &[("xl/pivotCache/pivotCacheDefinition1.xml", cache)],
+    );
+    assert_refused(vec![("pivot.xlsx", book, "people")]);
+}
+
+#[test]
+fn workbook_sharing_name_is_a_person() {
+    let book = office_parts(
+        "xlsx",
+        r#"<w:fileSharing userName="PRIVATE_MARKER"/>"#,
+        "",
+        &[],
+    );
+    assert_refused(vec![("shared.xlsx", book, "people")]);
+}
+
+#[test]
+fn unsupported_office_media_are_unchecked() {
+    for ext in [
+        "tiff", "webp", "gif", "heic", "svg", "emf", "wmf", "wav", "mp4",
+    ] {
+        let name = format!("ppt/media/sample.{ext}");
+        let deck = office_parts("pptx", "", "", &[(&name, MARK.as_bytes())]);
+        assert_refused(vec![("media.pptx", deck, "unchecked")]);
+    }
+}
+
+#[test]
+fn unsupported_pdf_jpx_is_unchecked() {
+    assert_refused(vec![(
+        "image.pdf",
+        image_pdf(MARK.as_bytes().to_vec(), "JPXDecode".into()),
+        "unchecked",
+    )]);
+}
+
+#[test]
+fn thumbnail_uses_the_same_raster_policy() {
+    let deck = |bytes: &[u8]| office_parts("pptx", "", "", &[("docProps/thumbnail.jpeg", bytes)]);
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("deck.pptx"), deck(&jpeg(false))).unwrap();
+    assert_eq!(run(root, &["inspect", "deck.pptx"], true)["clean"], true);
+    assert_eq!(
+        run(root, &["strip", "deck.pptx", "-o", "copy.pptx"], true)["clean"],
+        true
+    );
+    assert_refused(vec![
+        ("dirty.pptx", deck(&jpeg(true)), "embedded_metadata"),
+        (
+            "unknown.pptx",
+            office_parts(
+                "pptx",
+                "",
+                "",
+                &[("docProps/thumbnail.wmf", MARK.as_bytes())],
+            ),
+            "unchecked",
+        ),
+    ]);
 }
