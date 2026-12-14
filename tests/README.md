@@ -136,11 +136,23 @@ support and a failed third check after the candidate was generated.
   platforms use no-clobber publication. Use a workspace under your control.
 - PDF cleaning rewrites the complete file without the old trailer, Info,
   metadata references or unreachable objects. Encrypted files, signatures and
-  annotations other than plain links are refused.
+  annotations other than plain links are refused. Attachments and application
+  data in `PieceInfo` block publication (`attachments` and `piece_info`).
+  DCTDecode JPEG streams go through the raster inspector. A JPEG in a chain
+  with additional filters is `unchecked`.
 - For DOCX, XLSX and PPTX the standard core, extended and custom property parts
   are replaced with empty roots. Other parts are preserved. The check covers
   package structure and metadata, not full document rendering. Review comments,
   tracked changes, signatures and protected documents prevent stripping.
+  People records, workbook paths and local relationship targets block
+  publication (`people`, `local_path`). Thumbnails are always refused.
+- OOXML JPEG and PNG parts and PDF JPEG streams are preserved byte-for-byte.
+  Metadata in them blocks the outer copy with `embedded_metadata`. Unreadable
+  rasters, custom XML stores and embedded Office packages or OLE objects give
+  `unchecked`. This includes bibliography stores and charts with workbooks.
+  Standard `docProps/custom.xml` remains eligible for cleaning.
+  No relationship target is opened. Body text and form values stay outside
+  this check.
 - JPEG metadata segments and PNG text, time and EXIF chunks are removed without
   re-encoding pixels. Embedded color profiles remain. Removing EXIF orientation
   may change how a viewer displays a photo.
@@ -151,5 +163,4 @@ support and a failed third check after the candidate was generated.
 - ZIP inspection aggregates supported members without extracting member paths.
   Unsupported members block clearance. ZIP stripping is refused. Inputs and
   total archive expansion each have a 64 MiB limit. Archives allow 2048 entries
-  and up to three nested levels. Embedded documents and media inside an Office
-  file are outside the document property check.
+  and up to three nested levels.

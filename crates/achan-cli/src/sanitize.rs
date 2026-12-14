@@ -15,18 +15,21 @@ pub enum Sanitize {
     },
 }
 
-pub fn run(root: &Path, action: &Sanitize, report: &mut Report) -> Result<Value, Error> {
+pub fn run(root: &Path, action: &Sanitize, report: &mut Report) -> Result<Value, &'static str> {
     let result = match action {
-        Sanitize::Inspect { file: Some(file) } => inspect(root, file)?,
+        Sanitize::Inspect { file: Some(file) } => inspect(root, file).map_err(reason)?,
         Sanitize::Strip {
             file: Some(file),
             output: Some(output),
-        } => strip(root, file, output)?,
+        } => strip(root, file, output).map_err(reason)?,
         Sanitize::Strip {
             file: Some(_),
             output: None,
-        } => return Err(Error::Destination),
-        _ => return Err(Error::Input),
+        } => return Err("missing output file, use -o <output> for a new copy"),
+        Sanitize::Strip { file: None, .. } => {
+            return Err("missing source file, run achan sanitize strip <file> -o <output>");
+        }
+        _ => return Err("missing source file, run achan sanitize inspect <file>"),
     };
     let value = json!(result);
     report.header("achan", "Metadata", None);
@@ -36,7 +39,7 @@ pub fn run(root: &Path, action: &Sanitize, report: &mut Report) -> Result<Value,
     Ok(value)
 }
 
-pub fn reason(e: Error) -> &'static str {
+fn reason(e: Error) -> &'static str {
     match e {
         Error::Input => "invalid source path, use a workspace-relative file without symlinks",
         Error::Unsupported => {
@@ -53,7 +56,7 @@ pub fn reason(e: Error) -> &'static str {
             "verification failed, check document protection and verification tool support before retrying"
         }
         Error::Refused => {
-            "protected file, review features or ZIP container, inspect the original and use an unsigned, unlocked document without review history"
+            "protected document or unchecked metadata, review the inspection refusals and use an unlocked source without flagged parts"
         }
         Error::Destination => {
             "unsafe or existing destination, choose a new workspace path of the same format"

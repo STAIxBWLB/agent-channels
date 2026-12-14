@@ -301,7 +301,7 @@ fn main() -> ExitCode {
         }) => match sanitize::run(&args.workspace, command, &mut report) {
             Ok(value) => (value, false),
             Err(e) => {
-                diagnostic(Some(&args), sanitize::reason(e));
+                diagnostic(Some(&args), e);
                 return ExitCode::FAILURE;
             }
         },

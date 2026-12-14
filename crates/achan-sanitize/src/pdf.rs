@@ -58,10 +58,37 @@ fn plain_link(dict: &lopdf::Dictionary) -> bool {
             .any(|k| dict.has(k))
 }
 
+// Resolve single filter names and filter arrays, including indirect objects.
+// Additional filters around a JPEG would require decoding the chain first.
+fn check_dct(doc: &Document, stream: &lopdf::Stream, report: &mut Report) {
+    let Ok(filter) = stream.dict.get_deref(b"Filter", doc) else {
+        if stream.dict.has(b"Filter") {
+            report.refuse("unchecked");
+        }
+        return;
+    };
+    let filters = match filter {
+        Object::Array(items) => items.as_slice(),
+        one => std::slice::from_ref(one),
+    };
+    for item in filters {
+        match doc.dereference(item).and_then(|(_, o)| o.as_name()) {
+            Ok(b"DCTDecode" | b"DCT") if filters.len() == 1 => {
+                super::raster::embedded(&stream.content, "jpeg", report)
+            }
+            Ok(b"DCTDecode" | b"DCT") | Err(_) => report.refuse("unchecked"),
+            _ => {}
+        }
+    }
+}
+
 fn visit(doc: &Document, object: &Object, report: &mut Report) {
     let dict = match object {
         Object::Dictionary(d) => d,
-        Object::Stream(s) => &s.dict,
+        Object::Stream(s) => {
+            check_dct(doc, s, report);
+            &s.dict
+        }
         Object::Array(items) => {
             for item in items {
                 visit(doc, item, report)
@@ -70,6 +97,23 @@ fn visit(doc: &Document, object: &Object, report: &mut Report) {
         }
         _ => return,
     };
+    if dict.has(b"EmbeddedFiles")
+        || dict.has(b"EF")
+        || dict.has(b"AF")
+        || dict
+            .get_deref(b"Type", doc)
+            .and_then(Object::as_name)
+            .is_ok_and(|t| matches!(t, b"EmbeddedFile" | b"Filespec"))
+        || dict
+            .get_deref(b"Subtype", doc)
+            .and_then(Object::as_name)
+            .is_ok_and(|t| t == b"FileAttachment")
+    {
+        report.refuse("attachments");
+    }
+    if dict.has(b"PieceInfo") {
+        report.refuse("piece_info");
+    }
     if dict.has(b"Metadata") {
         report.field("xmp")
     }

@@ -62,6 +62,75 @@ fn properties(name: &str) -> bool {
     )
 }
 
+fn check_part(name: &str, data: &[u8], report: &mut Report) {
+    if name == "word/people.xml" {
+        report.refuse("people")
+    }
+    if name.starts_with("docprops/thumbnail.") {
+        report.refuse("thumbnail")
+    }
+    // Nested packages and compound documents can also have generic .bin names.
+    const ZIP: &[u8] = &[80, 75, 3, 4];
+    const CFB: &[u8] = &[208, 207, 17, 224, 161, 177, 26, 225];
+    if name
+        .split('/')
+        .any(|s| matches!(s, "customxml" | "embeddings"))
+        || matches!(
+            name.rsplit('.').next(),
+            Some("docx" | "pptx" | "xlsx" | "doc" | "xls" | "ppt" | "docm" | "xlsm" | "pptm")
+        )
+        || data.starts_with(ZIP)
+        || data.starts_with(CFB)
+    {
+        report.refuse("unchecked");
+    }
+    // Use magic as well as the suffix so a renamed photo is still inspected.
+    let kind = match image::guess_format(data) {
+        Ok(image::ImageFormat::Jpeg) => "jpeg",
+        Ok(image::ImageFormat::Png) => "png",
+        _ if name.ends_with(".png") => "png",
+        _ if name.ends_with(".jpg") || name.ends_with(".jpeg") => "jpeg",
+        _ => return,
+    };
+    super::raster::embedded(data, kind, report);
+}
+
+fn relationship(node: roxmltree::Node<'_, '_>, report: &mut Report) {
+    let ty = node
+        .attribute("Type")
+        .unwrap_or("")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ty.as_str() {
+        "customxml" | "customxmlprops" | "package" | "oleobject" => report.refuse("unchecked"),
+        "people" => report.refuse("people"),
+        "thumbnail" => report.refuse("thumbnail"),
+        _ => {}
+    }
+    let target = node
+        .attribute("Target")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let external = node
+        .attribute("TargetMode")
+        .is_some_and(|m| m.eq_ignore_ascii_case("external"));
+    // A leading slash is valid for an internal package part. Only external
+    // paths (including relative file links) can name a local file there.
+    if target.starts_with("file:")
+        || target.starts_with('\\')
+        || target.starts_with("//")
+        || target.as_bytes().get(1) == Some(&b':')
+        || ((external || ty == "attachedtemplate")
+            && !target.contains(':')
+            && !target.starts_with('#'))
+    {
+        report.refuse("local_path");
+    }
+}
+
 fn office(files: &Files, report: &mut Report) -> Result<()> {
     let (part, tag, ty) = match report.format {
         "docx" => ("word/document.xml", "document", "wordprocessingml.document"),
@@ -96,6 +165,7 @@ fn office(files: &Files, report: &mut Report) -> Result<()> {
     }
     for (name, data) in files {
         let lower = name.to_ascii_lowercase();
+        check_part(&lower, data, report);
         if lower.contains("signature") {
             report.refuse("signed")
         }
@@ -120,6 +190,15 @@ fn office(files: &Files, report: &mut Report) -> Result<()> {
         let doc = xml(data)?;
         for node in doc.descendants().filter(|n| n.is_element()) {
             let tag = node.tag_name().name();
+            if tag == "absPath" {
+                report.refuse("local_path")
+            }
+            if tag == "Relationship" && lower.ends_with(".rels") {
+                relationship(node, report)
+            }
+            if matches!(tag, "person" | "presenceInfo") {
+                report.refuse("people")
+            }
             if tag.starts_with("comment") || tag == "threadedComment" {
                 report.refuse("comments")
             }

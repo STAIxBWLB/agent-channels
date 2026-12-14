@@ -141,3 +141,14 @@ pub(super) fn strip(data: &[u8], kind: &str) -> Result<Vec<u8>> {
     out.extend_from_slice(&data[pos..]);
     Ok(out)
 }
+
+/// Container writers preserve media bytes. A dirty or undecodable image must
+/// therefore block the whole copy, even when the outer properties are empty.
+pub(super) fn embedded(data: &[u8], kind: &'static str, report: &mut Report) {
+    let mut image = Report::new(kind);
+    if inspect(data, &mut image).is_err() {
+        report.refuse("unchecked");
+    } else if !image.fields.is_empty() || !image.refusals.is_empty() {
+        report.refuse("embedded_metadata");
+    }
+}

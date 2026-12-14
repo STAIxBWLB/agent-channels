@@ -77,6 +77,10 @@ fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 fn office(ext: &str, extra: &str) -> Vec<u8> {
+    office_parts(ext, extra, MARK, &[])
+}
+
+fn office_parts(ext: &str, extra: &str, author: &str, parts: &[(&str, &[u8])]) -> Vec<u8> {
     let (part, tag, ty) = match ext {
         "docx" => ("word/document.xml", "document", "wordprocessingml.document"),
         "xlsx" => ("xl/workbook.xml", "workbook", "spreadsheetml.sheet"),
@@ -96,15 +100,22 @@ fn office(ext: &str, extra: &str) -> Vec<u8> {
         r#"<w:{tag} xmlns:w="http://schemas.openxmlformats.org/{}/2006/main">{extra}</w:{tag}>"#,
         ty.split('.').next().unwrap()
     );
+    let creator = if author.is_empty() {
+        String::new()
+    } else {
+        format!("<dc:creator>{author}</dc:creator>")
+    };
     let props = format!(
-        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>{MARK}</dc:creator></cp:coreProperties>"#
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">{creator}</cp:coreProperties>"#
     );
-    archive(&[
+    let mut entries = vec![
         ("[Content_Types].xml", types.as_bytes()),
         ("_rels/.rels", rel.as_bytes()),
         (part, main.as_bytes()),
         ("docProps/core.xml", props.as_bytes()),
-    ])
+    ];
+    entries.extend_from_slice(parts);
+    archive(&entries)
 }
 
 fn raster(fmt: ImageFormat) -> Vec<u8> {
@@ -436,4 +447,205 @@ fn help_and_human_output_do_not_echo_values() {
             "author"
         }));
     }
+}
+
+// Keep normal document properties empty so each refusal stands on its own.
+fn embedded_pdf(edit: impl FnOnce(&mut Document, lopdf::ObjectId)) -> Vec<u8> {
+    let mut doc = Document::load_mem(&pdf(dictionary! {})).unwrap();
+    doc.trailer.remove(b"Info");
+    doc.catalog_mut().unwrap().remove(b"Metadata");
+    doc.prune_objects();
+    let page = doc.get_pages()[&1];
+    edit(&mut doc, page);
+    let mut bytes = vec![];
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+fn jpeg(exif: bool) -> Vec<u8> {
+    use image::{ImageEncoder, codecs::jpeg::JpegEncoder};
+    let mut bytes = vec![];
+    let mut encoder = JpegEncoder::new(&mut bytes);
+    if exif {
+        encoder.set_exif_metadata(MARK.as_bytes().to_vec()).unwrap();
+    }
+    encoder.encode_image(&DynamicImage::new_rgb8(4, 4)).unwrap();
+    bytes
+}
+
+fn image_pdf(bytes: Vec<u8>, filter: Object) -> Vec<u8> {
+    embedded_pdf(|doc, page| {
+        let image = doc.add_object(Stream::new(
+            dictionary! {
+                "Type"=>"XObject","Subtype"=>"Image","Filter"=>filter,
+                "Width"=>4,"Height"=>4,"BitsPerComponent"=>8,"ColorSpace"=>"DeviceRGB"
+            },
+            bytes,
+        ));
+        doc.get_dictionary_mut(page).unwrap().set(
+            "Resources",
+            dictionary! {"XObject"=>dictionary!{"Im1"=>image}},
+        );
+    })
+}
+
+fn assert_refused(cases: Vec<(&str, Vec<u8>, &str)>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (name, bytes, reason) in cases {
+        let dest = format!("copy-{name}");
+        fs::write(root.join(name), &bytes).unwrap();
+        let report = run(root, &["inspect", name], true);
+        assert_eq!(report["clean"], false, "{name}");
+        assert!(
+            report["refusals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == reason),
+            "{name}"
+        );
+        run(root, &["strip", name, "-o", &dest], false);
+        assert!(fs::read(root.join(name)).unwrap() == bytes);
+        assert!(!root.join(dest).exists(), "{name}");
+    }
+}
+
+#[test]
+fn office_secondary_metadata_blocks_publication() {
+    let docx = |name: &str, data: &[u8]| office_parts("docx", "", "", &[(name, data)]);
+    let people = br#"<w15:people xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml">
+        <w15:person w15:author="PRIVATE_MARKER"><w15:presenceInfo w15:userId="PRIVATE_MARKER"/></w15:person>
+        </w15:people>"#;
+    let path = r#"<x15ac:absPath xmlns:x15ac="http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac"
+        url="/PRIVATE_MARKER/"/>"#;
+    let template = br#"<Relationships><Relationship
+        Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate"
+        TargetMode="External" Target="file:///PRIVATE_MARKER/template.dotx"/></Relationships>"#;
+    let png = office_parts(
+        "pptx",
+        "",
+        "",
+        &[("ppt/media/picture.png", &raster(ImageFormat::Png))],
+    );
+    let custom = docx("customXml/item1.xml", b"<data>PRIVATE_MARKER</data>");
+    let embedded = docx("word/embeddings/source.xlsx", &office("xlsx", ""));
+    assert_refused(vec![
+        ("people.docx", docx("word/people.xml", people), "people"),
+        (
+            "path.xlsx",
+            office_parts("xlsx", path, "", &[]),
+            "local_path",
+        ),
+        (
+            "template.docx",
+            docx("word/_rels/settings.xml.rels", template),
+            "local_path",
+        ),
+        (
+            "photo.docx",
+            docx("word/media/photo.jpg", &jpeg(true)),
+            "embedded_metadata",
+        ),
+        ("png.pptx", png, "embedded_metadata"),
+        (
+            "thumbnail.docx",
+            docx("docProps/thumbnail.jpeg", &jpeg(true)),
+            "thumbnail",
+        ),
+        ("custom.docx", custom, "unchecked"),
+        ("embedded.docx", embedded, "unchecked"),
+        (
+            "invalid.docx",
+            docx("word/media/photo.jpg", b"PRIVATE_MARKER"),
+            "unchecked",
+        ),
+    ]);
+}
+
+#[test]
+fn pdf_secondary_metadata_blocks_publication() {
+    let attachment = embedded_pdf(|doc, _| {
+        let stream = doc.add_object(Stream::new(
+            dictionary! {"Type"=>"EmbeddedFile"},
+            MARK.as_bytes().to_vec(),
+        ));
+        let file = doc.add_object(dictionary! {
+            "Type" => "Filespec", "F" => Object::string_literal(MARK), "EF" => dictionary!{"F" => stream}
+        });
+        let names = vec![Object::string_literal(MARK), file.into()];
+        doc.catalog_mut().unwrap().set(
+            "Names",
+            dictionary! {"EmbeddedFiles"=>dictionary!{"Names"=>names}},
+        );
+    });
+    let piece = embedded_pdf(|doc, page| {
+        doc.get_dictionary_mut(page).unwrap().set(
+            "PieceInfo",
+            dictionary! {"App"=>dictionary!{"Private"=>Object::string_literal(MARK)}},
+        );
+    });
+    assert_refused(vec![
+        ("attached.pdf", attachment, "attachments"),
+        ("piece.pdf", piece, "piece_info"),
+        (
+            "wrapped.pdf",
+            image_pdf(
+                jpeg(true),
+                vec![Object::from("ASCII85Decode"), Object::from("DCTDecode")].into(),
+            ),
+            "unchecked",
+        ),
+        (
+            "scan.pdf",
+            image_pdf(jpeg(true), "DCTDecode".into()),
+            "embedded_metadata",
+        ),
+        (
+            "array.pdf",
+            image_pdf(jpeg(true), vec![Object::from("DCTDecode")].into()),
+            "embedded_metadata",
+        ),
+    ]);
+}
+
+#[test]
+fn sanitize_strip_requires_a_source_argument() {
+    let out = Command::new(env!("CARGO_BIN_EXE_achan"))
+        .args(["sanitize", "strip"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let message = String::from_utf8(out.stderr).unwrap();
+    assert!(message.contains("missing source file") && message.contains("strip <file>"));
+}
+
+#[test]
+fn clean_embedded_media_and_ordinary_properties_remain_supported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let rels = br#"<Relationships><Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
+        TargetMode="External" Target="https://example.invalid/"/></Relationships>"#;
+    let props = br#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties">
+        <property name="PRIVATE_MARKER"/></Properties>"#;
+    let word = office_parts(
+        "docx",
+        "",
+        MARK,
+        &[
+            ("word/media/clean.jpg", &jpeg(false)),
+            ("word/_rels/document.xml.rels", rels),
+            ("docProps/custom.xml", props),
+        ],
+    );
+    fs::write(root.join("ordinary.docx"), word).unwrap();
+    round_trip(root, "ordinary.docx", "custom_property");
+    fs::write(
+        root.join("plain.pdf"),
+        image_pdf(jpeg(false), "DCTDecode".into()),
+    )
+    .unwrap();
+    let report = run(root, &["strip", "plain.pdf", "-o", "verified.pdf"], true);
+    assert_eq!(report["clean"], true);
+    assert_eq!(run(root, &["inspect", "verified.pdf"], true)["clean"], true);
 }
