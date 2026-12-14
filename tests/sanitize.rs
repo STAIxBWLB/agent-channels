@@ -1,6 +1,7 @@
 use image::{DynamicImage, ImageFormat};
 use lopdf::{Document, Object, Stream, dictionary};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Cursor, Write},
@@ -38,7 +39,11 @@ fn run(root: &Path, args: &[&str], ok: bool) -> Value {
 fn pdf(extra: lopdf::Dictionary) -> Vec<u8> {
     let mut doc = Document::with_version("1.5");
     let pages = doc.new_object_id();
-    let page=doc.add_object(dictionary!{"Type"=>"Page","Parent"=>pages,"MediaBox"=>vec![0.into(),0.into(),100.into(),100.into()]});
+    let contents = doc.add_object(Stream::new(dictionary! {}, b"0 0 10 10 re f".to_vec()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "Contents" => contents,
+        "MediaBox" => vec![0.into(),0.into(),100.into(),100.into()]
+    });
     doc.objects.insert(
         pages,
         dictionary! {"Type"=>"Pages","Kids"=>vec![page.into()],"Count"=>1}.into(),
@@ -163,7 +168,7 @@ fn inspection_reports_only_fixed_names_and_counts() {
 }
 
 #[test]
-fn inspect_hwp_with_installed_tool() {
+fn hwp_round_trip_with_installed_tool() {
     if Command::new("ahwp").arg("--version").output().is_err() {
         return;
     }
@@ -173,7 +178,15 @@ fn inspect_hwp_with_installed_tool() {
         assert!(
             Command::new("ahwp")
                 .current_dir(dir.path())
-                .args(["new", "-o", &name, "--set-meta", "author=PRIVATE_MARKER"])
+                .args([
+                    "new",
+                    "-o",
+                    &name,
+                    "--set-meta",
+                    "author=PRIVATE_MARKER",
+                    "--set-meta",
+                    "title=PRIVATE_MARKER@example.invalid"
+                ])
                 .output()
                 .unwrap()
                 .status
@@ -181,5 +194,246 @@ fn inspect_hwp_with_installed_tool() {
         );
         let r = run(dir.path(), &["inspect", &name], true);
         assert_eq!(r["fields"]["author"], 1);
+        assert_eq!(r["fields"]["title"], 1);
+        round_trip(dir.path(), &name, "author");
+    }
+}
+
+fn round_trip(root: &Path, name: &str, field: &str) -> Vec<u8> {
+    let original = fs::read(root.join(name)).unwrap();
+    let fingerprint = Sha256::digest(&original);
+    let dest = format!("clean-{name}");
+    let result = run(root, &["strip", name, "--output", &dest], true);
+    assert_eq!(result["clean"], true);
+    assert_eq!(result["removed"][field], 1);
+    assert_eq!(result["fields"], serde_json::json!({}));
+    let second = run(root, &["inspect", &dest], true);
+    assert_eq!(second["clean"], true);
+    assert_eq!(
+        Sha256::digest(fs::read(root.join(name)).unwrap()),
+        fingerprint
+    );
+    let copy = fs::read(root.join(dest)).unwrap();
+    assert!(!copy.windows(MARK.len()).any(|w| w == MARK.as_bytes()));
+    copy
+}
+
+#[test]
+fn verified_copies_preserve_originals_and_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (name, data, field) in examples() {
+        fs::write(root.join(name), &data).unwrap();
+        let copy = round_trip(root, name, field);
+        match name {
+            "a.pdf" => {
+                let doc = Document::load_mem(&copy).unwrap();
+                assert_eq!(doc.get_pages().len(), 1);
+                assert!(
+                    doc.get_page_content(doc.get_pages()[&1])
+                        .unwrap()
+                        .starts_with(b"0 0 10 10 re f")
+                );
+                assert!(!doc.trailer.has(b"Info") && !doc.trailer.has(b"Prev"));
+                assert_eq!(copy.windows(5).filter(|w| *w == b"%%EOF").count(), 1);
+            }
+            "a.png" | "a.jpg" => {
+                assert!(
+                    image::load_from_memory(&data).unwrap()
+                        == image::load_from_memory(&copy).unwrap()
+                );
+            }
+            _ => {
+                use std::io::Read;
+                let mut input = zip::ZipArchive::new(Cursor::new(data)).unwrap();
+                let mut zip = zip::ZipArchive::new(Cursor::new(copy)).unwrap();
+                assert_eq!(zip.len(), input.len());
+                for i in 0..zip.len() {
+                    let mut entry = zip.by_index(i).unwrap();
+                    let mut content = vec![];
+                    entry.read_to_end(&mut content).unwrap();
+                    assert!(!content.windows(MARK.len()).any(|w| w == MARK.as_bytes()));
+                    if !entry.name().starts_with("docProps/") {
+                        let mut before = vec![];
+                        input
+                            .by_name(entry.name())
+                            .unwrap()
+                            .read_to_end(&mut before)
+                            .unwrap();
+                        assert!(before == content);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn encrypted() -> Vec<u8> {
+    use lopdf::{EncryptionState, EncryptionVersion, Permissions};
+    let mut doc = Document::load_mem(&pdf(dictionary! {})).unwrap();
+    doc.trailer
+        .set("ID", vec![Object::string_literal("fixture"); 2]);
+    let state = EncryptionState::try_from(EncryptionVersion::V1 {
+        document: &doc,
+        owner_password: "owner",
+        user_password: "",
+        permissions: Permissions::empty(),
+    })
+    .unwrap();
+    doc.encrypt(&state).unwrap();
+    let mut bytes = vec![];
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn review_history_signatures_encryption_and_containers_do_not_publish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for (name, bytes) in [
+        ("comments.docx", office("docx", "<w:commentRangeStart/>")),
+        (
+            "link-comment.pdf",
+            pdf(
+                dictionary! {"Annots"=>vec![Object::Dictionary(dictionary!{"Subtype"=>"Link","Contents"=>Object::string_literal(MARK)})]},
+            ),
+        ),
+        ("tracked.docx", office("docx", "<w:ins/>")),
+        ("signed.xlsx", office("xlsx", "<Signature/>")),
+        (
+            "signed.pdf",
+            pdf(dictionary! {"Perms"=>dictionary!{"DocMDP"=>dictionary!{"Type"=>"Sig"}}}),
+        ),
+        (
+            "comments.pdf",
+            pdf(dictionary! {"Annots"=>vec![Object::Dictionary(dictionary!{"Subtype"=>"Text"})]}),
+        ),
+        ("protected.pdf", encrypted()),
+        ("container.zip", archive(&[("a.docx", &office("docx", ""))])),
+        ("broken.docx", archive(&[("PRIVATE_MARKER", b"bad")])),
+        ("broken.png", MARK.as_bytes().to_vec()),
+    ] {
+        let target = format!("copy-{name}");
+        fs::write(root.join(name), &bytes).unwrap();
+        run(root, &["strip", name, "-o", &target], false);
+        assert!(!root.join(target).exists());
+        assert!(fs::read(root.join(name)).unwrap() == bytes);
+    }
+}
+
+#[test]
+fn aliases_existing_files_and_escape_paths_are_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let original = pdf(dictionary! {});
+    fs::write(root.join("a.pdf"), &original).unwrap();
+    fs::hard_link(root.join("a.pdf"), root.join("hard.pdf")).unwrap();
+    fs::write(root.join("other.pdf"), b"keep").unwrap();
+    for dest in [
+        "a.pdf",
+        "./a.pdf",
+        "hard.pdf",
+        "other.pdf",
+        "other.png",
+        "../escape.pdf",
+    ] {
+        run(root, &["strip", "a.pdf", "-o", dest], false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("a.pdf", root.join("link.pdf")).unwrap();
+        symlink(".", root.join("dir")).unwrap();
+        run(root, &["strip", "a.pdf", "-o", "link.pdf"], false);
+        run(root, &["strip", "link.pdf", "-o", "new.pdf"], false);
+        run(root, &["strip", "a.pdf", "-o", "dir/new.pdf"], false);
+        assert!(!root.join("new.pdf").exists());
+    }
+    assert!(fs::read(root.join("a.pdf")).unwrap() == original);
+    assert_eq!(fs::read(root.join("other.pdf")).unwrap(), b"keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_tool_and_failed_final_hwp_check_never_publish() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("a.hwp"), b"synthetic").unwrap();
+    let attempt = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_achan"))
+            .current_dir(root)
+            .env("PATH", root)
+            .args(["sanitize", "strip", "a.hwp", "-o", "copy.hwp", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(MARK));
+        assert!(!root.join("copy.hwp").exists());
+    };
+    attempt();
+    let tool = root.join("ahwp");
+    // Simulate an adapter which loses verification support on the third call.
+    fs::write(&tool,r#"#!/bin/sh
+echo PRIVATE_MARKER >&2
+dry=false
+verified=true
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run) dry=true ;;
+    --report) shift; report=$1 ;;
+    -o) shift; output=$1 ;;
+  esac
+  shift
+done
+if [ -f emitted ]; then verified=false; echo checked > rechecked; fi
+if [ "$dry" = false ]; then echo copy > "$output"; echo staged > emitted; fi
+echo '{"contract":"hwp-redact-report-v1","schema_version":"1.0","total":0,"input_format":"hwp","output_format":"hwp","dry_run":'$dry',"protection":{"writable":true,"reasons":[],"unclassified":[]},"notes":["content_not_scanned"],"metadata":{"cleared":[],"masked":{},"refused_locations":{},"verified":'$verified'}}' > "$report"
+"#).unwrap();
+    fs::set_permissions(tool, fs::Permissions::from_mode(0o700)).unwrap();
+    attempt();
+    assert!(root.join("rechecked").exists());
+    assert_eq!(fs::read(root.join("a.hwp")).unwrap(), b"synthetic");
+}
+
+#[test]
+fn full_pdf_rewrite_drops_prior_revisions() {
+    let original = pdf(
+        dictionary! {"Annots"=>vec![Object::Dictionary(dictionary!{"Type"=>"Annot","Subtype"=>"Link"})]},
+    );
+    let old = Document::load_mem(&original).unwrap();
+    let mut inc = lopdf::IncrementalDocument::create_from(original, old);
+    let next = inc
+        .new_document
+        .add_object(dictionary! {"Author"=>Object::string_literal("LATEST_PRIVATE_MARKER")});
+    inc.new_document.trailer.set("Info", next);
+    let mut bytes = vec![];
+    inc.save_to(&mut bytes).unwrap();
+    assert_eq!(bytes.windows(5).filter(|w| *w == b"%%EOF").count(), 2);
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("revised.pdf"), bytes).unwrap();
+    let copy = round_trip(dir.path(), "revised.pdf", "author");
+    assert_eq!(copy.windows(5).filter(|w| *w == b"%%EOF").count(), 1);
+}
+
+#[test]
+fn help_and_human_output_do_not_echo_values() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("PRIVATE_MARKER.pdf"), pdf(dictionary! {})).unwrap();
+    for args in [["strip", "--help"], ["inspect", "PRIVATE_MARKER.pdf"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_achan"))
+            .current_dir(dir.path())
+            .arg("sanitize")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.contains(MARK));
+        assert!(text.contains(if args[0] == "strip" {
+            "strip"
+        } else {
+            "author"
+        }));
     }
 }

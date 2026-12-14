@@ -116,3 +116,40 @@ On other platforms the test checks help and refusal without file creation.
   owner-only output directory. It leaves the source and inbox untouched.
   Handled failures remove the run directory. A killed process can leave a
   partial directory, so rely only on paths reported by successful commands.
+
+## C3A metadata checks
+
+Run `cargo test --locked --offline -p achan-cli --test sanitize -- --test-threads=2`
+after dependencies are available. The tests generate documents in temporary
+directories. Real HWP and HWPX round trips run when `ahwp` is installed
+(tested with 2.7.0). A Unix test uses an isolated tool path to simulate missing
+support and a failed third check after the candidate was generated.
+
+- `inspect` returns a report even when it finds metadata. Check `clean` and
+  `refusals`. An error, missing report or failed check gives no clearance.
+  Field keys are fixed categories, including `other_property` for arbitrary
+  names. Reports omit paths, member names, values and raw tool output.
+- `strip` inspects the input, stages a candidate, then reads and inspects the
+  saved bytes. Publication requires clean results, unchanged input bytes and
+  a fresh destination. Symlinks, parent traversal and existing files (including
+  hard links) are rejected. Unix writers lock the workspace directory. All
+  platforms use no-clobber publication. Use a workspace under your control.
+- PDF cleaning rewrites the complete file without the old trailer, Info,
+  metadata references or unreachable objects. Encrypted files, signatures and
+  annotations other than plain links are refused.
+- For DOCX, XLSX and PPTX the standard core, extended and custom property parts
+  are replaced with empty roots. Other parts are preserved. The check covers
+  package structure and metadata, not full document rendering. Review comments,
+  tracked changes, signatures and protected documents prevent stripping.
+- JPEG metadata segments and PNG text, time and EXIF chunks are removed without
+  re-encoding pixels. Embedded color profiles remain. Removing EXIF orientation
+  may change how a viewer displays a photo.
+- HWP and HWPX use `ahwp redact --metadata-only --verify`. The tool clears author
+  and last saver and masks detected identifiers in free-text properties. Names
+  in titles and other values outside that policy can remain. The body and
+  previews are outside the check. Verification uses a separate dry run.
+- ZIP inspection aggregates supported members without extracting member paths.
+  Unsupported members block clearance. ZIP stripping is refused. Inputs and
+  total archive expansion each have a 64 MiB limit. Archives allow 2048 entries
+  and up to three nested levels. Embedded documents and media inside an Office
+  file are outside the document property check.

@@ -37,3 +37,24 @@ The report gives counts and a new private directory relative to the workspace.
 Open `draft.ocr.md` for grouped rows, `draft.ocr.jsonl` for the line records and
 `crops/` for review images. Clip mode writes just the requested PNG. Use
 `achan help ocr` for page, language and confidence options.
+
+## Offline metadata inspection
+
+Use relative paths inside an isolated workspace. Inspect first. To clean a copy,
+choose a new filename of the same format in an existing directory.
+
+```sh
+achan --workspace samples sanitize inspect source.pdf --json
+achan --workspace samples sanitize strip source.pdf -o copy.pdf --json
+achan --workspace samples sanitize inspect copy.pdf --json
+```
+
+The `doc-sanitize-report-v1` report contains fixed field names and counts.
+`clean` means the supported metadata checks found no remaining fields or
+refusals. A successful `strip` reports the changes in `removed` after reopening
+the copy. Review the content separately. This command does not anonymize text
+or authorize delivery.
+
+PDF, DOCX, PPTX, XLSX, JPEG and PNG run locally. HWP and HWPX require
+`ahwp` with verified metadata-only redaction. ZIP supports inspection only.
+See the [coverage and refusal rules](tests/README.md#c3a-metadata-checks).

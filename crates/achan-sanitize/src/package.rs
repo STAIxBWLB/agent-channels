@@ -15,7 +15,7 @@ fn unpack(data: &[u8], budget: &mut u64, report: &mut Report) -> Result<Files> {
         return Err(Error::Limit);
     }
     if !zip.comment().is_empty() {
-        report.field("archive_comment")
+        report.refuse("comments")
     }
     let mut files = Files::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -35,7 +35,7 @@ fn unpack(data: &[u8], budget: &mut u64, report: &mut Report) -> Result<Files> {
             continue;
         }
         if !file.comment().is_empty() {
-            report.field("member_comment")
+            report.refuse("comments")
         }
         if file.size() > *budget {
             return Err(Error::Limit);
@@ -63,21 +63,29 @@ fn properties(name: &str) -> bool {
 }
 
 fn office(files: &Files, report: &mut Report) -> Result<()> {
-    let (part, tag) = match report.format {
-        "docx" => ("word/document.xml", "document"),
-        "xlsx" => ("xl/workbook.xml", "workbook"),
-        "pptx" => ("ppt/presentation.xml", "presentation"),
+    let (part, tag, ty) = match report.format {
+        "docx" => ("word/document.xml", "document", "wordprocessingml.document"),
+        "xlsx" => ("xl/workbook.xml", "workbook", "spreadsheetml.sheet"),
+        "pptx" => (
+            "ppt/presentation.xml",
+            "presentation",
+            "presentationml.presentation",
+        ),
         _ => return Err(Error::Unsupported),
     };
     let get = |name: &str| xml(files.get(name).ok_or(Error::Invalid)?);
+    let types = get("[Content_Types].xml")?;
+    let rels = get("_rels/.rels")?;
+    let expected = format!("application/vnd.openxmlformats-officedocument.{ty}.main+xml");
     if get(part)?.root_element().tag_name().name() != tag
-        || !get("[Content_Types].xml")?.descendants().any(|n| {
+        || types.root_element().tag_name().name() != "Types"
+        || rels.root_element().tag_name().name() != "Relationships"
+        || !types.descendants().any(|n| {
             n.attribute("PartName")
                 .is_some_and(|p| p.strip_prefix('/') == Some(part))
-                && n.attribute("ContentType")
-                    .is_some_and(|t| t.ends_with(".main+xml"))
+                && n.attribute("ContentType").is_some_and(|t| t == expected)
         })
-        || !get("_rels/.rels")?.descendants().any(|n| {
+        || !rels.descendants().any(|n| {
             n.attribute("Type")
                 .is_some_and(|v| v.ends_with("/officeDocument"))
                 && n.attribute("Target")
@@ -155,7 +163,7 @@ fn office(files: &Files, report: &mut Report) -> Result<()> {
                 if ty.contains("revision") {
                     report.refuse("tracked_changes")
                 }
-                if ty.contains("properties")
+                if (ty.ends_with("-properties") || ty.ends_with("-properties+xml"))
                     && !properties(
                         node.attribute("PartName")
                             .or(node.attribute("Target"))
@@ -168,6 +176,15 @@ fn office(files: &Files, report: &mut Report) -> Result<()> {
             }
         }
         if properties(name) {
+            let root = doc.root_element();
+            let expected = if name == "docProps/core.xml" {
+                "coreProperties"
+            } else {
+                "Properties"
+            };
+            if root.tag_name().name() != expected {
+                return Err(Error::Invalid);
+            }
             for node in doc.root_element().children().filter(|n| n.is_element()) {
                 report.field(match node.tag_name().name() {
                     "creator" => "author",
@@ -221,4 +238,26 @@ pub(super) fn inspect(
         }
     }
     Ok(())
+}
+
+pub(super) fn strip(data: &[u8], kind: &'static str) -> Result<Vec<u8>> {
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let mut zip = ZipWriter::new(Cursor::new(vec![]));
+    let mut budget = super::LIMIT;
+    let mut report = Report::new(kind);
+    for (name, bytes) in unpack(data, &mut budget, &mut report)? {
+        // Keep package relationships valid. Empty the three standard property
+        // parts with fresh roots, preserving no source attributes or comments.
+        let content: &[u8] = match name.as_str() {
+            "docProps/core.xml" => br#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#,
+            "docProps/app.xml" => br#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"/>"#,
+            "docProps/custom.xml" => br#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"/>"#,
+            _ => &bytes,
+        };
+        zip.start_file(name, SimpleFileOptions::default())
+            .map_err(|_| Error::Io)?;
+        zip.write_all(content).map_err(|_| Error::Io)?;
+    }
+    Ok(zip.finish().map_err(|_| Error::Io)?.into_inner())
 }

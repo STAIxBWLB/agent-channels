@@ -127,7 +127,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         ("drop import", "Copy a local file into the pending inbox."),
         ("meeting", "Import and inspect meeting source reviews."),
         ("ocr", "Extract local PDF or image lines on macOS."),
-        ("sanitize", "Inspect document metadata offline."),
+        ("sanitize", "Inspect metadata or verify a cleaned copy."),
         ("status", "Count pending items, receipts and cursors."),
         ("doctor", "Check inbox records without writing."),
     ];
@@ -162,7 +162,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 " note.txt --channel incoming",
             )
         } else if topic == "sanitize" {
-            (" inspect <file>", " inspect sample.pdf --json")
+            (" <inspect|strip> <file>", " strip sample.pdf -o copy.pdf")
         } else if topic == "ocr" {
             (" <file>", " scan.pdf --pages 1-3 --lang en-US")
         } else if topic == "meeting" {
@@ -180,6 +180,14 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         if topic == "drop import" {
             flags.push("  --channel <name>            Configured inbox channel");
             flags.push("  --provider-id <id>          Native ID for deduplication");
+        }
+        if topic == "sanitize" {
+            flags.extend([
+                "  inspect <file>              Show metadata field names and counts",
+                "  strip <file> -o <output>    Verify a new copy of the same format",
+                "  Use workspace paths for PDF, DOCX, PPTX, XLSX, JPEG, PNG, HWP or HWPX.",
+                "  ZIP supports inspection only. HWP and HWPX require ahwp.",
+            ]);
         }
         if topic == "ocr" {
             flags.extend([

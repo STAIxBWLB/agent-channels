@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::Read,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -37,9 +37,23 @@ pub struct Report {
     refusals: BTreeSet<&'static str>,
     members: usize,
     pub clean: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed: Option<BTreeMap<&'static str, u64>>,
 }
 
 impl Report {
+    fn new(kind: &'static str) -> Self {
+        Self {
+            contract: "doc-sanitize-report-v1",
+            format: kind,
+            fields: BTreeMap::new(),
+            refusals: BTreeSet::new(),
+            members: 0,
+            clean: false,
+            removed: None,
+        }
+    }
+
     fn field(&mut self, name: &'static str) {
         *self.fields.entry(name).or_default() += 1;
     }
@@ -84,7 +98,7 @@ fn resolve(root: &Path, path: &Path) -> Result<PathBuf> {
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
-    if !path.is_file() {
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return Err(Error::Input);
     }
     let mut data = Vec::new();
@@ -102,18 +116,11 @@ fn read(path: &Path) -> Result<Vec<u8>> {
 pub fn inspect(root: &Path, input: &Path) -> Result<Report, Error> {
     let root = root.canonicalize().map_err(|_| Error::Input)?;
     let src = resolve(&root, input)?;
-    analyze(format(input)?, &read(&src)?, &mut { LIMIT }, 0)
+    examine(format(input)?, &read(&src)?)
 }
 
 fn analyze(kind: &'static str, data: &[u8], budget: &mut u64, depth: usize) -> Result<Report> {
-    let mut report = Report {
-        contract: "doc-sanitize-report-v1",
-        format: kind,
-        fields: BTreeMap::new(),
-        refusals: BTreeSet::new(),
-        members: 0,
-        clean: false,
-    };
+    let mut report = Report::new(kind);
     match kind {
         "pdf" => pdf::inspect(data, &mut report)?,
         "png" | "jpeg" => raster::inspect(data, &mut report)?,
@@ -122,4 +129,59 @@ fn analyze(kind: &'static str, data: &[u8], budget: &mut u64, depth: usize) -> R
     }
     report.clean = report.fields.is_empty() && report.refusals.is_empty();
     Ok(report)
+}
+
+fn examine(kind: &'static str, data: &[u8]) -> Result<Report> {
+    let mut budget = LIMIT;
+    analyze(kind, data, &mut budget, 0)
+}
+
+/// The candidate remains private until a second inspection of its on-disk
+/// bytes passes. A competing publisher cannot replace an existing destination.
+pub fn strip(root: &Path, input: &Path, output: &Path) -> Result<Report, Error> {
+    let root = root.canonicalize().map_err(|_| Error::Input)?;
+    let src = resolve(&root, input)?;
+    let dest = resolve(&root, output).map_err(|_| Error::Destination)?;
+    let kind = format(input)?;
+    if format(output) != Ok(kind) || dest.symlink_metadata().is_ok() {
+        return Err(Error::Destination);
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| p.is_dir())
+        .ok_or(Error::Destination)?;
+    // On Unix serialize workspace writers as for OCR. Windows uses the
+    // no-clobber publication below for concurrent destination selection.
+    #[cfg(unix)]
+    let lock = File::open(&root).map_err(|_| Error::Io)?;
+    #[cfg(unix)]
+    lock.lock().map_err(|_| Error::Io)?;
+    let data = read(&src)?;
+    let before = examine(kind, &data)?;
+    if !before.refusals.is_empty() {
+        return Err(Error::Refused);
+    }
+    let bytes = match kind {
+        "pdf" => pdf::strip(&data)?,
+        "jpeg" | "png" => raster::strip(&data, kind)?,
+        "docx" | "xlsx" | "pptx" => package::strip(&data, kind)?,
+        "hwp" | "hwpx" => hwp::strip(&data, kind)?,
+        _ => return Err(Error::Refused),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|_| Error::Io)?;
+    tmp.write_all(&bytes)
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|_| Error::Io)?;
+    let reopened = read(tmp.path()).map_err(|_| Error::Verification)?;
+    if reopened != bytes || reopened.is_empty() {
+        return Err(Error::Verification);
+    }
+    let mut verified = examine(kind, &reopened).map_err(|_| Error::Verification)?;
+    if !verified.clean || read(&src)? != data {
+        return Err(Error::Verification);
+    }
+    verified.removed = Some(before.fields);
+    tmp.persist_noclobber(dest)
+        .map_err(|_| Error::Destination)?;
+    Ok(verified)
 }

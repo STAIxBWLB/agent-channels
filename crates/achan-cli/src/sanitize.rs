@@ -1,16 +1,32 @@
-use achan_sanitize::{Error, inspect};
+use achan_sanitize::{Error, inspect, strip};
 use serde_json::{Value, json};
 use staix_cli_output::Report;
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Subcommand)]
 pub enum Sanitize {
-    Inspect { file: PathBuf },
+    Inspect {
+        file: Option<PathBuf>,
+    },
+    Strip {
+        file: Option<PathBuf>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
 }
 
 pub fn run(root: &Path, action: &Sanitize, report: &mut Report) -> Result<Value, Error> {
     let result = match action {
-        Sanitize::Inspect { file } => inspect(root, file)?,
+        Sanitize::Inspect { file: Some(file) } => inspect(root, file)?,
+        Sanitize::Strip {
+            file: Some(file),
+            output: Some(output),
+        } => strip(root, file, output)?,
+        Sanitize::Strip {
+            file: Some(_),
+            output: None,
+        } => return Err(Error::Destination),
+        _ => return Err(Error::Input),
     };
     let value = json!(result);
     report.header("achan", "Metadata", None);

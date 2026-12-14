@@ -22,6 +22,9 @@ fn png(data: &[u8]) -> Result<Vec<Segment>> {
             b"IEND" if size == 0 && end == data.len() => return Ok(segments),
             b"IEND" => return Err(Error::Invalid),
             b"eXIf" => "exif",
+            b"iTXt" | b"tEXt" | b"zTXt" if data[start + 8..end - 4].starts_with(b"Comment\0") => {
+                "comment"
+            }
             b"iTXt" | b"tEXt" | b"zTXt" => "text",
             b"tIME" => "modified",
             b"caBX" => "signature",
@@ -119,9 +122,22 @@ pub(super) fn inspect(data: &[u8], report: &mut Report) -> Result<()> {
     for item in segments(data, report.format)? {
         if item.field == "signature" {
             report.refuse("signed")
+        } else if item.field == "comment" {
+            report.refuse("comments")
         } else {
             report.field(item.field)
         }
     }
     Ok(())
+}
+
+pub(super) fn strip(data: &[u8], kind: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut pos = 0;
+    for segment in segments(data, kind)? {
+        out.extend_from_slice(&data[pos..segment.span.start]);
+        pos = segment.span.end;
+    }
+    out.extend_from_slice(&data[pos..]);
+    Ok(out)
 }
