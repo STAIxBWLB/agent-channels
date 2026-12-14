@@ -13,6 +13,17 @@ fn help_describes_page_selection_and_outputs() {
     }
 }
 
+#[test]
+fn missing_file_explains_how_to_supply_it() {
+    let out = Command::new(env!("CARGO_BIN_EXE_achan"))
+        .arg("ocr")
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let why = String::from_utf8(out.stderr).unwrap();
+    assert!(why.contains("missing OCR file") && why.contains("achan ocr <file>"));
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn no_native_engine_means_no_side_effects() {
@@ -188,6 +199,8 @@ mod native {
             [2, 2, 0, 0],
         );
         compare(&text, TEXT, None);
+        // Exercise the default Korean and English hints on a raster input.
+        extract(root, &["scan.png", "--flag", "1"], [1, 2, 2, 1]);
         let scan = extract(
             root,
             &["scan.png", "--lang", "en-US", "--flag", "1"],

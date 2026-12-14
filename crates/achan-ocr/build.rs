@@ -11,8 +11,10 @@ fn main() {
         "x86_64" => "x86_64",
         _ => panic!("Use arm64 or x86_64 for macOS OCR"),
     };
+    // The default Korean hint needs Vision text recognition revision 3.
+    let target = format!("{arch}-apple-macosx13.0");
     let mut compiler = Command::new("xcrun");
-    compiler.args(["swiftc", "-target", &format!("{arch}-apple-macosx12.0")]);
+    compiler.args(["swiftc", "-target", &target]);
     let info = compiler
         .arg("-print-target-info")
         .output()
@@ -26,7 +28,7 @@ fn main() {
         .args([
             "swiftc",
             "-target",
-            &format!("{arch}-apple-macosx12.0"),
+            &target,
             "-emit-library",
             "-static",
             "-parse-as-library",

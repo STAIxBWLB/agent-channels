@@ -280,7 +280,7 @@ fn main() -> ExitCode {
         Some(Command::Ocr(command)) => match ocr::run(&args.workspace, command, &mut report) {
             Ok(value) => (value, false),
             Err(e) => {
-                diagnostic(Some(&args), ocr::reason(e));
+                diagnostic(Some(&args), e);
                 return ExitCode::FAILURE;
             }
         },

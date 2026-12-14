@@ -98,7 +98,7 @@ output streams for markers, and compares the saved text, boxes and PNG pixels.
 On other platforms the test checks help and refusal without file creation.
 
 - Select one-based pages with comma-separated numbers and inclusive ranges.
-  Duplicates run once in document order. A nonempty text layer on a page
+  Duplicates run once in document order. A text layer with usable line bounds
   bypasses Vision for that entire page, including any pictures on it.
 - ImageIO applies image orientation. PDF rendering targets 300 dpi. Both
   raster paths cap the longer edge at 4096 pixels. Language hints default to

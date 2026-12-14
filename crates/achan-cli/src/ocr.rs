@@ -16,14 +16,18 @@ pub struct Ocr {
     flag: f64,
 }
 
-pub fn run(root: &Path, args: &Ocr, report: &mut Report) -> Result<Value, Error> {
+pub fn run(root: &Path, args: &Ocr, report: &mut Report) -> Result<Value, &'static str> {
+    let file = args
+        .file
+        .as_deref()
+        .ok_or("missing OCR file, run achan ocr <file> with a workspace-relative path")?;
     let options = Options {
         pages: args.pages.clone(),
         lang: args.lang.clone(),
         clip: args.clip.clone(),
         flag: args.flag,
     };
-    let result = extract(root, args.file.as_deref().ok_or(Error::Input)?, &options)?;
+    let result = extract(root, file, &options).map_err(reason)?;
     report.kv(
         &[
             ("Directory", result.directory.display().to_string()),
@@ -41,7 +45,7 @@ pub fn run(root: &Path, args: &Ocr, report: &mut Report) -> Result<Value, Error>
     )
 }
 
-pub fn reason(error: Error) -> &'static str {
+fn reason(error: Error) -> &'static str {
     match error {
         Error::Unsupported => "OCR requires Apple Vision, run this command on macOS",
         Error::Workspace => "OCR workspace unavailable, check --workspace and directory access",

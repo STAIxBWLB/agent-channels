@@ -20,7 +20,7 @@ The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/cat
 
 ## Offline OCR on macOS
 
-Build with Xcode Command Line Tools (including Swift) for macOS 12 or later.
+Build with Xcode Command Line Tools (including Swift) for macOS 13 or later.
 The installed binary uses PDFKit and Apple Vision locally. Other platforms can
 build the CLI and show OCR help. Running OCR there returns an unsupported error.
 

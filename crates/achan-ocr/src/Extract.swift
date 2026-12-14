@@ -72,7 +72,7 @@ private func layer(_ page: PDFPage, _ number: Int) throws -> [Line] {
         let rect = bounds.offsetBy(dx: -box.minX, dy: -box.minY)
         lines.append(Line(number, label, rect, box.size))
     }
-    guard !lines.isEmpty else { throw Failure.input }
+    // An empty result lets the caller recognize the page when no line has usable bounds.
     return lines
 }
 
