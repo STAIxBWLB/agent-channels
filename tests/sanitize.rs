@@ -968,3 +968,6 @@ fn ordinary_office_layout_and_sheet_protection_are_preserved() {
         );
     }
 }
+
+#[path = "sanitize/coverage.rs"]
+mod coverage;
