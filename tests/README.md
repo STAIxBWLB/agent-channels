@@ -120,81 +120,107 @@ On other platforms the test checks help and refusal without file creation.
 ## C3A metadata checks
 
 Run `cargo test --locked --offline -p achan-cli --test sanitize -- --test-threads=2`
-after dependencies are available. The tests generate documents in temporary
-directories. Real HWP and HWPX round trips run when `ahwp` is installed
-(tested with 2.7.0). A Unix test uses an isolated tool path to simulate missing
-support and a failed third check after the candidate was generated.
+after caching dependencies. Tests use generated inputs and the small synthetic
+producer files below. The installed-tool HWP and HWPX test runs when `ahwp` is
+available. A Unix test simulates missing support and failed final verification.
 
-- `inspect` returns a report even when it finds metadata. Check `clean` and
-  `refusals`. An error, missing report or failed check gives no clearance.
-  Field keys are fixed categories, including `other_property` for arbitrary
-  names. Reports omit paths, member names, values and raw tool output.
-- `strip` inspects the input, stages a candidate, then reads and inspects the
-  saved bytes. Publication requires clean results, unchanged input bytes and
-  a fresh destination. Symlinks, parent traversal and existing files (including
-  hard links) are rejected. Unix writers lock the workspace directory. All
-  platforms use no-clobber publication. Use a workspace under your control.
-- PDF cleaning rewrites the complete file without the old trailer, Info,
-  metadata references or unreachable objects. Encrypted files, signatures and
-  annotations other than plain links are refused. Attachments and application
-  data in `PieceInfo` block publication (`attachments` and `piece_info`).
-  DCTDecode JPEG streams go through the raster inspector. A JPEG in a chain
-  with additional filters and JPEG 2000 streams (JPXDecode) are `unchecked`.
-- See the [OOXML refusal list](#ooxml-refusal-list) for DOCX, XLSX and PPTX.
-- Embedded PDF JPEG streams that contain metadata trigger `embedded_metadata`.
-  Unreadable JPEGs give `unchecked`.
-- JPEG metadata segments and PNG text, time and EXIF chunks are removed without
-  re-encoding pixels. Embedded color profiles remain. Removing EXIF orientation
-  may change how a viewer displays a photo.
-- HWP and HWPX use `ahwp redact --metadata-only --verify`. The tool clears author
-  and last saver and masks detected identifiers in free-text properties. Names
-  in titles and other values outside that policy can remain. The body and
-  previews are outside the check. Verification uses a separate dry run.
-- ZIP inspection aggregates supported members without extracting member paths.
-  Unsupported members block clearance. ZIP stripping is refused. Inputs and
-  total archive expansion each have a 64 MiB limit. Archives allow 2048 entries
-  and up to three nested levels.
+`clean` means every component was recognized under the format policy, with
+no metadata fields and no refusals. Unlisted components give `unchecked` and
+block publication. Specific labels such as `people`, `comments`, `signed`,
+`tracked_changes`, `protected` and `local_path` help explain refusals.
+Malformed, encrypted or oversized files can fail before a report is available.
+Only a successful, clean report passes. Reports use fixed keys and counts,
+including `other_property` for arbitrary property names.
 
-### OOXML refusal list
+`strip` inspects the original, writes a private candidate, reopens and inspects
+it and compares the input bytes again before no-clobber publication. Existing
+destinations (including hard links), symlinks and parent traversal are rejected.
+Unix writers lock the workspace directory. Other processes must keep workspace
+directories and links stable throughout the operation.
 
-For DOCX, XLSX and PPTX, `clean` means no reported metadata fields and no
-refusal in the table below. Other hidden fields can remain. Inspection checks
-package structure and parses XML. It does not render the document. Invalid
-packages, unreadable or encrypted entries and exceeded limits can produce
-an error instead of a report. No external target is opened.
+Review body content separately, including hidden text, formulas, field codes,
+alternative text, sheet and style names and allowed link addresses. Embedded
+color profiles are outside this policy. No URL is fetched.
 
-| Element, part or condition | Refusal label |
-| --- | --- |
-| DOCX element with a WordprocessingML `author` attribute (including Strict and alternate prefixes) | `tracked_changes` |
-| `ins`, `del`, `delText`, `delInstrText`, `conflictIns`, `conflictDel`, `moveFrom`, `moveTo`, `cellIns`, `cellDel`, `cellMerge`, `trackRevisions`, `revision` | `tracked_changes` |
-| `*Change`, `moveFromRange*`, `moveToRange*`, `customXml*RangeStart` or `customXml*RangeEnd`, even without a matching boundary | `tracked_changes` |
-| Part path containing `revision` or `trackedchange`, or type containing `revision` | `tracked_changes` |
-| Archive or member comments, part path containing `comment` or `/persons/`, type containing `comment`, `comment*` or `threadedComment` elements | `comments` |
-| `Signature` or part path or type containing `signature` | `signed` |
-| Part path containing `encrypt` | `encrypted` |
-| `documentProtection`, `writeProtection`, `workbookProtection`, `modifyVerifier`, `encryptedData` | `protected` |
-| `word/people.xml`, `ppt/authors.xml`, people relationships, `person`, `presenceInfo`, `authorLst`, `author` | `people` |
-| `permStart@ed`, `pivotCacheDefinition@refreshedBy`, `fileSharing@userName`, `customWorkbookView@name` | `people` |
-| `absPath`, file URIs, drive or network paths, local external or attached-template relationship targets | `local_path` |
-| Nonstandard `docProps/` parts other than thumbnails, or property types pointing outside the standard property parts | `unknown_properties` |
-| Metadata, comments or signatures in embedded JPEG or PNG images, including thumbnails | `embedded_metadata` |
-| Unreadable images, unsupported thumbnail or media formats, or missing or nonstandard thumbnail targets | `unchecked` |
-| `xl/connections.xml`, `ppt/tags/*`, `mailMerge`, `docVars` | `unchecked` |
-| Embedded packages, including workbooks in charts, OLE objects, `embeddings/`, nested ZIP or compound files and package or OLE relationships | `unchecked` |
-| Custom XML stores and relationships outside the empty Word bibliography exception below | `unchecked` |
+### OOXML
 
-Part and type matching ignores case. Types include relationship `Type` and
-`ContentType`. The standard property parts are `docProps/core.xml`,
-`docProps/app.xml` and `docProps/custom.xml`. Stripping replaces them with
-empty roots and preserves other parts.
+- The [part table](../crates/achan-sanitize/src/package/parts.txt) defines the
+  format, path pattern, relationship type, content type and XML root or image
+  format. `@` means the format directory, `#` a number and `*` in an image
+  filename a single nonempty basename. Every part must be reachable from
+  `_rels/.rels`. Relationship files belong to reachable sources. Content
+  types must agree with the part table. Orphans, bytes before or after the ZIP,
+  archive comments, explicit directory entries and unlisted binary parts
+  (including printer settings) prevent stripping.
+- Internal targets must resolve to package members. External relationships
+  can only be hyperlinks with parsed HTTP, HTTPS or mailto URIs.
+- The [namespace table](../crates/achan-sanitize/src/package/namespaces.txt)
+  maps URIs to stable aliases. XML comments, processing instructions and
+  unknown namespaces are refused. Each section of the
+  [vocabulary table](../crates/achan-sanitize/src/package/vocabulary.txt)
+  lists accepted elements and their attributes under a specific part root.
+  This includes settings, styles, themes, the workbook, presentation and
+  properties. Add a synthetic test with each new table entry.
+- Body roots marked with a leading `*` use namespace checks and the review,
+  identity and protection checks in [the walker](../crates/achan-sanitize/src/package/office.rs).
+  Plain table layout and worksheet `sheetProtection` survive. Review comments,
+  Word revision markup and author attributes, named permissions, personal
+  workbook views, document or workbook protection and signatures block copies.
+- Cleaning replaces the standard core, application and custom property parts
+  with empty roots. Other accepted members keep their uncompressed bytes.
+  JPEG and PNG images, including thumbnails, must already pass inspection.
+  Metadata in them gives `embedded_metadata`.
+- Word may include a childless bibliography `Sources` with only `SelectedStyle`,
+  `StyleName` and `Version` attributes. Item properties may contain just the
+  datastore UUID and bibliography schema references. Populated stores, other
+  custom XML, macros, embedded workbooks, OLE, headers, footers, notes, charts,
+  unlisted styles or extensions, non-JPEG/PNG media and even empty comments
+  parts are outside the current tables.
 
-The empty Word bibliography exception requires a childless `Sources` root in
-the bibliography namespace with no text, comments or processing instructions.
-Only `SelectedStyle`, `StyleName` and `Version` attributes are allowed.
-Matching item properties may contain only a datastore UUID and bibliography
-schema references. Populated bibliographies block publication.
+### PDF
 
-Plain table layout (`vMerge` and `gridSpan`) and Excel `sheetProtection` are
-allowed and preserved. Excel `printerSettings*.bin` is copied without inspecting
-its settings and may contain printer or server names. Review these separately
-along with body text and form values.
+- The [role table](../crates/achan-sanitize/src/pdf/roles.rs) controls the
+  catalog, page tree, pages, outlines, destination name trees, links, actions,
+  resources and streams. Indirect objects are checked in each role in which
+  they occur. Only link annotations are supported. Only internal `GoTo` and
+  HTTP, HTTPS or mailto `URI` actions pass, including additional actions,
+  catalog open actions, outline actions and chained actions.
+- Forms (`AcroForm`), optional layers (`OCProperties`), attachments,
+  `PieceInfo`, signatures and unknown keys block copies. Resources are limited
+  to the listed procedure sets, simple Type 1 fonts, images and Form XObjects.
+  Embedded fonts, transparency groups and many graphics features are refused.
+  A single DCT filter on an image triggers JPEG inspection. JPEG 2000 and
+  multi-filter JPEG streams are refused.
+- Stripping rebuilds the PDF without previous revisions, Info, trailer ID,
+  metadata references or unreachable objects. The body stream bytes remain.
+
+### Other formats
+
+- JPEG and PNG keep the recognized decoding and color data. Other markers
+  and chunks count as metadata. Stripping copies the remaining bytes without
+  recompressing pixels. Removing EXIF orientation can affect display. Comments
+  and signatures block publication.
+- HWP and HWPX delegate to `ahwp redact --metadata-only --verify` and a
+  separate verification dry run. Titles, previews and other values outside
+  the document tool's policy can remain.
+- ZIP containers support inspection only. The inspector aggregates supported
+  members without extracting them. Inputs and total expansion each have a
+  64 MiB limit, with at most 2048 entries per archive and three nested levels.
+
+### Producer fixtures
+
+`ac4_producer_round_trips` uses [eight synthetic documents](fixtures/sanitize).
+It compares source hashes, checks marker-free reports, reopens each copy
+and compares every non-property OOXML member or each PDF page's content.
+
+| Format | Producers | Creation options |
+| --- | --- | --- |
+| DOCX | python-docx 1.2.0 and Apache POI 5.4.1 | Omit the padded python-docx preview |
+| XLSX | openpyxl 3.1.5 and XlsxWriter 3.2.9 | Disable the empty openpyxl workbook protection element |
+| PPTX | python-pptx 1.0.2 and Apache POI 5.4.1 | Omit template previews with EXIF or padding and the python-pptx printer settings |
+| PDF | ReportLab 4.4.10 and pypdf 6.10.2 | Draw text or a rectangle |
+
+For regeneration only, run [make.py](fixtures/sanitize/make.py) and
+[Make.java](fixtures/sanitize/Make.java) in an empty directory with those
+libraries available. The generators set options before writing. The tests
+read the saved outputs directly and need neither generator.

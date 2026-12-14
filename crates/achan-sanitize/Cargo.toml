@@ -6,6 +6,7 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+fluent-uri = "0.4"
 image.workspace = true
 lopdf.workspace = true
 roxmltree = "0.21"

@@ -90,12 +90,57 @@ fn office_parts(ext: &str, extra: &str, author: &str, parts: &[(&str, &[u8])]) -
             "presentationml.presentation",
         ),
     };
-    let types = format!(
+    let mut types = format!(
         r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/{part}" ContentType="application/vnd.openxmlformats-officedocument.{ty}.main+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>"#
     );
-    let rel = format!(
+    let mut rel = format!(
         r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="{part}"/><Relationship Id="r2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#
     );
+    // Accepted fixture parts need both OPC declarations and reachable edges.
+    let mut main_rels = String::new();
+    let prefix = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+    let package = "http://schemas.openxmlformats.org/package/2006/relationships";
+    for (index, (name, _)) in parts.iter().enumerate() {
+        let (mime, edge) = match *name {
+            "docProps/custom.xml" => ("custom-properties", "custom-properties"),
+            "docProps/thumbnail.jpeg" => ("image/jpeg", "thumbnail"),
+            "customXml/item1.xml" => ("application/xml", ""),
+            "customXml/itemProps1.xml" => ("customXmlProperties", ""),
+            "word/media/clean.jpg" => ("image/jpeg", ""),
+            "word/media/image1.jpg" => ("image/jpeg", ""),
+            "word/settings.xml" => ("wordprocessingml.settings", "settings"),
+            "xl/worksheets/sheet1.xml" => ("spreadsheetml.worksheet", "worksheet"),
+            _ => continue,
+        };
+        let mime = if mime.contains('/') {
+            mime.to_owned()
+        } else {
+            format!("application/vnd.openxmlformats-officedocument.{mime}+xml")
+        };
+        types = types.replace(
+            "</Types>",
+            &format!(r#"<Override PartName="/{name}" ContentType="{mime}"/></Types>"#),
+        );
+        if edge.is_empty() {
+            continue;
+        }
+        let ty = if edge == "thumbnail" {
+            format!("{package}/metadata/thumbnail")
+        } else {
+            format!("{prefix}{edge}")
+        };
+        let item = format!(r#"<Relationship Id="extra{index}" Type="{ty}" Target="/{name}"/>"#);
+        if name.starts_with("docProps/") {
+            rel = rel.replace("</Relationships>", &format!("{item}</Relationships>"));
+        } else {
+            main_rels.push_str(&item);
+        }
+    }
+    let edges = format!(r#"<Relationships xmlns="{package}">{main_rels}</Relationships>"#);
+    let edge_path = match ext {
+        "xlsx" => "xl/_rels/workbook.xml.rels",
+        _ => "word/_rels/document.xml.rels",
+    };
     let main = format!(
         r#"<w:{tag} xmlns:w="http://schemas.openxmlformats.org/{}/2006/main">{extra}</w:{tag}>"#,
         ty.split('.').next().unwrap()
@@ -114,6 +159,9 @@ fn office_parts(ext: &str, extra: &str, author: &str, parts: &[(&str, &[u8])]) -
         (part, main.as_bytes()),
         ("docProps/core.xml", props.as_bytes()),
     ];
+    if !main_rels.is_empty() {
+        entries.push((edge_path, edges.as_bytes()));
+    }
     entries.extend_from_slice(parts);
     archive(&entries)
 }
@@ -409,9 +457,7 @@ echo '{"contract":"hwp-redact-report-v1","schema_version":"1.0","total":0,"input
 
 #[test]
 fn full_pdf_rewrite_drops_prior_revisions() {
-    let original = pdf(
-        dictionary! {"Annots"=>vec![Object::Dictionary(dictionary!{"Type"=>"Annot","Subtype"=>"Link"})]},
-    );
+    let original = pdf(dictionary! {});
     let old = Document::load_mem(&original).unwrap();
     let mut inc = lopdf::IncrementalDocument::create_from(original, old);
     let next = inc
@@ -624,7 +670,9 @@ fn sanitize_strip_requires_a_source_argument() {
 fn clean_embedded_media_and_ordinary_properties_remain_supported() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let rels = br#"<Relationships><Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
+    let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="image" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/clean.jpg"/>
+        <Relationship Id="link" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
         TargetMode="External" Target="https://example.invalid/"/></Relationships>"#;
     let props = br#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties">
         <property name="PRIVATE_MARKER"/></Properties>"#;
@@ -944,7 +992,7 @@ fn ordinary_office_layout_and_sheet_protection_are_preserved() {
         "docx",
         r#"<w:body><w:tbl><w:tr><w:tc><w:tcPr><w:vMerge/><w:gridSpan w:val="2"/></w:tcPr></w:tc></w:tr></w:tbl></w:body>"#,
     );
-    let sheet = b"<worksheet><sheetProtection sheet=\"1\"/></worksheet>";
+    let sheet = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetProtection sheet="1"/></worksheet>"#;
     let book = office_parts("xlsx", "", MARK, &[("xl/worksheets/sheet1.xml", sheet)]);
     for (name, bytes) in [
         ("table.docx", doc),

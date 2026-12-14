@@ -1,0 +1,360 @@
+[a:tblStyleLst]
+a:tblStyleLst def
+
+[a:theme]
+a:accent1
+a:accent2
+a:accent3
+a:accent4
+a:accent5
+a:accent6
+a:alpha val
+a:bevelT h w
+a:bgFillStyleLst
+a:bodyPr
+a:camera prst
+a:clrScheme name
+a:cs typeface
+a:dk1
+a:dk2
+a:ea typeface
+a:effectLst
+a:effectRef idx
+a:effectStyle
+a:effectStyleLst
+a:extraClrSchemeLst
+a:fillRef idx
+a:fillStyleLst
+a:fillToRect b l r t
+a:fmtScheme name
+a:folHlink
+a:font script typeface
+a:fontRef idx
+a:fontScheme name
+a:gradFill rotWithShape
+a:gs pos
+a:gsLst
+a:hlink
+a:latin typeface
+a:lightRig dir rig
+a:lin ang scaled
+a:ln algn cap cmpd w
+a:lnDef
+a:lnRef idx
+a:lnStyleLst
+a:lstStyle
+a:lt1
+a:lt2
+a:majorFont
+a:minorFont
+a:objectDefaults
+a:outerShdw blurRad dir dist rotWithShape
+a:path path
+a:prstDash val
+a:rot lat lon rev
+a:satMod val
+a:scene3d
+a:schemeClr val
+a:shade val
+a:solidFill
+a:sp3d
+a:spDef
+a:spPr
+a:srgbClr val
+a:style
+a:sysClr lastClr val
+a:theme name
+a:themeElements
+a:tint val
+
+[app:Properties]
+app:AppVersion
+app:Application
+app:Characters
+app:CharactersWithSpaces
+app:Company
+app:DocSecurity
+app:HeadingPairs
+app:HiddenSlides
+app:HyperlinkBase
+app:HyperlinksChanged
+app:Lines
+app:LinksUpToDate
+app:MMClips
+app:Manager
+app:Notes
+app:Pages
+app:Paragraphs
+app:PresentationFormat
+app:Properties
+app:ScaleCrop
+app:SharedDoc
+app:Slides
+app:Template
+app:TitlesOfParts
+app:TotalTime
+app:Words
+vt:i4
+vt:lpstr
+vt:variant
+vt:vector baseType size
+
+[b:Sources]
+b:Sources SelectedStyle StyleName Version
+
+[cp:coreProperties]
+cp:category
+cp:coreProperties
+cp:keywords
+cp:lastModifiedBy
+cp:revision
+dc:creator
+dc:description
+dc:subject
+dc:title
+dcterms:created xsi:type
+dcterms:modified xsi:type
+
+[ct:Types]
+ct:Default ContentType Extension
+ct:Override ContentType PartName
+ct:Types
+
+[custom:Properties]
+custom:Properties
+custom:property name
+
+[ds:datastoreItem]
+ds:datastoreItem ds:itemID
+ds:schemaRef ds:uri
+ds:schemaRefs
+
+[p:presentation]
+a:cs typeface
+a:defPPr
+a:defRPr kern lang sz
+a:ea typeface
+a:latin typeface
+a:lvl1pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
+a:lvl2pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
+a:lvl3pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
+a:lvl4pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
+a:lvl5pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
+a:lvl6pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
+a:lvl7pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
+a:lvl8pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
+a:lvl9pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
+a:schemeClr val
+a:solidFill
+p:defaultTextStyle
+p:notesSz cx cy
+p:presentation autoCompressPictures saveSubsetFonts
+p:sldId id r:id
+p:sldIdLst
+p:sldMasterId id r:id
+p:sldMasterIdLst
+p:sldSz cx cy type
+
+[p:presentationPr]
+p14:defaultImageDpi val
+p14:discardImageEditData val
+p:ext uri
+p:extLst
+p:presentationPr
+
+[p:viewPr]
+a:sx d n
+a:sy d n
+p:cSldViewPr snapToGrid snapToObjects
+p:cViewPr varScale
+p:gridSpacing cx cy
+p:guide orient pos
+p:guideLst
+p:normalViewPr
+p:notesTextViewPr
+p:origin x y
+p:outlineViewPr
+p:restoredLeft autoAdjust sz
+p:restoredTop autoAdjust sz
+p:scale
+p:slideViewPr
+p:viewPr lastView
+
+[rel:Relationships]
+rel:Relationship Id Target TargetMode Type
+rel:Relationships
+
+[w:fonts]
+w:charset w:val
+w:family w:val
+w:font w:name
+w:fonts mc:Ignorable
+w:notTrueType
+w:panose1 w:val
+w:pitch w:val
+w:sig w:csb0 w:csb1 w:usb0 w:usb1 w:usb2 w:usb3
+
+[w:numbering]
+w:abstractNum w:abstractNumId
+w:abstractNumId w:val
+w:ind w:hanging w:left
+w:lvl w:ilvl
+w:lvlJc w:val
+w:lvlText w:val
+w:multiLevelType w:val
+w:nsid w:val
+w:num w:numId
+w:numFmt w:val
+w:numbering mc:Ignorable
+w:pPr
+w:pStyle w:val
+w:rFonts w:ascii w:hAnsi w:hint
+w:rPr
+w:start w:val
+w:tab w:pos w:val
+w:tabs
+w:tmpl w:val
+
+[w:settings]
+m:brkBin m:val
+m:brkBinSub m:val
+m:defJc m:val
+m:dispDef
+m:intLim m:val
+m:lMargin m:val
+m:mathFont m:val
+m:mathPr
+m:naryLim m:val
+m:rMargin m:val
+m:smallFrac m:val
+m:wrapIndent m:val
+o:idmap data v:ext
+o:shapedefaults spidmax v:ext
+o:shapelayout v:ext
+w14:defaultImageDpi w14:val
+w14:docId w14:val
+w:characterSpacingControl w:val
+w:clrSchemeMapping w:accent1 w:accent2 w:accent3 w:accent4 w:accent5 w:accent6 w:bg1 w:bg2 w:followedHyperlink w:hyperlink w:t1 w:t2
+w:compat
+w:compatSetting w:name w:uri w:val
+w:decimalSymbol w:val
+w:defaultTabStop w:val
+w:doNotAutoCompressPictures
+w:listSeparator w:val
+w:proofState w:grammar w:spelling
+w:rsid w:val
+w:rsidRoot w:val
+w:rsids
+w:savePreviewPicture
+w:settings mc:Ignorable
+w:shapeDefaults
+w:themeFontLang w:eastAsia w:val
+w:useFELayout
+w:zoom w:val
+
+[w:styles]
+w:b w:val
+w:bCs w:val
+w:basedOn w:val
+w:bottom w:color w:space w:sz w:themeColor w:themeTint w:type w:val w:w
+w:color w:themeColor w:themeShade w:themeTint w:val
+w:contextualSpacing
+w:docDefaults
+w:i w:val
+w:iCs w:val
+w:ilvl w:val
+w:ind w:hanging w:left w:right
+w:insideH w:color w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:insideV w:color w:space w:sz w:themeColor w:themeTint w:val
+w:keepLines
+w:keepNext
+w:kern w:val
+w:lang w:bidi w:eastAsia w:val
+w:latentStyles w:count w:defLockedState w:defQFormat w:defSemiHidden w:defUIPriority w:defUnhideWhenUsed
+w:left w:color w:space w:sz w:themeColor w:themeTint w:type w:val w:w
+w:link w:val
+w:lsdException w:name w:qFormat w:semiHidden w:uiPriority w:unhideWhenUsed
+w:name w:val
+w:next w:val
+w:numId w:val
+w:numPr
+w:outlineLvl w:val
+w:pBdr
+w:pPr
+w:pPrDefault
+w:qFormat
+w:rFonts w:ascii w:asciiTheme w:cstheme w:eastAsiaTheme w:hAnsi w:hAnsiTheme
+w:rPr
+w:rPrDefault
+w:right w:color w:space w:sz w:themeColor w:themeTint w:type w:val w:w
+w:rsid w:val
+w:semiHidden
+w:shd w:color w:fill w:themeFill w:themeFillShade w:themeFillTint w:val
+w:smallCaps
+w:spacing w:after w:before w:line w:lineRule w:val
+w:style w:customStyle w:default w:styleId w:type
+w:styles mc:Ignorable
+w:sz w:val
+w:szCs w:val
+w:tab w:pos w:val
+w:tabs
+w:tblBorders
+w:tblCellMar
+w:tblInd w:type w:w
+w:tblPr
+w:tblStyleColBandSize w:val
+w:tblStylePr w:type
+w:tblStyleRowBandSize w:val
+w:tcBorders
+w:tcPr
+w:top w:color w:space w:sz w:themeColor w:themeTint w:type w:val w:w
+w:u w:val
+w:uiPriority w:val
+w:unhideWhenUsed
+
+[w:webSettings]
+w:allowPNG
+w:doNotSaveAsSingleFile
+w:webSettings mc:Ignorable
+
+[x:styleSheet]
+x:border
+x:borders count
+x:bottom
+x:cellStyle builtinId hidden name xfId
+x:cellStyleXfs count
+x:cellStyles count
+x:cellXfs count
+x:color theme
+x:colors
+x:diagonal
+x:dxfs count
+x:family val
+x:fill
+x:fills count
+x:font
+x:fonts count
+x:indexedColors
+x:left
+x:name val
+x:numFmts count
+x:patternFill patternType
+x:rgbColor rgb
+x:right
+x:scheme val
+x:styleSheet
+x:sz val
+x:tableStyles count defaultPivotStyle defaultTableStyle
+x:top
+x:xf borderId fillId fontId numFmtId pivotButton quotePrefix xfId
+
+[x:workbook]
+x:bookViews
+x:calcPr calcId fullCalcOnLoad
+x:definedNames
+x:fileVersion appName lastEdited lowestEdited rupBuild
+x:sheet name r:id sheetId state
+x:sheets
+x:workbook
+x:workbookPr defaultThemeVersion
+x:workbookView activeTab autoFilterDateGrouping firstSheet minimized showHorizontalScroll showSheetTabs showVerticalScroll tabRatio visibility windowHeight windowWidth xWindow yWindow

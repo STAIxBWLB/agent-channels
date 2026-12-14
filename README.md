@@ -42,6 +42,9 @@ Open `draft.ocr.md` for grouped rows, `draft.ocr.jsonl` for the line records and
 
 Use relative paths inside an isolated workspace. Inspect first. To clean a copy,
 choose a new filename of the same format in an existing directory.
+Keep the workspace under your control. Another process must not replace
+directories or links during publication. The path checks and writer lock
+cannot protect against concurrent directory swaps.
 
 ```sh
 achan --workspace samples sanitize inspect source.pdf --json
@@ -50,8 +53,9 @@ achan --workspace samples sanitize inspect copy.pdf --json
 ```
 
 The `doc-sanitize-report-v1` report contains fixed field names and counts.
-`clean` means the supported metadata checks found no remaining fields or
-refusals. A successful `strip` reports the changes in `removed` after reopening
+`clean` means the format policy recognized every component and found no
+metadata fields or refusals. An unrecognized component gives `unchecked`
+and blocks the copy. A successful `strip` reports the changes in `removed` after reopening
 the copy. Review the content separately. This command does not anonymize text
 or authorize delivery.
 

@@ -28,8 +28,8 @@ fn png(data: &[u8]) -> Result<Vec<Segment>> {
             b"iTXt" | b"tEXt" | b"zTXt" => "text",
             b"tIME" => "modified",
             b"caBX" => "signature",
-            b"IHDR" | b"PLTE" | b"IDAT" | b"tRNS" | b"sRGB" | b"gAMA" | b"cHRM" | b"pHYs"
-            | b"iCCP" | b"sBIT" | b"bKGD" | b"acTL" | b"fcTL" | b"fdAT" => {
+            b"IHDR" | b"PLTE" | b"IDAT" | b"tRNS" | b"sRGB" | b"gAMA" | b"cHRM" | b"iCCP"
+            | b"sBIT" | b"acTL" | b"fcTL" | b"fdAT" => {
                 start = end;
                 continue;
             }
@@ -84,16 +84,19 @@ fn jpeg(data: &[u8]) -> Result<Vec<Segment>> {
         pos += len;
         scan = marker == 218;
         let field = match marker {
-            224 if payload.starts_with(b"JFIF") && payload.len() == 14 => continue,
+            224 if payload.starts_with(b"JFIF\0") && payload.len() == 14 => continue,
             225 if payload.starts_with(b"Exif") => "exif",
             225 => "xmp",
-            226 if payload.starts_with(b"ICC_PROFILE") => continue,
+            226 if payload.starts_with(b"ICC_PROFILE\0") && payload.len() >= 14 => continue,
             235 if payload.starts_with(b"JP") => "signature",
             237 => "iptc",
             238 if payload.starts_with(b"Adobe") && payload.len() == 12 => continue,
             224..=239 => "application",
             254 => "comment",
-            _ => continue,
+            // Baseline, extended and progressive frames, Huffman, scan,
+            // quantization and restart interval markers.
+            192..=194 | 196 | 218 | 219 | 221 => continue,
+            _ => "other_marker",
         };
         segments.push(Segment {
             span: start..pos,

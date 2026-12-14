@@ -185,3 +185,30 @@ pub fn strip(root: &Path, input: &Path, output: &Path) -> Result<Report, Error> 
         .map_err(|_| Error::Destination)?;
     Ok(verified)
 }
+
+// Shared by OPC external relationships and PDF URI actions. Parsing is local.
+fn external(target: &str, report: &mut Report) {
+    let parsed = fluent_uri::Uri::parse(target).ok();
+    let scheme = parsed
+        .as_ref()
+        .map(|uri| uri.scheme().as_str().to_ascii_lowercase());
+    match scheme.as_deref() {
+        Some("http" | "https")
+            if parsed
+                .as_ref()
+                .and_then(|u| u.authority())
+                .is_some_and(|a| !a.host().is_empty()) =>
+        {
+            return;
+        }
+        Some("mailto")
+            if parsed.is_some_and(|u| u.authority().is_none() && !u.path().as_str().is_empty()) =>
+        {
+            return;
+        }
+        None | Some("file") => report.refuse("local_path"),
+        Some(s) if s.len() == 1 => report.refuse("local_path"),
+        _ => {}
+    }
+    report.refuse("unchecked");
+}
