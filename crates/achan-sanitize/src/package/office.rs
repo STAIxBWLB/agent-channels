@@ -448,25 +448,62 @@ fn word_attribute(node: roxmltree::Node<'_, '_>, name: &str) -> bool {
 }
 
 fn explain_element(node: Node, report: &mut Report) {
-    let tag = node.tag_name().name();
-    if tag == "absPath" {
-        report.refuse("local_path")
+    let name = node.tag_name();
+    let tag = name.name();
+    let namespace = name.namespace().unwrap_or_default();
+    let word = matches!(
+        namespace,
+        "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            | "http://purl.oclc.org/ooxml/wordprocessingml/main"
+            | "http://schemas.microsoft.com/office/word/2010/wordml"
+    );
+    let sheet = namespace == "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let slides = namespace == "http://schemas.openxmlformats.org/presentationml/2006/main";
+
+    if node.has_tag_name((
+        "http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac",
+        "absPath",
+    )) {
+        report.refuse("local_path");
+    }
+    if matches!(
+        (namespace, tag),
+        (
+            "http://schemas.microsoft.com/office/word/2012/wordml",
+            "person" | "presenceInfo"
+        ) | (
+            "http://schemas.microsoft.com/office/powerpoint/2018/8/main",
+            "authorLst" | "author"
+        ) | (
+            "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments",
+            "person"
+        )
+    ) || (word && tag == "permStart" && (word_attribute(node, "ed") || node.has_attribute("ed")))
+        || (sheet
+            && match tag {
+                "pivotCacheDefinition" => node.has_attribute("refreshedBy"),
+                "fileSharing" => node.has_attribute("userName"),
+                "customWorkbookView" => node.has_attribute("name"),
+                _ => false,
+            })
+    {
+        report.refuse("people");
     }
 
-    if matches!(tag, "person" | "presenceInfo" | "authorLst" | "author")
-        || (tag == "pivotCacheDefinition" && node.has_attribute("refreshedBy"))
-        || (tag == "fileSharing" && node.has_attribute("userName"))
-        || (tag == "customWorkbookView" && node.has_attribute("name"))
-        || (tag == "permStart" && (word_attribute(node, "ed") || node.has_attribute("ed")))
+    if word && matches!(tag, "mailMerge" | "docVars") {
+        report.refuse("unchecked");
+    }
+    if ((word || sheet || slides) && tag.starts_with("comment"))
+        || (slides && matches!(tag, "cm" | "cmLst" | "cmAuthor" | "cmAuthorLst"))
+        || (sheet && matches!(tag, "author" | "authors"))
+        || node.has_tag_name((
+            "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments",
+            "threadedComment",
+        ))
     {
-        report.refuse("people")
+        report.refuse("comments");
     }
-    if matches!(tag, "mailMerge" | "docVars") {
-        report.refuse("unchecked")
-    }
-    if tag.starts_with("comment") || tag == "threadedComment" {
-        report.refuse("comments")
-    }
+
     let revision = matches!(
         tag,
         "ins"
@@ -482,32 +519,34 @@ fn explain_element(node: Node, report: &mut Report) {
             | "cellIns"
             | "cellDel"
             | "cellMerge"
-    );
-    if revision || (report.format == "docx" && word_attribute(node, "author"))
-                || tag.ends_with("Change")
-                // A custom XML revision can span markup without an ins/del wrapper.
-                || (tag.starts_with("customXml")
-                    && (tag.ends_with("RangeStart") || tag.ends_with("RangeEnd")))
-                || tag.starts_with("moveFromRange")
-                || tag.starts_with("moveToRange")
-    {
-        report.refuse("tracked_changes")
+    ) || tag.ends_with("Change")
+        || (tag.starts_with("customXml")
+            && (tag.ends_with("RangeStart") || tag.ends_with("RangeEnd")))
+        || tag.starts_with("moveFromRange")
+        || tag.starts_with("moveToRange");
+    if (word && revision) || (report.format == "docx" && word_attribute(node, "author")) {
+        report.refuse("tracked_changes");
     }
-    if tag == "Signature" {
-        report.refuse("signed")
+    if node.has_tag_name(("http://www.w3.org/2000/09/xmldsig#", "Signature")) {
+        report.refuse("signed");
     }
-    if matches!(
-        tag,
-        "modifyVerifier" | "writeProtection" | "documentProtection" | "encryptedData"
-    ) || (tag == "workbookProtection"
+    let locked = sheet
+        && tag == "workbookProtection"
         && node.attributes().any(|attr| {
             !matches!(
                 attr.name(),
                 "lockStructure" | "lockRevision" | "lockWindows"
             ) || !matches!(attr.value(), "0" | "false")
-        }))
+        });
+    if locked
+        || (slides && tag == "modifyVerifier")
+        || (word && matches!(tag, "writeProtection" | "documentProtection"))
+        || node.has_tag_name((
+            "http://schemas.microsoft.com/office/2006/encryption",
+            "encryptedData",
+        ))
     {
-        report.refuse("protected")
+        report.refuse("protected");
     }
 }
 

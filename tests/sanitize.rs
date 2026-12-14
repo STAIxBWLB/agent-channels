@@ -487,6 +487,13 @@ fn help_and_human_output_do_not_echo_values() {
         assert!(out.status.success() && out.stderr.is_empty());
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(!text.contains(MARK));
+        if args[0] == "strip" {
+            assert!(
+                text.contains("container_data")
+                    && text.contains("desktop Office")
+                    && text.contains("#17")
+            );
+        }
         assert!(text.contains(if args[0] == "strip" {
             "strip"
         } else {
@@ -800,7 +807,7 @@ fn powerpoint_modern_authors_are_people() {
 
 #[test]
 fn pivot_cache_refresher_is_a_person() {
-    let cache = br#"<pivotCacheDefinition refreshedBy="PRIVATE_MARKER"/>"#;
+    let cache = br#"<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" refreshedBy="PRIVATE_MARKER"/>"#;
     let book = office_parts(
         "xlsx",
         "",

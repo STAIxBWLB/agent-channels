@@ -1175,3 +1175,33 @@ fn drawing_paths_are_not_word_revisions() {
         "tracked_changes",
     )]);
 }
+
+// Resource names are user-defined. A font called Metadata is not an XMP edge.
+#[test]
+fn pdf_named_resources_survive_xmp_removal() {
+    let data = embedded_pdf(|doc, page| {
+        let font =
+            doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica"});
+        let xmp = doc.add_object(Stream::new(dictionary! {}, MARK.as_bytes().to_vec()));
+        doc.catalog_mut().unwrap().set("Metadata", xmp);
+        doc.get_dictionary_mut(page).unwrap().set(
+            "Resources",
+            dictionary! {"Font"=>dictionary!{"Metadata"=>font}},
+        );
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("font.pdf"), data).unwrap();
+    let bytes = round_trip(tmp.path(), "font.pdf", "xmp");
+    let doc = Document::load_mem(&bytes).unwrap();
+    let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
+    let fonts = page
+        .get_deref(b"Resources", &doc)
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get_deref(b"Font", &doc)
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    assert!(fonts.has(b"Metadata"));
+}

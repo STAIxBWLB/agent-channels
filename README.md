@@ -52,12 +52,20 @@ achan --workspace samples sanitize strip source.pdf -o copy.pdf --json
 achan --workspace samples sanitize inspect copy.pdf --json
 ```
 
-The `doc-sanitize-report-v1` report contains fixed field names and counts.
-`clean` means the format policy recognized every component and found no
-metadata fields or refusals. An unrecognized component gives `unchecked`
-and blocks the copy. A successful `strip` reports the changes in `removed` after reopening
-the copy. Review the content separately. This command does not anonymize text
-or authorize delivery.
+**Most files saved by desktop Office applications are still refused.**
+Broader support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/issues/17).
+
+The `doc-sanitize-report-v1` report gives field names and counts.
+`container_data` counts data discarded when rebuilding a file, such as
+ZIP comments or extra fields, PDF prefixes or suffixes and extra trailer
+keys. This makes the input non-clean and allows a verified copy when there
+are no refusals. An unrecognized component that would remain gives
+`unchecked` and blocks the copy.
+
+`clean` means the policy recognized every component and found no metadata
+fields or refusals. A successful `strip` reports the changes in `removed`
+after reopening the copy. Review content separately. This command does
+not anonymize text or authorize delivery.
 
 PDF, DOCX, PPTX, XLSX, JPEG and PNG run locally. HWP and HWPX require
 `ahwp` with verified metadata-only redaction. ZIP supports inspection only.

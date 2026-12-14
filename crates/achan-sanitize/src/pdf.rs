@@ -22,48 +22,63 @@ fn load(data: &[u8]) -> Result<Document> {
     Ok(doc)
 }
 
-// lopdf accepts leading bytes and searches backwards for an EOF marker.
-// Require a complete final startxref record at the actual file boundary.
-// Earlier incremental revisions precede the final cross-reference section.
-fn framed(data: &[u8], xref: usize) -> Option<()> {
-    data.strip_prefix(b"%PDF-")?;
-    let section = data.get(xref..)?;
-    let end = section
-        .strip_suffix(b"\r\n")
-        .or_else(|| section.strip_suffix(b"\n"))
-        .or_else(|| section.strip_suffix(b"\r"))
-        .unwrap_or(section);
-    let tail = end.strip_suffix(b"%%EOF")?;
-    if tail.windows(5).any(|part| part == b"%%EOF") {
-        return None;
-    }
-    let mut tokens = tail
-        .rsplit(u8::is_ascii_whitespace)
-        .filter(|s| !s.is_empty());
-    let offset = tokens.next()?;
-    if !offset.iter().all(u8::is_ascii_digit)
-        || std::str::from_utf8(offset).ok()?.parse::<usize>().ok()? != xref
-        || tokens.next()? != b"startxref"
-    {
-        return None;
-    }
-    Some(())
+// Bound the parser to the PDF even if a long suffix hides its last startxref
+// from lopdf's backward search. Keep one optional line ending with the EOF.
+fn payload(bytes: &[u8]) -> Result<(&[u8], usize)> {
+    let start = bytes
+        .windows(5)
+        .position(|part| part == b"%PDF-")
+        .ok_or(Error::Invalid)?;
+    let data = &bytes[start..];
+    let marker = data
+        .windows(5)
+        .enumerate()
+        .rev()
+        .find_map(|(at, part)| {
+            if part != b"%%EOF" {
+                return None;
+            }
+            // Match the final startxref record, not a stray marker in the suffix.
+            let mut tokens = data[at.saturating_sub(32)..at]
+                .rsplit(u8::is_ascii_whitespace)
+                .filter(|s| !s.is_empty());
+            let offset = tokens.next()?;
+            (offset.iter().all(u8::is_ascii_digit) && tokens.next()? == b"startxref").then_some(at)
+        })
+        .ok_or(Error::Invalid)?;
+    let rest = &data[marker + 5..];
+    let suffix = rest
+        .strip_prefix(b"\r\n")
+        .or_else(|| rest.strip_prefix(b"\n"))
+        .or_else(|| rest.strip_prefix(b"\r"))
+        .unwrap_or(rest);
+    let count = usize::from(start != 0) + usize::from(!suffix.is_empty());
+    Ok((&data[..marker + 5], count))
 }
 
 pub(super) fn inspect(data: &[u8], report: &mut Report) -> Result<()> {
-    let doc = load(data)?;
-    if framed(data, doc.xref_start).is_none() {
-        report.refuse("unchecked");
+    prepare(data, report).map(drop)
+}
+
+// Inspection and publication use the same traversal and the same cuts.
+fn prepare(data: &[u8], report: &mut Report) -> Result<Document> {
+    let (pdf, extra) = payload(data)?;
+    for _ in 0..extra {
+        report.field("container_data");
     }
+    let mut doc = load(pdf)?;
     let mut walker = Walker {
         doc: &doc,
         report,
         seen: BTreeSet::new(),
+        xmp_owners: BTreeSet::new(),
     };
-    if walker.dictionary(&doc.trailer, Trailer, 0, false).is_none() {
-        walker.report.refuse("unchecked");
+    let recognized = walker.dictionary(&doc.trailer, Trailer, 0, false).is_some();
+    let owners = walker.xmp_owners;
+    if !recognized || detach_metadata(&mut doc, owners).is_err() {
+        report.refuse("unchecked");
     }
-    Ok(())
+    Ok(doc)
 }
 
 struct Walker<'a> {
@@ -71,6 +86,8 @@ struct Walker<'a> {
     report: &'a mut Report,
     // A reference validated in one position must be checked again in another.
     seen: BTreeSet<(ObjectId, Role)>,
+    // Record actual XMP parents, never arbitrary resource names.
+    xmp_owners: BTreeSet<ObjectId>,
 }
 
 impl Walker<'_> {
@@ -337,7 +354,12 @@ impl Walker<'_> {
         } else {
             value.as_dict().ok()?
         };
-        self.dictionary(dict, role, depth, stream_role)
+        self.dictionary(dict, role, depth, stream_role)?;
+        // Map roles returned above. In the key table only XMP has this key.
+        if dict.has(b"Metadata") {
+            self.xmp_owners.insert(id?);
+        }
+        Some(())
     }
 
     fn color(&mut self, value: &Object, depth: usize) -> Option<()> {
@@ -374,22 +396,24 @@ impl Walker<'_> {
         stream_role: bool,
     ) -> Option<()> {
         let name = |key: &[u8]| dict.get_deref(key, self.doc).ok()?.as_name().ok();
-        if dict.has(b"Perms")
-            || dict.has(b"ByteRange")
-            || matches!(name(b"Type"), Some(b"Sig" | b"DocTimeStamp"))
-            || name(b"FT") == Some(b"Sig")
-        {
-            self.report.refuse("signed");
-        }
-        if dict.has(b"EmbeddedFiles")
-            || dict.has(b"AF")
-            || dict.has(b"EF")
-            || name(b"Subtype") == Some(b"FileAttachment")
-        {
-            self.report.refuse("attachments");
-        }
-        if dict.has(b"PieceInfo") {
-            self.report.refuse("piece_info");
+        if role != Trailer {
+            if dict.has(b"Perms")
+                || dict.has(b"ByteRange")
+                || matches!(name(b"Type"), Some(b"Sig" | b"DocTimeStamp"))
+                || name(b"FT") == Some(b"Sig")
+            {
+                self.report.refuse("signed");
+            }
+            if dict.has(b"EmbeddedFiles")
+                || dict.has(b"AF")
+                || dict.has(b"EF")
+                || name(b"Subtype") == Some(b"FileAttachment")
+            {
+                self.report.refuse("attachments");
+            }
+            if dict.has(b"PieceInfo") {
+                self.report.refuse("piece_info");
+            }
         }
         match role {
             Link if name(b"Subtype") != Some(b"Link") => {
@@ -421,6 +445,10 @@ impl Walker<'_> {
                 .iter()
                 .find(|(keys, _)| keys.split_ascii_whitespace().any(|k| k.as_bytes() == key))
             else {
+                if role == Trailer && key != b"Encrypt" {
+                    self.report.field("container_data");
+                    continue;
+                }
                 if role == Link {
                     self.report.refuse("annotations");
                 }
@@ -432,38 +460,45 @@ impl Walker<'_> {
     }
 }
 
-pub(super) fn strip(data: &[u8]) -> Result<Vec<u8>> {
-    let mut doc = load(data)?;
-    // Never append an incremental update. Start a new trailer and remove
-    // metadata references before pruning unreachable objects and old revisions.
-    let root = doc
-        .trailer
-        .get(b"Root")
-        .map_err(|_| Error::Invalid)?
-        .clone();
-    let info_id = doc.trailer.get(b"Info").and_then(Object::as_reference).ok();
-    doc.trailer = lopdf::Dictionary::new();
+// Partition the graph using exactly the edges the writer cuts. A metadata
+// value can itself point at more objects. Reject overlap anywhere in the two
+// transitive closures, even for type-less streams and indirect Info values.
+fn detach_metadata(doc: &mut Document, owners: BTreeSet<ObjectId>) -> Result<()> {
+    let mut discarded = std::mem::take(&mut doc.trailer);
+    let root = discarded.remove(b"Root").ok_or(Error::Invalid)?;
     doc.trailer.set("Root", root);
-    doc.traverse_objects(|o| match o {
-        Object::Dictionary(d) => {
-            d.remove(b"Metadata");
-        }
-        Object::Stream(s) => {
-            s.dict.remove(b"Metadata");
-        }
-        _ => {}
-    });
-    doc.prune_objects();
-    // A second reference to an Info object or metadata stream could leave
-    // the old values reachable after removing their normal references.
-    if info_id.is_some_and(|id| doc.objects.contains_key(&id))
-        || doc
-            .objects
-            .values()
-            .any(|obj| obj.type_name().is_ok_and(|name| name == b"Metadata"))
-    {
-        return Err(Error::Verification);
+    let mut streams = Vec::new();
+    for id in owners {
+        let dict = match doc.objects.get_mut(&id) {
+            Some(Object::Dictionary(d)) => d,
+            Some(Object::Stream(s)) => &mut s.dict,
+            _ => return Err(Error::Invalid),
+        };
+        streams.push(dict.remove(b"Metadata").ok_or(Error::Invalid)?);
     }
+    // Root is now vacant in the discarded trailer. Temporarily use it to
+    // traverse all removed XMP edges alongside Info and extra trailer values.
+    discarded.set("Root", Object::Array(streams));
+    std::mem::swap(&mut discarded, &mut doc.trailer);
+    let metadata: BTreeSet<_> = doc.traverse_objects(|_| {}).into_iter().collect();
+    std::mem::swap(&mut discarded, &mut doc.trailer);
+    if doc
+        .traverse_objects(|_| {})
+        .iter()
+        .any(|id| metadata.contains(id))
+    {
+        return Err(Error::Refused);
+    }
+    Ok(())
+}
+
+pub(super) fn strip(data: &[u8]) -> Result<Vec<u8>> {
+    let mut report = Report::new("pdf");
+    let mut doc = prepare(data, &mut report)?;
+    if !report.refusals.is_empty() {
+        return Err(Error::Refused);
+    }
+    doc.prune_objects();
     let mut bytes = vec![];
     doc.save_to(&mut bytes).map_err(|_| Error::Io)?;
     if load(&bytes)?.get_pages().len() != doc.get_pages().len() {
@@ -478,13 +513,14 @@ mod tests {
     use lopdf::dictionary;
 
     #[test]
-    fn every_dictionary_role_rejects_an_invented_key() {
+    fn every_dictionary_role_classifies_an_invented_key() {
         let doc = Document::new();
         let mut report = Report::new("pdf");
         let mut walker = Walker {
             doc: &doc,
             report: &mut report,
             seen: BTreeSet::new(),
+            xmp_owners: BTreeSet::new(),
         };
         for &(role, _) in roles::DICTIONARIES {
             let mut dict = match role {
@@ -507,10 +543,11 @@ mod tests {
                 "{role:?} control"
             );
             dict.set("Invented", 1);
-            assert!(
-                walker.dictionary(&dict, role, 0, stream).is_none(),
-                "{role:?}"
-            );
+            let accepted = walker.dictionary(&dict, role, 0, stream).is_some();
+            assert_eq!(accepted, role == Trailer, "{role:?}");
+            if role == Trailer {
+                assert_eq!(walker.report.fields.get("container_data"), Some(&1));
+            }
         }
     }
 }

@@ -187,6 +187,9 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 "  strip <file> -o <output>    Verify a new copy of the same format",
                 "  Use workspace paths for PDF, DOCX, PPTX, XLSX, JPEG, PNG, HWP or HWPX.",
                 "  ZIP supports inspection only. HWP and HWPX require ahwp.",
+                "  container_data counts data discarded when rebuilding the copy.",
+                "  Most files saved by desktop Office applications are still refused (#17).",
+                "  Keep workspace directories and links stable during publication.",
             ]);
         }
         if topic == "ocr" {

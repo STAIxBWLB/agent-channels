@@ -125,8 +125,10 @@ producer files below. The installed-tool HWP and HWPX test runs when `ahwp` is
 available. A Unix test simulates missing support and failed final verification.
 
 `clean` means every component was recognized under the format policy, with
-no metadata fields and no refusals. Unlisted components give `unchecked` and
-block publication. Specific labels such as `people`, `comments`, `signed`,
+no metadata fields and no refusals. `container_data` counts data discarded
+by the rewrite. It makes the input non-clean but permits a verified copy if
+no refusals apply. An unrecognized component that would survive gives
+`unchecked` and blocks publication. Specific labels such as `people`, `comments`, `signed`,
 `tracked_changes`, `protected` and `local_path` help explain refusals.
 Malformed, encrypted or oversized files can fail before a report is available.
 Only a successful, clean report passes. Reports use fixed keys and counts,
@@ -144,16 +146,21 @@ color profiles are outside this policy. No URL is fetched.
 
 ### OOXML
 
+Most files saved by desktop Office applications are still refused. Broader
+desktop support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/issues/17).
+
 - The [part table](../crates/achan-sanitize/src/package/parts.txt) defines the
   format, path pattern, relationship type, content type and XML root or image
   format. `@` means the format directory, `#` a number and `*` in an image
   filename a single nonempty basename. Every part must be reachable from
   `_rels/.rels`. Relationship files belong to reachable sources. Content
   types must agree with the part table. Orphans, bytes before or after the ZIP,
-  archive comments, explicit directory entries and unlisted binary parts
+  explicit directory entries, saved folder paths and unlisted binary parts
   (including printer settings) prevent stripping. Local and central ZIP
-  headers must agree on member names. Either header carrying extra fields
-  (even timestamp or ZIP64 records) puts the package outside this profile.
+  headers must agree on member names.
+- Fresh ZIP headers discard extra fields and comments. Each local or central
+  header containing extra data counts once in `container_data`, as does each
+  archive or member comment. Document comments still block publication.
 - Internal targets must resolve to package members. External relationships
   can only be hyperlinks with parsed HTTP, HTTPS or mailto URIs.
 - The [namespace table](../crates/achan-sanitize/src/package/namespaces.txt)
@@ -168,7 +175,10 @@ color profiles are outside this policy. No URL is fetched.
   properties. Add a synthetic test with each new table entry.
 - Body roots marked with a leading `*` use namespace checks and the review,
   identity and protection checks in [the walker](../crates/achan-sanitize/src/package/office.rs).
-  Headers, footers, notes, drawings and charts use the same checks. Plain
+  Element rules use both namespace URI and local name. A DrawingML
+  `moveTo` draws a path and passes. A WordprocessingML `moveTo` is a
+  tracked change and blocks publication. Headers, footers, notes, drawings
+  and charts use the same checks. Plain
   table layout, worksheet `sheetProtection` and inactive workbook protection
   survive. Review comments,
   Word revision markup and author attributes, named permissions, personal
@@ -192,17 +202,23 @@ color profiles are outside this policy. No URL is fetched.
 
 ### PDF
 
-- The file must start with `%PDF-` and finish with a matching `startxref`
-  offset and terminal `%%EOF`. A single final LF, CR or CRLF is optional.
-  Bytes before the header or after this boundary block publication.
+- Each prefix before `%PDF-`, suffix after the final `%%EOF` record and
+  unlisted active trailer key counts once in `container_data`. A single
+  optional LF, CR or CRLF belongs to the end record. Encryption is refused.
+  The writer creates a fresh trailer and omits the surrounding bytes.
+- A file is refused if a removed object remains reachable through another
+  reference. The inspector and writer check the entire graph of references
+  from Info, trailer values and XMP streams at every supported level,
+  including metadata objects without an explicit type.
 - The [role table](../crates/achan-sanitize/src/pdf/roles.rs) controls the
-  active trailer (including cross-reference stream trailers), catalog, page tree, pages, outlines, destination name trees, links, actions,
+  active trailer (including cross-reference stream trailers), catalog,
+  page tree, pages, outlines, destination name trees, links, actions,
   resources and streams. Indirect objects are checked in each role in which
   they occur. Only link annotations are supported. Only internal `GoTo` and
   HTTP, HTTPS or mailto `URI` actions pass, including additional actions,
   catalog open actions, outline actions and chained actions.
 - Forms (`AcroForm`), optional layers (`OCProperties`), attachments,
-  `PieceInfo`, signatures and unknown keys block copies. The tables support
+  `PieceInfo`, signatures and unknown keys in retained dictionaries block copies. The tables support
   Type 1, TrueType, Type 0 and CID fonts, descriptors, Unicode maps, images,
   Form XObjects, color spaces, graphics states, patterns, shadings, groups,
   viewer preferences and basic tagged structure trees. Font program bytes
@@ -234,6 +250,10 @@ reports and reinspection for nine files. It compares OOXML body members,
 including headers, footers, sheets, charts and notes, or each PDF page's
 content, font programs and Unicode maps. Tests separately check changed
 document-level identifiers and unchanged neighboring settings.
+`ac4_producer_package_with_extras` adds extra fields to both headers of a
+POI document and compares the body after stripping. The python-pptx sample
+includes a freeform shape. The container tests check input and removal
+counts, marker absence in the copy and a clean second inspection.
 
 | Format | Producers | Exercised features |
 | --- | --- | --- |
