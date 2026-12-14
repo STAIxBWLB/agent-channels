@@ -10,6 +10,7 @@ name = "achan"
 path = "src/main.rs"
 
 [dependencies]
+achan-sanitize = { path = "../achan-sanitize" }
 achan-ocr = { path = "../achan-ocr" }
 achan-meeting = { path = "../achan-meeting" }
 achan-core = { path = "../achan-core" }
@@ -19,6 +20,10 @@ staix-cli-output = { git = "https://github.com/STAIxBWLB/cli-output.git", tag = 
 terminal_size = "0.4"
 
 [dev-dependencies]
+crc32fast = "1"
+image.workspace = true
+lopdf.workspace = true
+zip.workspace = true
 sha2 = "0.10"
 tempfile.workspace = true
 
@@ -33,3 +38,7 @@ path = "../../tests/meeting.rs"
 [[test]]
 name = "ocr"
 path = "../../tests/ocr.rs"
+
+[[test]]
+name = "sanitize"
+path = "../../tests/sanitize.rs"

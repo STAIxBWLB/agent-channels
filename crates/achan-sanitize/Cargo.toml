@@ -1,0 +1,15 @@
+[package]
+name = "achan-sanitize"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+image.workspace = true
+lopdf.workspace = true
+roxmltree = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true
+zip.workspace = true
