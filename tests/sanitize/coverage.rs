@@ -971,19 +971,59 @@ fn ac3_pdf_trailer_and_file_boundaries() {
             true
         );
     }
-    blocked(vec![
-        ("trailer.pdf", trailer),
-        ("classic.pdf", classic),
-        ("prefix.pdf", [MARK.as_bytes(), &clean].concat()),
-        ("suffix.pdf", [clean.as_slice(), MARK.as_bytes()].concat()),
-        ("second-eof.pdf", [clean.as_slice(), b"\nX\n%%EOF"].concat()),
+    let extra_eof = [clean.as_slice(), b"\nPRIVATE_MARKER\n%%EOF"].concat();
+    let suffix = MARK.repeat(64);
+    let referenced = embedded_pdf(|doc, _| {
+        let id = doc.add_object(Object::string_literal(MARK));
+        doc.trailer.set("Private", id);
+    });
+    container_copies(vec![
+        ("trailer.pdf", trailer, 1),
+        ("classic.pdf", classic, 1),
+        ("reference.pdf", referenced, 1),
+        ("prefix.pdf", [MARK.as_bytes(), &clean].concat(), 1),
+        (
+            "suffix.pdf",
+            [clean.as_slice(), MARK.as_bytes()].concat(),
+            1,
+        ),
+        ("second-eof.pdf", extra_eof, 1),
+        (
+            "both.pdf",
+            [MARK.as_bytes(), &clean, suffix.as_bytes()].concat(),
+            2,
+        ),
     ]);
+}
+
+fn container_copies(cases: Vec<(&str, Vec<u8>, u64)>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (name, data, count) in cases {
+        let has_marker = |b: &[u8]| b.windows(MARK.len()).any(|w| w == MARK.as_bytes());
+        assert!(has_marker(&data), "{name}");
+        fs::write(root.join(name), &data).unwrap();
+        let report = run(root, &["inspect", name], true);
+        assert_eq!(report["clean"], false, "{name}");
+        assert_eq!(report["refusals"], serde_json::json!([]), "{name}");
+        assert_eq!(report["fields"]["container_data"], count, "{name}");
+        let dest = format!("clean-{name}");
+        let result = run(root, &["strip", name, "-o", &dest], true);
+        assert_eq!(result["removed"]["container_data"], count, "{name}");
+        assert_eq!(result["clean"], true);
+        assert_eq!(run(root, &["inspect", &dest], true)["clean"], true);
+        let copy = fs::read(root.join(dest)).unwrap();
+        assert!(!has_marker(&copy), "{name}");
+        assert!(fs::read(root.join(name)).unwrap() == data);
+        if !name.ends_with(".pdf") {
+            assert!(body(name, &data) == body(name, &copy));
+        }
+    }
 }
 
 // Put the extra field on the last member. Local and central headers have
 // independent lengths, so test each in isolation as well as both together.
-fn with_zip_extras(local: bool, central: bool) -> Vec<u8> {
-    let mut bytes = office_parts("docx", "", "", &[]);
+fn with_zip_extras(mut bytes: Vec<u8>, local: bool, central: bool) -> Vec<u8> {
     let mut extra = 0xcafeu16.to_le_bytes().to_vec();
     extra.extend((MARK.len() as u16).to_le_bytes());
     extra.extend(MARK.as_bytes());
@@ -1012,12 +1052,126 @@ fn with_zip_extras(local: bool, central: bool) -> Vec<u8> {
 
 #[test]
 fn ac3_zip_header_extra_fields() {
-    let mut mismatch = with_zip_extras(false, false);
-    mismatch[30] = b'X'; // First local member name only.
-    blocked(vec![
-        ("mismatch.docx", mismatch),
-        ("local.docx", with_zip_extras(true, false)),
-        ("central.docx", with_zip_extras(false, true)),
-        ("both.docx", with_zip_extras(true, true)),
+    let plain = office_parts("docx", "", "", &[]);
+    let mut mismatch = plain.clone();
+    mismatch[30] = b'X';
+    blocked(vec![("mismatch.docx", mismatch)]);
+    container_copies(vec![
+        ("local.docx", with_zip_extras(plain.clone(), true, false), 1),
+        (
+            "central.docx",
+            with_zip_extras(plain.clone(), false, true),
+            1,
+        ),
+        ("both.docx", with_zip_extras(plain, true, true), 2),
     ]);
+}
+
+#[test]
+fn ac3_zip_comments() {
+    let plain = office_parts("docx", "", "", &[]);
+    let mut archive = plain.clone();
+    let end = archive.len();
+    archive[end - 2..].copy_from_slice(&(MARK.len() as u16).to_le_bytes());
+    archive.extend(MARK.as_bytes());
+    let mut member = plain;
+    let end = member.len() - 22;
+    let mut zip = zip::ZipArchive::new(Cursor::new(&member)).unwrap();
+    let cd = zip.central_directory_start() as usize;
+    let last = zip.by_index(zip.len() - 1).unwrap().central_header_start() as usize;
+    member[last + 32..last + 34].copy_from_slice(&(MARK.len() as u16).to_le_bytes());
+    member[end + 12..end + 16].copy_from_slice(&((end - cd + MARK.len()) as u32).to_le_bytes());
+    member.splice(end..end, MARK.bytes());
+    container_copies(vec![
+        ("archive.docx", archive, 1),
+        ("member.docx", member, 1),
+    ]);
+}
+
+#[test]
+fn ac4_producer_package_with_extras() {
+    let mut source = include_bytes!("../fixtures/sanitize/poi.docx").to_vec();
+    source = with_zip_extras(source, true, true);
+    container_copies(vec![("poi.docx", source, 2)]);
+}
+
+#[test]
+fn metadata_aliases_are_refused_before_publication() {
+    let shared = |scope: &str| {
+        embedded_pdf(|doc, page| {
+            let stream = doc.add_object(Stream::new(dictionary! {}, MARK.as_bytes().to_vec()));
+            doc.get_dictionary_mut(page)
+                .unwrap()
+                .set("Contents", stream);
+            match scope {
+                "catalog" => doc.catalog_mut().unwrap().set("Metadata", stream),
+                "page" => doc
+                    .get_dictionary_mut(page)
+                    .unwrap()
+                    .set("Metadata", stream),
+                "trailer" => doc.trailer.set("Invented", stream),
+                "form" => {
+                    let form = doc.add_object(Stream::new(
+                        dictionary! {
+                            "Type"=>"XObject","Subtype"=>"Form","Metadata"=>stream
+                        },
+                        b"q Q".to_vec(),
+                    ));
+                    doc.get_dictionary_mut(page)
+                        .unwrap()
+                        .set("Resources", dictionary! {"XObject"=>dictionary!{"X"=>form}});
+                }
+                _ => unreachable!(),
+            }
+        })
+    };
+    let info = |nested| {
+        embedded_pdf(|doc, _| {
+            let title = doc.add_object(Object::string_literal(MARK));
+            let id = doc.add_object(dictionary! {"Title"=>title});
+            doc.trailer.set("Info", id);
+            let bookmark = if nested {
+                doc.add_object(dictionary! {"Title"=>title})
+            } else {
+                id
+            };
+            doc.catalog_mut()
+                .unwrap()
+                .set("Outlines", dictionary! {"First"=>bookmark});
+        })
+    };
+    blocked(vec![
+        ("catalog.pdf", shared("catalog")),
+        ("page.pdf", shared("page")),
+        ("form.pdf", shared("form")),
+        ("trailer.pdf", shared("trailer")),
+        ("info.pdf", info(false)),
+        ("info-value.pdf", info(true)),
+    ]);
+}
+
+#[test]
+fn drawing_paths_are_not_word_revisions() {
+    let deck = include_bytes!("../fixtures/sanitize/python-pptx.pptx");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("shape.pptx"), deck).unwrap();
+    let original = body("shape.pptx", deck);
+    let slide = "ppt/slides/slide1.xml";
+    assert!(
+        std::str::from_utf8(&original[slide])
+            .unwrap()
+            .contains("<a:moveTo>")
+    );
+    assert_eq!(
+        run(root, &["inspect", "shape.pptx"], true)["refusals"],
+        serde_json::json!([])
+    );
+    let copy = round_trip(root, "shape.pptx", "author");
+    assert_eq!(body("shape.pptx", &copy)[slide], original[slide]);
+    assert_refused(vec![(
+        "move.docx",
+        office("docx", "<w:moveTo/>"),
+        "tracked_changes",
+    )]);
 }

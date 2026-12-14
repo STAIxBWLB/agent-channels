@@ -43,6 +43,9 @@ slide = deck.slides.add_slide(deck.slide_layouts[5])
 slide.shapes.title.text = body
 slide.shapes.add_table(2, 2, 100000, 1800000, 2800000, 1300000).table.cell(0, 0).text = "Total"
 slide.notes_slide.notes_text_frame.text = "Slide notes"
+outline = slide.shapes.build_freeform(0, 0)
+outline.add_line_segments([(500000, 0), (250000, 300000)], close=True)
+outline.convert_to_shape(4000000, 1800000)
 deck.save("default.pptx")
 # Start without the default template's opaque printer settings.
 for relation in list(deck.part.rels.values()):
