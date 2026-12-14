@@ -1,3 +1,4 @@
+mod identifiers;
 mod office;
 use super::{Error, Report, Result};
 use std::{
@@ -123,6 +124,8 @@ pub(super) fn strip(data: &[u8], kind: &'static str) -> Result<Vec<u8>> {
             "docProps/core.xml" => br#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#,
             "docProps/app.xml" => br#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"/>"#,
             "docProps/custom.xml" => br#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"/>"#,
+            "word/settings.xml" | "word/styles.xml" | "word/stylesWithEffects.xml"
+            | "word/numbering.xml" | "xl/workbook.xml" => &identifiers::strip(&bytes)?,
             _ => &bytes,
         };
         zip.start_file(name, SimpleFileOptions::default())

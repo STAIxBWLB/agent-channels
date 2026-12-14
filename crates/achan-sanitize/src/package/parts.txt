@@ -2,6 +2,10 @@
 # A # matches decimal digits. Bare relationship and content-type names expand
 # under the OOXML officeDocument prefixes. A leading * marks a body root.
 docx word/document.xml officeDocument wordprocessingml.document.main *w:document
+docx word/header#.xml header wordprocessingml.header *w:hdr
+docx word/footer#.xml footer wordprocessingml.footer *w:ftr
+docx word/footnotes.xml footnotes wordprocessingml.footnotes *w:footnotes
+docx word/endnotes.xml endnotes wordprocessingml.endnotes *w:endnotes
 docx word/settings.xml settings wordprocessingml.settings w:settings
 docx word/webSettings.xml webSettings wordprocessingml.webSettings w:webSettings
 docx word/fontTable.xml fontTable wordprocessingml.fontTable w:fonts
@@ -13,14 +17,18 @@ docx customXml/itemProps#.xml customXmlProps customXmlProperties ds:datastoreIte
 xlsx xl/workbook.xml officeDocument spreadsheetml.sheet.main x:workbook
 xlsx xl/worksheets/sheet#.xml worksheet spreadsheetml.worksheet *x:worksheet
 xlsx xl/sharedStrings.xml sharedStrings spreadsheetml.sharedStrings *x:sst
+xlsx xl/drawings/drawing#.xml drawing drawing *xdr:wsDr
 xlsx xl/styles.xml styles spreadsheetml.styles x:styleSheet
 pptx ppt/presentation.xml officeDocument presentationml.presentation.main p:presentation
 pptx ppt/slides/slide#.xml slide presentationml.slide *p:sld
 pptx ppt/slideMasters/slideMaster#.xml slideMaster presentationml.slideMaster *p:sldMaster
 pptx ppt/slideLayouts/slideLayout#.xml slideLayout presentationml.slideLayout *p:sldLayout
+pptx ppt/notesSlides/notesSlide#.xml notesSlide presentationml.notesSlide *p:notes
+pptx ppt/notesMasters/notesMaster#.xml notesMaster presentationml.notesMaster *p:notesMaster
 pptx ppt/presProps.xml presProps presentationml.presProps p:presentationPr
 pptx ppt/viewProps.xml viewProps presentationml.viewProps p:viewPr
 pptx ppt/tableStyles.xml tableStyles presentationml.tableStyles a:tblStyleLst
+all @/charts/chart#.xml chart drawingml.chart *c:chartSpace
 all @/theme/theme#.xml theme theme a:theme
 all @/media/*.jpg image image/jpeg jpeg
 all @/media/*.jpeg image image/jpeg jpeg

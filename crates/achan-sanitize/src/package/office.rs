@@ -118,11 +118,17 @@ static VOCABULARY: LazyLock<Vocabulary> = LazyLock::new(|| {
     rules
 });
 
+// Registered extension URIs can be declared without granting permission to
+// use any element or attribute in those namespaces.
+static DECLARATIONS: LazyLock<BTreeSet<&str>> = LazyLock::new(|| {
+    include_str!("declarations.txt")
+        .lines()
+        .chain(NAMESPACES.keys().copied())
+        .collect()
+});
+
 fn allowed(node: Node, root: &str) -> bool {
-    if node
-        .namespaces()
-        .any(|ns| !NAMESPACES.contains_key(ns.uri()))
-    {
+    if node.namespaces().any(|ns| !DECLARATIONS.contains(ns.uri())) {
         return false;
     }
     let tag = node.tag_name();
@@ -361,6 +367,7 @@ pub(super) fn inspect(files: &Files, report: &mut Report) -> Result<()> {
             if !allowed(n, root) {
                 report.refuse("unchecked");
             }
+            super::identifiers::inspect(n, root, report);
             let tag = n.tag_name().name();
             if n != top
                 && (source.is_some() || name == TYPES)
@@ -491,12 +498,15 @@ fn explain_element(node: Node, report: &mut Report) {
     }
     if matches!(
         tag,
-        "modifyVerifier"
-            | "writeProtection"
-            | "documentProtection"
-            | "workbookProtection"
-            | "encryptedData"
-    ) {
+        "modifyVerifier" | "writeProtection" | "documentProtection" | "encryptedData"
+    ) || (tag == "workbookProtection"
+        && node.attributes().any(|attr| {
+            !matches!(
+                attr.name(),
+                "lockStructure" | "lockRevision" | "lockWindows"
+            ) || !matches!(attr.value(), "0" | "false")
+        }))
+    {
         report.refuse("protected")
     }
 }

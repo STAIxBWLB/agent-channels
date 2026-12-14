@@ -147,6 +147,8 @@ a:lvl9pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
 a:schemeClr val
 a:solidFill
 p:defaultTextStyle
+p:notesMasterId r:id
+p:notesMasterIdLst
 p:notesSz cx cy
 p:presentation autoCompressPictures saveSubsetFonts
 p:sldId id r:id
@@ -318,35 +320,60 @@ w:doNotSaveAsSingleFile
 w:webSettings mc:Ignorable
 
 [x:styleSheet]
-x:border
+x:alignment horizontal vertical textRotation wrapText indent relativeIndent justifyLastLine shrinkToFit readingOrder
+x:b val
+x:bgColor auto indexed rgb theme tint
+x:border diagonalUp diagonalDown outline
 x:borders count
-x:bottom
-x:cellStyle builtinId hidden name xfId
+x:bottom style
+x:cellStyle builtinId hidden name xfId customBuiltin iLevel
 x:cellStyleXfs count
 x:cellStyles count
 x:cellXfs count
-x:color theme
+x:charset val
+x:color auto indexed rgb theme tint
 x:colors
-x:diagonal
+x:condense val
+x:diagonal style
+x:dxf
 x:dxfs count
+x:end style
+x:extend val
 x:family val
+x:fgColor auto indexed rgb theme tint
 x:fill
 x:fills count
 x:font
 x:fonts count
+x:gradientFill type degree left right top bottom
+x:horizontal style
+x:i val
 x:indexedColors
-x:left
+x:left style
+x:mruColors
 x:name val
+x:numFmt numFmtId formatCode
 x:numFmts count
+x:outline val
 x:patternFill patternType
+x:protection locked hidden
 x:rgbColor rgb
-x:right
+x:right style
 x:scheme val
+x:shadow val
+x:start style
+x:stop position
+x:strike val
 x:styleSheet
 x:sz val
+x:tableStyle name pivot table count
+x:tableStyleElement type size dxfId
 x:tableStyles count defaultPivotStyle defaultTableStyle
-x:top
-x:xf borderId fillId fontId numFmtId pivotButton quotePrefix xfId
+x:top style
+x:u val
+x:vertAlign val
+x:vertical style
+x:xf borderId fillId fontId numFmtId pivotButton quotePrefix xfId applyAlignment applyBorder applyFill applyFont applyNumberFormat applyProtection
 
 [x:workbook]
 x:bookViews
@@ -357,4 +384,5 @@ x:sheet name r:id sheetId state
 x:sheets
 x:workbook
 x:workbookPr defaultThemeVersion
+x:workbookProtection lockStructure lockWindows lockRevision
 x:workbookView activeTab autoFilterDateGrouping firstSheet minimized showHorizontalScroll showSheetTabs showVerticalScroll tabRatio visibility windowHeight windowWidth xWindow yWindow

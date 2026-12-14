@@ -155,7 +155,10 @@ color profiles are outside this policy. No URL is fetched.
 - Internal targets must resolve to package members. External relationships
   can only be hyperlinks with parsed HTTP, HTTPS or mailto URIs.
 - The [namespace table](../crates/achan-sanitize/src/package/namespaces.txt)
-  maps URIs to stable aliases. XML comments, processing instructions and
+  maps URIs to stable aliases. [Declaration-only URIs](../crates/achan-sanitize/src/package/declarations.txt)
+  from the [Open XML SDK namespace registry](https://github.com/dotnet/Open-XML-SDK/blob/main/data/namespaces.json)
+  permit unused Office declarations. Using their elements or attributes
+  still blocks publication. XML comments, processing instructions and
   unknown namespaces are refused. Each section of the
   [vocabulary table](../crates/achan-sanitize/src/package/vocabulary.txt)
   lists accepted elements and their attributes under a specific part root.
@@ -163,17 +166,25 @@ color profiles are outside this policy. No URL is fetched.
   properties. Add a synthetic test with each new table entry.
 - Body roots marked with a leading `*` use namespace checks and the review,
   identity and protection checks in [the walker](../crates/achan-sanitize/src/package/office.rs).
-  Plain table layout and worksheet `sheetProtection` survive. Review comments,
+  Headers, footers, notes, drawings and charts use the same checks. Plain
+  table layout, worksheet `sheetProtection` and inactive workbook protection
+  survive. Review comments,
   Word revision markup and author attributes, named permissions, personal
   workbook views, document or workbook protection and signatures block copies.
 - Cleaning replaces the standard core, application and custom property parts
-  with empty roots. Other accepted members keep their uncompressed bytes.
+  with empty roots. [Identifier rules](../crates/achan-sanitize/src/package/identifiers.rs)
+  count Word document, revision and numbering context IDs and Excel application,
+  calculation and theme versions. Stripping removes the corresponding XML
+  ranges from settings, styles, numbering and the workbook. The remaining
+  XML bytes, including layout, compatibility settings, sheet and style
+  references and the datastore binding of an empty bibliography, stay intact.
+  Revision attributes in body parts (such as `w:rsidR`) can remain.
   JPEG and PNG images, including thumbnails, must already pass inspection.
   Metadata in them gives `embedded_metadata`.
 - Word may include a childless bibliography `Sources` with only `SelectedStyle`,
   `StyleName` and `Version` attributes. Item properties may contain just the
   datastore UUID and bibliography schema references. Populated stores, other
-  custom XML, macros, embedded workbooks, OLE, headers, footers, notes, charts,
+  custom XML, macros, embedded workbooks (including those behind charts), OLE,
   unlisted styles or extensions, non-JPEG/PNG media and even empty comments
   parts are outside the current tables.
 
@@ -186,10 +197,13 @@ color profiles are outside this policy. No URL is fetched.
   HTTP, HTTPS or mailto `URI` actions pass, including additional actions,
   catalog open actions, outline actions and chained actions.
 - Forms (`AcroForm`), optional layers (`OCProperties`), attachments,
-  `PieceInfo`, signatures and unknown keys block copies. Resources are limited
-  to the listed procedure sets, simple Type 1 fonts, images and Form XObjects.
-  Embedded fonts, transparency groups and many graphics features are refused.
-  A single DCT filter on an image triggers JPEG inspection. JPEG 2000 and
+  `PieceInfo`, signatures and unknown keys block copies. The tables support
+  Type 1, TrueType, Type 0 and CID fonts, descriptors, Unicode maps, images,
+  Form XObjects, color spaces, graphics states, patterns, shadings, groups,
+  viewer preferences and basic tagged structure trees. Font program bytes
+  are preserved without inspecting their internal metadata. Type 3 fonts,
+  unlisted structure attributes and unsupported graphics or filter types
+  block publication. A single DCT filter on an image triggers JPEG inspection. JPEG 2000 and
   multi-filter JPEG streams are refused.
 - Stripping rebuilds the PDF without previous revisions, Info, trailer ID,
   metadata references or unreachable objects. The body stream bytes remain.
@@ -209,18 +223,31 @@ color profiles are outside this policy. No URL is fetched.
 
 ### Producer fixtures
 
-`ac4_producer_round_trips` uses [eight synthetic documents](fixtures/sanitize).
-It compares source hashes, checks marker-free reports, reopens each copy
-and compares every non-property OOXML member or each PDF page's content.
+The [synthetic fixtures](fixtures/sanitize) include default templates alongside
+supported variants. `ac4_producer_round_trips` checks source hashes, marker-free
+reports and reinspection for nine files. It compares OOXML body members,
+including headers, footers, sheets, charts and notes, or each PDF page's
+content, font programs and Unicode maps. Tests separately check changed
+document-level identifiers and unchanged neighboring settings.
 
-| Format | Producers | Creation options |
+| Format | Producers | Exercised features |
 | --- | --- | --- |
-| DOCX | python-docx 1.2.0 and Apache POI 5.4.1 | Omit the padded python-docx preview |
-| XLSX | openpyxl 3.1.5 and XlsxWriter 3.2.9 | Disable the empty openpyxl workbook protection element |
-| PPTX | python-pptx 1.0.2 and Apache POI 5.4.1 | Omit template previews with EXIF or padding and the python-pptx printer settings |
-| PDF | ReportLab 4.4.10 and pypdf 6.10.2 | Draw text or a rectangle |
+| DOCX | python-docx 1.2.0 and Apache POI 5.4.1 | Heading, table, header, footer and list formatting |
+| XLSX | openpyxl 3.1.5 and XlsxWriter 3.2.9 | Bold, fills, borders, number format, alignment, differential formatting and a chart |
+| PPTX | python-pptx 1.0.2 and Apache POI 5.4.1 | Slide text, tables and speaker notes |
+| PDF | ReportLab 4.4.10, Quartz and pypdf 6.10.2 | Korean text with embedded TrueType subsets, graphics state, color profiles and a rectangle |
+
+`default_template_previews_and_printer_settings_block_publication` checks
+the three ordinary templates that still fail. The python-docx and POI slide
+previews contain padding after the JPEG. The python-pptx template includes
+EXIF and printer settings. The generators also save variants without these
+components to isolate the body and layout checks. The default openpyxl
+workbook includes an empty protection element and passes.
 
 For regeneration only, run [make.py](fixtures/sanitize/make.py) and
-[Make.java](fixtures/sanitize/Make.java) in an empty directory with those
-libraries available. The generators set options before writing. The tests
-read the saved outputs directly and need neither generator.
+[make.swift](fixtures/sanitize/make.swift) with the path to
+`GowunBatang-Regular.ttf` as their first argument. The two PDF writers embed
+subsets of [Gowun Batang under SIL OFL 1.1](https://github.com/google/fonts/blob/main/ofl/gowunbatang/OFL.txt).
+Run [Make.java](fixtures/sanitize/Make.java) with POI and its dependencies
+on the classpath. Use an empty directory. Offline tests read the generated
+files directly.

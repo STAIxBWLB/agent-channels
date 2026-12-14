@@ -91,7 +91,83 @@ impl Walker<'_> {
                 )
                 .then_some(());
             }
-            Name(expected) => return (value.as_name().ok()? == expected.as_bytes()).then_some(()),
+            Name(expected) => {
+                let name = value.as_name().ok()?;
+                return expected
+                    .split_ascii_whitespace()
+                    .any(|s| s.as_bytes() == name)
+                    .then_some(());
+            }
+            PdfName => return value.as_name().ok().map(|_| ()),
+            Code(codes) => return codes.contains(&value.as_i64().ok()?).then_some(()),
+            Array(child) => {
+                for item in value.as_array().ok()? {
+                    self.walk(item, *child, depth)?;
+                }
+                return Some(());
+            }
+            Map(child) => {
+                for (_, item) in value.as_dict().ok()?.iter() {
+                    self.walk(item, *child, depth)?;
+                }
+                return Some(());
+            }
+            Numbers => {
+                return match value {
+                    Object::Integer(_) | Object::Real(_) => Some(()),
+                    Object::Array(items) => {
+                        items.iter().try_for_each(|v| self.walk(v, Numbers, depth))
+                    }
+                    _ => None,
+                };
+            }
+            Encoding | CIDMap => {
+                let role = match (role, value) {
+                    (CIDMap, Object::Name(_)) => Name("Identity"),
+                    (CIDMap, _) => Content,
+                    (_, Object::Name(_)) => PdfName,
+                    (_, Object::Stream(_)) => CMap,
+                    _ => EncodingDict,
+                };
+                return self.walk(value, role, depth);
+            }
+            Color => return self.color(value, depth),
+            ParentPairs => {
+                let (pairs, remainder) = value.as_array().ok()?.as_chunks::<2>();
+                if !remainder.is_empty() {
+                    return None;
+                }
+                for pair in pairs {
+                    pair[0].as_i64().ok()?;
+                    self.walk(&pair[1], StructChild, depth)?;
+                }
+                return Some(());
+            }
+            StructChild | StructParent => {
+                if role == StructChild {
+                    match value {
+                        Object::Integer(_) | Object::Null => return Some(()),
+                        Object::Array(items) => {
+                            return items
+                                .iter()
+                                .try_for_each(|o| self.walk(o, StructChild, depth));
+                        }
+                        _ => {}
+                    }
+                }
+                let dict = value.as_dict().ok()?;
+                let target = match dict
+                    .get_deref(b"Type", self.doc)
+                    .and_then(Object::as_name)
+                    .ok()
+                {
+                    Some(b"StructTreeRoot") if role == StructParent => Structure,
+                    Some(b"MCR") if role == StructChild => ContentRef,
+                    Some(b"OBJR") if role == StructChild => ObjectRef,
+                    _ => StructElement,
+                };
+                return self.walk(value, target, depth);
+            }
             Uri => {
                 crate::external(std::str::from_utf8(value.as_str().ok()?).ok()?, self.report);
                 return Some(());
@@ -170,23 +246,19 @@ impl Walker<'_> {
                 }
                 return self.walk(value, kind, depth);
             }
-            Fonts | Objects => {
+            Objects => {
                 for (_, item) in value.as_dict().ok()?.iter() {
-                    let kind = if role == Fonts {
-                        Font
-                    } else {
-                        let stream = self.doc.dereference(item).ok()?.1.as_stream().ok()?;
-                        match stream
-                            .dict
-                            .get_deref(b"Subtype", self.doc)
-                            .ok()?
-                            .as_name()
-                            .ok()?
-                        {
-                            b"Image" => Image,
-                            b"Form" => Form,
-                            _ => return None,
-                        }
+                    let stream = self.doc.dereference(item).ok()?.1.as_stream().ok()?;
+                    let kind = match stream
+                        .dict
+                        .get_deref(b"Subtype", self.doc)
+                        .ok()?
+                        .as_name()
+                        .ok()?
+                    {
+                        b"Image" => Image,
+                        b"Form" => Form,
+                        _ => return None,
                     };
                     self.walk(item, kind, depth)?;
                 }
@@ -206,7 +278,11 @@ impl Walker<'_> {
             }
             _ => {}
         }
-        let dict = if matches!(role, Content | Image | Form | Metadata) {
+        let stream_role = matches!(
+            role,
+            Content | Image | Form | Metadata | CMap | FontProgram | Profile
+        ) || (role == Pattern && value.as_stream().is_ok());
+        let dict = if stream_role {
             let stream = value.as_stream().ok()?;
             if role == Metadata {
                 self.report.field("xmp");
@@ -231,10 +307,42 @@ impl Walker<'_> {
         } else {
             value.as_dict().ok()?
         };
-        self.dictionary(dict, role, depth)
+        self.dictionary(dict, role, depth, stream_role)
     }
 
-    fn dictionary(&mut self, dict: &Dictionary, role: Role, depth: usize) -> Option<()> {
+    fn color(&mut self, value: &Object, depth: usize) -> Option<()> {
+        if value.as_name().is_ok() {
+            return self.walk(
+                value,
+                Name("DeviceRGB DeviceCMYK DeviceGray Pattern"),
+                depth,
+            );
+        }
+        let (kind, params) = value.as_array().ok()?.split_first()?;
+        let roles: &[Role] = match self.doc.dereference(kind).ok()?.1.as_name().ok()? {
+            b"ICCBased" => &[Profile],
+            b"CalGray" | b"CalRGB" | b"Lab" => &[ColorParams],
+            b"Pattern" => &[Color],
+            b"Indexed" => &[Color, Scalar, Scalar],
+            b"Separation" => &[PdfName, Color, Function],
+            _ => return None,
+        };
+        if roles.len() != params.len() {
+            return None;
+        }
+        params
+            .iter()
+            .zip(roles)
+            .try_for_each(|(param, role)| self.walk(param, *role, depth))
+    }
+
+    fn dictionary(
+        &mut self,
+        dict: &Dictionary,
+        role: Role,
+        depth: usize,
+        stream_role: bool,
+    ) -> Option<()> {
         let name = |key: &[u8]| dict.get_deref(key, self.doc).ok()?.as_name().ok();
         if dict.has(b"Perms")
             || dict.has(b"ByteRange")
@@ -267,8 +375,9 @@ impl Walker<'_> {
             Catalog | Pages | Page if !dict.has(b"Type") => return None,
             _ => {}
         }
+        let (_, keys) = roles::DICTIONARIES.iter().find(|(r, _)| *r == role)?;
         for (key, item) in dict.iter() {
-            if matches!(role, Content | Image | Form | Metadata) {
+            if stream_role {
                 match key.as_slice() {
                     b"Filter" => continue,
                     b"Length" => {
@@ -278,8 +387,7 @@ impl Walker<'_> {
                     _ => {}
                 }
             }
-            let Some((_, child)) = role
-                .keys()
+            let Some((_, child)) = keys
                 .iter()
                 .find(|(keys, _)| keys.split_ascii_whitespace().any(|k| k.as_bytes() == key))
             else {
@@ -332,4 +440,47 @@ pub(super) fn strip(data: &[u8]) -> Result<Vec<u8>> {
         return Err(Error::Verification);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::dictionary;
+
+    #[test]
+    fn every_dictionary_role_rejects_an_invented_key() {
+        let doc = Document::new();
+        let mut report = Report::new("pdf");
+        let mut walker = Walker {
+            doc: &doc,
+            report: &mut report,
+            seen: BTreeSet::new(),
+        };
+        for &(role, _) in roles::DICTIONARIES {
+            let mut dict = match role {
+                Catalog => dictionary! {"Type"=>"Catalog"},
+                Pages => dictionary! {"Type"=>"Pages"},
+                Page => dictionary! {"Type"=>"Page"},
+                Font => dictionary! {"Subtype"=>"TrueType"},
+                Link => dictionary! {"Subtype"=>"Link"},
+                Image => dictionary! {"Subtype"=>"Image"},
+                Form => dictionary! {"Subtype"=>"Form"},
+                Action => dictionary! {"S"=>"GoTo","D"=>Object::string_literal("top")},
+                _ => dictionary! {},
+            };
+            let stream = matches!(
+                role,
+                Content | Image | Form | Metadata | CMap | FontProgram | Profile
+            );
+            assert!(
+                walker.dictionary(&dict, role, 0, stream).is_some(),
+                "{role:?} control"
+            );
+            dict.set("Invented", 1);
+            assert!(
+                walker.dictionary(&dict, role, 0, stream).is_none(),
+                "{role:?}"
+            );
+        }
+    }
 }

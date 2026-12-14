@@ -291,6 +291,20 @@ fn body(name: &str, data: &[u8]) -> std::collections::BTreeMap<String, Vec<u8>> 
     let mut parts = std::collections::BTreeMap::new();
     if name.ends_with(".pdf") {
         let doc = Document::load_mem(data).unwrap();
+        for (id, object) in &doc.objects {
+            if let Ok(dict) = object.as_dict() {
+                for key in ["FontFile", "FontFile2", "FontFile3", "ToUnicode"] {
+                    if dict.has(key.as_bytes()) {
+                        let stream = dict
+                            .get_deref(key.as_bytes(), &doc)
+                            .unwrap()
+                            .as_stream()
+                            .unwrap();
+                        parts.insert(format!("{key}-{}", id.0), stream.content.clone());
+                    }
+                }
+            }
+        }
         for (index, page) in doc.get_pages() {
             let content = doc.get_page_content(page).unwrap();
             assert!(!content.is_empty());
@@ -327,6 +341,7 @@ fn ac4_producer_round_trips() {
         "poi.pptx",
         "pypdf.pdf",
         "reportlab.pdf",
+        "quartz.pdf",
     ] {
         let source = fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -339,7 +354,41 @@ fn ac4_producer_round_trips() {
         assert_eq!(before["refusals"], serde_json::json!([]), "{name}");
         assert_eq!(before["fields"]["author"], 1, "{name}");
         let cleaned = round_trip(root, name, "author");
-        assert!(body(name, &source) == body(name, &cleaned), "{name}");
+        let original = body(name, &source);
+        let copy = body(name, &cleaned);
+        assert!(original.keys().eq(copy.keys()), "{name}");
+        if matches!(name, "quartz.pdf" | "reportlab.pdf") {
+            assert!(original.keys().any(|key| key.starts_with("FontFile2-")));
+            assert!(original.keys().any(|key| key.starts_with("ToUnicode-")));
+        }
+        for (member, data) in original {
+            let after = &copy[&member];
+            let stripped: &[&str] = match member.as_str() {
+                "word/settings.xml" if name == "python-docx.docx" => &["<w:rsid", "<w14:docId"],
+                "word/styles.xml" | "word/stylesWithEffects.xml" => &["<w:rsid"],
+                "word/numbering.xml" => &["<w:nsid", "<w:tmpl"],
+                "xl/workbook.xml" if name == "xlsxwriter.xlsx" => {
+                    &["<fileVersion", "calcId=", "defaultThemeVersion="]
+                }
+                "xl/workbook.xml" => &["calcId="],
+                _ => &[],
+            };
+            if stripped.is_empty() {
+                assert!(&data == after, "{name} {member}");
+            } else {
+                assert!(!after.is_empty());
+                for field in stripped {
+                    assert!(
+                        std::str::from_utf8(&data).unwrap().contains(field),
+                        "{name} {field}"
+                    );
+                    assert!(
+                        !std::str::from_utf8(after).unwrap().contains(field),
+                        "{name} {field}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -538,4 +587,364 @@ fn ac3_declared_parts_and_nested_objects() {
             }),
         ),
     ]);
+}
+
+#[test]
+fn word_document_id_is_removed_without_reserializing_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let settings = |id: &str| {
+        format!(
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:other="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:zoom w:val='bestFit'/>{id}
+  <other:defaultImageDpi other:val="300"/>
+</w:settings>"#
+        )
+    };
+    let source = |id: &str| {
+        office_parts(
+            "docx",
+            "",
+            "",
+            &[("word/settings.xml", settings(id).as_bytes())],
+        )
+    };
+    for (name, id) in [
+        ("short.docx", r#"<other:docId other:val="24062061"/>"#),
+        (
+            "paired.docx",
+            r#"<other:docId other:val="PRIVATE_MARKER"></other:docId>"#,
+        ),
+    ] {
+        let bytes = source(id);
+        fs::write(root.join(name), &bytes).unwrap();
+        let report = run(root, &["inspect", name], true);
+        assert_eq!(report["clean"], false);
+        assert_eq!(report["fields"], serde_json::json!({"document_id":1}));
+        let copy = round_trip(root, name, "document_id");
+        assert!(body(name, &copy) == body(name, &source("")), "{name}");
+    }
+    blocked(vec![
+        (
+            "nested.docx",
+            source("<other:docId><w:zoom/></other:docId>"),
+        ),
+        (
+            "misplaced.docx",
+            office_parts(
+                "docx",
+                r#"<w:body xmlns:x="http://schemas.microsoft.com/office/word/2010/wordml"><x:docId x:val="PRIVATE_MARKER"/></w:body>"#,
+                "",
+                &[],
+            ),
+        ),
+    ]);
+}
+
+// Start with a single supported graph. Each mutation changes exactly one key
+// on a reachable dictionary or stream, retaining all required types and edges.
+fn pdf_with_roles(inject: Option<&str>) -> Vec<u8> {
+    embedded_pdf(|doc, page| {
+        let destination = doc.add_object(dictionary! {"D"=>vec![page.into(),Object::from("Fit")]});
+        let names = doc.add_object(dictionary! {"Dests"=>dictionary!{
+            "Names"=>vec![Object::string_literal("top"),destination.into()]
+        }});
+        let additional = doc.add_object(
+            dictionary! {"O"=>dictionary!{"S"=>"GoTo","D"=>Object::string_literal("top")}},
+        );
+        let font =
+            doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica"});
+        let image = doc.add_object(Stream::new(
+            dictionary! {
+                "Type"=>"XObject","Subtype"=>"Image","ColorSpace"=>"DeviceGray",
+                "Width"=>1,"Height"=>1,"BitsPerComponent"=>8
+            },
+            vec![128],
+        ));
+        let form=doc.add_object(Stream::new(dictionary!{
+            "Type"=>"XObject","Subtype"=>"Form","BBox"=>vec![0.into(),0.into(),1.into(),1.into()]
+        },b"q Q".to_vec()));
+        let metadata = doc.add_object(Stream::new(
+            dictionary! {"Type"=>"Metadata","Subtype"=>"XML"},
+            b"<xmp/>".to_vec(),
+        ));
+        let trans = doc.add_object(dictionary! {});
+        doc.catalog_mut().unwrap().set("Names", names);
+        doc.catalog_mut().unwrap().set("Metadata", metadata);
+        let dict = doc.get_dictionary_mut(page).unwrap();
+        dict.set("AA", additional);
+        dict.set("Trans", trans);
+        dict.set(
+            "Resources",
+            dictionary! {
+                "Font"=>dictionary!{"F1"=>font},"XObject"=>dictionary!{"Im1"=>image,"Fm1"=>form}
+            },
+        );
+        let content = dict.get(b"Contents").unwrap().as_reference().unwrap();
+        if let Some(role) = inject {
+            let id = match role {
+                "Names" => names,
+                "NamedDestination" => destination,
+                "Additional" => additional,
+                "Font" => font,
+                "Image" => image,
+                "Form" => form,
+                "Metadata" => metadata,
+                "Content" => content,
+                "Trans" => trans,
+                _ => unreachable!(),
+            };
+            let dict = match doc.get_object_mut(id).unwrap() {
+                Object::Dictionary(d) => d,
+                Object::Stream(s) => &mut s.dict,
+                _ => unreachable!(),
+            };
+            dict.set("Invented", Object::string_literal(MARK));
+        }
+    })
+}
+
+#[test]
+fn ac3_pdf_nested_role_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("control.pdf"), pdf_with_roles(None)).unwrap();
+    round_trip(dir.path(), "control.pdf", "xmp");
+    for role in [
+        "Names",
+        "NamedDestination",
+        "Additional",
+        "Font",
+        "Image",
+        "Form",
+        "Metadata",
+        "Content",
+        "Trans",
+    ] {
+        blocked(vec![(&format!("{role}.pdf"), pdf_with_roles(Some(role)))]);
+    }
+}
+
+#[test]
+fn default_template_previews_and_printer_settings_block_publication() {
+    let fixture = |name| {
+        fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/sanitize")
+                .join(name),
+        )
+        .unwrap()
+    };
+    assert_refused(vec![
+        ("default.docx", fixture("default.docx"), "unchecked"),
+        ("default.pptx", fixture("default.pptx"), "embedded_metadata"),
+        ("printer.pptx", fixture("default.pptx"), "unchecked"),
+        ("default-poi.pptx", fixture("default-poi.pptx"), "unchecked"),
+    ]);
+}
+
+#[test]
+fn declared_office_extensions_do_not_authorize_new_vocabulary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for (name, bytes) in [
+        (
+            "word.docx",
+            office_parts(
+                "docx",
+                r#"<w:body xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"/>"#,
+                "",
+                &[],
+            ),
+        ),
+        (
+            "excel.xlsx",
+            office_parts(
+                "xlsx",
+                r#"<w:bookViews xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac"/><w:workbookProtection lockStructure="false"/>"#,
+                "",
+                &[],
+            ),
+        ),
+    ] {
+        fs::write(root.join(name), bytes).unwrap();
+        assert_eq!(run(root, &["inspect", name], true)["clean"], true);
+    }
+    blocked(vec![
+        (
+            "word.docx",
+            office_parts(
+                "docx",
+                r#"<w15:invented xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"/>"#,
+                "",
+                &[],
+            ),
+        ),
+        (
+            "excel.xlsx",
+            office_parts(
+                "xlsx",
+                r#"<w:bookViews xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac" x14ac:invented="1"/>"#,
+                "",
+                &[],
+            ),
+        ),
+    ]);
+    assert_refused(vec![
+        (
+            "locked.xlsx",
+            office_parts(
+                "xlsx",
+                r#"<w:workbookProtection lockStructure="1"/>"#,
+                "",
+                &[],
+            ),
+            "protected",
+        ),
+        (
+            "password.xlsx",
+            office_parts(
+                "xlsx",
+                r#"<w:workbookProtection workbookPassword="PRIVATE_MARKER"/>"#,
+                "",
+                &[],
+            ),
+            "protected",
+        ),
+    ]);
+}
+
+#[test]
+fn document_level_identifiers_are_counted_and_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let settings=br#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:rsids><w:rsidRoot w:val="PRIVATE_MARKER"/><w:rsid w:val="12345678"/></w:rsids><w:zoom w:val="bestFit"/></w:settings>"#;
+    let doc = office_parts(
+        "docx",
+        r#"<w:body><w:p w:rsidR="12345678"/></w:body>"#,
+        "",
+        &[("word/settings.xml", settings)],
+    );
+    let book = office_parts(
+        "xlsx",
+        r#"<w:fileVersion appName="PRIVATE_MARKER" rupBuild="2020"/><w:workbookPr defaultThemeVersion="12"/><w:calcPr calcId="1234" fullCalcOnLoad="1"/>"#,
+        "",
+        &[],
+    );
+    for (name, data, part, fields, preserved) in [
+        (
+            "ids.docx",
+            doc,
+            "word/settings.xml",
+            serde_json::json!({"revision_id":2}),
+            "bestFit",
+        ),
+        (
+            "app.xlsx",
+            book,
+            "xl/workbook.xml",
+            serde_json::json!({"application_version":1,"calculation_id":1,"theme_version":1}),
+            "fullCalcOnLoad",
+        ),
+    ] {
+        fs::write(root.join(name), &data).unwrap();
+        let report = run(root, &["inspect", name], true);
+        assert_eq!(report["fields"], fields);
+        let dest = format!("clean-{name}");
+        let result = run(root, &["strip", name, "-o", &dest], true);
+        assert_eq!(result["removed"], fields);
+        assert_eq!(run(root, &["inspect", &dest], true)["clean"], true);
+        let cleaned = body(name, &fs::read(root.join(dest)).unwrap());
+        let xml = std::str::from_utf8(&cleaned[part]).unwrap();
+        assert!(xml.contains(preserved) && !xml.contains(MARK));
+        if name.ends_with("docx") {
+            assert_eq!(
+                cleaned["word/document.xml"],
+                body(name, &data)["word/document.xml"]
+            );
+        }
+        assert!(fs::read(root.join(name)).unwrap() == data);
+    }
+}
+
+#[test]
+fn tagged_pdf_with_composite_font_and_graphics() {
+    let sample = |unknown: bool| {
+        embedded_pdf(|doc, page| {
+            // Use a real embedded subset and Unicode map, then exercise the CID
+            // dictionary and width-array forms independently of text rendering.
+            let ttf =
+                Document::load_mem(include_bytes!("../fixtures/sanitize/reportlab.pdf")).unwrap();
+            let stream = |key: &[u8]| {
+                ttf.objects
+                    .values()
+                    .find_map(|o| {
+                        o.as_dict()
+                            .ok()?
+                            .get_deref(key, &ttf)
+                            .ok()?
+                            .as_stream()
+                            .ok()
+                    })
+                    .unwrap()
+                    .clone()
+            };
+            let program = doc.add_object(stream(b"FontFile2"));
+            let unicode = doc.add_object(stream(b"ToUnicode"));
+            let mut descriptor =
+                dictionary! {"Type"=>"FontDescriptor","FontName"=>"Subset","FontFile2"=>program};
+            if unknown {
+                descriptor.set("Invented", Object::string_literal(MARK));
+            }
+            let descriptor = doc.add_object(descriptor);
+            let cid=doc.add_object(dictionary!{
+            "Type"=>"Font","Subtype"=>"CIDFontType2","BaseFont"=>"Subset","FontDescriptor"=>descriptor,
+            "CIDSystemInfo"=>dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0},
+            "CIDToGIDMap"=>"Identity","DW"=>1000,"W"=>vec![1.into(),Object::Array(vec![900.into(),920.into()])]
+        });
+            let font = doc.add_object(dictionary! {
+                "Type"=>"Font","Subtype"=>"Type0","Encoding"=>"Identity-H","BaseFont"=>"Subset",
+                "DescendantFonts"=>vec![cid.into()],"ToUnicode"=>unicode
+            });
+            let shading=doc.add_object(dictionary!{
+            "ShadingType"=>2,"ColorSpace"=>"DeviceGray","Coords"=>vec![0.into(),0.into(),1.into(),1.into()],
+            "Function"=>dictionary!{"FunctionType"=>2,"N"=>1,"Domain"=>vec![0.into(),1.into()]}
+        });
+            let tree = doc.new_object_id();
+            let entry = doc.add_object(
+                dictionary! {"Type"=>"StructElem","S"=>"P","P"=>tree,"Pg"=>page,"K"=>0},
+            );
+            doc.objects.insert(tree,dictionary!{
+            "Type"=>"StructTreeRoot","K"=>vec![entry.into()],
+            "ParentTree"=>dictionary!{"Nums"=>vec![0.into(),Object::Array(vec![entry.into()])]}
+        }.into());
+            let catalog = doc.catalog_mut().unwrap();
+            catalog.set("StructTreeRoot", tree);
+            catalog.set("Lang", Object::string_literal("ko-KR"));
+            catalog.set("MarkInfo", dictionary! {"Marked"=>true});
+            catalog.set("ViewerPreferences", dictionary! {"DisplayDocTitle"=>true});
+            let page = doc.get_dictionary_mut(page).unwrap();
+            page.set("StructParents", 0);
+            page.set(
+                "Group",
+                dictionary! {"Type"=>"Group","S"=>"Transparency","CS"=>"DeviceRGB"},
+            );
+            page.set("Resources",dictionary!{
+            "Shading"=>dictionary!{"S1"=>shading},
+            "Pattern"=>dictionary!{"P1"=>dictionary!{"Type"=>"Pattern","PatternType"=>2,"Shading"=>shading}},
+            "Font"=>dictionary!{"F1"=>font}
+        });
+        })
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bytes = sample(false);
+    fs::write(root.join("tagged.pdf"), &bytes).unwrap();
+    assert_eq!(
+        run(root, &["strip", "tagged.pdf", "-o", "copy.pdf"], true)["clean"],
+        true
+    );
+    assert!(
+        body("tagged.pdf", &bytes) == body("copy.pdf", &fs::read(root.join("copy.pdf")).unwrap())
+    );
+    blocked(vec![("descriptor.pdf", sample(true))]);
 }
