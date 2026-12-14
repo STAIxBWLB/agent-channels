@@ -194,6 +194,8 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             "  examples               Count enabled corrections",
             "  suggest <id>           Read one pending suggestion as JSON from stdin",
             "  Decisions and confirmation require the human review surface.",
+            "  Writes take the workspace inbox lock. The desktop app does not,",
+            "  so close it before import or suggest. On a conflict, reload.",
         ] {
             let _ = report.line(line);
             lines.push(line.to_string());

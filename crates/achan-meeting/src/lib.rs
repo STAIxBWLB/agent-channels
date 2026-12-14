@@ -30,6 +30,18 @@ pub enum Error {
     Original,
     HumanOnly,
     Unreviewed,
+    /// A suggestion request is malformed or does not fit the session. The
+    /// stored session is unaffected.
+    Request,
+    /// The workspace root or its configuration cannot be opened.
+    Workspace,
+    /// The writer lock cannot be taken.
+    Lock,
+    /// A new state or checkpoint file was not published. Nothing changed.
+    Publish,
+    /// The update was published but syncing its directory failed. It may be
+    /// visible now and lost after a crash. Reload before any retry.
+    Durability,
     Io,
 }
 
@@ -44,6 +56,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Kind {
     Note,
     Transcript,
+}
+
+/// Result of a tolerant scan. Unreadable sessions are only counted, never
+/// named, because their directory names and contents are untrusted.
+#[derive(Default, Serialize)]
+pub struct Listing {
+    pub sessions: Vec<Metadata>,
+    pub unreadable: usize,
 }
 
 pub struct Store {
@@ -82,26 +102,48 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(&fs::read(path)?).map_err(|_| Error::Invalid)
 }
 
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 fn write_json(path: &Path, value: &impl Serialize, create: bool) -> Result<()> {
+    publish(path, &encode(value)?, create, sync_dir)
+}
+
+/// Failures before the atomic rename are `Publish`: the target is untouched.
+/// A failure syncing the directory afterwards is `Durability`: the new bytes
+/// may already be visible, so callers must reload instead of assuming either.
+fn publish(
+    path: &Path,
+    bytes: &[u8],
+    create: bool,
+    sync: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     let parent = path.parent().ok_or(Error::Invalid)?;
-    let mut tmp = NamedTempFile::new_in(parent)?;
-    tmp.write_all(&encode(value)?)?;
-    tmp.as_file().sync_all()?;
+    let stage = || -> std::io::Result<NamedTempFile> {
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        Ok(tmp)
+    };
+    let tmp = stage().map_err(|_| Error::Publish)?;
     if create {
         tmp.persist_noclobber(path)
     } else {
         tmp.persist(path)
     }
-    .map_err(|_| Error::Io)?;
-    #[cfg(unix)]
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    .map_err(|_| Error::Publish)?;
+    sync(parent).map_err(|_| Error::Durability)
 }
 
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
-        let root = root.canonicalize()?;
-        let workspace = Workspace::load(&root).map_err(|_| Error::Invalid)?;
+        let root = root.canonicalize().map_err(|_| Error::Workspace)?;
+        let workspace = Workspace::load(&root).map_err(|_| Error::Workspace)?;
         Ok(Self { root, workspace })
     }
 
@@ -120,7 +162,7 @@ impl Store {
     }
 
     fn lock(&self) -> Result<File> {
-        self.workspace.lock().map_err(|_| Error::Io)
+        self.workspace.lock().map_err(|_| Error::Lock)
     }
 
     pub fn import(&self, input: impl Read, kind: Kind) -> Result<Metadata> {
@@ -194,15 +236,12 @@ impl Store {
             original_path,
             extra: Default::default(),
         };
-        let staging = tempdir_in(root.parent().ok_or(Error::Invalid)?)?;
-        let originals = staging.path().join("originals");
-        fs::create_dir(&originals)?;
-        let mut file = File::create_new(originals.join(format!("{}.txt", source.id)))?;
-        file.write_all(source.original_text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(unix)]
-        File::open(&originals)?.sync_all()?;
+        let parent = root.parent().ok_or(Error::Invalid)?;
+        let staging = tempdir_in(parent).map_err(|_| Error::Publish)?;
+        self.stage(staging.path(), &source).map_err(|e| match e {
+            Error::Durability | Error::Io => Error::Publish,
+            e => e,
+        })?;
         let session = Session {
             id,
             revision: new_id(),
@@ -217,11 +256,24 @@ impl Store {
             output_links: vec![],
             extra: Default::default(),
         };
-        write_json(&staging.path().join("state.json"), &session, true)?;
-        fs::rename(staging.path(), root.join(&session.id))?;
-        #[cfg(unix)]
-        File::open(&root)?.sync_all()?;
+        write_json(&staging.path().join("state.json"), &session, true).map_err(|e| match e {
+            Error::Durability => Error::Publish,
+            e => e,
+        })?;
+        fs::rename(staging.path(), root.join(&session.id)).map_err(|_| Error::Publish)?;
+        sync_dir(&root).map_err(|_| Error::Durability)?;
         Ok(session.metadata())
+    }
+
+    fn stage(&self, dir: &Path, source: &Source) -> Result<()> {
+        let originals = dir.join("originals");
+        fs::create_dir(&originals)?;
+        let mut file = File::create_new(originals.join(format!("{}.txt", source.id)))?;
+        file.write_all(source.original_text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        sync_dir(&originals)?;
+        Ok(())
     }
 
     fn verify(&self, id: &str, draft: &Draft) -> Result<()> {
@@ -282,7 +334,22 @@ impl Store {
         Ok(session)
     }
 
-    fn save(&self, mut session: Session) -> Result<Metadata> {
+    /// Publish under the lock only if the stored revision and every original
+    /// hash still match what the caller loaded. This guards against a writer
+    /// that bypassed the lock before this point, but it cannot serialize such
+    /// a writer: one that publishes after this check can still be overwritten.
+    fn save(&self, mut session: Session, expected: &str) -> Result<Metadata> {
+        let current = self.load(&session.id)?;
+        let originals = |s: &Session| {
+            s.draft
+                .sources
+                .iter()
+                .map(|x| (x.id.clone(), x.original_hash.clone()))
+                .collect::<Vec<_>>()
+        };
+        if current.revision != expected || originals(&current) != originals(&session) {
+            return Err(Error::Conflict);
+        }
         session.revision = new_id();
         session.updated_at = now();
         let path = self.checked(format!("{SESSIONS}/{}/state.json", session.id))?;
@@ -299,18 +366,31 @@ impl Store {
         Ok(format!("{SESSIONS}/{id}/state.json"))
     }
 
-    pub fn list(&self) -> Result<Vec<Metadata>> {
+    /// Root failures fail the scan. A failing session is counted as
+    /// unreadable so valid siblings stay visible. Direct reads stay strict.
+    pub fn list(&self) -> Result<Listing> {
         let root = self.checked(SESSIONS)?;
-        let mut list = vec![];
+        let mut list = Listing::default();
         if root.try_exists()? {
+            if !root.is_dir() {
+                return Err(Error::Invalid);
+            }
             for entry in fs::read_dir(root)? {
                 let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    list.push(self.show(entry.file_name().to_str().ok_or(Error::Invalid)?)?);
+                let Ok(kind) = entry.file_type() else {
+                    list.unreadable += 1;
+                    continue;
+                };
+                if kind.is_file() {
+                    continue;
+                }
+                match entry.file_name().to_str().map(|id| self.show(id)) {
+                    Some(Ok(meta)) => list.sessions.push(meta),
+                    _ => list.unreadable += 1,
                 }
             }
         }
-        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list.sessions.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(list)
     }
 
@@ -347,5 +427,76 @@ impl Store {
         }
         self.verify(id, &v.draft)?;
         Ok(v.content_hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store_with_session() -> (tempfile::TempDir, Store, Session) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("workspace.config.yaml"),
+            include_bytes!("../../../tests/fixtures/workspace.config.yaml"),
+        )
+        .unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let id = store.import(&b"SYNTHETIC note"[..], Kind::Note).unwrap().id;
+        let session = store.load(&id).unwrap();
+        (dir, store, session)
+    }
+
+    #[test]
+    fn save_refuses_a_stale_expected_revision() {
+        let (_dir, store, session) = store_with_session();
+        let id = session.id.clone();
+        let stored = store.load(&id).unwrap().revision;
+        assert!(matches!(
+            store.save(session, "stale-rev"),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(store.load(&id).unwrap().revision, stored);
+    }
+
+    #[test]
+    fn save_refuses_changed_original_hashes() {
+        let (_dir, store, mut session) = store_with_session();
+        let id = session.id.clone();
+        let expected = session.revision.clone();
+        session.draft.sources[0].original_hash = hash(b"SYNTHETIC other");
+        assert!(matches!(
+            store.save(session, &expected),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(store.load(&id).unwrap().revision, expected);
+    }
+
+    #[test]
+    fn failure_before_rename_is_publish_and_leaves_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, b"old").unwrap();
+        assert_eq!(
+            publish(&path, b"new", true, |_| Ok(())),
+            Err(Error::Publish)
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        let missing = dir.path().join("absent/state.json");
+        assert_eq!(
+            publish(&missing, b"new", false, |_| Ok(())),
+            Err(Error::Publish)
+        );
+    }
+
+    #[test]
+    fn sync_failure_after_rename_is_uncertain_durability() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, b"old").unwrap();
+        let failed = publish(&path, b"new", false, |_| Err(ErrorKind::Other.into()));
+        assert_eq!(failed, Err(Error::Durability));
+        // The replacement is already visible, so retrying blindly is unsafe.
+        assert_eq!(fs::read(&path).unwrap(), b"new");
     }
 }

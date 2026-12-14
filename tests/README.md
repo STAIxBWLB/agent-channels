@@ -55,3 +55,25 @@ example. Tests materialize these in a fresh temporary workspace.
   the library's verifier for the exact session, revision and action. The host
   owns authentication. The tests use synthetic verifier callbacks. There is
   no live identity integration or desktop change in this phase.
+- `list` skips a session it cannot read and keeps valid ones visible. JSON
+  output adds `partial` and an `unreadable` count. Human output adds a
+  "Partial scan" section. Names, paths and contents of skipped sessions are
+  never printed. A missing workspace or unreadable sessions directory still
+  fails. `show`, `path`, `version` and `suggest` stay strict for a damaged
+  session. Inspect it privately, restore it from backup or remove it.
+- Single writer: the offline CLI takes the inbox lock, but the desktop app does
+  not share it. Close the desktop app before `import` or `suggest`. Before
+  publishing, the CLI rechecks the stored revision and original hashes and
+  refuses a stale write with a conflict, leaving the other revision in place.
+  That recheck does not serialize a writer that skips the lock, and a later
+  publish by that writer can still overwrite this one. Shared writer
+  coordination with the desktop store remains a prerequisite for desktop
+  adoption.
+- Failure guidance separates workspace access, damaged session state, lock
+  contention, a failure before publication (nothing changed) and uncertain
+  durability (the update may already be visible but a directory sync failed).
+  After a publication failure, fix free space or permissions and retry. After
+  a conflict, run `show` again and retry only with the revision and hash it
+  reports. After a durability failure, run `list` or `show` first, because an
+  import may already have created its session. A rejected suggestion request
+  leaves the session unchanged.

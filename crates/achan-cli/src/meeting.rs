@@ -40,14 +40,31 @@ pub enum Meeting {
 
 pub fn reason(e: Error) -> &'static str {
     match e {
-        Error::Invalid => "invalid review data, check workspace configuration and session fields",
+        Error::Workspace => "workspace unavailable, check --workspace and workspace.config.yaml",
+        Error::Invalid => {
+            "invalid or damaged session state, check the session ID or restore state.json from backup"
+        }
+        Error::Request => {
+            "invalid suggestion request, the session is unchanged; check the JSON fields, suggestion ID, source ID and a passage that occurs exactly once"
+        }
         Error::Input => "invalid input, use UTF-8 text or a workspace TXT or Markdown file",
         Error::Limit => "source exceeds 2 MiB, import a smaller file",
         Error::Original => "original changed, restore its preserved bytes",
-        Error::Conflict => "review changed, reload the revision and source hash",
+        Error::Conflict => {
+            "review changed by another writer, reload the revision and source hash and retry"
+        }
         Error::HumanOnly => "human review required, use the meeting review surface",
         Error::Unreviewed => "incomplete review, resolve required suggestions first",
-        Error::Io => "review unavailable, check session ID and file access",
+        Error::Lock => {
+            "writer lock unavailable, close the desktop app or other writer and check state directory access"
+        }
+        Error::Publish => {
+            "update not published and nothing changed, fix free space or permissions, then retry"
+        }
+        Error::Durability => {
+            "update may be visible but not durably saved, an import may already have created its session, reload with list or show before any retry"
+        }
+        Error::Io => "session files unreadable, check file permissions",
     }
 }
 
@@ -91,10 +108,21 @@ pub fn run(root: &Path, command: &Meeting, report: &mut Report) -> Result<Value>
         Meeting::Show { id } => store.show(id)?,
         Meeting::List => {
             let list = store.list()?;
-            for item in &list {
+            for item in &list.sessions {
                 describe(report, item);
             }
-            return Ok(json!({"sessions":list}));
+            if list.unreadable > 0 {
+                report.section("Partial scan", None).kv(
+                    &[("Unreadable sessions", list.unreadable.to_string())],
+                    2,
+                    &Default::default(),
+                );
+            }
+            return Ok(json!({
+                "sessions": list.sessions,
+                "partial": list.unreadable > 0,
+                "unreadable": list.unreadable,
+            }));
         }
         Meeting::Path { id } => {
             let path = store.path(id)?;
@@ -129,13 +157,44 @@ pub fn run(root: &Path, command: &Meeting, report: &mut Report) -> Result<Value>
                 .take((4 * MAX_BYTES + 1) as u64)
                 .read_to_end(&mut bytes)?;
             if bytes.len() > 4 * MAX_BYTES {
-                return Err(Error::Invalid);
+                return Err(Error::Request);
             }
-            let request = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+            let request = serde_json::from_slice(&bytes).map_err(|_| Error::Request)?;
             store.suggest(id, request)?
         }
         Meeting::Decide { .. } | Meeting::Confirm { .. } => return Err(Error::HumanOnly),
     };
     describe(report, &metadata);
     Ok(json!(metadata))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_failure_has_distinct_guidance() {
+        let all = [
+            Error::Workspace,
+            Error::Invalid,
+            Error::Request,
+            Error::Input,
+            Error::Limit,
+            Error::Original,
+            Error::Conflict,
+            Error::HumanOnly,
+            Error::Unreviewed,
+            Error::Lock,
+            Error::Publish,
+            Error::Durability,
+            Error::Io,
+        ];
+        let texts: std::collections::HashSet<_> = all.into_iter().map(reason).collect();
+        assert_eq!(texts.len(), 13);
+        assert!(reason(Error::Durability).contains("reload"));
+        assert!(reason(Error::Durability).contains("already"));
+        assert!(reason(Error::Publish).contains("nothing changed"));
+        assert!(!reason(Error::Publish).contains("show"));
+        assert!(reason(Error::Request).contains("suggestion ID"));
+    }
 }
