@@ -140,27 +140,9 @@ support and a failed third check after the candidate was generated.
   data in `PieceInfo` block publication (`attachments` and `piece_info`).
   DCTDecode JPEG streams go through the raster inspector. A JPEG in a chain
   with additional filters and JPEG 2000 streams (JPXDecode) are `unchecked`.
-- For DOCX, XLSX and PPTX the standard core, extended and custom property parts
-  are replaced with empty roots. Other parts are preserved. The check covers
-  package structure and metadata, not full document rendering. Review comments,
-  tracked changes, signatures and protected documents prevent stripping.
-  Word people, PowerPoint authors, Excel pivot cache `refreshedBy` and
-  file-sharing `userName` trigger `people`. Workbook paths and local relationship
-  targets trigger `local_path`. No external target is opened.
-- The raster inspector checks OOXML JPEG and PNG parts, including thumbnails,
-  and PDF JPEG streams. Clean images can stay. Metadata in these images blocks
-  publication with `embedded_metadata`. Unreadable images and unsupported
-  thumbnail or media formats (including audio and video) give `unchecked`.
-- Embedded packages and OLE objects, including charts with embedded workbooks,
-  give `unchecked`. The same applies to custom XML stores except for a narrow
-  Word case. The bibliography `Sources` root must be empty, without text,
-  comments or processing instructions. Only `SelectedStyle`, `StyleName` and
-  `Version` attributes are allowed. Matching item properties may contain only a
-  datastore UUID and bibliography schema references. Populated bibliographies
-  block publication. Standard `docProps/custom.xml` remains eligible for cleaning.
-- Excel `printerSettings*.bin` is preserved without inspection and can contain
-  printer or server names. Review these separately, along with body text and
-  form values.
+- See the [OOXML refusal list](#ooxml-refusal-list) for DOCX, XLSX and PPTX.
+- Embedded PDF JPEG streams that contain metadata trigger `embedded_metadata`.
+  Unreadable JPEGs give `unchecked`.
 - JPEG metadata segments and PNG text, time and EXIF chunks are removed without
   re-encoding pixels. Embedded color profiles remain. Removing EXIF orientation
   may change how a viewer displays a photo.
@@ -172,3 +154,47 @@ support and a failed third check after the candidate was generated.
   Unsupported members block clearance. ZIP stripping is refused. Inputs and
   total archive expansion each have a 64 MiB limit. Archives allow 2048 entries
   and up to three nested levels.
+
+### OOXML refusal list
+
+For DOCX, XLSX and PPTX, `clean` means no reported metadata fields and no
+refusal in the table below. Other hidden fields can remain. Inspection checks
+package structure and parses XML. It does not render the document. Invalid
+packages, unreadable or encrypted entries and exceeded limits can produce
+an error instead of a report. No external target is opened.
+
+| Element, part or condition | Refusal label |
+| --- | --- |
+| DOCX element with a WordprocessingML `author` attribute (including Strict and alternate prefixes) | `tracked_changes` |
+| `ins`, `del`, `delText`, `delInstrText`, `conflictIns`, `conflictDel`, `moveFrom`, `moveTo`, `cellIns`, `cellDel`, `cellMerge`, `trackRevisions`, `revision` | `tracked_changes` |
+| `*Change`, `moveFromRange*`, `moveToRange*`, `customXml*RangeStart` or `customXml*RangeEnd`, even without a matching boundary | `tracked_changes` |
+| Part path containing `revision` or `trackedchange`, or type containing `revision` | `tracked_changes` |
+| Archive or member comments, part path containing `comment` or `/persons/`, type containing `comment`, `comment*` or `threadedComment` elements | `comments` |
+| `Signature` or part path or type containing `signature` | `signed` |
+| Part path containing `encrypt` | `encrypted` |
+| `documentProtection`, `writeProtection`, `workbookProtection`, `modifyVerifier`, `encryptedData` | `protected` |
+| `word/people.xml`, `ppt/authors.xml`, people relationships, `person`, `presenceInfo`, `authorLst`, `author` | `people` |
+| `permStart@ed`, `pivotCacheDefinition@refreshedBy`, `fileSharing@userName`, `customWorkbookView@name` | `people` |
+| `absPath`, file URIs, drive or network paths, local external or attached-template relationship targets | `local_path` |
+| Nonstandard `docProps/` parts other than thumbnails, or property types pointing outside the standard property parts | `unknown_properties` |
+| Metadata, comments or signatures in embedded JPEG or PNG images, including thumbnails | `embedded_metadata` |
+| Unreadable images, unsupported thumbnail or media formats, or missing or nonstandard thumbnail targets | `unchecked` |
+| `xl/connections.xml`, `ppt/tags/*`, `mailMerge`, `docVars` | `unchecked` |
+| Embedded packages, including workbooks in charts, OLE objects, `embeddings/`, nested ZIP or compound files and package or OLE relationships | `unchecked` |
+| Custom XML stores and relationships outside the empty Word bibliography exception below | `unchecked` |
+
+Part and type matching ignores case. Types include relationship `Type` and
+`ContentType`. The standard property parts are `docProps/core.xml`,
+`docProps/app.xml` and `docProps/custom.xml`. Stripping replaces them with
+empty roots and preserves other parts.
+
+The empty Word bibliography exception requires a childless `Sources` root in
+the bibliography namespace with no text, comments or processing instructions.
+Only `SelectedStyle`, `StyleName` and `Version` attributes are allowed.
+Matching item properties may contain only a datastore UUID and bibliography
+schema references. Populated bibliographies block publication.
+
+Plain table layout (`vMerge` and `gridSpan`) and Excel `sheetProtection` are
+allowed and preserved. Excel `printerSettings*.bin` is copied without inspecting
+its settings and may contain printer or server names. Review these separately
+along with body text and form values.

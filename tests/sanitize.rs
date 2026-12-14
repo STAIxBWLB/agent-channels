@@ -630,7 +630,7 @@ fn clean_embedded_media_and_ordinary_properties_remain_supported() {
         <property name="PRIVATE_MARKER"/></Properties>"#;
     let word = office_parts(
         "docx",
-        "",
+        r#"<w:body><w:p><w:customXml w:element="item"/></w:p></w:body>"#,
         MARK,
         &[
             ("word/media/clean.jpg", &jpeg(false)),
@@ -817,4 +817,154 @@ fn thumbnail_uses_the_same_raster_policy() {
             "unchecked",
         ),
     ]);
+}
+
+#[test]
+fn word_revision_markup_blocks_publication() {
+    let tracked = r#"<w:body><w:p>
+        <w:customXmlInsRangeStart w:id="1" w:author="PRIVATE_MARKER"/>
+        <w:customXml w:element="item"><w:r><w:t>sample</w:t></w:r></w:customXml>
+        <w:customXmlInsRangeEnd w:id="1"/>
+    </w:p></w:body>"#;
+    let doc = |markup: &str| office_parts("docx", markup, "", &[]);
+    let merge = r#"<w:cellMerge w:author="PRIVATE_MARKER"/>"#;
+    let alias = r#"<w:other xmlns:a="http://schemas.openxmlformats.org/wordprocessingml/2006/main" a:author="PRIVATE_MARKER"/>"#;
+    let strict = r#"<w:other xmlns:a="http://purl.oclc.org/ooxml/wordprocessingml/main" a:author="PRIVATE_MARKER"/>"#;
+    assert_refused(vec![
+        ("range.docx", doc(tracked), "tracked_changes"),
+        ("merge.docx", doc(merge), "tracked_changes"),
+        ("author.docx", doc(alias), "tracked_changes"),
+        ("strict.docx", doc(strict), "tracked_changes"),
+    ]);
+    // Check each boundary alone too. A missing partner must not hide a revision.
+    for tag in [
+        "customXmlInsRangeStart",
+        "customXmlInsRangeEnd",
+        "customXmlDelRangeStart",
+        "customXmlDelRangeEnd",
+        "customXmlMoveFromRangeStart",
+        "customXmlMoveFromRangeEnd",
+        "customXmlMoveToRangeStart",
+        "customXmlMoveToRangeEnd",
+        "customXmlConflictInsRangeStart",
+        "customXmlConflictInsRangeEnd",
+        "customXmlConflictDelRangeStart",
+        "customXmlConflictDelRangeEnd",
+        "conflictIns",
+        "conflictDel",
+        "cellMerge",
+        "delInstrText",
+    ] {
+        let namespace = if tag.starts_with("conflict") || tag.starts_with("customXmlConflict") {
+            "http://schemas.microsoft.com/office/word/2010/wordml"
+        } else {
+            "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        };
+        let markup =
+            format!(r#"<w:body><w:p><r:{tag} xmlns:r="{namespace}" w:id="1"/></w:p></w:body>"#);
+        let file = format!("{tag}.docx");
+        assert_refused(vec![(&file, doc(&markup), "tracked_changes")]);
+    }
+}
+
+#[test]
+fn word_write_protection_in_settings_blocks_publication() {
+    let settings = br#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:writeProtection w:recommended="1"/></w:settings>"#;
+    let doc = office_parts("docx", "", "", &[("word/settings.xml", settings)]);
+    assert_refused(vec![("protected.docx", doc, "protected")]);
+}
+
+#[test]
+fn office_identity_protection_and_hidden_parts_are_refused() {
+    let word_settings = |settings: &str| {
+        let xml = format!(
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{settings}</w:settings>"#
+        );
+        office_parts("docx", "", "", &[("word/settings.xml", xml.as_bytes())])
+    };
+    let permission = office_parts(
+        "docx",
+        r#"<w:permStart w:ed="PRIVATE_MARKER" w:id="1"/>"#,
+        "",
+        &[],
+    );
+    let view = office_parts(
+        "xlsx",
+        r#"<w:customWorkbookView name="PRIVATE_MARKER"/>"#,
+        "",
+        &[],
+    );
+    let connections = office_parts(
+        "xlsx",
+        "",
+        "",
+        &[(
+            "xl/connections.xml",
+            br#"<connections><connection name="PRIVATE_MARKER"/></connections>"#,
+        )],
+    );
+    let tags = office_parts(
+        "pptx",
+        "",
+        "",
+        &[(
+            "ppt/tags/tag1.xml",
+            br#"<tagLst><tag val="PRIVATE_MARKER"/></tagLst>"#,
+        )],
+    );
+    assert_refused(vec![
+        (
+            "modify.pptx",
+            office_parts("pptx", "<w:modifyVerifier/>", "", &[]),
+            "protected",
+        ),
+        ("permission.docx", permission, "people"),
+        ("view.xlsx", view, "people"),
+        ("connections.xlsx", connections, "unchecked"),
+        (
+            "merge.docx",
+            word_settings(
+                r#"<w:mailMerge><w:connectString w:val="PRIVATE_MARKER"/></w:mailMerge>"#,
+            ),
+            "unchecked",
+        ),
+        (
+            "vars.docx",
+            word_settings(r#"<w:docVars><w:docVar w:name="PRIVATE_MARKER"/></w:docVars>"#),
+            "unchecked",
+        ),
+        ("tags.pptx", tags, "unchecked"),
+    ]);
+}
+
+#[test]
+fn ordinary_office_layout_and_sheet_protection_are_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = office(
+        "docx",
+        r#"<w:body><w:tbl><w:tr><w:tc><w:tcPr><w:vMerge/><w:gridSpan w:val="2"/></w:tcPr></w:tc></w:tr></w:tbl></w:body>"#,
+    );
+    let sheet = b"<worksheet><sheetProtection sheet=\"1\"/></worksheet>";
+    let book = office_parts("xlsx", "", MARK, &[("xl/worksheets/sheet1.xml", sheet)]);
+    for (name, bytes) in [
+        ("table.docx", doc),
+        ("sheet.xlsx", book),
+        ("deck.pptx", office("pptx", "<w:sldIdLst/>")),
+    ] {
+        fs::write(dir.path().join(name), bytes).unwrap();
+        let copy = round_trip(dir.path(), name, "author");
+        let part = match name {
+            "sheet.xlsx" => "xl/worksheets/sheet1.xml",
+            "table.docx" => "word/document.xml",
+            _ => "ppt/presentation.xml",
+        };
+        let payload = |data| {
+            let mut zip = zip::ZipArchive::new(Cursor::new(data)).unwrap();
+            std::io::read_to_string(zip.by_name(part).unwrap()).unwrap()
+        };
+        assert_eq!(
+            payload(copy),
+            payload(fs::read(dir.path().join(name)).unwrap())
+        );
+    }
 }

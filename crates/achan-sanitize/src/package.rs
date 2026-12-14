@@ -131,6 +131,9 @@ fn check_part(name: &str, data: &[u8], report: &mut Report) {
     if matches!(name, "word/people.xml" | "ppt/authors.xml") {
         report.refuse("people")
     }
+    if name == "xl/connections.xml" || name.starts_with("ppt/tags/") {
+        report.refuse("unchecked")
+    }
     // Nested packages and compound documents can also have generic .bin names.
     const ZIP: &[u8] = &[80, 75, 3, 4];
     const CFB: &[u8] = &[208, 207, 17, 224, 161, 177, 26, 225];
@@ -215,6 +218,16 @@ fn relationship(node: roxmltree::Node<'_, '_>, files: &Files, report: &mut Repor
     }
 }
 
+// Word files can bind the same namespace to different prefixes.
+fn word_attribute(node: roxmltree::Node<'_, '_>, name: &str) -> bool {
+    [
+        "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+        "http://purl.oclc.org/ooxml/wordprocessingml/main",
+    ]
+    .iter()
+    .any(|&ns| node.has_attribute((ns, name)))
+}
+
 fn office(files: &Files, report: &mut Report) -> Result<()> {
     let (part, tag, ty) = match report.format {
         "docx" => ("word/document.xml", "document", "wordprocessingml.document"),
@@ -287,10 +300,15 @@ fn office(files: &Files, report: &mut Report) -> Result<()> {
                 relationship(node, files, report)
             }
             if matches!(tag, "person" | "presenceInfo" | "authorLst" | "author")
-                || (tag == "pivotCacheDefinition" && node.attribute("refreshedBy").is_some())
-                || (tag == "fileSharing" && node.attribute("userName").is_some())
+                || (tag == "pivotCacheDefinition" && node.has_attribute("refreshedBy"))
+                || (tag == "fileSharing" && node.has_attribute("userName"))
+                || (tag == "customWorkbookView" && node.has_attribute("name"))
+                || (tag == "permStart" && (word_attribute(node, "ed") || node.has_attribute("ed")))
             {
                 report.refuse("people")
+            }
+            if matches!(tag, "mailMerge" | "docVars") {
+                report.refuse("unchecked")
             }
             if tag.starts_with("comment") || tag == "threadedComment" {
                 report.refuse("comments")
@@ -300,13 +318,21 @@ fn office(files: &Files, report: &mut Report) -> Result<()> {
                 "ins"
                     | "del"
                     | "delText"
+                    | "delInstrText"
+                    | "conflictIns"
+                    | "conflictDel"
                     | "moveFrom"
                     | "moveTo"
                     | "trackRevisions"
                     | "revision"
                     | "cellIns"
                     | "cellDel"
-            ) || tag.ends_with("Change")
+                    | "cellMerge"
+            ) || (report.format == "docx" && word_attribute(node, "author"))
+                || tag.ends_with("Change")
+                // A custom XML revision can span markup without an ins/del wrapper.
+                || (tag.starts_with("customXml")
+                    && (tag.ends_with("RangeStart") || tag.ends_with("RangeEnd")))
                 || tag.starts_with("moveFromRange")
                 || tag.starts_with("moveToRange")
             {
@@ -317,7 +343,11 @@ fn office(files: &Files, report: &mut Report) -> Result<()> {
             }
             if matches!(
                 tag,
-                "documentProtection" | "workbookProtection" | "encryptedData"
+                "modifyVerifier"
+                    | "writeProtection"
+                    | "documentProtection"
+                    | "workbookProtection"
+                    | "encryptedData"
             ) {
                 report.refuse("protected")
             }
