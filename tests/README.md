@@ -160,7 +160,14 @@ desktop support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/
   headers must agree on member names.
 - Fresh ZIP headers discard extra fields and comments. Each local or central
   header containing extra data counts once in `container_data`, as does each
-  archive or member comment. Document comments still block publication.
+  archive or member comment. The inspector also counts each interior gap
+  between ZIP records and each unused tail after a DEFLATE stream within
+  its declared payload. Document comments still block publication.
+- The inspector checks local records and central directory entries in
+  physical order, including 32-bit data descriptors with or without a signature.
+  Overlapping records and inconsistent descriptor flags, CRCs or sizes
+  block publication. Stored and DEFLATE members must decode to the declared
+  size and CRC within the shared expansion limit.
 - Internal targets must resolve to package members. External relationships
   can only be hyperlinks with parsed HTTP, HTTPS or mailto URIs.
 - The [namespace table](../crates/achan-sanitize/src/package/namespaces.txt)
@@ -178,11 +185,13 @@ desktop support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/
   Element rules use both namespace URI and local name. A DrawingML
   `moveTo` draws a path and passes. A WordprocessingML `moveTo` is a
   tracked change and blocks publication. Headers, footers, notes, drawings
-  and charts use the same checks. Plain
-  table layout, worksheet `sheetProtection` and inactive workbook protection
-  survive. Review comments,
-  Word revision markup and author attributes, named permissions, personal
-  workbook views, document or workbook protection and signatures block copies.
+  and charts use the same checks. Plain table layout, worksheet
+  `sheetProtection` and inactive workbook protection survive. Review comments,
+  Word and spreadsheet revision markup, Word author attributes, named
+  permissions, personal workbook views, document or workbook protection
+  and signatures block copies.
+  SpreadsheetML `cellMerge` is refused as a tracked change. Ordinary merged
+  cells (`mergeCells` and `mergeCell`) survive.
 - Cleaning replaces the standard core, application and custom property parts
   with empty roots. [Identifier rules](../crates/achan-sanitize/src/package/identifiers.rs)
   count Word document, revision and numbering context IDs and Excel application,

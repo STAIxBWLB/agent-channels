@@ -57,9 +57,9 @@ Broader support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/
 
 The `doc-sanitize-report-v1` report gives field names and counts.
 `container_data` counts data discarded when rebuilding a file, such as
-ZIP comments or extra fields. This makes the input non-clean and allows a
-verified copy when there are no refusals. An unrecognized component that
-would remain gives `unchecked` and blocks the copy.
+ZIP comments, extra fields and gaps between records. This makes the input
+non-clean and allows a verified copy when there are no refusals. An
+unrecognized component that would remain gives `unchecked` and blocks the copy.
 
 `clean` means the policy recognized every component and found no metadata
 fields or refusals. A successful `strip` reports the changes in `removed`

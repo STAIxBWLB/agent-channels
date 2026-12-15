@@ -516,6 +516,39 @@ fn document_level_identifiers_are_counted_and_removed() {
     }
 }
 
+#[test]
+fn ac3_spreadsheet_revisions_block_publication() {
+    let workbook = |markup: &str| {
+        let xml = format!(
+            r#"<s:worksheet xmlns:s="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><s:sheetData/>{markup}</s:worksheet>"#
+        );
+        office_parts(
+            "xlsx",
+            "",
+            "",
+            &[("xl/worksheets/sheet1.xml", xml.as_bytes())],
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let control = workbook(r#"<s:mergeCells><s:mergeCell ref="A1:B1"/></s:mergeCells>"#);
+    fs::write(dir.path().join("control.xlsx"), &control).unwrap();
+    assert_eq!(
+        run(dir.path(), &["inspect", "control.xlsx"], true)["clean"],
+        true
+    );
+    run(
+        dir.path(),
+        &["strip", "control.xlsx", "-o", "copy.xlsx"],
+        true,
+    );
+    assert!(body(&control) == body(&fs::read(dir.path().join("copy.xlsx")).unwrap()));
+    for tag in ["cellIns", "cellDel", "cellMerge", "revision"] {
+        let name = format!("{tag}.xlsx");
+        let book = workbook(&format!(r#"<s:{tag} id="PRIVATE_MARKER"/>"#));
+        assert_refused(vec![(&name, book, "tracked_changes")]);
+    }
+}
+
 fn container_copies(cases: Vec<(&str, Vec<u8>, u64)>) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -537,6 +570,165 @@ fn container_copies(cases: Vec<(&str, Vec<u8>, u64)>) {
         assert!(fs::read(root.join(name)).unwrap() == data);
         assert!(body(&data) == body(&copy));
     }
+}
+
+// Move the directory and all affected local offsets so the reader can still
+// open every member. The inserted bytes aren't part of any member.
+fn zip_gap(mut bytes: Vec<u8>, between: bool) -> Vec<u8> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let cd = zip.central_directory_start() as usize;
+    let at = if between {
+        zip.by_index(1).unwrap().header_start() as usize
+    } else {
+        cd
+    };
+    let mut offsets = vec![];
+    for i in 0..zip.len() {
+        let file = zip.by_index(i).unwrap();
+        if file.header_start() >= at as u64 {
+            offsets.push((
+                file.central_header_start() as usize + 42,
+                file.header_start() as usize,
+            ));
+        }
+    }
+    drop(zip);
+    offsets.push((bytes.len() - 22 + 16, cd));
+    for (field, offset) in offsets {
+        bytes[field..field + 4].copy_from_slice(&((offset + MARK.len()) as u32).to_le_bytes());
+    }
+    bytes.splice(at..at, MARK.bytes());
+    bytes
+}
+
+#[test]
+fn ac3_zip_gap_between_members() {
+    let plain = office_parts("docx", "", "", &[]);
+    let poi = include_bytes!("../fixtures/sanitize/poi.docx");
+    container_copies(vec![
+        ("between.docx", zip_gap(plain, true), 1),
+        ("after-descriptor.docx", zip_gap(poi.to_vec(), true), 1),
+    ]);
+}
+
+#[test]
+fn ac3_zip_gap_before_directory() {
+    let plain = office_parts("xlsx", "", "", &[]);
+    container_copies(vec![
+        ("tail.xlsx", zip_gap(plain.clone(), false), 1),
+        ("both.xlsx", zip_gap(zip_gap(plain, true), false), 2),
+    ]);
+}
+
+#[test]
+fn ac3_zip_gap_after_deflate_stream() {
+    let mut bytes = zip_gap(office_parts("docx", "", "", &[]), true);
+    let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let cd = zip.central_directory_start() as usize;
+    let first = zip.by_index(0).unwrap();
+    assert_eq!(first.compression(), zip::CompressionMethod::Deflated);
+    let size = first.compressed_size() as usize + MARK.len();
+    drop(first);
+    drop(zip);
+    // A reader may finish the stream before its declared compressed size.
+    for at in [18, cd + 20] {
+        bytes[at..at + 4].copy_from_slice(&(size as u32).to_le_bytes());
+    }
+    container_copies(vec![("padded.docx", bytes, 1)]);
+}
+
+#[test]
+fn zip_stored_member_is_inspected() {
+    let mut zip = ZipWriter::new(Cursor::new(vec![]));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("doc.docx", options).unwrap();
+    zip.write_all(&office("docx", "")).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("stored.zip"),
+        zip.finish().unwrap().into_inner(),
+    )
+    .unwrap();
+    let report = run(tmp.path(), &["inspect", "stored.zip"], true);
+    assert_eq!(report["fields"], serde_json::json!({"author": 1}));
+    assert_eq!(report["refusals"], serde_json::json!(["zip_container"]));
+}
+
+#[test]
+fn zip_member_size_and_crc_must_match() {
+    let plain = office_parts("docx", "", "", &[]);
+    let cd = zip::ZipArchive::new(Cursor::new(&plain))
+        .unwrap()
+        .central_directory_start() as usize;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for (name, local, central) in [("crc.docx", 14, 16), ("size.docx", 22, 24)] {
+        let mut bytes = plain.clone();
+        bytes[local] ^= 1;
+        bytes[cd + central] ^= 1;
+        fs::write(root.join(name), &bytes).unwrap();
+        run(root, &["inspect", name], false);
+        run(root, &["strip", name, "-o", "copy.docx"], false);
+        assert!(!root.join("copy.docx").exists());
+        assert_eq!(fs::read(root.join(name)).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn ac3_zip_descriptor_boundaries() {
+    let poi = include_bytes!("../fixtures/sanitize/poi.docx");
+    let cd = zip::ZipArchive::new(Cursor::new(poi))
+        .unwrap()
+        .central_directory_start() as usize;
+    assert_eq!(poi[cd - 16..cd - 12], [80, 75, 7, 8]);
+    let mut bad = poi.to_vec();
+    bad[cd - 12] ^= 1;
+    let mut flags = poi.to_vec();
+    flags[6] ^= 8;
+    blocked(vec![("bad-crc.docx", bad), ("flags.docx", flags)]);
+
+    // The four-byte descriptor signature is optional.
+    let mut unsigned = poi.to_vec();
+    unsigned.drain(cd - 16..cd - 12);
+    let offset = unsigned.len() - 22 + 16;
+    unsigned[offset..offset + 4].copy_from_slice(&((cd - 4) as u32).to_le_bytes());
+    container_copies(vec![("unsigned.docx", zip_gap(unsigned, false), 1)]);
+}
+
+#[test]
+fn ac3_zip_physical_record_order_and_overlap() {
+    let mut bytes = office_parts("docx", "", "", &[]);
+    let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let cd = zip.central_directory_start() as usize;
+    let second = zip.by_index(1).unwrap().central_header_start() as usize;
+    let size = zip.by_index(0).unwrap().compressed_size() as u32;
+    drop(zip);
+    let end = bytes.len() - 22;
+    let mut overlap = bytes.clone();
+    for at in [18, cd + 20] {
+        overlap[at..at + 4].copy_from_slice(&(size + 1).to_le_bytes());
+    }
+    // Rotate only the directory. Physical file order and payloads stay intact.
+    bytes[cd..end].rotate_left(second - cd);
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("ordered.docx"), &bytes).unwrap();
+    assert_eq!(
+        run(tmp.path(), &["inspect", "ordered.docx"], true)["clean"],
+        true
+    );
+    blocked(vec![("overlap.docx", overlap)]);
+}
+
+#[test]
+fn ac3_zip_gap_after_directory_entries() {
+    let mut bytes = office_parts("pptx", "", "", &[]);
+    let end = bytes.len() - 22;
+    let cd = zip::ZipArchive::new(Cursor::new(&bytes))
+        .unwrap()
+        .central_directory_start() as usize;
+    bytes[end + 12..end + 16].copy_from_slice(&((end - cd + MARK.len()) as u32).to_le_bytes());
+    bytes.splice(end..end, MARK.bytes());
+    container_copies(vec![("directory.pptx", bytes, 1)]);
 }
 
 // Put the extra field on the last member. Local and central headers have

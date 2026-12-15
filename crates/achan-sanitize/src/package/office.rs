@@ -524,7 +524,8 @@ fn explain_element(node: Node, report: &mut Report) {
             && (tag.ends_with("RangeStart") || tag.ends_with("RangeEnd")))
         || tag.starts_with("moveFromRange")
         || tag.starts_with("moveToRange");
-    if (word && revision) || (report.format == "docx" && word_attribute(node, "author")) {
+    if ((word || sheet) && revision) || (report.format == "docx" && word_attribute(node, "author"))
+    {
         report.refuse("tracked_changes");
     }
     if node.has_tag_name(("http://www.w3.org/2000/09/xmldsig#", "Signature")) {
