@@ -75,7 +75,7 @@ use Role::*;
 // Tests enumerate the same table, including roles with no permitted keys.
 type Keys = &'static [(&'static str, Role)];
 pub(super) const DICTIONARIES: &[(Role, Keys)] = &[
-    // lopdf consumes the cross-reference layout and Prev chain. Classify
+    // The raw reader consumes the cross-reference layout and Prev chain. Classify
     // every remaining entry of both classic and stream trailers.
     (
         Trailer,
@@ -84,7 +84,6 @@ pub(super) const DICTIONARIES: &[(Role, Keys)] = &[
             ("Info", Info),
             ("ID", DocumentId),
             ("Size", Integer),
-            ("Type", Name("XRef")),
         ],
     ),
     (

@@ -679,3 +679,154 @@ fn ac3_producer_pdfs() {
         assert_eq!(pages(bytes), pages(&copy), "{name}");
     }
 }
+
+fn encrypted() -> Vec<u8> {
+    use lopdf::{EncryptionState, EncryptionVersion, Permissions};
+    let mut doc = Document::load_mem(&pdf(dictionary! {})).unwrap();
+    doc.trailer
+        .set("ID", vec![Object::string_literal("fixture"); 2]);
+    let state = EncryptionState::try_from(EncryptionVersion::V1 {
+        document: &doc,
+        owner_password: "owner",
+        user_password: "",
+        permissions: Permissions::empty(),
+    })
+    .unwrap();
+    doc.encrypt(&state).unwrap();
+    let mut bytes = vec![];
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn recognized_links_and_internal_destinations_survive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let pdf = embedded_pdf(|d, p| {
+        let dest = vec![Object::Reference(p), Object::from("Fit")];
+        let go = d.add_object(dictionary! {"S"=>"GoTo","D"=>dest.clone()});
+        let uri = d.add_object(dictionary! {
+            "S" => "URI", "URI" => Object::string_literal("HTTPS://example.invalid/"),
+            "Next" => vec![go.into()]
+        });
+        let link = d.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Link", "P" => p, "A" => uri,
+            "Rect" => vec![0.into(),0.into(),5.into(),5.into()]
+        });
+        let page = d.get_dictionary_mut(p).unwrap();
+        page.set("Annots", vec![link.into()]);
+        page.set("AA", dictionary! {"O"=>go});
+        let tree = d.add_object(
+            dictionary! {"Names"=>vec![Object::string_literal("first"),Object::Array(dest)]},
+        );
+        let outlines = d.new_object_id();
+        let item = d.add_object(
+            dictionary! {"Parent"=>outlines,"Title"=>Object::string_literal("First"),"A"=>go},
+        );
+        d.objects.insert(
+            outlines,
+            dictionary! {"Type"=>"Outlines","First"=>item,"Last"=>item,"Count"=>1}.into(),
+        );
+        let root = d.catalog_mut().unwrap();
+        root.set("Outlines", outlines);
+        root.set("Names", dictionary! {"Dests"=>tree});
+        root.set("OpenAction", uri);
+    });
+    fs::write(root.join("links.pdf"), &pdf).unwrap();
+    assert_eq!(run(root, &["inspect", "links.pdf"], true)["clean"], true);
+    run(root, &["strip", "links.pdf", "-o", "copy.pdf"], true);
+    let copy = Document::load_mem(&fs::read(root.join("copy.pdf")).unwrap()).unwrap();
+    let open = copy
+        .catalog()
+        .unwrap()
+        .get_deref(b"OpenAction", &copy)
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    assert_eq!(
+        open.get(b"URI").unwrap().as_str().unwrap(),
+        b"HTTPS://example.invalid/"
+    );
+    assert!(open.has(b"Next"));
+}
+
+#[test]
+fn ambiguous_or_protected_files_do_not_publish() {
+    let mut offset = classic("", "", "", "", "");
+    let entry = offset.windows(10).position(|w| w == b"0000000009").unwrap();
+    offset[entry + 9] = b'8';
+    let mut length = classic("", "", "", "", "");
+    let pos = length.windows(8).position(|w| w == b"/Length ").unwrap() + 8;
+    length[pos] = b'1';
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, data) in [
+        ("offset.pdf", offset),
+        ("length.pdf", length),
+        ("unknown.pdf", classic("", "PRIVATE_MARKER", "", "", "")),
+        (
+            "duplicate.pdf",
+            classic("", "", "/La#6Eg (a) /Lang (b)", "", ""),
+        ),
+        ("encrypted.pdf", encrypted()),
+        (
+            "signed.pdf",
+            pdf(dictionary! {"Perms"=>dictionary!{"DocMDP"=>dictionary!{"Type"=>"Sig"}}}),
+        ),
+    ] {
+        fs::write(tmp.path().join(name), &data).unwrap();
+        run(tmp.path(), &["strip", name, "-o", "copy.pdf"], false);
+        assert!(!tmp.path().join("copy.pdf").exists());
+        assert_eq!(fs::read(tmp.path().join(name)).unwrap(), data);
+    }
+}
+
+#[test]
+fn inspected_jpeg_and_zip_members() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = image_pdf(jpeg(false), "DCTDecode".into());
+    fs::write(root.join("image.pdf"), source).unwrap();
+    assert_eq!(run(root, &["inspect", "image.pdf"], true)["clean"], true);
+    run(root, &["strip", "image.pdf", "-o", "copy.pdf"], true);
+    fs::write(
+        root.join("outer.zip"),
+        archive(&[("file.pdf", &pdf(dictionary! {}))]),
+    )
+    .unwrap();
+    let report = run(root, &["inspect", "outer.zip"], true);
+    assert_eq!(report["fields"]["author"], 1);
+    assert_eq!(report["fields"]["xmp"], 1);
+    assert_eq!(report["refusals"], serde_json::json!(["zip_container"]));
+}
+
+#[test]
+fn fixed_header_and_comment_boundaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut data = classic("\n%1234", "", "", "", "");
+    data[10..14].copy_from_slice(&[147, 163, 172, 188]);
+    for eol in [b"".as_slice(), b"\r", b"\n", b"\r\n"] {
+        fs::write(root.join("input.pdf"), [data.as_slice(), eol].concat()).unwrap();
+        assert_eq!(run(root, &["inspect", "input.pdf"], true)["clean"], true);
+    }
+    run(root, &["strip", "input.pdf", "-o", "copy.pdf"], true);
+    let bytes = fs::read(root.join("copy.pdf")).unwrap();
+    assert!(bytes.starts_with(b"%PDF-1.7\n%"));
+    assert_eq!(bytes[10..14], Document::new().binary_mark);
+    let mut comment = classic("", "", "", "", "");
+    let end = comment.len() - 5;
+    comment.splice(end..end, b"% PRIVATE_MARKER\n".iter().copied());
+    discarded(comment, MARK.as_bytes());
+}
+
+#[test]
+fn xref_stream_trailer_data_is_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = embedded_pdf(|doc, _| {
+        let value = doc.add_object(Object::string_literal(MARK));
+        doc.trailer.set("Invented", value);
+    });
+    fs::write(tmp.path().join("stream.pdf"), data).unwrap();
+    let copy = round_trip(tmp.path(), "stream.pdf", "container_data");
+    assert!(!Document::load_mem(&copy).unwrap().trailer.has(b"Invented"));
+}

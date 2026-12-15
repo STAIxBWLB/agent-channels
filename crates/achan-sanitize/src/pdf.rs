@@ -1,3 +1,4 @@
+mod raw;
 mod roles;
 
 use super::{Error, Report, Result};
@@ -5,68 +6,13 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 use roles::Role::{self, *};
 use std::collections::BTreeSet;
 
-fn load(data: &[u8]) -> Result<Document> {
-    let mut doc = Document::load_mem(data).map_err(|_| Error::Invalid)?;
-    if doc.was_encrypted() || doc.trailer.has(b"Encrypt") {
-        return Err(Error::Refused);
-    }
-    if doc.catalog().is_err()
-        || doc.get_pages().is_empty()
-        || doc
-            .traverse_objects(|_| {})
-            .iter()
-            .any(|id| !doc.objects.contains_key(id))
-    {
-        return Err(Error::Invalid);
-    }
-    Ok(doc)
-}
-
-// Bound the parser to the PDF even if a long suffix hides its last startxref
-// from lopdf's backward search. Keep one optional line ending with the EOF.
-fn payload(bytes: &[u8]) -> Result<(&[u8], usize)> {
-    let start = bytes
-        .windows(5)
-        .position(|part| part == b"%PDF-")
-        .ok_or(Error::Invalid)?;
-    let data = &bytes[start..];
-    let marker = data
-        .windows(5)
-        .enumerate()
-        .rev()
-        .find_map(|(at, part)| {
-            if part != b"%%EOF" {
-                return None;
-            }
-            // Match the final startxref record, not a stray marker in the suffix.
-            let mut tokens = data[at.saturating_sub(32)..at]
-                .rsplit(u8::is_ascii_whitespace)
-                .filter(|s| !s.is_empty());
-            let offset = tokens.next()?;
-            (offset.iter().all(u8::is_ascii_digit) && tokens.next()? == b"startxref").then_some(at)
-        })
-        .ok_or(Error::Invalid)?;
-    let rest = &data[marker + 5..];
-    let suffix = rest
-        .strip_prefix(b"\r\n")
-        .or_else(|| rest.strip_prefix(b"\n"))
-        .or_else(|| rest.strip_prefix(b"\r"))
-        .unwrap_or(rest);
-    let count = usize::from(start != 0) + usize::from(!suffix.is_empty());
-    Ok((&data[..marker + 5], count))
-}
-
 pub(super) fn inspect(data: &[u8], report: &mut Report) -> Result<()> {
     prepare(data, report).map(drop)
 }
 
 // Inspection and publication use the same traversal and the same cuts.
 fn prepare(data: &[u8], report: &mut Report) -> Result<Document> {
-    let (pdf, extra) = payload(data)?;
-    for _ in 0..extra {
-        report.field("container_data");
-    }
-    let mut doc = load(pdf)?;
+    let mut doc = raw::read(data, report)?;
     let mut walker = Walker {
         doc: &doc,
         report,
@@ -75,7 +21,7 @@ fn prepare(data: &[u8], report: &mut Report) -> Result<Document> {
     };
     let recognized = walker.dictionary(&doc.trailer, Trailer, 0, false).is_some();
     let owners = walker.xmp_owners;
-    if !recognized || detach_metadata(&mut doc, owners).is_err() {
+    if !recognized || detach_metadata(&mut doc, owners, report).is_err() {
         report.refuse("unchecked");
     }
     Ok(doc)
@@ -111,6 +57,9 @@ impl Walker<'_> {
             }
             Info => {
                 let info = value.as_dict().ok()?;
+                if info.is_empty() {
+                    self.report.field("other_property");
+                }
                 for (key, _) in info.iter() {
                     self.report.field(match key.as_slice() {
                         b"Author" => "author",
@@ -340,9 +289,12 @@ impl Walker<'_> {
                     Object::Array(items) => items.as_slice(),
                     one => std::slice::from_ref(one),
                 };
+                if filters.is_empty() {
+                    return None;
+                }
                 for filter in filters {
                     match self.doc.dereference(filter).ok()?.1.as_name().ok()? {
-                        b"DCTDecode" | b"DCT" if role == Image && filters.len() == 1 => {
+                        b"DCTDecode" if role == Image && filters.len() == 1 => {
                             crate::raster::embedded(&stream.content, "jpeg", self.report)
                         }
                         b"FlateDecode" | b"ASCII85Decode" | b"ASCIIHexDecode" => {}
@@ -460,10 +412,33 @@ impl Walker<'_> {
     }
 }
 
+// Follow each reference once, including references inside discarded values.
+// No recursion through indirect cycles or dependence on traversal order.
+fn reachable(doc: &Document, root: &Dictionary) -> Result<BTreeSet<ObjectId>> {
+    let mut seen = BTreeSet::new();
+    let mut pending: Vec<_> = root.iter().map(|(_, v)| v).collect();
+    while let Some(value) = pending.pop() {
+        match value {
+            Object::Reference(id) if seen.insert(*id) => {
+                pending.push(doc.objects.get(id).ok_or(Error::Invalid)?);
+            }
+            Object::Array(items) => pending.extend(items),
+            Object::Dictionary(dict) => pending.extend(dict.iter().map(|(_, v)| v)),
+            Object::Stream(stream) => pending.extend(stream.dict.iter().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+    Ok(seen)
+}
+
 // Partition the graph using exactly the edges the writer cuts. A metadata
 // value can itself point at more objects. Reject overlap anywhere in the two
 // transitive closures, even for type-less streams and indirect Info values.
-fn detach_metadata(doc: &mut Document, owners: BTreeSet<ObjectId>) -> Result<()> {
+fn detach_metadata(
+    doc: &mut Document,
+    owners: BTreeSet<ObjectId>,
+    report: &mut Report,
+) -> Result<()> {
     let mut discarded = std::mem::take(&mut doc.trailer);
     let root = discarded.remove(b"Root").ok_or(Error::Invalid)?;
     doc.trailer.set("Root", root);
@@ -476,19 +451,19 @@ fn detach_metadata(doc: &mut Document, owners: BTreeSet<ObjectId>) -> Result<()>
         };
         streams.push(dict.remove(b"Metadata").ok_or(Error::Invalid)?);
     }
-    // Root is now vacant in the discarded trailer. Temporarily use it to
-    // traverse all removed XMP edges alongside Info and extra trailer values.
     discarded.set("Root", Object::Array(streams));
-    std::mem::swap(&mut discarded, &mut doc.trailer);
-    let metadata: BTreeSet<_> = doc.traverse_objects(|_| {}).into_iter().collect();
-    std::mem::swap(&mut discarded, &mut doc.trailer);
-    if doc
-        .traverse_objects(|_| {})
-        .iter()
-        .any(|id| metadata.contains(id))
-    {
+    let metadata = reachable(doc, &discarded)?;
+    let kept = reachable(doc, &doc.trailer)?;
+    if !metadata.is_disjoint(&kept) {
         return Err(Error::Refused);
     }
+    // Even the active xref can index objects that have no incoming edge.
+    let orphans = doc.objects.len() - kept.len() - metadata.len();
+    if orphans != 0 {
+        *report.fields.entry("container_data").or_default() += orphans as u64;
+    }
+    doc.objects.retain(|id, _| kept.contains(id));
+    doc.max_id = kept.last().ok_or(Error::Invalid)?.0;
     Ok(())
 }
 
@@ -498,10 +473,16 @@ pub(super) fn strip(data: &[u8]) -> Result<Vec<u8>> {
     if !report.refusals.is_empty() {
         return Err(Error::Refused);
     }
-    doc.prune_objects();
     let mut bytes = vec![];
     doc.save_to(&mut bytes).map_err(|_| Error::Io)?;
-    if load(&bytes)?.get_pages().len() != doc.get_pages().len() {
+    // Check the fresh serialization with a second reader before the caller
+    // reopens the staged file with the complete sanitizer.
+    let copy = Document::load_mem(&bytes).map_err(|_| Error::Verification)?;
+    if !copy.page_iter().eq(doc.page_iter())
+        || doc.objects.iter().any(|(id, obj)| match obj {
+            Object::Stream(stream) => !matches!(copy.objects.get(id), Some(Object::Stream(other)) if other.content == stream.content),
+            _ => false,
+        }) {
         return Err(Error::Verification);
     }
     Ok(bytes)

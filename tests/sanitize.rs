@@ -405,7 +405,7 @@ fn help_and_human_output_do_not_echo_values() {
                 text.contains("container_data")
                     && text.contains("desktop Office")
                     && text.contains("#17")
-                    && text.contains("PDF")
+                    && text.contains("PDF strip rewrites")
                     && !text.contains("PDF input is refused")
                     && text.contains("directories and links stable")
             );

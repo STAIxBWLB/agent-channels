@@ -185,8 +185,10 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             flags.extend([
                 "  inspect <file>              Show metadata field names and counts",
                 "  strip <file> -o <output>    Verify a new copy of the same format",
-                "  Use workspace paths for DOCX, PPTX, XLSX, JPEG, PNG, HWP or HWPX.",
-                "  PDF input is refused (#19).",
+                "  Use workspace paths for PDF, DOCX, PPTX, XLSX, JPEG, PNG, HWP or HWPX.",
+                "  PDF strip rewrites one revision without Info, ID or XMP.",
+                "  PDF forms, layers, non-link annotations and object streams are refused.",
+                "  Review page content separately. Only metadata is checked.",
                 "  ZIP supports inspection only. HWP and HWPX require ahwp.",
                 "  container_data counts data discarded when rebuilding the copy.",
                 "  Most files saved by desktop Office applications are still refused (#17).",
