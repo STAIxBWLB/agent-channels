@@ -284,33 +284,6 @@ fn verified_copies_preserve_originals_and_payloads() {
 }
 
 #[test]
-fn pdf_input_is_refused_before_parsing() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let input = "PRIVATE_MARKER.PDF";
-    let data = b"%PDF-1.4\n% PRIVATE_MARKER\n%%EOF\n";
-    fs::write(root.join(input), data).unwrap();
-    for args in [&["inspect", input][..], &["strip", input, "-o", "copy.pdf"]] {
-        let out = Command::new(env!("CARGO_BIN_EXE_achan"))
-            .current_dir(root)
-            .args(["sanitize", "--json"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(!out.status.success() && out.stdout.is_empty());
-        let reason = String::from_utf8(out.stderr).unwrap();
-        assert!(reason.contains("unsupported format") && !reason.contains(MARK));
-        assert!(!root.join("copy.pdf").exists());
-        assert_eq!(fs::read(root.join(input)).unwrap(), data);
-    }
-    assert_refused(vec![(
-        "nested.zip",
-        archive(&[("file.pdf", data)]),
-        "unverified_member",
-    )]);
-}
-
-#[test]
 fn review_history_signatures_encryption_and_containers_do_not_publish() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -432,7 +405,8 @@ fn help_and_human_output_do_not_echo_values() {
                 text.contains("container_data")
                     && text.contains("desktop Office")
                     && text.contains("#17")
-                    && text.contains("PDF input is refused")
+                    && text.contains("PDF")
+                    && !text.contains("PDF input is refused")
                     && text.contains("directories and links stable")
             );
         }
@@ -876,3 +850,6 @@ fn ordinary_office_layout_and_sheet_protection_are_preserved() {
 
 #[path = "sanitize/coverage.rs"]
 mod coverage;
+
+#[path = "sanitize/pdf.rs"]
+mod pdf;

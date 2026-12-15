@@ -1,6 +1,7 @@
 //! Offline metadata policy. Never carry paths, parser messages or arbitrary keys into reports.
 mod hwp;
 mod package;
+mod pdf;
 mod raster;
 
 use serde::Serialize;
@@ -70,6 +71,7 @@ fn format(path: &Path) -> Result<&'static str> {
     match ext.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => Ok("jpeg"),
         "png" => Ok("png"),
+        "pdf" => Ok("pdf"),
         "docx" => Ok("docx"),
         "pptx" => Ok("pptx"),
         "xlsx" => Ok("xlsx"),
@@ -120,6 +122,7 @@ pub fn inspect(root: &Path, input: &Path) -> Result<Report, Error> {
 fn analyze(kind: &'static str, data: &[u8], budget: &mut u64, depth: usize) -> Result<Report> {
     let mut report = Report::new(kind);
     match kind {
+        "pdf" => pdf::inspect(data, &mut report)?,
         "png" | "jpeg" => raster::inspect(data, &mut report)?,
         "hwp" | "hwpx" => hwp::inspect(data, &mut report)?,
         _ => package::inspect(data, &mut report, budget, depth)?,
@@ -159,6 +162,7 @@ pub fn strip(root: &Path, input: &Path, output: &Path) -> Result<Report, Error> 
         return Err(Error::Refused);
     }
     let bytes = match kind {
+        "pdf" => pdf::strip(&data)?,
         "jpeg" | "png" => raster::strip(&data, kind)?,
         "docx" | "xlsx" | "pptx" => package::strip(&data, kind)?,
         "hwp" | "hwpx" => hwp::strip(&data, kind)?,
@@ -182,7 +186,7 @@ pub fn strip(root: &Path, input: &Path, output: &Path) -> Result<Report, Error> 
     Ok(verified)
 }
 
-// Parse OPC external relationships locally.
+// Shared by OPC external relationships and PDF URI actions. Parsing is local.
 fn external(target: &str, report: &mut Report) {
     let parsed = fluent_uri::Uri::parse(target).ok();
     let scheme = parsed

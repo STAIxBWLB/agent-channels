@@ -1,6 +1,6 @@
 use super::*;
 
-fn blocked(cases: Vec<(&str, Vec<u8>)>) {
+pub(super) fn blocked(cases: Vec<(&str, Vec<u8>)>) {
     let dir = tempfile::tempdir().unwrap();
     let mut missed = vec![];
     for (name, bytes) in cases {
