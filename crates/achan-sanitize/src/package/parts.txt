@@ -1,0 +1,41 @@
+# format path relationship content-type root
+# A # matches decimal digits. Bare relationship and content-type names expand
+# under the OOXML officeDocument prefixes. A leading * marks a body root.
+docx word/document.xml officeDocument wordprocessingml.document.main *w:document
+docx word/header#.xml header wordprocessingml.header *w:hdr
+docx word/footer#.xml footer wordprocessingml.footer *w:ftr
+docx word/footnotes.xml footnotes wordprocessingml.footnotes *w:footnotes
+docx word/endnotes.xml endnotes wordprocessingml.endnotes *w:endnotes
+docx word/settings.xml settings wordprocessingml.settings w:settings
+docx word/webSettings.xml webSettings wordprocessingml.webSettings w:webSettings
+docx word/fontTable.xml fontTable wordprocessingml.fontTable w:fonts
+docx word/numbering.xml numbering wordprocessingml.numbering w:numbering
+docx word/styles.xml styles wordprocessingml.styles w:styles
+docx word/stylesWithEffects.xml http://schemas.microsoft.com/office/2007/relationships/stylesWithEffects application/vnd.ms-word.stylesWithEffects+xml w:styles
+docx customXml/item#.xml customXml application/xml b:Sources
+docx customXml/itemProps#.xml customXmlProps customXmlProperties ds:datastoreItem
+xlsx xl/workbook.xml officeDocument spreadsheetml.sheet.main x:workbook
+xlsx xl/worksheets/sheet#.xml worksheet spreadsheetml.worksheet *x:worksheet
+xlsx xl/sharedStrings.xml sharedStrings spreadsheetml.sharedStrings *x:sst
+xlsx xl/drawings/drawing#.xml drawing drawing *xdr:wsDr
+xlsx xl/styles.xml styles spreadsheetml.styles x:styleSheet
+pptx ppt/presentation.xml officeDocument presentationml.presentation.main p:presentation
+pptx ppt/slides/slide#.xml slide presentationml.slide *p:sld
+pptx ppt/slideMasters/slideMaster#.xml slideMaster presentationml.slideMaster *p:sldMaster
+pptx ppt/slideLayouts/slideLayout#.xml slideLayout presentationml.slideLayout *p:sldLayout
+pptx ppt/notesSlides/notesSlide#.xml notesSlide presentationml.notesSlide *p:notes
+pptx ppt/notesMasters/notesMaster#.xml notesMaster presentationml.notesMaster *p:notesMaster
+pptx ppt/presProps.xml presProps presentationml.presProps p:presentationPr
+pptx ppt/viewProps.xml viewProps presentationml.viewProps p:viewPr
+pptx ppt/tableStyles.xml tableStyles presentationml.tableStyles a:tblStyleLst
+all @/charts/chart#.xml chart drawingml.chart *c:chartSpace
+all @/theme/theme#.xml theme theme a:theme
+all @/media/*.jpg image image/jpeg jpeg
+all @/media/*.jpeg image image/jpeg jpeg
+all @/media/*.png image image/png png
+all docProps/thumbnail.jpeg http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail image/jpeg jpeg
+all docProps/thumbnail.jpg http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail image/jpeg jpeg
+all docProps/thumbnail.png http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail image/png png
+all docProps/core.xml http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties application/vnd.openxmlformats-package.core-properties+xml cp:coreProperties
+all docProps/app.xml extended-properties extended-properties app:Properties
+all docProps/custom.xml custom-properties custom-properties custom:Properties

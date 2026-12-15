@@ -116,3 +116,141 @@ On other platforms the test checks help and refusal without file creation.
   owner-only output directory. It leaves the source and inbox untouched.
   Handled failures remove the run directory. A killed process can leave a
   partial directory, so rely only on paths reported by successful commands.
+
+## C3A metadata checks
+
+Run `cargo test --locked --offline -p achan-cli --test sanitize -- --test-threads=2`
+after caching dependencies. Tests use generated inputs and the small synthetic
+producer files below. The installed-tool HWP and HWPX test runs when `ahwp` is
+available. A Unix test simulates missing support and failed final verification.
+
+`clean` means every component was recognized under the format policy, with
+no metadata fields and no refusals. `container_data` counts data discarded
+by the rewrite. It makes the input non-clean but permits a verified copy if
+no refusals apply. An unrecognized component that would survive gives
+`unchecked` and blocks publication. Specific labels such as `people`, `comments`, `signed`,
+`tracked_changes`, `protected` and `local_path` help explain refusals.
+Malformed, encrypted or oversized files can fail before a report is available.
+Only a successful, clean report passes. Reports use fixed keys and counts,
+including `other_property` for arbitrary property names.
+
+`strip` inspects the original, writes a private candidate, reopens and inspects
+it and compares the input bytes again before no-clobber publication. Existing
+destinations (including hard links), symlinks and parent traversal are rejected.
+Unix writers lock the workspace directory. Other processes must keep workspace
+directories and links stable throughout the operation.
+
+Review body content separately, including hidden text, formulas, field codes,
+alternative text, sheet and style names and allowed link addresses. Embedded
+color profiles are outside this policy. No URL is fetched.
+
+### OOXML
+
+Most files saved by desktop Office applications are still refused. Broader
+desktop support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/issues/17).
+
+- The [part table](../crates/achan-sanitize/src/package/parts.txt) defines the
+  format, path pattern, relationship type, content type and XML root or image
+  format. `@` means the format directory, `#` a number and `*` in an image
+  filename a single nonempty basename. Every part must be reachable from
+  `_rels/.rels`. Relationship files belong to reachable sources. Content
+  types must agree with the part table. Orphans, bytes before or after the ZIP,
+  explicit directory entries, saved folder paths and unlisted binary parts
+  (including printer settings) prevent stripping. Local and central ZIP
+  headers must agree on member names.
+- Fresh ZIP headers discard extra fields and comments. Each local or central
+  header containing extra data counts once in `container_data`, as does each
+  archive or member comment. The inspector also counts each interior gap
+  between ZIP records and each unused tail after a DEFLATE stream within
+  its declared payload. Document comments still block publication.
+- The inspector checks local records and central directory entries in
+  physical order, including 32-bit data descriptors with or without a signature.
+  Overlapping records and inconsistent descriptor flags, CRCs or sizes
+  block publication. Stored and DEFLATE members must decode to the declared
+  size and CRC within the shared expansion limit.
+- Internal targets must resolve to package members. External relationships
+  can only be hyperlinks with parsed HTTP, HTTPS or mailto URIs.
+- The [namespace table](../crates/achan-sanitize/src/package/namespaces.txt)
+  maps URIs to stable aliases. [Declaration-only URIs](../crates/achan-sanitize/src/package/declarations.txt)
+  from the [Open XML SDK namespace registry](https://github.com/dotnet/Open-XML-SDK/blob/main/data/namespaces.json)
+  permit unused Office declarations. Using their elements or attributes
+  still blocks publication. XML comments, processing instructions and
+  unknown namespaces are refused. Each section of the
+  [vocabulary table](../crates/achan-sanitize/src/package/vocabulary.txt)
+  lists accepted elements and their attributes under a specific part root.
+  This includes settings, styles, themes, the workbook, presentation and
+  properties. Add a synthetic test with each new table entry.
+- Body roots marked with a leading `*` use namespace checks and the review,
+  identity and protection checks in [the walker](../crates/achan-sanitize/src/package/office.rs).
+  Element rules use both namespace URI and local name. A DrawingML
+  `moveTo` draws a path and passes. A WordprocessingML `moveTo` is a
+  tracked change and blocks publication. Headers, footers, notes, drawings
+  and charts use the same checks. Plain table layout, worksheet
+  `sheetProtection` and inactive workbook protection survive. Review comments,
+  Word and spreadsheet revision markup, Word author attributes, named
+  permissions, personal workbook views, document or workbook protection
+  and signatures block copies.
+  SpreadsheetML `cellMerge` is refused as a tracked change. Ordinary merged
+  cells (`mergeCells` and `mergeCell`) survive.
+- Cleaning replaces the standard core, application and custom property parts
+  with empty roots. [Identifier rules](../crates/achan-sanitize/src/package/identifiers.rs)
+  count Word document, revision and numbering context IDs and Excel application,
+  calculation and theme versions. Stripping removes the corresponding XML
+  ranges from settings, styles, numbering and the workbook. The remaining
+  XML bytes, including layout, compatibility settings, sheet and style
+  references and the datastore binding of an empty bibliography, stay intact.
+  Revision attributes in body parts (such as `w:rsidR`) can remain.
+  JPEG and PNG images, including thumbnails, must already pass inspection.
+  Metadata in them gives `embedded_metadata`.
+- Word may include a childless bibliography `Sources` with only `SelectedStyle`,
+  `StyleName` and `Version` attributes. Item properties may contain just the
+  datastore UUID and bibliography schema references. Populated stores, other
+  custom XML, macros, embedded workbooks (including those behind charts), OLE,
+  unlisted styles or extensions, non-JPEG/PNG media and even empty comments
+  parts are outside the current tables.
+
+### Other formats
+
+- Both sanitizer commands refuse PDF input before parsing and leave the
+  source unchanged. A PDF inside a ZIP gives `unverified_member`.
+  PDF support is tracked in [#19](https://github.com/STAIxBWLB/agent-channels/issues/19).
+- JPEG and PNG keep the recognized decoding and color data. Other markers
+  and chunks count as metadata. Stripping copies the remaining bytes without
+  recompressing pixels. Removing EXIF orientation can affect display. Comments
+  and signatures block publication.
+- HWP and HWPX delegate to `ahwp redact --metadata-only --verify` and a
+  separate verification dry run. Titles, previews and other values outside
+  the document tool's policy can remain.
+- ZIP containers support inspection only. The inspector aggregates supported
+  members without extracting them. Inputs and total expansion each have a
+  64 MiB limit, with at most 2048 entries per archive and three nested levels.
+
+### Producer fixtures
+
+The [synthetic fixtures](fixtures/sanitize) include default templates alongside
+supported variants. `ac4_producer_round_trips` checks source hashes, marker-free
+reports and reinspection for six files. It compares OOXML body members,
+including headers, footers, sheets, charts and notes. Tests separately
+check changed document-level identifiers and unchanged neighboring settings.
+`ac4_producer_package_with_extras` adds extra fields to both headers of a
+POI document and compares the body after stripping. The python-pptx sample
+includes a freeform shape. The container tests check input and removal
+counts, marker absence in the copy and a clean second inspection.
+
+| Format | Producers | Exercised features |
+| --- | --- | --- |
+| DOCX | python-docx 1.2.0 and Apache POI 5.4.1 | Heading, table, header, footer and list formatting |
+| XLSX | openpyxl 3.1.5 and XlsxWriter 3.2.9 | Bold, fills, borders, number format, alignment, differential formatting and a chart |
+| PPTX | python-pptx 1.0.2 and Apache POI 5.4.1 | Slide text, tables and speaker notes |
+
+`default_template_previews_and_printer_settings_block_publication` checks
+the three ordinary templates that still fail. The python-docx and POI slide
+previews contain padding after the JPEG. The python-pptx template includes
+EXIF and printer settings. The generators also save variants without these
+components to isolate the body and layout checks. The default openpyxl
+workbook includes an empty protection element and passes.
+
+To regenerate, run [make.py](fixtures/sanitize/make.py) with the Python
+packages listed above and [Make.java](fixtures/sanitize/Make.java) with POI
+and its dependencies on the classpath. Use an empty directory. Offline
+tests read the generated files directly.

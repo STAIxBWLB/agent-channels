@@ -1,5 +1,6 @@
 mod meeting;
 mod ocr;
+mod sanitize;
 use achan_core::{Drop, Error, Outcome, Workspace};
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -37,6 +38,10 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    Sanitize {
+        #[command(subcommand)]
+        action: Option<sanitize::Sanitize>,
+    },
     Ocr(ocr::Ocr),
     Meeting {
         #[command(subcommand)]
@@ -122,6 +127,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         ("drop import", "Copy a local file into the pending inbox."),
         ("meeting", "Import and inspect meeting source reviews."),
         ("ocr", "Extract local PDF or image lines on macOS."),
+        ("sanitize", "Inspect metadata or verify a cleaned copy."),
         ("status", "Count pending items, receipts and cursors."),
         ("doctor", "Check inbox records without writing."),
     ];
@@ -135,7 +141,9 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             let _ = report.line(lines.last().unwrap());
         }
     } else {
-        let topic = if topic.starts_with("meeting ") {
+        let topic = if topic.starts_with("sanitize ") {
+            "sanitize"
+        } else if topic.starts_with("meeting ") {
             "meeting"
         } else {
             topic
@@ -153,6 +161,8 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 " <file> --channel <name> [--provider-id <id>]",
                 " note.txt --channel incoming",
             )
+        } else if topic == "sanitize" {
+            (" <inspect|strip> <file>", " strip sample.docx -o copy.docx")
         } else if topic == "ocr" {
             (" <file>", " scan.pdf --pages 1-3 --lang en-US")
         } else if topic == "meeting" {
@@ -170,6 +180,18 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         if topic == "drop import" {
             flags.push("  --channel <name>            Configured inbox channel");
             flags.push("  --provider-id <id>          Native ID for deduplication");
+        }
+        if topic == "sanitize" {
+            flags.extend([
+                "  inspect <file>              Show metadata field names and counts",
+                "  strip <file> -o <output>    Verify a new copy of the same format",
+                "  Use workspace paths for DOCX, PPTX, XLSX, JPEG, PNG, HWP or HWPX.",
+                "  PDF input is refused (#19).",
+                "  ZIP supports inspection only. HWP and HWPX require ahwp.",
+                "  container_data counts data discarded when rebuilding the copy.",
+                "  Most files saved by desktop Office applications are still refused (#17).",
+                "  Use a workspace you control. Keep directories and links stable during publication.",
+            ]);
         }
         if topic == "ocr" {
             flags.extend([
@@ -268,6 +290,7 @@ fn main() -> ExitCode {
             match cmd {
                 Some(Command::Meeting { .. }) => "meeting",
                 Some(Command::Ocr(_)) => "ocr",
+                Some(Command::Sanitize { .. }) => "sanitize",
                 Some(Command::Status) => "status",
                 Some(Command::Doctor) => "doctor",
                 Some(Command::Drop { .. }) => "drop import",
@@ -277,6 +300,15 @@ fn main() -> ExitCode {
     }
     let workspace = || Workspace::load(&args.workspace);
     let (result, failed) = match cmd {
+        Some(Command::Sanitize {
+            action: Some(command),
+        }) => match sanitize::run(&args.workspace, command, &mut report) {
+            Ok(value) => (value, false),
+            Err(e) => {
+                diagnostic(Some(&args), e);
+                return ExitCode::FAILURE;
+            }
+        },
         Some(Command::Ocr(command)) => match ocr::run(&args.workspace, command, &mut report) {
             Ok(value) => (value, false),
             Err(e) => {

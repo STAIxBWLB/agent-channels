@@ -37,3 +37,36 @@ The report gives counts and a new private directory relative to the workspace.
 Open `draft.ocr.md` for grouped rows, `draft.ocr.jsonl` for the line records and
 `crops/` for review images. Clip mode writes just the requested PNG. Use
 `achan help ocr` for page, language and confidence options.
+
+## Offline metadata inspection
+
+Use relative paths inside an isolated workspace. Inspect first. To clean a copy,
+choose a new filename of the same format in an existing directory.
+Keep the workspace under your control. Another process must not replace
+directories or links during publication. The path checks and writer lock
+cannot protect against concurrent directory swaps.
+
+```sh
+achan --workspace samples sanitize inspect source.docx --json
+achan --workspace samples sanitize strip source.docx -o copy.docx --json
+achan --workspace samples sanitize inspect copy.docx --json
+```
+
+**Most files saved by desktop Office applications are still refused.**
+Broader support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/issues/17).
+
+The `doc-sanitize-report-v1` report gives field names and counts.
+`container_data` counts data discarded when rebuilding a file, such as
+ZIP comments, extra fields and gaps between records. This makes the input
+non-clean and allows a verified copy when there are no refusals. An
+unrecognized component that would remain gives `unchecked` and blocks the copy.
+
+`clean` means the policy recognized every component and found no metadata
+fields or refusals. A successful `strip` reports the changes in `removed`
+after reopening the copy. Review content separately. This command does
+not anonymize text or authorize delivery.
+
+DOCX, PPTX, XLSX, JPEG and PNG run locally. HWP and HWPX require
+`ahwp` with verified metadata-only redaction. ZIP supports inspection only.
+Both sanitizer commands refuse PDF input pending [#19](https://github.com/STAIxBWLB/agent-channels/issues/19).
+See the [coverage and refusal rules](tests/README.md#c3a-metadata-checks).
