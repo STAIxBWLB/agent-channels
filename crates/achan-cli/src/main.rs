@@ -162,7 +162,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 " note.txt --channel incoming",
             )
         } else if topic == "sanitize" {
-            (" <inspect|strip> <file>", " strip sample.pdf -o copy.pdf")
+            (" <inspect|strip> <file>", " strip sample.docx -o copy.docx")
         } else if topic == "ocr" {
             (" <file>", " scan.pdf --pages 1-3 --lang en-US")
         } else if topic == "meeting" {
@@ -185,11 +185,12 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             flags.extend([
                 "  inspect <file>              Show metadata field names and counts",
                 "  strip <file> -o <output>    Verify a new copy of the same format",
-                "  Use workspace paths for PDF, DOCX, PPTX, XLSX, JPEG, PNG, HWP or HWPX.",
+                "  Use workspace paths for DOCX, PPTX, XLSX, JPEG, PNG, HWP or HWPX.",
+                "  PDF input is refused (#19).",
                 "  ZIP supports inspection only. HWP and HWPX require ahwp.",
                 "  container_data counts data discarded when rebuilding the copy.",
                 "  Most files saved by desktop Office applications are still refused (#17).",
-                "  Keep workspace directories and links stable during publication.",
+                "  Use a workspace you control. Keep directories and links stable during publication.",
             ]);
         }
         if topic == "ocr" {

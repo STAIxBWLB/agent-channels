@@ -1,5 +1,4 @@
 use image::{DynamicImage, ImageFormat};
-use lopdf::{Document, Object, Stream, dictionary};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -34,37 +33,6 @@ fn run(root: &Path, args: &[&str], ok: bool) -> Value {
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["contract"], "doc-sanitize-report-v1");
     value
-}
-
-fn pdf(extra: lopdf::Dictionary) -> Vec<u8> {
-    let mut doc = Document::with_version("1.5");
-    let pages = doc.new_object_id();
-    let contents = doc.add_object(Stream::new(dictionary! {}, b"0 0 10 10 re f".to_vec()));
-    let page = doc.add_object(dictionary! {
-        "Type" => "Page", "Parent" => pages, "Contents" => contents,
-        "MediaBox" => vec![0.into(),0.into(),100.into(),100.into()]
-    });
-    doc.objects.insert(
-        pages,
-        dictionary! {"Type"=>"Pages","Kids"=>vec![page.into()],"Count"=>1}.into(),
-    );
-    let info = doc.add_object(
-        dictionary! {"Author"=>Object::string_literal(MARK),MARK=>Object::string_literal(MARK)},
-    );
-    let metadata = doc.add_object(Stream::new(
-        dictionary! {"Type"=>"Metadata","Subtype"=>"XML"},
-        MARK.as_bytes().to_vec(),
-    ));
-    let mut root = dictionary! {"Type"=>"Catalog","Pages"=>pages,"Metadata"=>metadata};
-    for (k, v) in extra.iter() {
-        root.set(k.clone(), v.clone());
-    }
-    let id = doc.add_object(root);
-    doc.trailer.set("Root", id);
-    doc.trailer.set("Info", info);
-    let mut out = vec![];
-    doc.save_to(&mut out).unwrap();
-    out
 }
 
 fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -189,7 +157,6 @@ fn raster(fmt: ImageFormat) -> Vec<u8> {
 
 fn examples() -> Vec<(&'static str, Vec<u8>, &'static str)> {
     vec![
-        ("a.pdf", pdf(dictionary! {}), "author"),
         ("a.docx", office("docx", ""), "author"),
         ("a.pptx", office("pptx", ""), "author"),
         ("a.xlsx", office("xlsx", ""), "author"),
@@ -213,7 +180,7 @@ fn inspection_reports_only_fixed_names_and_counts() {
     fs::write(
         root.join("z.zip"),
         archive(&[
-            ("PRIVATE_MARKER.pdf", &pdf(dictionary! {})),
+            ("PRIVATE_MARKER.docx", &office("docx", "")),
             ("nested/a.png", &raster(ImageFormat::Png)),
         ]),
     )
@@ -223,7 +190,7 @@ fn inspection_reports_only_fixed_names_and_counts() {
     assert_eq!(r["fields"]["author"], 1);
     assert_eq!(r["fields"]["text"], 1);
     assert_eq!(r["refusals"][0], "zip_container");
-    assert_eq!(root.read_dir().unwrap().count(), 7);
+    assert_eq!(root.read_dir().unwrap().count(), 6);
 }
 
 #[test]
@@ -285,17 +252,6 @@ fn verified_copies_preserve_originals_and_payloads() {
         fs::write(root.join(name), &data).unwrap();
         let copy = round_trip(root, name, field);
         match name {
-            "a.pdf" => {
-                let doc = Document::load_mem(&copy).unwrap();
-                assert_eq!(doc.get_pages().len(), 1);
-                assert!(
-                    doc.get_page_content(doc.get_pages()[&1])
-                        .unwrap()
-                        .starts_with(b"0 0 10 10 re f")
-                );
-                assert!(!doc.trailer.has(b"Info") && !doc.trailer.has(b"Prev"));
-                assert_eq!(copy.windows(5).filter(|w| *w == b"%%EOF").count(), 1);
-            }
             "a.png" | "a.jpg" => {
                 assert!(
                     image::load_from_memory(&data).unwrap()
@@ -327,47 +283,49 @@ fn verified_copies_preserve_originals_and_payloads() {
     }
 }
 
-fn encrypted() -> Vec<u8> {
-    use lopdf::{EncryptionState, EncryptionVersion, Permissions};
-    let mut doc = Document::load_mem(&pdf(dictionary! {})).unwrap();
-    doc.trailer
-        .set("ID", vec![Object::string_literal("fixture"); 2]);
-    let state = EncryptionState::try_from(EncryptionVersion::V1 {
-        document: &doc,
-        owner_password: "owner",
-        user_password: "",
-        permissions: Permissions::empty(),
-    })
-    .unwrap();
-    doc.encrypt(&state).unwrap();
-    let mut bytes = vec![];
-    doc.save_to(&mut bytes).unwrap();
-    bytes
+#[test]
+fn pdf_input_is_refused_before_parsing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let input = "PRIVATE_MARKER.PDF";
+    let data = b"%PDF-1.4\n% PRIVATE_MARKER\n%%EOF\n";
+    fs::write(root.join(input), data).unwrap();
+    for args in [&["inspect", input][..], &["strip", input, "-o", "copy.pdf"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_achan"))
+            .current_dir(root)
+            .args(["sanitize", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let reason = String::from_utf8(out.stderr).unwrap();
+        assert!(reason.contains("unsupported format") && !reason.contains(MARK));
+        assert!(!root.join("copy.pdf").exists());
+        assert_eq!(fs::read(root.join(input)).unwrap(), data);
+    }
+    assert_refused(vec![(
+        "nested.zip",
+        archive(&[("file.pdf", data)]),
+        "unverified_member",
+    )]);
 }
 
 #[test]
 fn review_history_signatures_encryption_and_containers_do_not_publish() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
+    // Mark the first member of an otherwise supported package as encrypted.
+    let mut encrypted = office("docx", "");
+    let central = zip::ZipArchive::new(Cursor::new(&encrypted))
+        .unwrap()
+        .central_directory_start() as usize;
+    encrypted[6] |= 1;
+    encrypted[central + 8] |= 1;
     for (name, bytes) in [
+        ("encrypted.docx", encrypted),
         ("comments.docx", office("docx", "<w:commentRangeStart/>")),
-        (
-            "link-comment.pdf",
-            pdf(
-                dictionary! {"Annots"=>vec![Object::Dictionary(dictionary!{"Subtype"=>"Link","Contents"=>Object::string_literal(MARK)})]},
-            ),
-        ),
         ("tracked.docx", office("docx", "<w:ins/>")),
         ("signed.xlsx", office("xlsx", "<Signature/>")),
-        (
-            "signed.pdf",
-            pdf(dictionary! {"Perms"=>dictionary!{"DocMDP"=>dictionary!{"Type"=>"Sig"}}}),
-        ),
-        (
-            "comments.pdf",
-            pdf(dictionary! {"Annots"=>vec![Object::Dictionary(dictionary!{"Subtype"=>"Text"})]}),
-        ),
-        ("protected.pdf", encrypted()),
         ("container.zip", archive(&[("a.docx", &office("docx", ""))])),
         ("broken.docx", archive(&[("PRIVATE_MARKER", b"bad")])),
         ("broken.png", MARK.as_bytes().to_vec()),
@@ -384,32 +342,32 @@ fn review_history_signatures_encryption_and_containers_do_not_publish() {
 fn aliases_existing_files_and_escape_paths_are_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let original = pdf(dictionary! {});
-    fs::write(root.join("a.pdf"), &original).unwrap();
-    fs::hard_link(root.join("a.pdf"), root.join("hard.pdf")).unwrap();
-    fs::write(root.join("other.pdf"), b"keep").unwrap();
+    let original = office("docx", "");
+    fs::write(root.join("a.docx"), &original).unwrap();
+    fs::hard_link(root.join("a.docx"), root.join("hard.docx")).unwrap();
+    fs::write(root.join("other.docx"), b"keep").unwrap();
     for dest in [
-        "a.pdf",
-        "./a.pdf",
-        "hard.pdf",
-        "other.pdf",
+        "a.docx",
+        "./a.docx",
+        "hard.docx",
+        "other.docx",
         "other.png",
-        "../escape.pdf",
+        "../escape.docx",
     ] {
-        run(root, &["strip", "a.pdf", "-o", dest], false);
+        run(root, &["strip", "a.docx", "-o", dest], false);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        symlink("a.pdf", root.join("link.pdf")).unwrap();
+        symlink("a.docx", root.join("link.docx")).unwrap();
         symlink(".", root.join("dir")).unwrap();
-        run(root, &["strip", "a.pdf", "-o", "link.pdf"], false);
-        run(root, &["strip", "link.pdf", "-o", "new.pdf"], false);
-        run(root, &["strip", "a.pdf", "-o", "dir/new.pdf"], false);
-        assert!(!root.join("new.pdf").exists());
+        run(root, &["strip", "a.docx", "-o", "link.docx"], false);
+        run(root, &["strip", "link.docx", "-o", "new.docx"], false);
+        run(root, &["strip", "a.docx", "-o", "dir/new.docx"], false);
+        assert!(!root.join("new.docx").exists());
     }
-    assert!(fs::read(root.join("a.pdf")).unwrap() == original);
-    assert_eq!(fs::read(root.join("other.pdf")).unwrap(), b"keep");
+    assert!(fs::read(root.join("a.docx")).unwrap() == original);
+    assert_eq!(fs::read(root.join("other.docx")).unwrap(), b"keep");
 }
 
 #[cfg(unix)]
@@ -456,28 +414,10 @@ echo '{"contract":"hwp-redact-report-v1","schema_version":"1.0","total":0,"input
 }
 
 #[test]
-fn full_pdf_rewrite_drops_prior_revisions() {
-    let original = pdf(dictionary! {});
-    let old = Document::load_mem(&original).unwrap();
-    let mut inc = lopdf::IncrementalDocument::create_from(original, old);
-    let next = inc
-        .new_document
-        .add_object(dictionary! {"Author"=>Object::string_literal("LATEST_PRIVATE_MARKER")});
-    inc.new_document.trailer.set("Info", next);
-    let mut bytes = vec![];
-    inc.save_to(&mut bytes).unwrap();
-    assert_eq!(bytes.windows(5).filter(|w| *w == b"%%EOF").count(), 2);
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("revised.pdf"), bytes).unwrap();
-    let copy = round_trip(dir.path(), "revised.pdf", "author");
-    assert_eq!(copy.windows(5).filter(|w| *w == b"%%EOF").count(), 1);
-}
-
-#[test]
 fn help_and_human_output_do_not_echo_values() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("PRIVATE_MARKER.pdf"), pdf(dictionary! {})).unwrap();
-    for args in [["strip", "--help"], ["inspect", "PRIVATE_MARKER.pdf"]] {
+    fs::write(dir.path().join("PRIVATE_MARKER.docx"), office("docx", "")).unwrap();
+    for args in [["strip", "--help"], ["inspect", "PRIVATE_MARKER.docx"]] {
         let out = Command::new(env!("CARGO_BIN_EXE_achan"))
             .current_dir(dir.path())
             .arg("sanitize")
@@ -492,6 +432,8 @@ fn help_and_human_output_do_not_echo_values() {
                 text.contains("container_data")
                     && text.contains("desktop Office")
                     && text.contains("#17")
+                    && text.contains("PDF input is refused")
+                    && text.contains("directories and links stable")
             );
         }
         assert!(text.contains(if args[0] == "strip" {
@@ -500,19 +442,6 @@ fn help_and_human_output_do_not_echo_values() {
             "author"
         }));
     }
-}
-
-// Keep normal document properties empty so each refusal stands on its own.
-fn embedded_pdf(edit: impl FnOnce(&mut Document, lopdf::ObjectId)) -> Vec<u8> {
-    let mut doc = Document::load_mem(&pdf(dictionary! {})).unwrap();
-    doc.trailer.remove(b"Info");
-    doc.catalog_mut().unwrap().remove(b"Metadata");
-    doc.prune_objects();
-    let page = doc.get_pages()[&1];
-    edit(&mut doc, page);
-    let mut bytes = vec![];
-    doc.save_to(&mut bytes).unwrap();
-    bytes
 }
 
 fn jpeg(exif: bool) -> Vec<u8> {
@@ -524,22 +453,6 @@ fn jpeg(exif: bool) -> Vec<u8> {
     }
     encoder.encode_image(&DynamicImage::new_rgb8(4, 4)).unwrap();
     bytes
-}
-
-fn image_pdf(bytes: Vec<u8>, filter: Object) -> Vec<u8> {
-    embedded_pdf(|doc, page| {
-        let image = doc.add_object(Stream::new(
-            dictionary! {
-                "Type"=>"XObject","Subtype"=>"Image","Filter"=>filter,
-                "Width"=>4,"Height"=>4,"BitsPerComponent"=>8,"ColorSpace"=>"DeviceRGB"
-            },
-            bytes,
-        ));
-        doc.get_dictionary_mut(page).unwrap().set(
-            "Resources",
-            dictionary! {"XObject"=>dictionary!{"Im1"=>image}},
-        );
-    })
 }
 
 fn assert_refused(cases: Vec<(&str, Vec<u8>, &str)>) {
@@ -617,52 +530,6 @@ fn office_secondary_metadata_blocks_publication() {
 }
 
 #[test]
-fn pdf_secondary_metadata_blocks_publication() {
-    let attachment = embedded_pdf(|doc, _| {
-        let stream = doc.add_object(Stream::new(
-            dictionary! {"Type"=>"EmbeddedFile"},
-            MARK.as_bytes().to_vec(),
-        ));
-        let file = doc.add_object(dictionary! {
-            "Type" => "Filespec", "F" => Object::string_literal(MARK), "EF" => dictionary!{"F" => stream}
-        });
-        let names = vec![Object::string_literal(MARK), file.into()];
-        doc.catalog_mut().unwrap().set(
-            "Names",
-            dictionary! {"EmbeddedFiles"=>dictionary!{"Names"=>names}},
-        );
-    });
-    let piece = embedded_pdf(|doc, page| {
-        doc.get_dictionary_mut(page).unwrap().set(
-            "PieceInfo",
-            dictionary! {"App"=>dictionary!{"Private"=>Object::string_literal(MARK)}},
-        );
-    });
-    assert_refused(vec![
-        ("attached.pdf", attachment, "attachments"),
-        ("piece.pdf", piece, "piece_info"),
-        (
-            "wrapped.pdf",
-            image_pdf(
-                jpeg(true),
-                vec![Object::from("ASCII85Decode"), Object::from("DCTDecode")].into(),
-            ),
-            "unchecked",
-        ),
-        (
-            "scan.pdf",
-            image_pdf(jpeg(true), "DCTDecode".into()),
-            "embedded_metadata",
-        ),
-        (
-            "array.pdf",
-            image_pdf(jpeg(true), vec![Object::from("DCTDecode")].into()),
-            "embedded_metadata",
-        ),
-    ]);
-}
-
-#[test]
 fn sanitize_strip_requires_a_source_argument() {
     let out = Command::new(env!("CARGO_BIN_EXE_achan"))
         .args(["sanitize", "strip"])
@@ -695,14 +562,6 @@ fn clean_embedded_media_and_ordinary_properties_remain_supported() {
     );
     fs::write(root.join("ordinary.docx"), word).unwrap();
     round_trip(root, "ordinary.docx", "custom_property");
-    fs::write(
-        root.join("plain.pdf"),
-        image_pdf(jpeg(false), "DCTDecode".into()),
-    )
-    .unwrap();
-    let report = run(root, &["strip", "plain.pdf", "-o", "verified.pdf"], true);
-    assert_eq!(report["clean"], true);
-    assert_eq!(run(root, &["inspect", "verified.pdf"], true)["clean"], true);
 }
 
 fn bibliography(store: &str, props: &str) -> Vec<u8> {
@@ -837,15 +696,6 @@ fn unsupported_office_media_are_unchecked() {
         let deck = office_parts("pptx", "", "", &[(&name, MARK.as_bytes())]);
         assert_refused(vec![("media.pptx", deck, "unchecked")]);
     }
-}
-
-#[test]
-fn unsupported_pdf_jpx_is_unchecked() {
-    assert_refused(vec![(
-        "image.pdf",
-        image_pdf(MARK.as_bytes().to_vec(), "JPXDecode".into()),
-        "unchecked",
-    )]);
 }
 
 #[test]

@@ -108,161 +108,6 @@ fn ac3_vocabulary() {
     ]);
 }
 
-fn annotation(action: lopdf::Dictionary) -> Vec<u8> {
-    embedded_pdf(|d, p| {
-        let a = d.add_object(action);
-        let annot = d.add_object(dictionary! {"Type"=>"Annot","Subtype"=>"Link","A"=>a});
-        d.get_dictionary_mut(p)
-            .unwrap()
-            .set("Annots", vec![annot.into()]);
-    })
-}
-
-#[test]
-fn ac3_pdf_roles() {
-    blocked(vec![
-        (
-            "catalog.pdf",
-            embedded_pdf(|d, _| d.catalog_mut().unwrap().set("Invented", 1)),
-        ),
-        (
-            "tree.pdf",
-            embedded_pdf(|d, _| {
-                let pages = d
-                    .catalog()
-                    .unwrap()
-                    .get(b"Pages")
-                    .unwrap()
-                    .as_reference()
-                    .unwrap();
-                d.get_dictionary_mut(pages).unwrap().set("Invented", 1)
-            }),
-        ),
-        (
-            "page.pdf",
-            embedded_pdf(|d, p| d.get_dictionary_mut(p).unwrap().set("Invented", 1)),
-        ),
-        (
-            "outlines.pdf",
-            embedded_pdf(|d, _| {
-                d.catalog_mut()
-                    .unwrap()
-                    .set("Outlines", dictionary! {"Invented"=>1})
-            }),
-        ),
-        (
-            "names.pdf",
-            embedded_pdf(|d, _| {
-                d.catalog_mut()
-                    .unwrap()
-                    .set("Names", dictionary! {"Dests"=>dictionary!{"Invented"=>1}})
-            }),
-        ),
-        (
-            "link.pdf",
-            embedded_pdf(|d, p| {
-                d.get_dictionary_mut(p).unwrap().set(
-                    "Annots",
-                    vec![Object::Dictionary(
-                        dictionary! {"Subtype"=>"Link","Invented"=>1},
-                    )],
-                )
-            }),
-        ),
-        (
-            "annot.pdf",
-            embedded_pdf(|d, p| {
-                d.get_dictionary_mut(p).unwrap().set(
-                    "Annots",
-                    vec![Object::Dictionary(dictionary! {"Subtype"=>"Invented"})],
-                )
-            }),
-        ),
-        (
-            "form.pdf",
-            embedded_pdf(|d, _| d.catalog_mut().unwrap().set("AcroForm", dictionary! {})),
-        ),
-        (
-            "layers.pdf",
-            embedded_pdf(|d, _| d.catalog_mut().unwrap().set("OCProperties", dictionary! {})),
-        ),
-        (
-            "resource.pdf",
-            embedded_pdf(|d, p| {
-                d.get_dictionary_mut(p)
-                    .unwrap()
-                    .set("Resources", dictionary! {"Invented"=>dictionary!{}})
-            }),
-        ),
-        (
-            "object.pdf",
-            embedded_pdf(|d, p| {
-                d.get_dictionary_mut(p).unwrap().set(
-                    "Resources",
-                    dictionary! {"XObject"=>dictionary!{"Im1"=>dictionary!{"Subtype"=>"Invented"}}},
-                )
-            }),
-        ),
-    ]);
-}
-
-#[test]
-fn ac3_pdf_actions() {
-    let bad = dictionary! {"S"=>"Invented"};
-    blocked(vec![
-        ("action.pdf", annotation(bad.clone())),
-        (
-            "launch.pdf",
-            annotation(dictionary! {"S"=>"Launch","F"=>Object::string_literal(MARK)}),
-        ),
-        (
-            "script.pdf",
-            annotation(dictionary! {"S"=>"JavaScript","JS"=>Object::string_literal(MARK)}),
-        ),
-        (
-            "remote.pdf",
-            annotation(dictionary! {"S"=>"GoToR","F"=>Object::string_literal(MARK)}),
-        ),
-        (
-            "file.pdf",
-            annotation(
-                dictionary! {"S"=>"URI","URI"=>Object::string_literal("file:///PRIVATE_MARKER")},
-            ),
-        ),
-        (
-            "next.pdf",
-            annotation(
-                dictionary! {"S"=>"URI","URI"=>Object::string_literal("mailto:test@example.invalid"),"Next"=>vec![Object::Dictionary(bad.clone())]},
-            ),
-        ),
-        (
-            "open.pdf",
-            embedded_pdf(|d, _| {
-                d.catalog_mut().unwrap().set(
-                    "OpenAction",
-                    dictionary! {"S"=>"JavaScript","JS"=>Object::string_literal(MARK)},
-                )
-            }),
-        ),
-        (
-            "additional.pdf",
-            embedded_pdf(|d, p| {
-                d.get_dictionary_mut(p)
-                    .unwrap()
-                    .set("AA", dictionary! {"O"=>bad.clone()})
-            }),
-        ),
-        (
-            "outline.pdf",
-            embedded_pdf(|d, _| {
-                d.catalog_mut()
-                    .unwrap()
-                    .set("Outlines", dictionary! {"First"=>dictionary!{"A"=>bad}})
-            }),
-        ),
-    ]);
-}
-
 #[test]
 fn ac3_raster() {
     let mut jpg = jpeg(false);
@@ -286,42 +131,19 @@ fn ac3_raster() {
     }
 }
 
-fn body(name: &str, data: &[u8]) -> std::collections::BTreeMap<String, Vec<u8>> {
+fn body(data: &[u8]) -> std::collections::BTreeMap<String, Vec<u8>> {
     use std::io::Read;
     let mut parts = std::collections::BTreeMap::new();
-    if name.ends_with(".pdf") {
-        let doc = Document::load_mem(data).unwrap();
-        for (id, object) in &doc.objects {
-            if let Ok(dict) = object.as_dict() {
-                for key in ["FontFile", "FontFile2", "FontFile3", "ToUnicode"] {
-                    if dict.has(key.as_bytes()) {
-                        let stream = dict
-                            .get_deref(key.as_bytes(), &doc)
-                            .unwrap()
-                            .as_stream()
-                            .unwrap();
-                        parts.insert(format!("{key}-{}", id.0), stream.content.clone());
-                    }
-                }
-            }
-        }
-        for (index, page) in doc.get_pages() {
-            let content = doc.get_page_content(page).unwrap();
-            assert!(!content.is_empty());
-            parts.insert(index.to_string(), content);
-        }
-    } else {
-        let mut archive = zip::ZipArchive::new(Cursor::new(data)).unwrap();
-        for i in 0..archive.len() {
-            let mut file = archive.by_index(i).unwrap();
-            let mut bytes = vec![];
-            file.read_to_end(&mut bytes).unwrap();
-            if !matches!(
-                file.name(),
-                "docProps/app.xml" | "docProps/core.xml" | "docProps/custom.xml"
-            ) {
-                parts.insert(file.name().to_owned(), bytes);
-            }
+    let mut archive = zip::ZipArchive::new(Cursor::new(data)).unwrap();
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).unwrap();
+        let mut bytes = vec![];
+        file.read_to_end(&mut bytes).unwrap();
+        if !matches!(
+            file.name(),
+            "docProps/app.xml" | "docProps/core.xml" | "docProps/custom.xml"
+        ) {
+            parts.insert(file.name().to_owned(), bytes);
         }
     }
     assert!(!parts.is_empty());
@@ -339,9 +161,6 @@ fn ac4_producer_round_trips() {
         "xlsxwriter.xlsx",
         "python-pptx.pptx",
         "poi.pptx",
-        "pypdf.pdf",
-        "reportlab.pdf",
-        "quartz.pdf",
     ] {
         let source = fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -354,13 +173,9 @@ fn ac4_producer_round_trips() {
         assert_eq!(before["refusals"], serde_json::json!([]), "{name}");
         assert_eq!(before["fields"]["author"], 1, "{name}");
         let cleaned = round_trip(root, name, "author");
-        let original = body(name, &source);
-        let copy = body(name, &cleaned);
+        let original = body(&source);
+        let copy = body(&cleaned);
         assert!(original.keys().eq(copy.keys()), "{name}");
-        if matches!(name, "quartz.pdf" | "reportlab.pdf") {
-            assert!(original.keys().any(|key| key.starts_with("FontFile2-")));
-            assert!(original.keys().any(|key| key.starts_with("ToUnicode-")));
-        }
         for (member, data) in original {
             let after = &copy[&member];
             let stripped: &[&str] = match member.as_str() {
@@ -393,38 +208,17 @@ fn ac4_producer_round_trips() {
 }
 
 #[test]
-fn recognized_links_and_internal_destinations_survive() {
+fn recognized_external_hyperlinks_survive() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let pdf = embedded_pdf(|d, p| {
-        let dest = vec![Object::Reference(p), Object::from("Fit")];
-        let go = d.add_object(dictionary! {"S"=>"GoTo","D"=>dest.clone()});
-        let uri=d.add_object(dictionary!{"S"=>"URI","URI"=>Object::string_literal("HTTPS://example.invalid/"),"Next"=>vec![go.into()]});
-        let link=d.add_object(dictionary!{"Type"=>"Annot","Subtype"=>"Link","P"=>p,"A"=>uri,"Rect"=>vec![0.into(),0.into(),5.into(),5.into()]});
-        let page = d.get_dictionary_mut(p).unwrap();
-        page.set("Annots", vec![link.into()]);
-        page.set("AA", dictionary! {"O"=>go});
-        let tree = d.add_object(
-            dictionary! {"Names"=>vec![Object::string_literal("first"),Object::Array(dest)]},
-        );
-        let outlines = d.new_object_id();
-        let item = d.add_object(
-            dictionary! {"Parent"=>outlines,"Title"=>Object::string_literal("First"),"A"=>go},
-        );
-        d.objects.insert(
-            outlines,
-            dictionary! {"Type"=>"Outlines","First"=>item,"Last"=>item,"Count"=>1}.into(),
-        );
-        let root = d.catalog_mut().unwrap();
-        root.set("Outlines", outlines);
-        root.set("Names", dictionary! {"Dests"=>tree});
-        root.set("OpenAction", uri);
-    });
     for (name, data) in [
-        ("links.pdf", pdf),
         (
             "http.docx",
             link("hyperlink", "HTTP://example.invalid/", "External"),
+        ),
+        (
+            "https.docx",
+            link("hyperlink", "HTTPS://example.invalid/", "External"),
         ),
         (
             "email.docx",
@@ -439,27 +233,12 @@ fn recognized_links_and_internal_destinations_survive() {
             true
         );
         let copy = fs::read(root.join(dest)).unwrap();
-        assert!(body(name, &data) == body(name, &copy));
-        if name.ends_with(".pdf") {
-            let doc = Document::load_mem(&copy).unwrap();
-            let first = doc
-                .catalog()
-                .unwrap()
-                .get_deref(b"OpenAction", &doc)
-                .unwrap()
-                .as_dict()
-                .unwrap();
-            assert_eq!(
-                first.get(b"URI").unwrap().as_str().unwrap(),
-                b"HTTPS://example.invalid/"
-            );
-            assert!(first.has(b"Next"));
-        }
+        assert!(body(&data) == body(&copy));
     }
 }
 
 #[test]
-fn ac3_declared_parts_and_nested_objects() {
+fn ac3_declared_parts() {
     let word = |extra: &str| {
         office_parts("docx","","",&[("word/settings.xml",format!(r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{extra}</w:settings>"#).as_bytes())])
     };
@@ -540,52 +319,6 @@ fn ac3_declared_parts_and_nested_objects() {
             "unused-namespace.docx",
             word(r#"<w:zoom xmlns:x="urn:invented"/>"#),
         ),
-        (
-            "bad-action-key.pdf",
-            annotation(
-                dictionary! {"S"=>"URI","URI"=>Object::string_literal("https://example.invalid/"),"Invented"=>1},
-            ),
-        ),
-        (
-            "bad-outline-item.pdf",
-            embedded_pdf(|d, _| {
-                d.catalog_mut().unwrap().set(
-                    "Outlines",
-                    dictionary! {"First"=>dictionary!{"Invented"=>1}},
-                )
-            }),
-        ),
-        (
-            "bad-font.pdf",
-            embedded_pdf(|d, p| {
-                d.get_dictionary_mut(p).unwrap().set(
-                    "Resources",
-                    dictionary! {"Font"=>dictionary!{"F1"=>dictionary!{"Subtype"=>"Invented"}}},
-                )
-            }),
-        ),
-        (
-            "bad-xobject.pdf",
-            embedded_pdf(|d, p| {
-                let object = d.add_object(Stream::new(
-                    dictionary! {"Type"=>"XObject","Subtype"=>"Invented"},
-                    vec![],
-                ));
-                d.get_dictionary_mut(p).unwrap().set(
-                    "Resources",
-                    dictionary! {"XObject"=>dictionary!{"Item"=>object}},
-                );
-            }),
-        ),
-        (
-            "bad-procedure.pdf",
-            embedded_pdf(|d, p| {
-                d.get_dictionary_mut(p).unwrap().set(
-                    "Resources",
-                    dictionary! {"ProcSet"=>vec![Object::from("Invented")]},
-                )
-            }),
-        ),
     ]);
 }
 
@@ -622,7 +355,7 @@ fn word_document_id_is_removed_without_reserializing_settings() {
         assert_eq!(report["clean"], false);
         assert_eq!(report["fields"], serde_json::json!({"document_id":1}));
         let copy = round_trip(root, name, "document_id");
-        assert!(body(name, &copy) == body(name, &source("")), "{name}");
+        assert!(body(&copy) == body(&source("")), "{name}");
     }
     blocked(vec![
         (
@@ -639,89 +372,6 @@ fn word_document_id_is_removed_without_reserializing_settings() {
             ),
         ),
     ]);
-}
-
-// Start with a single supported graph. Each mutation changes exactly one key
-// on a reachable dictionary or stream, retaining all required types and edges.
-fn pdf_with_roles(inject: Option<&str>) -> Vec<u8> {
-    embedded_pdf(|doc, page| {
-        let destination = doc.add_object(dictionary! {"D"=>vec![page.into(),Object::from("Fit")]});
-        let names = doc.add_object(dictionary! {"Dests"=>dictionary!{
-            "Names"=>vec![Object::string_literal("top"),destination.into()]
-        }});
-        let additional = doc.add_object(
-            dictionary! {"O"=>dictionary!{"S"=>"GoTo","D"=>Object::string_literal("top")}},
-        );
-        let font =
-            doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica"});
-        let image = doc.add_object(Stream::new(
-            dictionary! {
-                "Type"=>"XObject","Subtype"=>"Image","ColorSpace"=>"DeviceGray",
-                "Width"=>1,"Height"=>1,"BitsPerComponent"=>8
-            },
-            vec![128],
-        ));
-        let form=doc.add_object(Stream::new(dictionary!{
-            "Type"=>"XObject","Subtype"=>"Form","BBox"=>vec![0.into(),0.into(),1.into(),1.into()]
-        },b"q Q".to_vec()));
-        let metadata = doc.add_object(Stream::new(
-            dictionary! {"Type"=>"Metadata","Subtype"=>"XML"},
-            b"<xmp/>".to_vec(),
-        ));
-        let trans = doc.add_object(dictionary! {});
-        doc.catalog_mut().unwrap().set("Names", names);
-        doc.catalog_mut().unwrap().set("Metadata", metadata);
-        let dict = doc.get_dictionary_mut(page).unwrap();
-        dict.set("AA", additional);
-        dict.set("Trans", trans);
-        dict.set(
-            "Resources",
-            dictionary! {
-                "Font"=>dictionary!{"F1"=>font},"XObject"=>dictionary!{"Im1"=>image,"Fm1"=>form}
-            },
-        );
-        let content = dict.get(b"Contents").unwrap().as_reference().unwrap();
-        if let Some(role) = inject {
-            let id = match role {
-                "Names" => names,
-                "NamedDestination" => destination,
-                "Additional" => additional,
-                "Font" => font,
-                "Image" => image,
-                "Form" => form,
-                "Metadata" => metadata,
-                "Content" => content,
-                "Trans" => trans,
-                _ => unreachable!(),
-            };
-            let dict = match doc.get_object_mut(id).unwrap() {
-                Object::Dictionary(d) => d,
-                Object::Stream(s) => &mut s.dict,
-                _ => unreachable!(),
-            };
-            dict.set("Invented", Object::string_literal(MARK));
-        }
-    })
-}
-
-#[test]
-fn ac3_pdf_nested_role_keys() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("control.pdf"), pdf_with_roles(None)).unwrap();
-    round_trip(dir.path(), "control.pdf", "xmp");
-    for role in [
-        "Names",
-        "NamedDestination",
-        "Additional",
-        "Font",
-        "Image",
-        "Form",
-        "Metadata",
-        "Content",
-        "Trans",
-    ] {
-        blocked(vec![(&format!("{role}.pdf"), pdf_with_roles(Some(role)))]);
-    }
 }
 
 #[test]
@@ -853,147 +503,17 @@ fn document_level_identifiers_are_counted_and_removed() {
         let result = run(root, &["strip", name, "-o", &dest], true);
         assert_eq!(result["removed"], fields);
         assert_eq!(run(root, &["inspect", &dest], true)["clean"], true);
-        let cleaned = body(name, &fs::read(root.join(dest)).unwrap());
+        let cleaned = body(&fs::read(root.join(dest)).unwrap());
         let xml = std::str::from_utf8(&cleaned[part]).unwrap();
         assert!(xml.contains(preserved) && !xml.contains(MARK));
         if name.ends_with("docx") {
             assert_eq!(
                 cleaned["word/document.xml"],
-                body(name, &data)["word/document.xml"]
+                body(&data)["word/document.xml"]
             );
         }
         assert!(fs::read(root.join(name)).unwrap() == data);
     }
-}
-
-#[test]
-fn tagged_pdf_with_composite_font_and_graphics() {
-    let sample = |unknown: bool| {
-        embedded_pdf(|doc, page| {
-            // Use a real embedded subset and Unicode map, then exercise the CID
-            // dictionary and width-array forms independently of text rendering.
-            let ttf =
-                Document::load_mem(include_bytes!("../fixtures/sanitize/reportlab.pdf")).unwrap();
-            let stream = |key: &[u8]| {
-                ttf.objects
-                    .values()
-                    .find_map(|o| {
-                        o.as_dict()
-                            .ok()?
-                            .get_deref(key, &ttf)
-                            .ok()?
-                            .as_stream()
-                            .ok()
-                    })
-                    .unwrap()
-                    .clone()
-            };
-            let program = doc.add_object(stream(b"FontFile2"));
-            let unicode = doc.add_object(stream(b"ToUnicode"));
-            let mut descriptor =
-                dictionary! {"Type"=>"FontDescriptor","FontName"=>"Subset","FontFile2"=>program};
-            if unknown {
-                descriptor.set("Invented", Object::string_literal(MARK));
-            }
-            let descriptor = doc.add_object(descriptor);
-            let cid=doc.add_object(dictionary!{
-            "Type"=>"Font","Subtype"=>"CIDFontType2","BaseFont"=>"Subset","FontDescriptor"=>descriptor,
-            "CIDSystemInfo"=>dictionary!{"Registry"=>Object::string_literal("Adobe"),"Ordering"=>Object::string_literal("Identity"),"Supplement"=>0},
-            "CIDToGIDMap"=>"Identity","DW"=>1000,"W"=>vec![1.into(),Object::Array(vec![900.into(),920.into()])]
-        });
-            let font = doc.add_object(dictionary! {
-                "Type"=>"Font","Subtype"=>"Type0","Encoding"=>"Identity-H","BaseFont"=>"Subset",
-                "DescendantFonts"=>vec![cid.into()],"ToUnicode"=>unicode
-            });
-            let shading=doc.add_object(dictionary!{
-            "ShadingType"=>2,"ColorSpace"=>"DeviceGray","Coords"=>vec![0.into(),0.into(),1.into(),1.into()],
-            "Function"=>dictionary!{"FunctionType"=>2,"N"=>1,"Domain"=>vec![0.into(),1.into()]}
-        });
-            let tree = doc.new_object_id();
-            let entry = doc.add_object(
-                dictionary! {"Type"=>"StructElem","S"=>"P","P"=>tree,"Pg"=>page,"K"=>0},
-            );
-            doc.objects.insert(tree,dictionary!{
-            "Type"=>"StructTreeRoot","K"=>vec![entry.into()],
-            "ParentTree"=>dictionary!{"Nums"=>vec![0.into(),Object::Array(vec![entry.into()])]}
-        }.into());
-            let catalog = doc.catalog_mut().unwrap();
-            catalog.set("StructTreeRoot", tree);
-            catalog.set("Lang", Object::string_literal("ko-KR"));
-            catalog.set("MarkInfo", dictionary! {"Marked"=>true});
-            catalog.set("ViewerPreferences", dictionary! {"DisplayDocTitle"=>true});
-            let page = doc.get_dictionary_mut(page).unwrap();
-            page.set("StructParents", 0);
-            page.set(
-                "Group",
-                dictionary! {"Type"=>"Group","S"=>"Transparency","CS"=>"DeviceRGB"},
-            );
-            page.set("Resources",dictionary!{
-            "Shading"=>dictionary!{"S1"=>shading},
-            "Pattern"=>dictionary!{"P1"=>dictionary!{"Type"=>"Pattern","PatternType"=>2,"Shading"=>shading}},
-            "Font"=>dictionary!{"F1"=>font}
-        });
-        })
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let bytes = sample(false);
-    fs::write(root.join("tagged.pdf"), &bytes).unwrap();
-    assert_eq!(
-        run(root, &["strip", "tagged.pdf", "-o", "copy.pdf"], true)["clean"],
-        true
-    );
-    assert!(
-        body("tagged.pdf", &bytes) == body("copy.pdf", &fs::read(root.join("copy.pdf")).unwrap())
-    );
-    blocked(vec![("descriptor.pdf", sample(true))]);
-}
-
-#[test]
-fn ac3_pdf_trailer_and_file_boundaries() {
-    let clean = embedded_pdf(|_, _| {});
-    let trailer = embedded_pdf(|doc, _| {
-        doc.trailer.set("Invented", Object::string_literal(MARK));
-    });
-    let classic = embedded_pdf(|doc, _| {
-        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
-        doc.trailer.set("Invented", Object::string_literal(MARK));
-    });
-    let temp = tempfile::tempdir().unwrap();
-    for eol in [b"".as_slice(), b"\n", b"\r", b"\r\n"] {
-        fs::write(
-            temp.path().join("clean.pdf"),
-            [clean.as_slice(), eol].concat(),
-        )
-        .unwrap();
-        assert_eq!(
-            run(temp.path(), &["inspect", "clean.pdf"], true)["clean"],
-            true
-        );
-    }
-    let extra_eof = [clean.as_slice(), b"\nPRIVATE_MARKER\n%%EOF"].concat();
-    let suffix = MARK.repeat(64);
-    let referenced = embedded_pdf(|doc, _| {
-        let id = doc.add_object(Object::string_literal(MARK));
-        doc.trailer.set("Private", id);
-    });
-    container_copies(vec![
-        ("trailer.pdf", trailer, 1),
-        ("classic.pdf", classic, 1),
-        ("reference.pdf", referenced, 1),
-        ("prefix.pdf", [MARK.as_bytes(), &clean].concat(), 1),
-        (
-            "suffix.pdf",
-            [clean.as_slice(), MARK.as_bytes()].concat(),
-            1,
-        ),
-        ("second-eof.pdf", extra_eof, 1),
-        (
-            "both.pdf",
-            [MARK.as_bytes(), &clean, suffix.as_bytes()].concat(),
-            2,
-        ),
-    ]);
 }
 
 fn container_copies(cases: Vec<(&str, Vec<u8>, u64)>) {
@@ -1015,9 +535,7 @@ fn container_copies(cases: Vec<(&str, Vec<u8>, u64)>) {
         let copy = fs::read(root.join(dest)).unwrap();
         assert!(!has_marker(&copy), "{name}");
         assert!(fs::read(root.join(name)).unwrap() == data);
-        if !name.ends_with(".pdf") {
-            assert!(body(name, &data) == body(name, &copy));
-        }
+        assert!(body(&data) == body(&copy));
     }
 }
 
@@ -1096,67 +614,12 @@ fn ac4_producer_package_with_extras() {
 }
 
 #[test]
-fn metadata_aliases_are_refused_before_publication() {
-    let shared = |scope: &str| {
-        embedded_pdf(|doc, page| {
-            let stream = doc.add_object(Stream::new(dictionary! {}, MARK.as_bytes().to_vec()));
-            doc.get_dictionary_mut(page)
-                .unwrap()
-                .set("Contents", stream);
-            match scope {
-                "catalog" => doc.catalog_mut().unwrap().set("Metadata", stream),
-                "page" => doc
-                    .get_dictionary_mut(page)
-                    .unwrap()
-                    .set("Metadata", stream),
-                "trailer" => doc.trailer.set("Invented", stream),
-                "form" => {
-                    let form = doc.add_object(Stream::new(
-                        dictionary! {
-                            "Type"=>"XObject","Subtype"=>"Form","Metadata"=>stream
-                        },
-                        b"q Q".to_vec(),
-                    ));
-                    doc.get_dictionary_mut(page)
-                        .unwrap()
-                        .set("Resources", dictionary! {"XObject"=>dictionary!{"X"=>form}});
-                }
-                _ => unreachable!(),
-            }
-        })
-    };
-    let info = |nested| {
-        embedded_pdf(|doc, _| {
-            let title = doc.add_object(Object::string_literal(MARK));
-            let id = doc.add_object(dictionary! {"Title"=>title});
-            doc.trailer.set("Info", id);
-            let bookmark = if nested {
-                doc.add_object(dictionary! {"Title"=>title})
-            } else {
-                id
-            };
-            doc.catalog_mut()
-                .unwrap()
-                .set("Outlines", dictionary! {"First"=>bookmark});
-        })
-    };
-    blocked(vec![
-        ("catalog.pdf", shared("catalog")),
-        ("page.pdf", shared("page")),
-        ("form.pdf", shared("form")),
-        ("trailer.pdf", shared("trailer")),
-        ("info.pdf", info(false)),
-        ("info-value.pdf", info(true)),
-    ]);
-}
-
-#[test]
 fn drawing_paths_are_not_word_revisions() {
     let deck = include_bytes!("../fixtures/sanitize/python-pptx.pptx");
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(root.join("shape.pptx"), deck).unwrap();
-    let original = body("shape.pptx", deck);
+    let original = body(deck);
     let slide = "ppt/slides/slide1.xml";
     assert!(
         std::str::from_utf8(&original[slide])
@@ -1168,40 +631,10 @@ fn drawing_paths_are_not_word_revisions() {
         serde_json::json!([])
     );
     let copy = round_trip(root, "shape.pptx", "author");
-    assert_eq!(body("shape.pptx", &copy)[slide], original[slide]);
+    assert_eq!(body(&copy)[slide], original[slide]);
     assert_refused(vec![(
         "move.docx",
         office("docx", "<w:moveTo/>"),
         "tracked_changes",
     )]);
-}
-
-// Resource names are user-defined. A font called Metadata is not an XMP edge.
-#[test]
-fn pdf_named_resources_survive_xmp_removal() {
-    let data = embedded_pdf(|doc, page| {
-        let font =
-            doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica"});
-        let xmp = doc.add_object(Stream::new(dictionary! {}, MARK.as_bytes().to_vec()));
-        doc.catalog_mut().unwrap().set("Metadata", xmp);
-        doc.get_dictionary_mut(page).unwrap().set(
-            "Resources",
-            dictionary! {"Font"=>dictionary!{"Metadata"=>font}},
-        );
-    });
-    let tmp = tempfile::tempdir().unwrap();
-    fs::write(tmp.path().join("font.pdf"), data).unwrap();
-    let bytes = round_trip(tmp.path(), "font.pdf", "xmp");
-    let doc = Document::load_mem(&bytes).unwrap();
-    let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
-    let fonts = page
-        .get_deref(b"Resources", &doc)
-        .unwrap()
-        .as_dict()
-        .unwrap()
-        .get_deref(b"Font", &doc)
-        .unwrap()
-        .as_dict()
-        .unwrap();
-    assert!(fonts.has(b"Metadata"));
 }

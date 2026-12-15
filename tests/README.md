@@ -200,37 +200,11 @@ desktop support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/
   unlisted styles or extensions, non-JPEG/PNG media and even empty comments
   parts are outside the current tables.
 
-### PDF
-
-- Each prefix before `%PDF-`, suffix after the final `%%EOF` record and
-  unlisted active trailer key counts once in `container_data`. A single
-  optional LF, CR or CRLF belongs to the end record. Encryption is refused.
-  The writer creates a fresh trailer and omits the surrounding bytes.
-- A file is refused if a removed object remains reachable through another
-  reference. The inspector and writer check the entire graph of references
-  from Info, trailer values and XMP streams at every supported level,
-  including metadata objects without an explicit type.
-- The [role table](../crates/achan-sanitize/src/pdf/roles.rs) controls the
-  active trailer (including cross-reference stream trailers), catalog,
-  page tree, pages, outlines, destination name trees, links, actions,
-  resources and streams. Indirect objects are checked in each role in which
-  they occur. Only link annotations are supported. Only internal `GoTo` and
-  HTTP, HTTPS or mailto `URI` actions pass, including additional actions,
-  catalog open actions, outline actions and chained actions.
-- Forms (`AcroForm`), optional layers (`OCProperties`), attachments,
-  `PieceInfo`, signatures and unknown keys in retained dictionaries block copies. The tables support
-  Type 1, TrueType, Type 0 and CID fonts, descriptors, Unicode maps, images,
-  Form XObjects, color spaces, graphics states, patterns, shadings, groups,
-  viewer preferences and basic tagged structure trees. Font program bytes
-  are preserved without inspecting their internal metadata. Type 3 fonts,
-  unlisted structure attributes and unsupported graphics or filter types
-  block publication. A single DCT filter on an image triggers JPEG inspection. JPEG 2000 and
-  multi-filter JPEG streams are refused.
-- Stripping rebuilds the PDF without previous revisions, Info, trailer ID,
-  metadata references or unreachable objects. The body stream bytes remain.
-
 ### Other formats
 
+- Both sanitizer commands refuse PDF input before parsing and leave the
+  source unchanged. A PDF inside a ZIP gives `unverified_member`.
+  PDF support is tracked in [#19](https://github.com/STAIxBWLB/agent-channels/issues/19).
 - JPEG and PNG keep the recognized decoding and color data. Other markers
   and chunks count as metadata. Stripping copies the remaining bytes without
   recompressing pixels. Removing EXIF orientation can affect display. Comments
@@ -246,10 +220,9 @@ desktop support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/
 
 The [synthetic fixtures](fixtures/sanitize) include default templates alongside
 supported variants. `ac4_producer_round_trips` checks source hashes, marker-free
-reports and reinspection for nine files. It compares OOXML body members,
-including headers, footers, sheets, charts and notes, or each PDF page's
-content, font programs and Unicode maps. Tests separately check changed
-document-level identifiers and unchanged neighboring settings.
+reports and reinspection for six files. It compares OOXML body members,
+including headers, footers, sheets, charts and notes. Tests separately
+check changed document-level identifiers and unchanged neighboring settings.
 `ac4_producer_package_with_extras` adds extra fields to both headers of a
 POI document and compares the body after stripping. The python-pptx sample
 includes a freeform shape. The container tests check input and removal
@@ -260,7 +233,6 @@ counts, marker absence in the copy and a clean second inspection.
 | DOCX | python-docx 1.2.0 and Apache POI 5.4.1 | Heading, table, header, footer and list formatting |
 | XLSX | openpyxl 3.1.5 and XlsxWriter 3.2.9 | Bold, fills, borders, number format, alignment, differential formatting and a chart |
 | PPTX | python-pptx 1.0.2 and Apache POI 5.4.1 | Slide text, tables and speaker notes |
-| PDF | ReportLab 4.4.10, Quartz and pypdf 6.10.2 | Korean text with embedded TrueType subsets, graphics state, color profiles and a rectangle |
 
 `default_template_previews_and_printer_settings_block_publication` checks
 the three ordinary templates that still fail. The python-docx and POI slide
@@ -269,10 +241,7 @@ EXIF and printer settings. The generators also save variants without these
 components to isolate the body and layout checks. The default openpyxl
 workbook includes an empty protection element and passes.
 
-For regeneration only, run [make.py](fixtures/sanitize/make.py) and
-[make.swift](fixtures/sanitize/make.swift) with the path to
-`GowunBatang-Regular.ttf` as their first argument. The two PDF writers embed
-subsets of [Gowun Batang under SIL OFL 1.1](https://github.com/google/fonts/blob/main/ofl/gowunbatang/OFL.txt).
-Run [Make.java](fixtures/sanitize/Make.java) with POI and its dependencies
-on the classpath. Use an empty directory. Offline tests read the generated
-files directly.
+To regenerate, run [make.py](fixtures/sanitize/make.py) with the Python
+packages listed above and [Make.java](fixtures/sanitize/Make.java) with POI
+and its dependencies on the classpath. Use an empty directory. Offline
+tests read the generated files directly.

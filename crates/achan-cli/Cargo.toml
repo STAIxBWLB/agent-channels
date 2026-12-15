@@ -22,7 +22,6 @@ terminal_size = "0.4"
 [dev-dependencies]
 crc32fast = "1"
 image.workspace = true
-lopdf.workspace = true
 zip.workspace = true
 sha2 = "0.10"
 tempfile.workspace = true

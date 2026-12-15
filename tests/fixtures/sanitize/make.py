@@ -1,6 +1,5 @@
 """Regenerate in an empty directory with the listed Python packages."""
 from datetime import datetime
-from sys import argv
 
 import docx
 import openpyxl
@@ -8,12 +7,7 @@ import pptx
 import xlsxwriter
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Protection, Side
 from openpyxl.formatting.rule import CellIsRule
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
-from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, NameObject
-from reportlab.pdfgen.canvas import Canvas
 
 author = "PRIVATE_MARKER"
 body = "Synthetic sample"
@@ -84,20 +78,3 @@ with xlsxwriter.Workbook("xlsxwriter.xlsx") as book:
     style = book.add_format({"bold": True, "border": 1, "bg_color": "#FFFF00",
                              "num_format": "#,##0.000", "align": "center"})
     sheet.write(1, 0, 42500, style)
-
-canvas = Canvas("reportlab.pdf", invariant=True)
-canvas.setAuthor(author)
-pdfmetrics.registerFont(TTFont("Heading", argv[1]))
-canvas.setFont("Heading", 14)
-canvas.drawString(36, 70, "합성 문서")
-canvas.setFont("Helvetica", 11)
-canvas.drawString(36, 36, body)
-canvas.save()
-
-writer = PdfWriter()
-page = writer.add_blank_page(width=300, height=300)
-stream = DecodedStreamObject()
-stream.set_data(b"0 0 20 20 re f")
-page[NameObject("/Contents")] = writer._add_object(stream)
-writer.add_metadata({"/Author": author})
-writer.write("pypdf.pdf")
