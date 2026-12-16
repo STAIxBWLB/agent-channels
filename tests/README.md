@@ -303,7 +303,9 @@ Run `scripts/test-release.sh v0.1.0-rc.1` from the repository root. The
 test uses synthetic archives and a fake GitHub CLI. It checks mismatched
 versions, missing signing values, checksum and smoke evidence failures,
 draft differences, moved tags and the stable publication decision.
-It creates no tag or release.
+Fake signing tools check the Developer ID and notarization requirements,
+immediate and delayed ticket availability, a missing ticket and a rejected
+signature. The test creates no tag or release.
 
 If the publish request fails, the workflow reads back the same release ID
 and tag to check whether publication succeeded. A failed tag lookup stops
@@ -315,9 +317,11 @@ The release workflow checks the numeric version against the workspace
 before building. A tag such as `v0.1.0-rc.1` rehearses `achan 0.1.0`
 and leaves the release in draft. The archive and checksum use the full tag.
 Each target runs its unpacked binary offline on its own architecture.
-Linux uses glibc 2.17. macOS verifies signed binaries with `codesign`
-and `spctl`. Both macOS binaries must pass signing and notarization for
-a stable release to publish.
+Linux uses glibc 2.17. On macOS, `codesign --verify --strict` checks the
+unpacked CLI's Developer ID, team, hardened runtime and timestamp. A
+second `codesign` check requires an online notarization ticket for the
+same team. Only this lookup retries, up to three attempts ten seconds
+apart. Both macOS binaries must pass before a stable release can publish.
 
 The smoke test expects [clean.pdf](fixtures/sanitize/clean.pdf) to report
 `clean: true` with empty fields and refusals. To regenerate it, run

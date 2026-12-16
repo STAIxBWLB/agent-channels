@@ -28,9 +28,17 @@ verify_binary() {
 if [[ "${1:-}" == --verify ]]; then
   binary=${2:?unpacked executable required}
   verify_binary "$binary"
-  codesign --verify --strict --check-notarization "$binary"
-  spctl --assess --type execute "$binary"
-  exit 0
+  # A standalone CLI has no app bundle. Allow time for its online ticket
+  # to propagate while requiring the same Developer ID team on every lookup.
+  requirement="=notarized and anchor apple generic and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\""
+  for attempt in 1 2 3; do
+    if codesign --verify --strict --check-notarization -R "$requirement" "$binary"; then
+      exit 0
+    fi
+    if [[ "$attempt" != 3 ]]; then sleep 10; fi
+  done
+  echo "Notarization check failed. Check the team and the notary submission status." >&2
+  exit 1
 fi
 
 binary=${1:?executable required}
