@@ -122,7 +122,7 @@ pub fn inspect(root: &Path, input: &Path) -> Result<Report, Error> {
 fn analyze(kind: &'static str, data: &[u8], budget: &mut u64, depth: usize) -> Result<Report> {
     let mut report = Report::new(kind);
     match kind {
-        "pdf" => pdf::inspect(data, &mut report)?,
+        "pdf" => pdf::inspect(data, &mut report, budget)?,
         "png" | "jpeg" => raster::inspect(data, &mut report)?,
         "hwp" | "hwpx" => hwp::inspect(data, &mut report)?,
         _ => package::inspect(data, &mut report, budget, depth)?,

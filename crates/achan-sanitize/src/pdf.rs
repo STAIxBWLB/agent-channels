@@ -6,13 +6,19 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 use roles::Role::{self, *};
 use std::collections::BTreeSet;
 
-pub(super) fn inspect(data: &[u8], report: &mut Report) -> Result<()> {
-    prepare(data, report).map(drop)
+pub(super) fn inspect(data: &[u8], report: &mut Report, budget: &mut u64) -> Result<()> {
+    match prepare(data, report, budget) {
+        Err(_) if !report.refusals.is_empty() => Ok(()),
+        result => result.map(drop),
+    }
 }
 
 // Inspection and publication use the same traversal and the same cuts.
-fn prepare(data: &[u8], report: &mut Report) -> Result<Document> {
-    let mut doc = raw::read(data, report)?;
+fn prepare(data: &[u8], report: &mut Report, budget: &mut u64) -> Result<Document> {
+    let raw::Parsed {
+        mut doc,
+        structural_lengths,
+    } = raw::read(data, report, budget)?;
     let mut walker = Walker {
         doc: &doc,
         report,
@@ -21,7 +27,7 @@ fn prepare(data: &[u8], report: &mut Report) -> Result<Document> {
     };
     let recognized = walker.dictionary(&doc.trailer, Trailer, 0, false).is_some();
     let owners = walker.xmp_owners;
-    if !recognized || detach_metadata(&mut doc, owners, report).is_err() {
+    if !recognized || detach_metadata(&mut doc, owners, structural_lengths, report).is_err() {
         report.refuse("unchecked");
     }
     Ok(doc)
@@ -387,7 +393,7 @@ impl Walker<'_> {
                 match key.as_slice() {
                     b"Filter" => continue,
                     b"Length" => {
-                        self.walk(item, Scalar, depth)?;
+                        self.walk(item, Integer, depth)?;
                         continue;
                     }
                     _ => {}
@@ -437,6 +443,7 @@ fn reachable(doc: &Document, root: &Dictionary) -> Result<BTreeSet<ObjectId>> {
 fn detach_metadata(
     doc: &mut Document,
     owners: BTreeSet<ObjectId>,
+    structural_lengths: BTreeSet<ObjectId>,
     report: &mut Report,
 ) -> Result<()> {
     let mut discarded = std::mem::take(&mut doc.trailer);
@@ -458,7 +465,14 @@ fn detach_metadata(
         return Err(Error::Refused);
     }
     // Even the active xref can index objects that have no incoming edge.
-    let orphans = doc.objects.len() - kept.len() - metadata.len();
+    // A length consumed by a discarded structural stream is accounted for.
+    let orphans = doc
+        .objects
+        .keys()
+        .filter(|id| {
+            !kept.contains(id) && !metadata.contains(id) && !structural_lengths.contains(id)
+        })
+        .count();
     if orphans != 0 {
         *report.fields.entry("container_data").or_default() += orphans as u64;
     }
@@ -469,7 +483,8 @@ fn detach_metadata(
 
 pub(super) fn strip(data: &[u8]) -> Result<Vec<u8>> {
     let mut report = Report::new("pdf");
-    let mut doc = prepare(data, &mut report)?;
+    let mut budget = crate::LIMIT;
+    let mut doc = prepare(data, &mut report, &mut budget)?;
     if !report.refusals.is_empty() {
         return Err(Error::Refused);
     }
@@ -492,6 +507,30 @@ pub(super) fn strip(data: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use lopdf::dictionary;
+
+    #[test]
+    fn structural_streams_charge_the_enclosing_archive() {
+        use std::io::{Cursor, Write};
+        use zip::{ZipWriter, write::SimpleFileOptions};
+        let data = include_bytes!("../../../tests/fixtures/sanitize/modern.pdf");
+        let mut zip = ZipWriter::new(Cursor::new(vec![]));
+        zip.start_file("nested.pdf", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(data).unwrap();
+        let archive = zip.finish().unwrap().into_inner();
+        // 242 object bytes and eight 4-byte xref records with PNG row tags.
+        // The page stream stays opaque.
+        let exact = data.len() as u64 + 242 + 8 * 5;
+        let mut budget = exact;
+        let full = crate::analyze("zip", &archive, &mut budget, 0).unwrap();
+        assert_eq!(budget, 0);
+        assert_eq!(full.fields["author"], 1);
+        assert_eq!(full.refusals, BTreeSet::from(["zip_container"]));
+        let mut short = exact - 1;
+        let limited = crate::analyze("zip", &archive, &mut short, 0).unwrap();
+        assert!(limited.refusals.contains("xref_stream"));
+        assert_eq!(short, 0);
+    }
 
     #[test]
     fn every_dictionary_role_classifies_an_invented_key() {

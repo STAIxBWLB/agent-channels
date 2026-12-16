@@ -948,3 +948,203 @@ fn xref_and_stream_refusals_have_fixed_labels() {
         ),
     ]);
 }
+
+// Unfiltered records keep mutations independent of zlib. Slot zero of object
+// stream 1 holds the catalog, with two /Index sections in the xref stream.
+fn packed(header: &str, value: &str, extra: &str, slot: u16) -> Vec<u8> {
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let mut offsets = [0u32; 7];
+    let data = format!("{header}{value}");
+    for (id, object) in [
+        (
+            1,
+            format!(
+                "<< /Type /ObjStm /N 1 /First {} /Length {} {extra} >>\nstream\n{data}\nendstream",
+                header.len(),
+                data.len()
+            ),
+        ),
+        (3, "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".into()),
+        (
+            4,
+            "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 50 50] /Contents 5 0 R >>".into(),
+        ),
+        (
+            5,
+            format!("<< /Length {} >>\nstream\n{BODY}\nendstream", BODY.len()),
+        ),
+    ] {
+        offsets[id] = bytes.len() as u32;
+        writeln!(bytes, "{id} 0 obj\n{object}\nendobj").unwrap();
+    }
+    let start = bytes.len();
+    offsets[6] = start as u32;
+    writeln!(bytes,"6 0 obj\n<< /Type /XRef /W [1 4 2] /Index [0 2 2 5] /Size 7 /Length 49 /Root 2 0 R >>\nstream").unwrap();
+    for (id, offset) in offsets.into_iter().enumerate() {
+        let (kind, position, generation) = match id {
+            0 => (0, 0, u16::MAX),
+            2 => (2, 1, slot),
+            _ => (1, offset, 0),
+        };
+        bytes.push(kind);
+        bytes.extend(position.to_be_bytes());
+        bytes.extend(generation.to_be_bytes());
+    }
+    write!(bytes, "\nendstream\nendobj\nstartxref\n{start}\n%%EOF").unwrap();
+    bytes
+}
+
+const CATALOG: &str = "<< /Type /Catalog /Pages 3 0 R >>";
+
+#[test]
+fn object_stream_members_use_the_same_reader_and_roles() {
+    let catalog = |extra: &str| {
+        packed(
+            "2 0 ",
+            &format!("<< /Type /Catalog /Pages 3 0 R {extra} >>"),
+            "",
+            0,
+        )
+    };
+    discarded(catalog("% PRIVATE_MARKER\n"), MARK.as_bytes());
+    assert_refused(vec![
+        (
+            "duplicate-key.pdf",
+            catalog("/Pa#67es 3 0 R"),
+            "object_stream",
+        ),
+        ("piece.pdf", catalog("/PieceInfo <<>>"), "piece_info"),
+        ("signed.pdf", catalog("/Perms <<>>"), "signed"),
+        ("unknown.pdf", catalog("/PRIVATE_MARKER 3"), "unchecked"),
+        (
+            "extra.pdf",
+            packed("2 0 ", &format!("{CATALOG} null"), "", 0),
+            "object_stream",
+        ),
+        (
+            "nested.pdf",
+            packed("2 0 ", "<< /Type /ObjStm >>", "", 0),
+            "object_stream",
+        ),
+        (
+            "extends.pdf",
+            packed("2 0 ", CATALOG, "/Extends 1 0 R", 0),
+            "object_stream",
+        ),
+        (
+            "outside.pdf",
+            packed("2 99999 ", CATALOG, "", 0),
+            "object_stream",
+        ),
+        (
+            "collision.pdf",
+            packed("3 0 ", CATALOG, "", 0),
+            "object_stream",
+        ),
+        ("self.pdf", packed("1 0 ", CATALOG, "", 0), "object_stream"),
+        ("slot.pdf", packed("2 0 ", CATALOG, "", 1), "object_stream"),
+        (
+            "index.pdf",
+            replace_once(&catalog(""), b"0 2 2 5", b"0 2 1 5"),
+            "xref_stream",
+        ),
+    ]);
+}
+
+#[test]
+fn lengths_and_member_slots_cannot_be_redefined_in_an_update() {
+    fn update(mut data: Vec<u8>, id: usize, object: &str) -> Vec<u8> {
+        let prev = String::from_utf8_lossy(&data)
+            .rsplit_once("startxref\n")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned();
+        let offset = data.len() + 1;
+        writeln!(data, "\n{id} 0 obj\n{object}\nendobj").unwrap();
+        let start = data.len();
+        write!(data, "xref\n{id} 1\n{offset:010} 00000 n \ntrailer\n<< /Size 7 /Prev {prev} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF").unwrap();
+        data
+    }
+    assert_refused(vec![
+        (
+            "changed.pdf",
+            update(INDIRECT.to_vec(), 6, "17"),
+            "indirect_length",
+        ),
+        (
+            "prior.pdf",
+            update(
+                INDIRECT.to_vec(),
+                5,
+                "<< /Length 6 0 R >>\nstream\n012345678901234567\nendstream",
+            ),
+            "indirect_length",
+        ),
+        (
+            "table.pdf",
+            update(packed("2 0 ", CATALOG, "", 0), 2, CATALOG),
+            "object_stream",
+        ),
+    ]);
+}
+
+#[test]
+fn non_pdf_and_encrypted_data_do_not_get_a_structural_report() {
+    let dir = tempfile::tempdir().unwrap();
+    for bytes in [MARK.as_bytes().to_vec(), encrypted()] {
+        fs::write(dir.path().join("input.pdf"), bytes).unwrap();
+        run(dir.path(), &["inspect", "input.pdf"], false);
+    }
+}
+
+#[test]
+fn indirect_length_comments_and_false_definitions_are_accounted_for() {
+    let with_value = |value: &str| {
+        let data = replace_once(
+            INDIRECT,
+            b"6 0 obj\n18",
+            format!("6 0 obj\n{value}").as_bytes(),
+        );
+        let xref = data.windows(6).position(|w| w == b"\nxref\n").unwrap() + 1;
+        let start = data.windows(10).position(|w| w == b"startxref\n").unwrap();
+        [
+            &data[..start],
+            format!("startxref\n{xref}\n%%EOF\n").as_bytes(),
+        ]
+        .concat()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("input.pdf"), with_value("% PRIVATE_MARKER\n18")).unwrap();
+    let report = run(root, &["inspect", "input.pdf"], true);
+    assert_eq!(report["fields"]["container_data"], 1);
+    let copy = round_trip(root, "input.pdf", "author");
+    assert_eq!(pages(&copy), pages(CLASSIC));
+    assert_refused(vec![
+        (
+            "string.pdf",
+            with_value("(6 0 obj 18 endobj)"),
+            "indirect_length",
+        ),
+        (
+            "wrong-index.pdf",
+            replace_once(INDIRECT, b"0000000389 00000 n", b"0000000388 00000 n"),
+            "indirect_length",
+        ),
+    ]);
+}
+
+#[test]
+fn xref_stream_update_can_retain_an_earlier_packed_catalog() {
+    let mut data = packed("2 0 ", CATALOG, "", 0);
+    let prev = data.windows(7).position(|w| w == b"6 0 obj").unwrap();
+    let start = data.len() + 1;
+    // A single type-1 record using the default type and generation.
+    writeln!(data,"\n7 0 obj\n<< /Type /XRef /Prev {prev} /Root 2 0 R /Size 8 /W [0 4 0] /Index [7 1] /Length 4 /Extra (PRIVATE_MARKER) >>\nstream").unwrap();
+    data.extend((start as u32).to_be_bytes());
+    write!(data, "\nendstream\nendobj\nstartxref\n{start}\n%%EOF").unwrap();
+    discarded(data, MARK.as_bytes());
+}

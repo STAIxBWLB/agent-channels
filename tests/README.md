@@ -238,10 +238,21 @@ tests an invented key against each dictionary in the [role table](../crates/acha
   `ASCII85Decode`, `ASCIIHexDecode` and a lone `DCTDecode` on a JPEG
   image that passes raster inspection. JPEG 2000 and JPEG filter chains
   are refused. Review font internals, color profiles and body text separately.
-- The supported syntax uses direct stream lengths and either classic
-  cross-reference tables or unfiltered cross-reference streams. Hybrid
-  references, compressed object streams and indirect stream lengths are
-  refused. Limits include 16,384 indirect objects, object numbers up to
+- A stream length can refer to one non-negative integer defined directly
+  and indexed in the same revision. A reference chain, conflicting length
+  or missing definition blocks copying (`indirect_length`).
+- Cross-reference streams support unfiltered records and `FlateDecode`
+  with optional PNG predictors. The reader checks row sizes, index ranges,
+  offsets and member slots. Hybrid references remain blocked (`xref_stream`).
+- Unfiltered or Flate-compressed object streams expand before the role
+  checks. Each member must match one cross-reference slot and pass the
+  same syntax checks as a physical object. Nested streams, `Extends`,
+  duplicate definitions and invalid offsets block copying (`object_stream`).
+  Other structural errors use `pdf_structure`. The role checks still
+  block `PieceInfo`, including inside compressed objects.
+- Structural streams share the 64 MiB expansion budget with any enclosing
+  ZIP archive. Limits include 16,384 objects counting compressed members,
+  object numbers up to
   100,000, 250,000 parsed values and 48 levels of nested direct objects.
 - Stripping writes a single PDF 1.7 revision with a fixed binary marker,
   a new cross-reference table and no Info, ID or XMP. A second reader
@@ -296,6 +307,17 @@ To regenerate in an empty directory, pass the path to
 Use the listed Python packages and run [Make.java](fixtures/sanitize/Make.java)
 with POI and its dependencies on the classpath. Offline tests read the
 generated files directly.
+
+To regenerate the matched PDF fixtures, run
+[`make-streams.py`](fixtures/sanitize/make-streams.py) from an empty
+directory using Python 3.11, pikepdf 10.3.0 and libqpdf 12.2.0. For
+example, with the packages cached and `repo` set to the checkout root, run
+`uv run --offline --no-project --python 3.11 --with pikepdf==10.3.0 python "$repo/tests/fixtures/sanitize/make-streams.py"`.
+The script reads the adjacent synthetic `pypdf.pdf` and writes `classic.pdf`,
+`modern.pdf` (object stream and PNG-predicted cross-reference stream)
+and `indirect.pdf` (forward length reference). It checks syntax without
+recovery and compares the drawing bytes. The integration tests compare
+metadata fields, page hashes and clean reinspection of each classic copy.
 
 ## Release checks
 

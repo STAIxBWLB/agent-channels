@@ -1,7 +1,8 @@
 // Parse the supported object syntax directly into lopdf values. Scanning a
 // parsed dictionary cannot recover a comment, duplicate key or skipped token.
-use super::{Error, Result};
-use lopdf::{Dictionary, Object, Stream, StringFormat};
+use super::{Error, MAX_OBJECTS, Result};
+use lopdf::{Dictionary, Object, ObjectId, Stream, StringFormat};
+use std::collections::BTreeMap;
 
 fn space(b: u8) -> bool {
     matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
@@ -9,6 +10,69 @@ fn space(b: u8) -> bool {
 
 fn ordinary(b: u8) -> bool {
     !space(b) && !b"()<>[]{}/%".contains(&b)
+}
+
+// Forward lengths are only hints until checked against both the physical
+// integer and its xref in this revision. Bytes in strings and streams can
+// resemble declarations, so conflicting candidates never choose a boundary.
+#[derive(Default)]
+pub(super) struct Lengths {
+    hints: Option<BTreeMap<ObjectId, Option<usize>>>,
+    pub used: BTreeMap<ObjectId, usize>,
+}
+
+impl Lengths {
+    fn resolve(&mut self, data: &[u8], id: ObjectId) -> Result<usize> {
+        if self.hints.is_none() {
+            let mut hints = BTreeMap::new();
+            let mut words = [b"".as_slice(); 4];
+            let mut scan = Input {
+                rest: data,
+                tokens: 0,
+                discarded: 0,
+            };
+            loop {
+                scan.skip();
+                if scan.rest.is_empty() {
+                    break;
+                }
+                let word = scan.word();
+                if word.is_empty() {
+                    scan.byte()?;
+                    words = [b"".as_slice(); 4];
+                    continue;
+                }
+                let [n, g, kind, value] = words;
+                if kind == b"obj" && word == b"endobj" {
+                    let parse = |s: &[u8]| {
+                        usize::try_from(std::str::from_utf8(s).ok()?.parse::<i64>().ok()?).ok()
+                    };
+                    if let (Some(n @ 1..=100_000), Some(g @ 0..=65535), Some(value)) =
+                        (parse(n), parse(g), parse(value))
+                    {
+                        let hint = hints.entry((n as u32, g as u16)).or_insert(Some(value));
+                        if *hint != Some(value) {
+                            *hint = None;
+                        }
+                        if hints.len() > MAX_OBJECTS {
+                            return Err(Error::Limit);
+                        }
+                    }
+                }
+                words = [g, kind, value, word];
+            }
+            self.hints = Some(hints);
+        }
+        let len = self
+            .hints
+            .as_ref()
+            .and_then(|h| h.get(&id))
+            .copied()
+            .flatten()
+            .ok_or(Error::Invalid)?;
+        self.used.insert(id, len);
+        Ok(len)
+    }
 }
 
 fn digit(b: u8) -> Result<u8> {
@@ -290,17 +354,34 @@ impl<'a> Input<'a> {
         }
     }
 
-    pub fn indirect(&mut self) -> Result<Object> {
+    pub fn indirect(
+        &mut self,
+        data: &[u8],
+        lengths: &mut Lengths,
+        label: &mut &'static str,
+    ) -> Result<Object> {
         if self.token()? != b"obj" {
             return Err(Error::Invalid);
         }
         let mut value = self.value(0)?;
+        *label = match value.type_name().ok() {
+            Some(b"ObjStm") => "object_stream",
+            Some(b"XRef") => "xref_stream",
+            _ => "pdf_structure",
+        };
         self.skip();
         if self.eat(b"stream") {
             let Object::Dictionary(dict) = value else {
                 return Err(Error::Invalid);
             };
-            let len = super::integer(&dict, b"Length")?;
+            let structure = *label;
+            let reference = dict.get(b"Length").and_then(Object::as_reference).ok();
+            let len = if let Some(id) = reference {
+                *label = "indirect_length";
+                lengths.resolve(data, id)?
+            } else {
+                super::integer(&dict, b"Length")?
+            };
             if !self.eol() || len > self.rest.len() {
                 return Err(Error::Invalid);
             }
@@ -311,7 +392,13 @@ impl<'a> Input<'a> {
             if !self.eat(b"endstream") {
                 return Err(Error::Invalid);
             }
-            value = Object::Stream(Stream::new(dict, data.to_vec()));
+            let mut stream = Stream::new(dict, data.to_vec());
+            // Stream::new replaces /Length. Keep the edge for the alias check.
+            if let Some(id) = reference {
+                stream.dict.set("Length", id);
+            }
+            value = Object::Stream(stream);
+            *label = structure;
         }
         if self.token()? != b"endobj" {
             return Err(Error::Invalid);
