@@ -25,6 +25,66 @@ env -i PATH="$PATH" APPLE_TEAM_ID=EXAMPLE \
 grep -qx 'signed=false' "$work/status"
 grep -q 'APPLE_CERTIFICATE' "$work/warnings"
 
+# Simulate an unpacked standalone CLI. Only the online ticket check may retry.
+mkdir "$work/apple"
+cat > "$work/apple/codesign" <<'FAKE'
+#!/usr/bin/env bash
+set -eu
+identity='anchor apple generic and certificate leaf[subject.OU] = "TEAM000001"'
+case "$1 $2" in
+  '--verify --strict')
+    if [[ "$3" == -R ]]; then
+      [[ $# == 5 && "$4" == "=$identity" && "$5" == "sample achan" ]] || exit 5
+      echo signature >> "$TRACE"
+      if [[ "$MODE" == invalid ]]; then exit 4; fi
+    elif [[ $# == 4 && "$3" == --check-notarization ]]; then
+      echo unbound >> "$TRACE"
+    else
+      [[ $# == 6 && "$3" == --check-notarization && "$4" == -R &&
+         "$5" == "=notarized and $identity" && "$6" == "sample achan" ]] || exit 5
+      echo ticket >> "$TRACE"
+      if [[ "$MODE" == missing ]] ||
+         [[ "$MODE" == delayed && $(grep -c '^ticket$' "$TRACE") -lt 3 ]]; then
+        exit 1
+      fi
+    fi ;;
+  '-dv --verbose=4')
+    [[ $# == 3 && "$3" == "sample achan" ]] || exit 5
+    echo details >> "$TRACE"
+    echo 'Authority=Developer ID Application: Fixture'
+    echo 'CodeDirectory flags=0x10000(runtime)'
+    echo 'Timestamp=fixture' ;;
+  *) exit 1 ;;
+esac
+FAKE
+cat > "$work/apple/sleep" <<'FAKE'
+#!/bin/sh
+test "$1" = 10 || exit 1
+echo wait >> "$TRACE"
+FAKE
+cat > "$work/apple/spctl" <<'FAKE'
+#!/bin/sh
+echo spctl >> "$TRACE"
+exit 3
+FAKE
+chmod +x "$work/apple/"*
+
+test_notarization() {
+  local status=0 calls
+  : > "$work/calls"
+  env -i PATH="$work/apple:$PATH" APPLE_TEAM_ID=TEAM000001 MODE="$1" TRACE="$work/calls" \
+    scripts/sign-macos-release.sh --verify "sample achan" >"$work/verify" 2>&1 || status=$?
+  calls=$(paste -sd ' ' "$work/calls")
+  if [[ "$status" != "$2" || "$calls" != "$3" ]]; then
+    echo "Unexpected $1 verification (exit $status, calls $calls)" >&2
+    exit 1
+  fi
+}
+test_notarization ready 0 "signature details ticket"
+test_notarization delayed 0 "signature details ticket wait ticket wait ticket"
+test_notarization missing 1 "signature details ticket wait ticket wait ticket"
+test_notarization invalid 4 "signature"
+
 export GITHUB_SHA GITHUB_REPOSITORY=example/fixture
 GITHUB_SHA=$(git rev-parse HEAD)
 GIT_DIR=$(git rev-parse --absolute-git-dir)
