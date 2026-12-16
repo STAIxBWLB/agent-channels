@@ -305,6 +305,12 @@ versions, missing signing values, checksum and smoke evidence failures,
 draft differences, moved tags and the stable publication decision.
 It creates no tag or release.
 
+If the publish request fails, the workflow reads back the same release ID
+and tag to check whether publication succeeded. A failed tag lookup stops
+the run without changing the release. Only a confirmed move to another
+commit triggers a return to draft. Check the release and tag before retrying
+an inconclusive run.
+
 The release workflow checks the numeric version against the workspace
 before building. A tag such as `v0.1.0-rc.1` rehearses `achan 0.1.0`
 and leaves the release in draft. The archive and checksum use the full tag.

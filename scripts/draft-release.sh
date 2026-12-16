@@ -9,9 +9,19 @@ test "$GITHUB_SHA" = "$head"
 scripts/check-versions.sh "$tag" >/dev/null
 case "$SIGNED" in true|false) ;; *) exit 1 ;; esac
 
+read_tag_head() {
+  local actual
+  if ! actual=$(gh api "$repo/commits/refs/tags/$tag" --jq .sha) ||
+      [[ ! "$actual" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "Cannot verify the tag. Check the tag and release state before retrying." >&2
+    return 1
+  fi
+  echo "$actual"
+}
+
 check_tag() {
   local actual
-  actual=$(gh api "$repo/commits/refs/tags/$tag" --jq .sha)
+  actual=$(read_tag_head) || return 1
   [[ "$actual" == "$head" ]] || { echo "Release tag moved" >&2; return 1; }
 }
 
@@ -52,12 +62,31 @@ if [[ "$tag" == *-* || "$SIGNED" != true ]]; then
   exit 0
 fi
 
-# Tag reads and release writes are separate API calls. Recheck even if the
-# publish response was lost, and return this release to draft on a moved tag.
-result=0
-gh api --silent -X PATCH "$repo/releases/$draft" -F draft=false || result=$?
-if ! check_tag; then
+# A lost response can hide a successful PATCH. Read back this exact release
+# before deciding the outcome. Never retry the write on an ambiguous result.
+if ! gh api --silent -X PATCH "$repo/releases/$draft" -F draft=false; then
+  if ! gh api "$repo/releases/$draft" | python3 -c '
+import json, sys
+try:
+    release = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+published = (isinstance(release, dict) and release.get("id") == int(sys.argv[1])
+             and release.get("tag_name") == sys.argv[2] and release.get("draft") is False
+             and isinstance(release.get("published_at"), str) and release["published_at"])
+sys.exit(0 if published else 1)
+' "$draft" "$tag"; then
+    echo "Publication unconfirmed. Inspect the release and tag before retrying." >&2
+    exit 1
+  fi
+  echo "The publish request failed but GitHub confirms the release is public."
+fi
+
+# A failed lookup stops the run without changing the release. Only a valid
+# commit SHA different from the tested one warrants a compensating write.
+actual=$(read_tag_head)
+if [[ "$actual" != "$head" ]]; then
+  echo "Release tag moved after publication. Check the tag before retrying." >&2
   gh api --silent -X PATCH "$repo/releases/$draft" -F draft=true
   exit 1
 fi
-exit "$result"

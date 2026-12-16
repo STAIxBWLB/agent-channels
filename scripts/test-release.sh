@@ -38,13 +38,46 @@ cat > "$work/bin/gh" <<'FAKE'
 set -eu
 case "$1 $2" in
   'api graphql') echo "$EXISTING" ;;
-  'api repos/example/fixture/commits/'*) echo "$TAG_HEAD" ;;
+  'api repos/example/fixture/commits/'*)
+    if [[ -e attempted ]]; then
+      case "$POST_TAG" in
+        unavailable) echo 0000000000000000000000000000000000000001; exit 1 ;;
+        malformed) echo null; exit 0 ;;
+        moved) echo 0000000000000000000000000000000000000001; exit 0 ;;
+      esac
+    fi
+    echo "$TAG_HEAD" ;;
   'release create') [[ " $* " == *" --draft "* ]] && touch created ;;
   'release view') echo 42 ;;
   'release download')
     cp -R tested/dist draft
     if [[ "$MISMATCH" == true ]]; then echo changed > draft/extra; fi ;;
-  'api --silent') [[ "$*" == *"draft=false" ]] && touch published ;;
+  'api --silent')
+    [[ "$*" == *"repos/example/fixture/releases/42"* ]] || exit 1
+    case "$*" in
+      *draft=false*)
+        test ! -e attempted
+        touch attempted
+        if [[ "$PUBLISH" == rejected ]]; then exit 1; fi
+        touch published
+        if [[ "$PUBLISH" == lost ]]; then exit 1; fi ;;
+      *draft=true*) touch reverted ;;
+      *) exit 1 ;;
+    esac ;;
+  'api repos/example/fixture/releases/42')
+    touch readback
+    id=42
+    case "$READBACK" in
+      unavailable) exit 1 ;;
+      malformed) echo '{'; exit 0 ;;
+      wrong-id) id=43 ;;
+      wrong-tag) GITHUB_REF_NAME=v9.9.9 ;;
+    esac
+    if [[ -e published ]]; then
+      printf '{"id":%s,"tag_name":"%s","draft":false,"published_at":"2026-01-01T00:00:00Z"}\n' "$id" "$GITHUB_REF_NAME"
+    else
+      printf '{"id":42,"tag_name":"%s","draft":true,"published_at":null}\n' "$GITHUB_REF_NAME"
+    fi ;;
   *) exit 1 ;;
 esac
 FAKE
@@ -97,8 +130,9 @@ reject "${verify[@]}"
 mv original "$archive"
 
 export EXISTING=absent TAG_HEAD="$GITHUB_SHA" MISMATCH=false
+export PUBLISH=ok POST_TAG=unchanged READBACK=ok
 run_draft() {
-  rm -rf draft created published
+  rm -rf draft created published attempted reverted readback
   GITHUB_REF="refs/tags/$1" GITHUB_REF_NAME="$1" SIGNED="$2" scripts/draft-release.sh > result
 }
 run_draft "$rc" true
@@ -114,7 +148,32 @@ test ! -e published
 EXISTING=published reject run_draft "$stable" true
 test ! -e created
 test ! -e published
-TAG_HEAD=moved reject run_draft "$stable" true
+TAG_HEAD=0000000000000000000000000000000000000001 reject run_draft "$stable" true
 test ! -e created
 test ! -e published
+
+# A lost response can mean a successful write. Only a confirmed tag change
+# warrants a compensating write against the exact release.
+PUBLISH=lost run_draft "$stable" true
+test -f readback
+test ! -e reverted
+PUBLISH=rejected reject run_draft "$stable" true
+test -f readback
+test ! -e published
+test ! -e reverted
+for result in unavailable malformed wrong-id wrong-tag; do
+  PUBLISH=lost READBACK="$result" reject run_draft "$stable" true
+  test -f readback
+  test ! -e reverted
+done
+for outcome in ok lost; do
+  for lookup in unavailable malformed; do
+    PUBLISH="$outcome" POST_TAG="$lookup" reject run_draft "$stable" true
+    test -f published
+    test ! -e reverted
+    grep -q 'Cannot verify the tag' "$work/rejected"
+  done
+  PUBLISH="$outcome" POST_TAG=moved reject run_draft "$stable" true
+  test -f reverted
+done
 echo "Release policy checks passed"
