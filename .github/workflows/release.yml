@@ -64,7 +64,10 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then
             cargo zigbuild --locked --offline --release --bin achan --target "$TARGET.2.17"
           else
-            cargo build --locked --offline --release --bin achan --target "$TARGET"
+            # On Intel, Swift imports can refer to @rpath/libswiftCore.dylib.
+            # Link the system Swift search path into the standalone executable.
+            cargo rustc -p achan-cli --locked --offline --release --bin achan --target "$TARGET" -- \
+              -C link-arg=-Wl,-rpath,/usr/lib/swift
           fi
       - name: Sign and notarize macOS when configured
         id: sign

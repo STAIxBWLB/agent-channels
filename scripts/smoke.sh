@@ -18,6 +18,11 @@ case "$target" in
     [[ "$arch" != aarch64 ]] || arch=arm64
     test "$(uname -m)" = "$arch"
     test "$(lipo -archs "$work/achan")" = "$arch"
+    otool -l "$work/achan" | awk '
+      $1 == "cmd" { rpath = ($2 == "LC_RPATH") }
+      rpath && $1 == "path" && $2 == "/usr/lib/swift" { found = 1 }
+      END { if (!found) { print "Missing Swift LC_RPATH" > "/dev/stderr"; exit 1 } }
+    '
     if [[ "$signed" == true ]]; then
       scripts/sign-macos-release.sh --verify "$work/achan"
     else
