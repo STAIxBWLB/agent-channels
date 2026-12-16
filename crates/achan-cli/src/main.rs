@@ -272,6 +272,10 @@ fn reason(error: Error) -> &'static str {
 }
 
 fn main() -> ExitCode {
+    if env::args_os().skip(1).eq(["--version"]) {
+        println!("achan {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     // Never render parser errors. They quote untrusted argument values.
     let Ok(args) = Args::try_parse() else {
         return usage();

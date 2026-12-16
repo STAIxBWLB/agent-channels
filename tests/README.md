@@ -296,3 +296,31 @@ To regenerate in an empty directory, pass the path to
 Use the listed Python packages and run [Make.java](fixtures/sanitize/Make.java)
 with POI and its dependencies on the classpath. Offline tests read the
 generated files directly.
+
+## Release checks
+
+Run `scripts/test-release.sh v0.1.0-rc.1` from the repository root. The
+test uses synthetic archives and a fake GitHub CLI. It checks mismatched
+versions, missing signing values, checksum and smoke evidence failures,
+draft differences, moved tags and the stable publication decision.
+It creates no tag or release.
+
+If the publish request fails, the workflow reads back the same release ID
+and tag to check whether publication succeeded. A failed tag lookup stops
+the run without changing the release. Only a confirmed move to another
+commit triggers a return to draft. Check the release and tag before retrying
+an inconclusive run.
+
+The release workflow checks the numeric version against the workspace
+before building. A tag such as `v0.1.0-rc.1` rehearses `achan 0.1.0`
+and leaves the release in draft. The archive and checksum use the full tag.
+Each target runs its unpacked binary offline on its own architecture.
+Linux uses glibc 2.17. macOS verifies signed binaries with `codesign`
+and `spctl`. Both macOS binaries must pass signing and notarization for
+a stable release to publish.
+
+The smoke test expects [clean.pdf](fixtures/sanitize/clean.pdf) to report
+`clean: true` with empty fields and refusals. To regenerate it, run
+`achan sanitize strip tests/fixtures/sanitize/pypdf.pdf -o clean.pdf`
+from the repository root and compare the result with the committed fixture.
+The source is the synthetic one-page pypdf drawing.
