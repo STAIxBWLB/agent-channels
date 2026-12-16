@@ -61,6 +61,17 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 #[test]
+fn version_without_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = achan(tmp.path()).arg("--version").output().unwrap();
+    assert_eq!(
+        check(out, 0),
+        concat!("achan ", env!("CARGO_PKG_VERSION"), "\n")
+    );
+    assert!(snapshot(tmp.path()).is_empty());
+}
+
+#[test]
 fn race_two_processes_and_replay_by_hash() {
     let tmp = fixture();
     let root = tmp.path();

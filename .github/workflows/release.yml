@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: scripts/check-versions.sh "$GITHUB_REF_NAME"
+      - name: Exercise release policy with a fake GitHub CLI
+        run: scripts/test-release.sh "$GITHUB_REF_NAME"
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_JOBS: 2
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Fetch locked dependencies
+        run: |
+          rustup toolchain install 1.93.0 --profile minimal --target "$TARGET"
+          rustup default 1.93.0
+          cargo fetch --locked
+      - name: Prepare Linux cross-build tools
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install cargo-zigbuild==0.23.4 ziglang==0.16.0
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+      - name: Build achan
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME=/build"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            cargo zigbuild --locked --offline --release --bin achan --target "$TARGET.2.17"
+          else
+            cargo build --locked --offline --release --bin achan --target "$TARGET"
+          fi
+      - name: Sign and notarize macOS when configured
+        id: sign
+        if: runner.os == 'macOS'
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: scripts/sign-macos-release.sh "target/$TARGET/release/achan"
+      - name: Package binary, notices and checksum
+        env:
+          SIGNED: ${{ steps.sign.outputs.signed || 'false' }}
+        run: |
+          scripts/package-release.sh "$GITHUB_REF_NAME" "$TARGET"
+          echo "$SIGNED" > signed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.target }}
+          path: |
+            dist/
+            signed
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-${{ matrix.target }}
+          path: package
+      - name: Verify the archive and run offline on its platform
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          mkdir package/evidence
+          SIGNED=$(cat package/signed)
+          export SIGNED
+          scripts/smoke.sh "$GITHUB_REF_NAME" "$TARGET" \
+            "package/dist/achan-$GITHUB_REF_NAME-$TARGET.tar.gz" > "package/evidence/$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-${{ matrix.target }}
+          path: |
+            package/dist/
+            package/evidence/
+          if-no-files-found: error
+
+  attest:
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.files.outputs.digest }}
+      signed: ${{ steps.files.outputs.signed }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tested-*
+          path: tested
+          merge-multiple: true
+      - name: Bind the four native smoke results to the eight release files
+        id: files
+        run: |
+          scripts/verify-release.py "$GITHUB_REF_NAME" tested/dist --evidence tested/evidence >> "$GITHUB_OUTPUT"
+          echo "digest=$(sha256sum tested/dist/* | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: tested/dist/*.tar.gz
+
+  release:
+    needs: attest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tested-*
+          path: tested
+          merge-multiple: true
+      - name: Compare draft assets and publish only signed stable releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.attest.outputs.digest }}
+          SIGNED: ${{ needs.attest.outputs.signed }}
+        run: |
+          set -euo pipefail
+          test "$(sha256sum tested/dist/* | sha256sum | cut -d' ' -f1)" = "$DIGEST"
+          scripts/draft-release.sh

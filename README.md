@@ -4,6 +4,47 @@
 
 ## Install
 
+### Standalone from a release
+
+Until the first stable [release](https://github.com/STAIxBWLB/agent-channels/releases)
+is available, use the source build below. The following example uses GitHub
+CLI to download the first release into a temporary directory, verify the
+checksum and build provenance, and install `achan` in `$HOME/.local/bin`.
+Use macOS 13 or later or Linux with glibc 2.17 or later.
+
+```sh
+(
+  set -eu
+  repo=STAIxBWLB/agent-channels
+  tag=v0.1.0
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) target=aarch64-apple-darwin ;;
+    Darwin-x86_64) target=x86_64-apple-darwin ;;
+    Linux-aarch64) target=aarch64-unknown-linux-gnu ;;
+    Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+    *) echo "Unsupported platform" >&2; exit 1 ;;
+  esac
+  stem="achan-$tag-$target"
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  cd "$work"
+  gh release download "$tag" --repo "$repo" -p "$stem.tar.gz" -p "$stem.sha256"
+  if command -v sha256sum >/dev/null; then
+    sha256sum -c "$stem.sha256"
+  else
+    shasum -a 256 -c "$stem.sha256"
+  fi
+  gh attestation verify "$stem.tar.gz" --repo "$repo" --source-ref "refs/tags/$tag"
+  tar -xzf "$stem.tar.gz" achan LICENSE
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 achan "$HOME/.local/bin/achan"
+  "$HOME/.local/bin/achan" --version
+)
+```
+
+Add `$HOME/.local/bin` to your `PATH`. The archive also contains the project
+license and third-party notices together in `LICENSE`.
+
 ### Standalone from source
 
 Use Rust 1.93 or later from the repository root. Put Cargo's binary directory (normally `$HOME/.cargo/bin`) on `PATH`.
@@ -16,7 +57,7 @@ achan --help
 
 ### Suite availability
 
-The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) does not yet include `achan`. If you have Suite installed, check `asuite list` for the IDs supported by your version. Use the source build until a release and catalog entry are available.
+The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) does not yet include `achan`. If you have Suite installed, check `asuite list` for the IDs supported by your version.
 
 ## Offline OCR on macOS
 
