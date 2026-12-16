@@ -187,7 +187,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 "  strip <file> -o <output>    Verify a new copy of the same format",
                 "  Use workspace paths for PDF, DOCX, PPTX, XLSX, JPEG, PNG, HWP or HWPX.",
                 "  PDF strip rewrites one revision without Info, ID or XMP.",
-                "  PDF forms, layers, non-link annotations and object streams are refused.",
+                "  PDF forms, layers, non-link annotations, PieceInfo and hybrid references are refused.",
                 "  Review page content separately. Only metadata is checked.",
                 "  ZIP supports inspection only. HWP and HWPX require ahwp.",
                 "  container_data counts data discarded when rebuilding the copy.",

@@ -111,8 +111,10 @@ PDF, DOCX, PPTX, XLSX, JPEG and PNG run locally. HWP and HWPX require
 `ahwp` with verified metadata-only redaction. ZIP supports inspection only.
 
 For a PDF, use `achan sanitize inspect source.pdf` followed by
-`achan sanitize strip source.pdf -o copy.pdf`. The copy has a fixed header,
-one revision and no trailer Info, ID or XMP metadata. Review page content
-separately. Forms, layers, non-link annotations, object streams and some
-ordinary compressed PDFs are refused.
+`achan sanitize strip source.pdf -o copy.pdf`. The reader supports object
+streams, cross-reference streams and indirect stream lengths. The copy
+has a fixed header, one classic cross-reference table and no previous
+revisions, trailer Info, ID or XMP metadata. Review page content separately.
+Forms, layers, non-link annotations, `PieceInfo` and hybrid references
+block copying.
 See the [coverage and refusal rules](tests/README.md#c3a-metadata-checks).
