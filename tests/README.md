@@ -209,11 +209,47 @@ desktop support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/
   unlisted styles or extensions, non-JPEG/PNG media and even empty comments
   parts are outside the current tables.
 
+### PDF
+
+Run `cargo test --locked --offline -p achan-cli --test sanitize pdf:: -- --test-threads=2`
+for [PDF integration tests](sanitize/pdf.rs). The workspace suite also
+tests an invented key against each dictionary in the [role table](../crates/achan-sanitize/src/pdf/roles.rs).
+
+- The [raw reader](../crates/achan-sanitize/src/pdf/raw.rs) consumes the
+  header, objects, cross-reference sections, trailers and revision endings
+  in file order. It validates offsets, object numbers, generations and the
+  previous-section chain. Ambiguous syntax, duplicate dictionary keys and
+  unaccounted tokens cause refusal.
+- A version line may be followed by a four-byte binary marker with each
+  byte at least 128. Extra header data, prefixes, suffixes and structural
+  comments count as `container_data`. One optional line ending belongs to
+  the final `%%EOF`. The reader respects string escapes and stream lengths.
+  Comments inside page streams are body content and survive.
+- Previous revisions, superseded or unreachable objects and unrecognized
+  trailer keys also count as `container_data`. The report uses fixed names
+  for Info fields, `document_id` for trailer ID and `xmp` for metadata
+  streams. A removed object must not remain reachable in another role.
+  Encryption and signatures prevent publication.
+- The walker checks retained dictionaries by role, including pages,
+  outlines, name trees, links, actions and resources. Only internal
+  `GoTo` and HTTP, HTTPS or mailto `URI` actions pass. Unlisted keys,
+  forms, optional layers, attachments, non-link annotations and Type 3
+  fonts block copies. The supported stream filters are `FlateDecode`,
+  `ASCII85Decode`, `ASCIIHexDecode` and a lone `DCTDecode` on a JPEG
+  image that passes raster inspection. JPEG 2000 and JPEG filter chains
+  are refused. Review font internals, color profiles and body text separately.
+- The supported syntax uses direct stream lengths and either classic
+  cross-reference tables or unfiltered cross-reference streams. Hybrid
+  references, compressed object streams and indirect stream lengths are
+  refused. Limits include 16,384 indirect objects, object numbers up to
+  100,000, 250,000 parsed values and 48 levels of nested direct objects.
+- Stripping writes a single PDF 1.7 revision with a fixed binary marker,
+  a new cross-reference table and no Info, ID or XMP. A second reader
+  checks page identities and retained stream bytes. The sanitizer then
+  reopens the staged file and requires a clean report before publication.
+
 ### Other formats
 
-- Both sanitizer commands refuse PDF input before parsing and leave the
-  source unchanged. A PDF inside a ZIP gives `unverified_member`.
-  PDF support is tracked in [#19](https://github.com/STAIxBWLB/agent-channels/issues/19).
 - JPEG and PNG keep the recognized decoding and color data. Other markers
   and chunks count as metadata. Stripping copies the remaining bytes without
   recompressing pixels. Removing EXIF orientation can affect display. Comments
@@ -250,7 +286,13 @@ EXIF and printer settings. The generators also save variants without these
 components to isolate the body and layout checks. The default openpyxl
 workbook includes an empty protection element and passes.
 
-To regenerate, run [make.py](fixtures/sanitize/make.py) with the Python
-packages listed above and [Make.java](fixtures/sanitize/Make.java) with POI
-and its dependencies on the classpath. Use an empty directory. Offline
-tests read the generated files directly.
+The PDF fixtures use pypdf 6.10.2, ReportLab 4.4.10 and Quartz. Tests
+compare original hashes and page content after reinspection. The latter
+two producers embed subsets of [Gowun Batang under SIL OFL 1.1](https://github.com/google/fonts/blob/main/ofl/gowunbatang/OFL.txt).
+
+To regenerate in an empty directory, pass the path to
+`GowunBatang-Regular.ttf` as the first argument to both
+[make.py](fixtures/sanitize/make.py) and [make.swift](fixtures/sanitize/make.swift).
+Use the listed Python packages and run [Make.java](fixtures/sanitize/Make.java)
+with POI and its dependencies on the classpath. Offline tests read the
+generated files directly.

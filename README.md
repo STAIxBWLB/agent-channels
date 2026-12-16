@@ -57,7 +57,8 @@ Broader support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/
 
 The `doc-sanitize-report-v1` report gives field names and counts.
 `container_data` counts data discarded when rebuilding a file, such as
-ZIP comments, extra fields and gaps between records. This makes the input
+ZIP comments, extra fields, gaps between records, PDF comments outside
+streams and strings, and previous PDF revisions. This makes the input
 non-clean and allows a verified copy when there are no refusals. An
 unrecognized component that would remain gives `unchecked` and blocks the copy.
 
@@ -66,7 +67,12 @@ fields or refusals. A successful `strip` reports the changes in `removed`
 after reopening the copy. Review content separately. This command does
 not anonymize text or authorize delivery.
 
-DOCX, PPTX, XLSX, JPEG and PNG run locally. HWP and HWPX require
+PDF, DOCX, PPTX, XLSX, JPEG and PNG run locally. HWP and HWPX require
 `ahwp` with verified metadata-only redaction. ZIP supports inspection only.
-Both sanitizer commands refuse PDF input pending [#19](https://github.com/STAIxBWLB/agent-channels/issues/19).
+
+For a PDF, use `achan sanitize inspect source.pdf` followed by
+`achan sanitize strip source.pdf -o copy.pdf`. The copy has a fixed header,
+one revision and no trailer Info, ID or XMP metadata. Review page content
+separately. Forms, layers, non-link annotations, object streams and some
+ordinary compressed PDFs are refused.
 See the [coverage and refusal rules](tests/README.md#c3a-metadata-checks).
