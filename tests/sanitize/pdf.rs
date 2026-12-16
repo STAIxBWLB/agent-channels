@@ -830,3 +830,121 @@ fn xref_stream_trailer_data_is_removed() {
     let copy = round_trip(tmp.path(), "stream.pdf", "container_data");
     assert!(!Document::load_mem(&copy).unwrap().trailer.has(b"Invented"));
 }
+
+const CLASSIC: &[u8] = include_bytes!("../fixtures/sanitize/classic.pdf");
+const MODERN: &[u8] = include_bytes!("../fixtures/sanitize/modern.pdf");
+const INDIRECT: &[u8] = include_bytes!("../fixtures/sanitize/indirect.pdf");
+
+#[test]
+fn modern_and_classic_reports_and_page_hashes_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let content = Sha256::digest(b"0 0 20 20 re f");
+    for (name, data) in [
+        ("classic.pdf", CLASSIC),
+        ("modern.pdf", MODERN),
+        ("indirect.pdf", INDIRECT),
+    ] {
+        fs::write(root.join(name), data).unwrap();
+        let report = run(root, &["inspect", name], true);
+        assert_eq!(report["refusals"], serde_json::json!([]), "{name}");
+        assert_eq!(
+            report["fields"],
+            serde_json::json!({"author":1,"producer":1,"document_id":1}),
+            "{name}"
+        );
+        let copy = round_trip(root, name, "author");
+        assert_eq!(pages(&copy).len(), 1);
+        assert_eq!(Sha256::digest(&pages(&copy)[0]), content);
+        assert_eq!(copy.windows(9).filter(|w| *w == b"startxref").count(), 1);
+        assert!(copy.windows(5).any(|w| w == b"\nxref"));
+        assert!(!copy.windows(7).any(|w| w == b"/ObjStm"));
+    }
+}
+
+fn replace_once(data: &[u8], needle: &[u8], value: &[u8]) -> Vec<u8> {
+    let i = data
+        .windows(needle.len())
+        .position(|v| v == needle)
+        .unwrap();
+    [&data[..i], value, &data[i + needle.len()..]].concat()
+}
+
+#[test]
+fn indirect_length_must_be_a_unique_integer_in_this_revision() {
+    let mut cases = vec![];
+    for (name, value) in [
+        ("negative.pdf", "-1"),
+        ("reference.pdf", "6 0 R"),
+        ("chain.pdf", "3 0 R"),
+        ("real.pdf", "18.0"),
+        ("duplicate.pdf", "18\nendobj\n6 0 obj\n18"),
+    ] {
+        cases.push((
+            name,
+            replace_once(
+                INDIRECT,
+                b"6 0 obj\n18",
+                format!("6 0 obj\n{value}").as_bytes(),
+            ),
+            "indirect_length",
+        ));
+    }
+    cases.push((
+        "missing.pdf",
+        replace_once(INDIRECT, b"Length 6", b"Length 9"),
+        "indirect_length",
+    ));
+    assert_refused(cases);
+}
+
+#[test]
+fn xref_and_stream_refusals_have_fixed_labels() {
+    assert_refused(vec![
+        (
+            "width.pdf",
+            replace_once(MODERN, b"/W [ 1 2 1 ]", b"/W [ 1 0 1 ]"),
+            "xref_stream",
+        ),
+        (
+            "predictor.pdf",
+            replace_once(MODERN, b"/Predictor 12", b"/Predictor 19"),
+            "xref_stream",
+        ),
+        (
+            "columns.pdf",
+            replace_once(MODERN, b"/Columns 4", b"/Columns 9"),
+            "xref_stream",
+        ),
+        (
+            "prev.pdf",
+            replace_once(MODERN, b"/Size 8", b"/Size 8 /Prev 382"),
+            "xref_stream",
+        ),
+        (
+            "hybrid.pdf",
+            classic("", "", "", "", "/XRefStm 9"),
+            "xref_stream",
+        ),
+        (
+            "first.pdf",
+            replace_once(MODERN, b"/First 20", b"/First 99"),
+            "object_stream",
+        ),
+        (
+            "count.pdf",
+            replace_once(MODERN, b"/N 4", b"/N 8"),
+            "object_stream",
+        ),
+        (
+            "corrupt.pdf",
+            replace_once(MODERN, b"stream\n", b"stream\n!"),
+            "object_stream",
+        ),
+        (
+            "syntax.pdf",
+            classic("", "PRIVATE_MARKER", "", "", ""),
+            "pdf_structure",
+        ),
+    ]);
+}
