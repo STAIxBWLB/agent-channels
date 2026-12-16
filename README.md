@@ -6,11 +6,10 @@
 
 ### Standalone from a release
 
-Until the first stable [release](https://github.com/STAIxBWLB/agent-channels/releases)
-is available, use the source build below. The following example uses GitHub
-CLI to download the first release into a temporary directory, verify the
-checksum and build provenance, and install `achan` in `$HOME/.local/bin`.
-Use macOS 13 or later or Linux with glibc 2.17 or later.
+This example uses GitHub CLI to download [achan v0.1.0](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.0),
+verify the checksum and build provenance, and install `achan` in
+`$HOME/.local/bin`. Use macOS 13 or later or Linux with glibc 2.17 or later.
+Alternatively, [build from source](#standalone-from-source).
 
 ```sh
 (
