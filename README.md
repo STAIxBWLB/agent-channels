@@ -133,9 +133,10 @@ workspace. Every channel's `drop_paths` entry must be workspace-relative,
 resolved from the configured inbox root, with no parent traversal or
 symlinked components. Keep drops separate from `requests/`, state, the
 pending queue and all terminal paths (done, failed, duplicate and rejected).
-Use only ASCII characters in the configured drop, state, pending and
-terminal paths, in `inbox.paths.receipts` and `inbox.paths.cursors`, and
-in `inbox.owner_requests.allowed_signers`. These checks keep Unicode
+Use only ASCII characters in the part of `inbox.root` below the workspace
+root and in the configured drop, state, pending and terminal paths. The
+same rule applies to `inbox.paths.receipts`, `inbox.paths.cursors` and
+`inbox.owner_requests.allowed_signers`. These checks keep Unicode
 aliases out of path comparisons on case-insensitive filesystems. The
 restriction does not apply to the workspace name, item text or filenames
 within a drop.
