@@ -9,9 +9,14 @@ pub use import::{Drop, Outcome};
 pub use request::RequestError;
 pub use workspace::{Report, Workspace};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Config,
+    DropPath {
+        channel: String,
+        index: usize,
+        rule: &'static str,
+    },
     Manifest,
     Receipt,
     Cursor,

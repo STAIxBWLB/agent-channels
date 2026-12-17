@@ -128,6 +128,15 @@ relative to the workspace, outside the inbox. Use a trusted `ssh-keygen`
 on `PATH` with `-Y verify` support. Protect the config, signer list, state
 directory and system clock. Keep directories and links stable during intake.
 
+Enabling `inbox.owner_requests` makes these checks apply to the entire
+workspace. Every channel's `drop_paths` entry must be workspace-relative,
+resolved from the configured inbox root, with no parent traversal or
+symlinked components. Keep drops separate from `requests/`, state, the
+pending queue and all terminal paths (done, failed, duplicate and rejected).
+An overlap in either direction blocks workspace loading, including imports
+and status checks. The error identifies the channel and zero-based entry
+to correct, for example `inbox.channels.incoming.drop_paths[0]`.
+
 Place `sample.json` and its detached signature `sample.json.sig` directly
 under `requests/` in the configured inbox root. Keep this directory separate
 from drops and writable only by trusted producers. Supply just the JSON

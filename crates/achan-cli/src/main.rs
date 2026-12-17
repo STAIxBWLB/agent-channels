@@ -282,9 +282,22 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
     }
 }
 
-fn reason(error: Error) -> &'static str {
+fn reason(error: Error) -> String {
     match error {
         Error::Config => "invalid workspace configuration, check workspace.config.yaml",
+        Error::DropPath { channel, index, rule } => {
+            // Point to the configuration entry, never echo the filesystem path.
+            let simple = !channel.is_empty()
+                && channel.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
+            let key = if simple {
+                format!(".{channel}")
+            } else {
+                format!("[{channel:?}]")
+            };
+            return format!(
+                "Invalid inbox.channels{key}.drop_paths[{index}]. With owner_requests enabled, {rule}."
+            );
+        }
         Error::Receipt => "invalid receipt log, check each JSONL row",
         Error::Cursor => "invalid cursor log, check each JSONL row",
         Error::Manifest => "invalid item manifest, check its schema and item ID",
@@ -305,6 +318,7 @@ fn reason(error: Error) -> &'static str {
         }
         Error::Io => "file operation failed, check file access and free space",
     }
+    .to_owned()
 }
 
 fn request_reason(error: RequestError) -> &'static str {
@@ -457,17 +471,19 @@ fn main() -> ExitCode {
             action: Some(RequestAction::Intake { file: Some(name) }),
         }) => {
             let result = read_workspace(&args.workspace)
-                .map_err(|_| RequestError::Configuration)
-                .and_then(|ws| ws.intake_request(name));
+                .map_err(|error| (RequestError::Configuration, reason(error)))
+                .and_then(|ws| {
+                    ws.intake_request(name)
+                        .map_err(|error| (error, request_reason(error).to_owned()))
+                });
             match result {
                 Ok(()) => {
                     report.bullet(MarkerName::Ok, "Recorded one signed owner request", false);
                     (json!({"ok":true, "outcome":"recorded"}), false)
                 }
-                Err(e) => {
-                    let message = request_reason(e);
+                Err((e, message)) => {
                     if !args.json {
-                        diagnostic(Some(&args), message);
+                        diagnostic(Some(&args), &message);
                         return ExitCode::FAILURE;
                     }
                     (json!({"ok":false, "reason":e, "error":message}), true)
@@ -490,7 +506,7 @@ fn main() -> ExitCode {
             let outcome = match workspace().and_then(|ws| ws.import(input)) {
                 Ok(outcome) => outcome,
                 Err(e) => {
-                    diagnostic(Some(&args), reason(e));
+                    diagnostic(Some(&args), &reason(e));
                     return ExitCode::FAILURE;
                 }
             };
@@ -541,10 +557,11 @@ fn main() -> ExitCode {
                     json!({"ok":true, "counts": counts})
                 }
                 Err(e) => {
+                    let message = reason(e);
                     report
                         .section("Attention", None)
-                        .bullet(MarkerName::Fail, reason(e), false);
-                    json!({"ok":false, "error": reason(e)})
+                        .bullet(MarkerName::Fail, &message, false);
+                    json!({"ok":false, "error": message})
                 }
             };
             if doctor {

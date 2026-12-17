@@ -208,18 +208,34 @@ impl Workspace {
                     .any(|p| overlaps(p, requests))
                 || overlaps(&ledger, &receipts)
                 || overlaps(&ledger, &cursors)
-                || inbox
-                    .channels
-                    .values()
-                    .flat_map(|c| &c.drop_paths)
-                    .any(|p| {
-                        !relative(p)
-                            || overlaps(p, requests)
-                            || overlaps(p, &state)
-                            || check_path(&dir.join(p)).is_err()
-                    })
             {
                 return Err(Error::Config);
+            }
+            for (name, channel) in &inbox.channels {
+                for (index, path) in channel.drop_paths.iter().enumerate() {
+                    let rule = if !relative(path) {
+                        "use a relative path under the inbox root without parent traversal"
+                    } else if overlaps(path, requests) {
+                        "keep the drop separate from requests/"
+                    } else if overlaps(path, &state) {
+                        "keep the drop separate from the state directory"
+                    } else if overlaps(path, &pending) {
+                        "keep the drop separate from the pending queue"
+                    } else if terminal.iter().any(|p| overlaps(path, p)) {
+                        "keep the drop separate from terminal directories"
+                    } else {
+                        match check_path(&dir.join(path)) {
+                            Ok(()) => continue,
+                            Err(Error::Config) => "use a path without symlinked components",
+                            Err(_) => "check access to every drop path component",
+                        }
+                    };
+                    return Err(Error::DropPath {
+                        channel: name.clone(),
+                        index,
+                        rule,
+                    });
+                }
             }
             policy.allowed_signers = root.join(&policy.allowed_signers);
         }
