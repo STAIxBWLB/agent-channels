@@ -427,12 +427,11 @@ fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
     let failed = error.is_some();
     result["ok"] = (!failed).into();
     if let Some(error) = error {
-        // Normal configuration guidance can include a channel or path.
+        // Redact only errors whose normal guidance names a channel or path.
         let message = match error {
-            Error::Config | Error::DropPath { .. } | Error::NonAsciiPath(_) => {
+            Error::DropPath { .. } | Error::DropPathIo { .. } | Error::NonAsciiPath(_) => {
                 "invalid workspace configuration, check inbox settings".to_owned()
             }
-            Error::DropPathIo { .. } => reason(Error::Io),
             e => reason(e),
         };
         result["error"] = message.into();
