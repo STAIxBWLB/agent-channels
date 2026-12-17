@@ -172,3 +172,181 @@ fn large_binary_drop_is_staged_and_recovered_byte_for_byte() {
     assert_eq!(receipts(root), log);
     counts(root, 1);
 }
+
+#[test]
+fn legacy_receipt_history() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let state = root.join("inbox/_state");
+    fs::create_dir_all(&state).unwrap();
+    let log = state.join("index.jsonl");
+    let old = [
+        r#"{ "event":"legacy/custom", "item_id":"old", "extra": [1, null] }"#,
+        r#"{"at":"2026-01-01T10:00:00Z","channel":"cloud","id":"sample-a","status":"done","dedupe_key":"example-a","dest":"review"}"#,
+        r#"{"action":"route","channel":"incoming","ts":"2026-01-02T10:00:00Z","src":"in","dst":"review","files":["example.txt"]}"#,
+        r#"{"schema":"inbox-receipt/v1","action":"route","channel":"cloud","ts":"2026-01-03T10:00:00Z","items":["sample-b"],"count":1,"dest":"review"}"#,
+        r#"{"schema":"inbox-receipt/v1","id":"sample-c","channel":"cloud","status":"done","processed_at":"2026-01-04T10:00:00Z","destinations":["review"],"opaque":9007199254740993}"#,
+    ].join("\r\n");
+    fs::write(&log, &old).unwrap();
+    let original = Ledger::parse(old.as_bytes(), Log::Receipts).unwrap();
+    assert_eq!(original.as_bytes(), old.as_bytes());
+    assert_eq!(original.rows()[0]["event"], "legacy/custom");
+    for row in &original.rows()[1..] {
+        assert!(row.get("event").is_none());
+    }
+    assert_eq!(import(root, Some("new")), Ok(Outcome::Imported));
+    let bytes = receipts(root);
+    let appended = bytes.strip_prefix(format!("{old}\n").as_bytes()).unwrap();
+    let row: serde_json::Value = serde_json::from_slice(appended).unwrap();
+    assert_eq!(row["event"], "intake");
+    assert_eq!(row["dedupe_key"], "sandbox:new");
+    let pending = root.join(row["dest"].as_str().unwrap());
+    let manifest = fs::read(pending.join("manifest.yaml")).unwrap();
+    assert_eq!(import(root, Some("new")), Ok(Outcome::Duplicate));
+    assert_eq!(receipts(root), bytes);
+    fs::write(&log, &old).unwrap();
+    assert_eq!(import(root, Some("new")), Ok(Outcome::Recovered));
+    assert_eq!(import(root, Some("new")), Ok(Outcome::Duplicate));
+    assert_eq!(receipts(root), bytes);
+    assert_eq!(fs::read(pending.join("manifest.yaml")).unwrap(), manifest);
+    let report = Workspace::load(root).unwrap().inspect().unwrap();
+    assert_eq!((report.pending, report.receipts), (1, 6));
+}
+
+#[test]
+fn legacy_receipt_incomplete_shapes_do_not_bypass_validation() {
+    for bad in [
+        "{",
+        r#"{"other":"anything"}"#,
+        r#"{"event":null,"event":"intake"}"#,
+        r#"{"at":"2026-01-01T10:00:00Z","channel":"cloud","status":"done","id":"fixed","id":"other"}"#,
+        r#"{"at":"not a date","channel":"cloud","status":"done","id":"fixed"}"#,
+        r#"{"status":"done","id":"x"}"#,
+        r#"{"at":"2026-01-01T10:00:00Z","channel":"cloud","status":"done"}"#,
+        r#"{"ts":"2026-01-01T10:00:00Z","channel":"cloud","action":"route","src":"in"}"#,
+        r#"{"schema":"inbox-receipt/v1","ts":"2026-01-01T10:00:00Z","channel":"cloud","action":"route","items":[]}"#,
+        r#"{"schema":"inbox-receipt/v1","ts":"2026-01-01T10:00:00Z","channel":"cloud","action":"route","items":["x",null]}"#,
+        r#"{"schema":"inbox-receipt/v1","ts":"2026-01-01T10:00:00Z","channel":"cloud","action":"route","items":["x"],"count":2}"#,
+        r#"{"schema":"inbox-receipt/v1","ts":"2026-01-01T10:00:00Z","channel":"cloud","status":"pending","item_id":"x","destinations":[]}"#,
+        r#"{"schema":"inbox-receipt/v1","ts":"2026-01-01T10:00:00Z","channel":"cloud","status":"pending","item_id":"x"}"#,
+    ] {
+        assert!(matches!(
+            Ledger::parse(bad.as_bytes(), Log::Receipts),
+            Err(Error::Receipt)
+        ));
+    }
+    let valid =
+        serde_json::json!({"channel":"cloud","at":"2026-01-01T10:00:00Z","id":"x","status":"done"});
+    for key in [
+        "event",
+        "schema",
+        "channel",
+        "id",
+        "dedupe_key",
+        "status",
+        "at",
+    ] {
+        for invalid in serde_json::json!([null, "", "  ", false, 3, {}, []])
+            .as_array()
+            .unwrap()
+        {
+            let mut row = valid.clone();
+            row[key] = invalid.clone();
+            assert!(
+                Ledger::parse(row.to_string().as_bytes(), Log::Receipts).is_err(),
+                "{key}"
+            );
+        }
+    }
+    for bad in [
+        valid,
+        serde_json::json!({"schema":"sync-cursor/v2","channel":"cloud"}),
+        serde_json::json!({"schema":"sync-cursor/v1","channel":" "}),
+    ] {
+        assert!(matches!(
+            Ledger::parse(bad.to_string().as_bytes(), Log::Cursors),
+            Err(Error::Cursor)
+        ));
+    }
+}
+
+#[test]
+fn legacy_receipt_conflicts_block_new_items_and_recovery() {
+    use serde_json::json;
+    let tmp = fixture();
+    let root = tmp.path();
+    let config = root.join("workspace.config.yaml");
+    let template = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        template.replace("{date}-{channel}-{slug}", "fixed"),
+    )
+    .unwrap();
+    let state = root.join("inbox/_state");
+    fs::create_dir_all(&state).unwrap();
+    let log = state.join("index.jsonl");
+    let cases = [
+        json!({"id":"fixed","status":"done"}),
+        json!({"item_id":"fixed","status":"approved","dedupe_key":"sandbox:other"}),
+        json!({"id":"other","status":"failed","dedupe_key":"sandbox:new"}),
+        json!({"id":"other","status":"done","dedupe_key":"new"}),
+        json!({"schema":"inbox-receipt/v1","items":["other","fixed"],"action":"route"}),
+        json!({"action":"route","src":"in","dst":"review","files":["drop.bin"]}),
+    ]
+    .map(|mut row| {
+        row["at"] = "2026-01-01T10:00:00Z".into();
+        row["channel"] = "cloud".into();
+        row.to_string()
+    });
+    for row in &cases {
+        fs::write(&log, row).unwrap();
+        assert_eq!(import(root, Some("new")), Err(Error::Conflict));
+        assert_eq!(receipts(root), row.as_bytes());
+        assert!(!root.join("inbox/items").exists());
+        assert!(!state.join("achan.lock").exists());
+    }
+    fs::remove_file(&log).unwrap();
+    assert_eq!(import(root, Some("new")), Ok(Outcome::Imported));
+    // Recovery uses the published ID, even after the naming rule changes.
+    fs::write(&config, template).unwrap();
+    let pending = root.join("inbox/items/pending/fixed");
+    let manifest = fs::read(pending.join("manifest.yaml")).unwrap();
+    for row in &cases {
+        fs::write(&log, row).unwrap();
+        assert!(matches!(
+            Workspace::load(root).unwrap().inspect(),
+            Err(Error::MissingReceipt)
+        ));
+        assert_eq!(import(root, Some("new")), Err(Error::Conflict));
+        assert_eq!(receipts(root), row.as_bytes());
+        assert_eq!(fs::read(pending.join("manifest.yaml")).unwrap(), manifest);
+        assert_eq!(
+            fs::read(pending.join("raw/drop.bin")).unwrap(),
+            b"synthetic payload"
+        );
+    }
+}
+
+#[test]
+fn legacy_receipt_digest_covers_original_bytes_during_recovery() {
+    use sha2::{Digest, Sha256};
+    let tmp = fixture();
+    let root = tmp.path();
+    let state = root.join("inbox/_state");
+    fs::create_dir_all(&state).unwrap();
+    let log = state.join("index.jsonl");
+    let key = format!("sha256:{:X}", Sha256::digest(b"synthetic payload"));
+    let history=serde_json::json!({"channel":"incoming","at":"2026-01-01T10:00:00Z","id":"earlier","status":"done","dedupe_key":key}).to_string();
+    fs::write(&log, &history).unwrap();
+    for native in [None, Some("new")] {
+        assert_eq!(import(root, native), Err(Error::Conflict));
+        assert_eq!(receipts(root), history.as_bytes());
+        assert!(!root.join("inbox/items").exists());
+    }
+    fs::remove_file(&log).unwrap();
+    assert_eq!(import(root, Some("new")), Ok(Outcome::Imported));
+    fs::write(&log, &history).unwrap();
+    fs::write(root.join("drop.bin"), b"replacement bytes").unwrap();
+    assert_eq!(import(root, Some("new")), Err(Error::Conflict));
+    assert_eq!(receipts(root), history.as_bytes());
+}

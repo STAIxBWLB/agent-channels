@@ -82,6 +82,116 @@ fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// A retry with a provider ID may carry replacement bytes. The recovered
+// receipt would point to the original published files, not the retry.
+fn matches_published_digest(item: &Manifest, value: &str) -> bool {
+    let digest = match value.split_once(':') {
+        Some((tag, hash)) if tag.eq_ignore_ascii_case("sha256") => hash,
+        Some(_) => return false,
+        None => value,
+    };
+    digest.len() == 64
+        && item.data()["files"].as_sequence().is_some_and(|files| {
+            files.iter().any(|file| {
+                file["sha256"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(digest))
+            })
+        })
+}
+
+// Compute both forms of identity. A native drop can match historical
+// digest evidence even when its new receipt would use a provider key.
+struct Candidate<'a> {
+    provider: &'a str,
+    native: Option<&'a str>,
+    channel: &'a str,
+    digest: String,
+    digest_key: String,
+    key: String,
+    id: String,
+    received_at: String,
+}
+
+impl<'a> Candidate<'a> {
+    fn read(input: &Drop<'a>, provider: &'a str, template: &str) -> Result<(Self, File)> {
+        let mut file = File::open(input.file)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::Input);
+        }
+        let digest = stream_digest(&mut file, std::io::sink(), || Ok(()))?;
+        let digest_key = format!("sha256:{digest}");
+        let key = match input.provider_id {
+            Some(id) => format!("{provider}:{id}"),
+            None => digest_key.clone(),
+        };
+        let now = Local::now();
+        let id = template
+            .replace("{date}", &now.format("%y%m%d").to_string())
+            .replace("{channel}", input.channel)
+            .replace("{slug}", &hash(key.as_bytes())[..24]);
+        Ok((
+            Self {
+                provider,
+                native: input.provider_id,
+                channel: input.channel,
+                digest,
+                digest_key,
+                key,
+                id,
+                received_at: now.to_rfc3339(),
+            },
+            file,
+        ))
+    }
+
+    // Unqualified legacy IDs require an explicit provider match. Never
+    // reinterpret a qualified key as a different, unqualified ID.
+    fn matches(&self, key: &str, provider: &str) -> bool {
+        key == self.key
+            || (provider == self.provider && !key.contains(':') && self.native == Some(key))
+    }
+
+    fn matches_item(&self, item: &Manifest) -> bool {
+        self.matches(item.field("dedupe_key"), item.field("provider"))
+    }
+
+    // A status or action can contradict a proposed write, but cannot prove
+    // intake. In particular, never return Duplicate on this evidence alone.
+    fn legacy_overlap(&self, row: &serde_json::Value, pending: Option<&Manifest>) -> bool {
+        let key = row["dedupe_key"].as_str();
+        let mut ids = [row["id"].as_str(), row["item_id"].as_str()]
+            .into_iter()
+            .flatten()
+            .chain(
+                row["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str()),
+            )
+            .peekable();
+        // Routing evidence without any identity cannot disambiguate writes
+        // on that channel. Filenames are not stable identifiers.
+        if key.is_none() && ids.peek().is_none() {
+            return row["channel"] == self.channel
+                || pending.is_some_and(|m| row["channel"] == m.field("channel"));
+        }
+        let overlaps = |value: &str| {
+            value == self.key
+                || value.eq_ignore_ascii_case(&self.digest_key)
+                || value.eq_ignore_ascii_case(&self.digest)
+                || (Some(value) == self.native
+                    && row["provider"].as_str().is_none_or(|p| p == self.provider))
+                || pending.is_some_and(|m| matches_published_digest(m, value))
+        };
+        key.is_some_and(overlaps)
+            || ids.any(|id| {
+                id == self.id || pending.is_some_and(|m| id == m.field("id")) || overlaps(id)
+            })
+    }
+}
+
 impl Workspace {
     /// Hold this handle for the entire read/check/publish transaction.
     pub fn lock(&self) -> Result<File> {
@@ -139,40 +249,42 @@ impl Workspace {
             .and_then(|n| n.to_str())
             .filter(|n| single(n))
             .ok_or(Error::Input)?;
+        let read = || -> Result<_> {
+            let (receipts, _, items) = self.read(false)?;
+            let (candidate, file) = Candidate::read(&input, &channel.provider, &self.template)?;
+            let pending = items.iter().find(|item| candidate.matches_item(item));
+            if receipts
+                .rows()
+                .iter()
+                .any(|row| row.get("event").is_none() && candidate.legacy_overlap(row, pending))
+            {
+                return Err(Error::Conflict);
+            }
+            Ok((receipts, items, candidate, file))
+        };
+        // A historical ledger may predate even the writer lock. Reject a
+        // conflict without creating it. This preflight never authorizes a
+        // write: reload and recheck everything under the exclusive lock.
+        if !self.state.join("achan.lock").try_exists()? && self.receipts.try_exists()? {
+            read()?;
+        }
         let _lock = self.lock_checked(|| step("state"))?;
         step("lock")?;
-
-        let (receipts, _, items) = self.read(false)?;
-        let mut file = File::open(input.file)?;
-        if !file.metadata()?.is_file() {
-            return Err(Error::Input);
-        }
-        let digest = stream_digest(&mut file, std::io::sink(), || Ok(()))?;
-        let digest_key = format!("sha256:{digest}");
-        let key = match input.provider_id {
-            Some(id) => format!("{}:{id}", channel.provider),
-            None => digest_key.clone(),
-        };
-        // Unqualified legacy IDs require an explicit provider match. Never
-        // reinterpret a qualified key as a different, unqualified ID.
-        let matches = |candidate: &str, provider: &str| {
-            candidate == key
-                || (provider == channel.provider
-                    && !candidate.contains(':')
-                    && input.provider_id == Some(candidate))
-        };
+        let (receipts, items, candidate, mut file) = read()?;
+        let id = candidate.id.as_str();
         if receipts.rows().iter().any(|r| {
-            matches(
-                r["dedupe_key"].as_str().unwrap_or_default(),
-                r["provider"].as_str().unwrap_or_default(),
-            )
+            r.get("event").is_some()
+                && candidate.matches(
+                    r["dedupe_key"].as_str().unwrap_or_default(),
+                    r["provider"].as_str().unwrap_or_default(),
+                )
         }) {
             return Ok(Outcome::Duplicate);
         }
         // Only a digest *identity* is ambiguous. A matching attachment hash
         // on a different provider event does not identify this native drop.
-        let ambiguous = |candidate: &str| {
-            input.provider_id.is_some() && candidate.eq_ignore_ascii_case(&digest_key)
+        let ambiguous = |key: &str| {
+            input.provider_id.is_some() && key.eq_ignore_ascii_case(&candidate.digest_key)
         };
         if receipts
             .rows()
@@ -182,15 +294,7 @@ impl Workspace {
         {
             return Err(Error::AmbiguousIdentity);
         }
-        let mut found = items
-            .iter()
-            .filter(|m| matches(m.field("dedupe_key"), m.field("provider")));
-        let now = Local::now();
-        let id = self
-            .template
-            .replace("{date}", &now.format("%y%m%d").to_string())
-            .replace("{channel}", input.channel)
-            .replace("{slug}", &hash(key.as_bytes())[..24]);
+        let mut found = items.iter().filter(|item| candidate.matches_item(item));
         // A standalone file may already be part of a provider-keyed bundle.
         // Prefer exact pending keys below so replay can still repair a receipt.
         let carried = |doc: &serde_norway::Value| {
@@ -199,16 +303,19 @@ impl Workspace {
                     files.iter().any(|file| {
                         file["sha256"]
                             .as_str()
-                            .is_some_and(|hash| hash.eq_ignore_ascii_case(&digest))
+                            .is_some_and(|hash| hash.eq_ignore_ascii_case(&candidate.digest))
                     })
                 })
         };
-        if self.settled(&id, |doc| {
-            let candidate = doc["dedupe_key"].as_str().unwrap_or_default();
-            if ambiguous(candidate) {
+        if self.settled(id, |doc| {
+            let key = doc["dedupe_key"].as_str().unwrap_or_default();
+            if ambiguous(key) {
                 return Err(Error::AmbiguousIdentity);
             }
-            Ok(matches(candidate, doc["provider"].as_str().unwrap_or_default()) || carried(doc))
+            Ok(
+                candidate.matches(key, doc["provider"].as_str().unwrap_or_default())
+                    || carried(doc),
+            )
         })? {
             return Ok(Outcome::Duplicate);
         }
@@ -233,8 +340,8 @@ impl Workspace {
             if items.iter().any(|item| carried(item.data())) {
                 return Ok(Outcome::Duplicate);
             }
-            if !single(&id)
-                || self.pending.join(&id).try_exists()?
+            if !single(id)
+                || self.pending.join(id).try_exists()?
                 || receipts.rows().iter().any(|row| row["item_id"] == id)
             {
                 return Err(Error::Conflict);
@@ -260,10 +367,10 @@ impl Workspace {
             let data = json!({
                 "schema": "inbox-item/v1", "id": id, "status": "pending",
                 "channel": input.channel, "provider": channel.provider, "kind": kind,
-                "received_at": now.to_rfc3339(), "dedupe_key": key,
+                "received_at": candidate.received_at, "dedupe_key": candidate.key,
                 "source": {"uri": "", "original_name": name, "message_id": input.provider_id.unwrap_or_default(), "thread_id": ""},
                 "files": [{"path": format!("{}/{name}", self.raw), "role": "primary",
-                    "mime": "application/octet-stream", "sha256": digest}],
+                    "mime": "application/octet-stream", "sha256": candidate.digest}],
                 "metadata": {"source_kind": source_kind, "processing_hints": {}}
             });
             let yaml = serde_norway::to_string(&data).map_err(|_| Error::Manifest)?;

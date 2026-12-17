@@ -617,3 +617,102 @@ fn standalone_drop_already_carried_by_a_bundle_is_not_restaged() {
         assert!(check(output, 0).contains("imported"));
     }
 }
+
+#[test]
+fn legacy_receipt_diagnostics() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let state = root.join("inbox/_state");
+    fs::create_dir_all(&state).unwrap();
+    let log = state.join("index.jsonl");
+    let cursors = state.join("sync-cursors.jsonl");
+    let mixed = [
+        r#"{"event":"legacy/custom","note":"SYNTHETIC_BODY"}"#,
+        r#"{"at":"2026-01-01T10:00:00Z","channel":"cloud","id":"synthetic-id:0042","status":"done","dedupe_key":"SYNTHETIC_SECRET","dest":"review"}"#,
+        r#"{"channel":"cloud","item_id":"SYNTHETIC_SECRET","at":"2026-01-01T10:00:00Z","status":"failed"}"#,
+        r#"{"action":"route","channel":"cloud","ts":"2026-01-02T10:00:00Z","src":"in","dst":"review","files":["SYNTHETIC_SECRET"]}"#,
+        r#"{"schema":"inbox-receipt/v1","action":"route","channel":"cloud","ts":"2026-01-03T10:00:00Z","items":["SYNTHETIC_BODY"],"count":1,"dest":"review"}"#,
+        r#"{"schema":"inbox-receipt/v1","id":"SYNTHETIC_SECRET","channel":"cloud","status":"done","processed_at":"2026-01-04T10:00:00Z","destinations":["review"]}"#,
+        r#"{"schema":"inbox-receipt/v1","event":"intake","item_id":"synthetic-id:0042"}"#,
+    ];
+    let original = mixed.join("\r\n");
+    fs::write(&log, &original).unwrap();
+    fs::write(&cursors, include_bytes!("fixtures/cursors.jsonl")).unwrap();
+    let before = snapshot(root);
+    for command in ["status", "doctor"] {
+        let readable = check(achan(root).arg(command).output().unwrap(), 0);
+        assert!(readable.contains("Inbox"));
+        assert_eq!(before, snapshot(root));
+        let json = check(achan(root).args([command, "--json"]).output().unwrap(), 0);
+        let result: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({"ok":true,"counts":{"pending":0,"receipts":mixed.len(),"cursors":3}})
+        );
+        assert_eq!(before, snapshot(root));
+    }
+    for (path, bad) in [
+        (&log, format!("{original}\n{{SYNTHETIC_SECRET")),
+        (&log, mixed[1].replace("\"at\":", "\"event\":null,\"at\":")),
+        // Both values are valid on their own. The last one must not hide the first.
+        (&log, r#"{"event":"route","event":"intake"}"#.into()),
+        (
+            &log,
+            r#"{"event":"intake","item_id":"SYNTHETIC_SECRET","item_id":"synthetic-id:0042"}"#
+                .into(),
+        ),
+        (&log, mixed[4].replace("/v1", "/v9")),
+        (&log, mixed[3].replace("\"dst\"", "\"unknown\"")),
+        (&cursors, mixed[1].into()),
+    ] {
+        let old = fs::read(path).unwrap();
+        fs::write(path, bad).unwrap();
+        let unchanged = snapshot(root);
+        for command in ["status", "doctor"] {
+            let json = check(
+                achan(root).args([command, "--json"]).output().unwrap(),
+                i32::from(command == "doctor"),
+            );
+            assert_eq!(serde_json::from_str::<Value>(&json).unwrap()["ok"], false);
+            assert_eq!(unchanged, snapshot(root));
+        }
+        fs::write(path, old).unwrap();
+    }
+}
+
+#[test]
+fn legacy_receipt_conflict_keeps_a_lockless_workspace_untouched() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let state = root.join("inbox/_state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        state.join("index.jsonl"),
+        r#"{"channel":"cloud","at":"2026-01-01T10:00:00Z","id":"SYNTHETIC_SECRET","status":"done","dedupe_key":"sandbox:synthetic-id:0042","dest":"review/SYNTHETIC_BODY"}"#,
+    ).unwrap();
+    let before = snapshot(root);
+    for json in [false, true] {
+        let mut command = achan(root);
+        command.args([
+            "drop",
+            "import",
+            SECRET,
+            "--channel",
+            "cloud",
+            "--provider-id",
+            NATIVE_ID,
+        ]);
+        if json {
+            command.arg("--json");
+        }
+        let out = command.output().unwrap();
+        let message = String::from_utf8_lossy(&out.stderr)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(check(out, 1).is_empty());
+        assert!(message.contains("Check receipt history"));
+        assert!(message.contains("pending item, compare its manifest and files"));
+        assert_eq!(before, snapshot(root));
+    }
+}
