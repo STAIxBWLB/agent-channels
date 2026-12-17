@@ -106,12 +106,12 @@ The server cannot import, strip, prepare delivery copies, approve or send.
 
 ## Signed owner requests
 
-With a [source build](#standalone-from-source), run
-`achan --workspace samples request intake sample.json --json` to verify and
-record one request. This is a manual, local operation. It never executes
-content, answers a query, approves or sends a message, or admits an item.
+With a [source build](#standalone-from-source), use `request intake` to
+record a signed request or `request status` to answer a signed query once.
+Both commands run locally and require an explicit invocation. Neither
+executes request text, approves or sends a message, or admits an item.
 
-To enable intake, add this block under the existing `inbox` mapping in
+To enable both commands, add this block under the existing `inbox` mapping in
 `workspace.config.yaml` (shown with its parent).
 
 ```yaml
@@ -133,9 +133,16 @@ workspace. Every channel's `drop_paths` entry must be workspace-relative,
 resolved from the configured inbox root, with no parent traversal or
 symlinked components. Keep drops separate from `requests/`, state, the
 pending queue and all terminal paths (done, failed, duplicate and rejected).
+Use only ASCII characters in the configured drop, state, pending and
+terminal paths, in `inbox.paths.receipts` and `inbox.paths.cursors`, and
+in `inbox.owner_requests.allowed_signers`. These checks keep Unicode
+aliases out of path comparisons on case-insensitive filesystems. The
+restriction does not apply to the workspace name, item text or filenames
+within a drop.
 An overlap in either direction blocks workspace loading, including imports
-and status checks. The error identifies the channel and zero-based entry
-to correct, for example `inbox.channels.incoming.drop_paths[0]`.
+and status checks. Run `achan doctor` locally to identify the channel and
+zero-based entry to correct, for example `inbox.channels.incoming.drop_paths[0]`.
+Signed status queries omit the channel name even on errors.
 
 Place `sample.json` and its detached signature `sample.json.sig` directly
 under `requests/` in the configured inbox root. Keep this directory separate
@@ -173,15 +180,39 @@ Sender names and local process markers grant no access. Either flag set
 to true blocks intake. A signature cannot distinguish the first arrival
 of a byte-for-byte copy of a valid signed pair from the original.
 
-Success returns `{"ok":true,"outcome":"recorded"}` (exit 0). Under the
-workspace lock, achan records the SHA-256 hash of the signed ID, content
-fingerprint and recording time in `owner-requests.jsonl` under the state
+Run `achan --workspace samples request intake sample.json --json` to record
+the example. Success returns `{"ok":true,"outcome":"recorded"}` (exit 0).
+Under the workspace lock, both commands record the SHA-256 hash of the
+signed ID, content fingerprint and recording time in `owner-requests.jsonl` under the state
 directory (default `_state/`). Preserve this history. Deleting it or restoring
 an older copy can allow replays until expiry. The same ID is refused even
 after renaming or signing again. A fresh signed ID may carry the same
 content. Refusals return `ok: false`, a reason and guidance (exit 1).
+Missing workspaces, missing `workspace.config.yaml` and invalid settings
+return `configuration`. Other workspace read failures return `io`.
 For an I/O error, check the ledger before retrying because the replacement
 may already have happened.
+
+### Query inbox status once
+
+Use the same request format with a fresh ID and times. Set `content` to the
+exact string `status` and `fingerprint` to
+`sha256:073c1634c496cdb649d1afe0a312bbb4b7e1741b271542e4a436c3b8824b1761`.
+Sign `query.json` and place it and `query.json.sig` under `requests/`.
+Run `achan --workspace samples request status query.json --json`.
+The signed content selects the operation. Intake refuses the reserved
+string, and status refuses all other content, including case changes,
+extra whitespace and selectors. A mismatch leaves the ID unused.
+
+The answer contains the queue state and totals for pending items, receipt
+rows and cursor rows. For example, a queue with one pending item might return
+`{"state":"pending","counts":{"pending":1,"receipts":2,"cursors":1}}`.
+A queue with no pending items has state `empty`. If the inbox cannot be
+verified, the only result is `{"state":"unavailable"}`. Check the workspace
+with `achan doctor` before signing another query. All three states are
+answers (exit 0). The ID is consumed before inspection, even when counts
+are unavailable. JSON and human answers omit item text, IDs, channel names,
+paths and timestamps.
 
 ## Offline OCR on macOS
 

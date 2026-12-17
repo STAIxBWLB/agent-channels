@@ -6,16 +6,21 @@ mod workspace;
 
 pub use codec::{Ledger, Log, Manifest};
 pub use import::{Drop, Outcome};
-pub use request::RequestError;
+pub use request::{RequestError, RequestStatus};
 pub use workspace::{Report, Workspace};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Config,
+    NonAsciiPath(&'static str),
     DropPath {
         channel: String,
         index: usize,
         rule: &'static str,
+    },
+    DropPathIo {
+        channel: String,
+        index: usize,
     },
     Manifest,
     Receipt,
@@ -28,6 +33,16 @@ pub enum Error {
     SourceChanged,
     Conflict,
     Io,
+}
+
+impl Error {
+    /// Only a missing workspace root or config file is a configuration error.
+    pub fn workspace_access(error: std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => Self::Config,
+            _ => Self::Io,
+        }
+    }
 }
 
 impl From<std::io::Error> for Error {

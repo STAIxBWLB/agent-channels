@@ -84,7 +84,7 @@ fn relative(path: &Path) -> bool {
     !path.as_os_str().is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
-// Reject aliases on case-insensitive filesystems as well.
+// Owner-request drop and queue paths must be ASCII for this comparison.
 fn overlaps(left: &Path, right: &Path) -> bool {
     left.components()
         .zip(right.components())
@@ -113,8 +113,9 @@ fn log(path: &Path, kind: Log) -> Result<Ledger> {
 
 impl Workspace {
     pub fn load(root: &Path) -> Result<Self> {
-        let root = root.canonicalize().map_err(|_| Error::Config)?;
-        let bytes = fs::read(root.join("workspace.config.yaml")).map_err(|_| Error::Config)?;
+        let root = root.canonicalize().map_err(Error::workspace_access)?;
+        let bytes =
+            fs::read(root.join("workspace.config.yaml")).map_err(Error::workspace_access)?;
         let Config { inbox } = serde_norway::from_slice(&bytes).map_err(|_| Error::Config)?;
         let dir = if let Ok(tail) = inbox.root.strip_prefix("~") {
             std::env::home_dir().ok_or(Error::Config)?.join(tail)
@@ -146,6 +147,33 @@ impl Workspace {
                 .rejected
                 .unwrap_or_else(|| "items/rejected".into()),
         ];
+        let receipts = inbox
+            .paths
+            .receipts
+            .unwrap_or_else(|| state.join("index.jsonl"));
+        let cursors = inbox
+            .paths
+            .cursors
+            .unwrap_or_else(|| state.join("sync-cursors.jsonl"));
+        if let Some(policy) = &inbox.owner_requests {
+            // Unicode case folding and normalization differ across filesystems.
+            // Check these configured paths only, never the workspace's own name.
+            for (field, path) in [
+                ("paths.state", &state),
+                ("paths.pending", &pending),
+                ("paths.done", &terminal[0]),
+                ("paths.failed", &terminal[1]),
+                ("paths.duplicate", &terminal[2]),
+                ("paths.rejected", &terminal[3]),
+                ("paths.receipts", &receipts),
+                ("paths.cursors", &cursors),
+                ("owner_requests.allowed_signers", &policy.allowed_signers),
+            ] {
+                if !path.as_os_str().is_ascii() {
+                    return Err(Error::NonAsciiPath(field));
+                }
+            }
+        }
         for path in &terminal {
             if !relative(path)
                 || path.starts_with(&pending)
@@ -157,14 +185,6 @@ impl Workspace {
             }
             check_path(&dir.join(path))?;
         }
-        let receipts = inbox
-            .paths
-            .receipts
-            .unwrap_or_else(|| state.join("index.jsonl"));
-        let cursors = inbox
-            .paths
-            .cursors
-            .unwrap_or_else(|| state.join("sync-cursors.jsonl"));
         let manifest = inbox
             .naming
             .manifest_file
@@ -213,7 +233,9 @@ impl Workspace {
             }
             for (name, channel) in &inbox.channels {
                 for (index, path) in channel.drop_paths.iter().enumerate() {
-                    let rule = if !relative(path) {
+                    let rule = if !path.as_os_str().is_ascii() {
+                        "use only ASCII characters in the drop path"
+                    } else if !relative(path) {
                         "use a relative path under the inbox root without parent traversal"
                     } else if overlaps(path, requests) {
                         "keep the drop separate from requests/"
@@ -227,7 +249,13 @@ impl Workspace {
                         match check_path(&dir.join(path)) {
                             Ok(()) => continue,
                             Err(Error::Config) => "use a path without symlinked components",
-                            Err(_) => "check access to every drop path component",
+                            Err(Error::Io) => {
+                                return Err(Error::DropPathIo {
+                                    channel: name.clone(),
+                                    index,
+                                });
+                            }
+                            Err(error) => return Err(error),
                         }
                     };
                     return Err(Error::DropPath {

@@ -2,7 +2,7 @@ mod mcp;
 mod meeting;
 mod ocr;
 mod sanitize;
-use achan_core::{Drop, Error, Outcome, RequestError, Workspace};
+use achan_core::{Drop, Error, Outcome, RequestError, RequestStatus, Workspace};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use staix_cli_output::{
@@ -71,6 +71,7 @@ enum Command {
 #[derive(Subcommand)]
 enum RequestAction {
     Intake { file: Option<String> },
+    Status { file: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -141,7 +142,10 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
     let commands = [
         ("manifest", "Show the tool manifest for Agent Suite."),
         ("mcp", "Serve read-only workspace tools over stdio."),
-        ("request", "Record a signed owner request once."),
+        (
+            "request",
+            "Record a signed request or query inbox counts once.",
+        ),
         ("drop import", "Copy a local file into the pending inbox."),
         ("meeting", "Import and inspect meeting source reviews."),
         ("ocr", "Extract local PDF or image lines on macOS."),
@@ -168,7 +172,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         };
         let topic = match topic {
             "drop" => "drop import",
-            "request intake" => "request",
+            "request intake" | "request status" => "request",
             _ => topic,
         };
         let Some((cmd, text)) = commands.iter().find(|(cmd, _)| *cmd == topic) else {
@@ -179,7 +183,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         } else if topic == "status" {
             ("", " --channels --json")
         } else if topic == "request" {
-            (" intake <file.json>", " intake sample.json --json")
+            (" <intake|status> <file.json>", " status sample.json --json")
         } else if topic == "drop import" {
             (
                 " <file> --channel <name> [--provider-id <id>]",
@@ -239,8 +243,11 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             flags.push("  --channels --json           Counts and last cursor time per channel");
         }
         if topic == "request" {
-            flags.push("  <file.json>  Name in inbox requests/ with a detached .sig file");
-            flags.push("  Intake records the signed ID once. It never executes the content.");
+            flags.push("  request intake <file.json>  Record a signed non-query request once");
+            flags.push("  request status <file.json>  Return only the queue state and counts");
+            flags.push("  Use a filename in inbox requests/ with a detached .sig file.");
+            flags.push("  Only status accepts signed content exactly equal to 'status'.");
+            flags.push("  Both commands consume the same signed ID at most once.");
         }
         for (title, content) in [
             ("Usage", vec![format!("  achan {cmd}{form} [options]")]),
@@ -282,21 +289,35 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
     }
 }
 
+// Local diagnostics point to a configuration entry without echoing a filesystem path.
+fn drop_field(channel: &str, index: usize) -> String {
+    let simple = !channel.is_empty()
+        && channel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
+    let key = if simple {
+        format!(".{channel}")
+    } else {
+        format!("[{channel:?}]")
+    };
+    format!("inbox.channels{key}.drop_paths[{index}]")
+}
+
 fn reason(error: Error) -> String {
     match error {
         Error::Config => "invalid workspace configuration, check workspace.config.yaml",
-        Error::DropPath { channel, index, rule } => {
-            // Point to the configuration entry, never echo the filesystem path.
-            let simple = !channel.is_empty()
-                && channel.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
-            let key = if simple {
-                format!(".{channel}")
-            } else {
-                format!("[{channel:?}]")
-            };
+        Error::NonAsciiPath(field) => {
             return format!(
-                "Invalid inbox.channels{key}.drop_paths[{index}]. With owner_requests enabled, {rule}."
+                "Invalid inbox.{field}. With owner_requests enabled, use only ASCII characters."
             );
+        }
+        Error::DropPath { channel, index, rule } => {
+            let field = drop_field(&channel, index);
+            return format!("Invalid {field}. With owner_requests enabled, {rule}.");
+        }
+        Error::DropPathIo { channel, index } => {
+            let field = drop_field(&channel, index);
+            return format!("Cannot inspect {field}. Check access to every drop path component.");
         }
         Error::Receipt => "invalid receipt log, check each JSONL row",
         Error::Cursor => "invalid cursor log, check each JSONL row",
@@ -331,6 +352,9 @@ fn request_reason(error: RequestError) -> &'static str {
         }
         RequestError::Malformed => {
             "Invalid request record. Check the schema, required fields and time interval."
+        }
+        RequestError::WrongOperation => {
+            "Wrong request operation. Use request status only for signed content exactly equal to 'status' and request intake for other content."
         }
         RequestError::Forwarded => {
             "Forwarded request refused. Obtain the original directly from the owner."
@@ -369,11 +393,40 @@ fn read_workspace(root: &Path) -> achan_core::Result<Workspace> {
     if !root
         .join("workspace.config.yaml")
         .symlink_metadata()
-        .is_ok_and(|m| m.is_file())
+        .map_err(Error::workspace_access)?
+        .is_file()
     {
         return Err(Error::Config);
     }
     Workspace::load(root)
+}
+
+fn request_status_report(report: &mut Report, status: RequestStatus) -> serde_json::Value {
+    let RequestStatus::Available {
+        pending,
+        receipts,
+        cursors,
+    } = status
+    else {
+        report.kv(
+            &[("State", "unavailable".to_owned())],
+            2,
+            &Default::default(),
+        );
+        return json!({"state":"unavailable"});
+    };
+    let state = if pending == 0 { "empty" } else { "pending" };
+    report.kv(
+        &[
+            ("State", state.to_owned()),
+            ("Pending", pending.to_string()),
+            ("Receipts", receipts.to_string()),
+            ("Cursors", cursors.to_string()),
+        ],
+        2,
+        &Default::default(),
+    );
+    json!({"state":state,"counts":{"pending":pending,"receipts":receipts,"cursors":cursors}})
 }
 
 fn main() -> ExitCode {
@@ -471,16 +524,46 @@ fn main() -> ExitCode {
             }
         },
         Some(Command::Request {
-            action: Some(RequestAction::Intake { file: Some(name) }),
+            action: Some(action),
         }) => {
+            let (name, query) = match action {
+                RequestAction::Intake { file: Some(name) } => (name, false),
+                RequestAction::Status { file: Some(name) } => (name, true),
+                _ => return usage(),
+            };
             let result = read_workspace(&args.workspace)
-                .map_err(|error| (RequestError::Configuration, reason(error)))
+                .map_err(|error| {
+                    let code = if matches!(error, Error::Io | Error::DropPathIo { .. }) {
+                        RequestError::Io
+                    } else {
+                        RequestError::Configuration
+                    };
+                    // Only local intake diagnostics may identify a configured channel.
+                    let message = match error {
+                        Error::DropPathIo { .. } if query => {
+                            "Cannot inspect a channel drop path. Check access to every component."
+                                .to_owned()
+                        }
+                        Error::DropPath { rule, .. } if query => {
+                            format!(
+                                "Invalid channel drop path. With owner_requests enabled, {rule}."
+                            )
+                        }
+                        other => reason(other),
+                    };
+                    (code, message)
+                })
                 .and_then(|ws| {
-                    ws.intake_request(name)
-                        .map_err(|error| (error, request_reason(error).to_owned()))
+                    if query {
+                        ws.request_status(name).map(Some)
+                    } else {
+                        ws.intake_request(name).map(|()| None)
+                    }
+                    .map_err(|error| (error, request_reason(error).to_owned()))
                 });
             match result {
-                Ok(()) => {
+                Ok(Some(status)) => (request_status_report(&mut report, status), false),
+                Ok(None) => {
                     report.bullet(MarkerName::Ok, "Recorded one signed owner request", false);
                     (json!({"ok":true, "outcome":"recorded"}), false)
                 }

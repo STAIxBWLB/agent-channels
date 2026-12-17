@@ -52,6 +52,19 @@ For AC2 two CLI processes race on one signed ID. Exactly one records it.
 Copying the files or signing changes under that ID still yields `duplicate`.
 The ledger and diagnostics exclude request text, raw IDs and keys.
 
+For #29 AC3, `status_projects_only_counts_and_state_and_consumes_unavailable_queries`
+checks exact JSON and human answers with synthetic item text, file names,
+receipt notes and cursor data. Removing the intake receipt must yield only
+`unavailable` and still consume the signed ID.
+`status_requires_verified_exact_content_and_shares_intake_replay_history`
+checks both directions of the command mismatch, near matches, unverified
+queries and replay across commands. The tests check both output streams.
+Separate cases check missing workspace and config messages, distinguish
+I/O failures and keep channel details out of signed queries when drop
+paths cannot be read. With the owner-request policy enabled, the tests
+reject non-ASCII drop, state, queue, terminal, receipt, cursor and signer
+list paths, including a lookalike spelling of the replay ledger name.
+
 Run `cargo test --locked --offline -p achan-core -- request:: --test-threads=2`
 for the clock boundary and expiry just before ledger replacement. The Linux
 CLI job exercises OpenSSH. The Windows core job uses only the clock test

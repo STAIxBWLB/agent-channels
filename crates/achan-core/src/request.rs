@@ -1,4 +1,4 @@
-//! Explicit, offline intake. Recording a signed request is the only effect.
+//! Explicit, offline owner requests. Intake and status share one replay ledger.
 use crate::{
     Workspace,
     import::sync_dir,
@@ -17,6 +17,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 const NAMESPACE: &str = "achan-owner-request";
+const STATUS: &str = "status";
 pub(crate) const LEDGER: &str = "owner-requests.jsonl";
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -25,6 +26,7 @@ pub enum RequestError {
     Configuration,
     Location,
     Malformed,
+    WrongOperation,
     Forwarded,
     Edited,
     LifetimeTooLong,
@@ -38,6 +40,16 @@ pub enum RequestError {
     Io,
 }
 use RequestError::*;
+
+/// Project only the permitted counters, even if the local report later grows.
+pub enum RequestStatus {
+    Available {
+        pending: usize,
+        receipts: usize,
+        cursors: usize,
+    },
+    Unavailable,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -253,6 +265,32 @@ impl Workspace {
     /// Consume a signed ID once, regardless of filename or signing key rotation.
     /// No command, delivery, approval or automatic admission follows intake.
     pub fn intake_request(&self, name: &str) -> Result<(), RequestError> {
+        let request = self.verified_request(name)?;
+        if request.content == STATUS {
+            return Err(WrongOperation);
+        }
+        self.record_request(request, Utc::now)
+    }
+
+    /// Consume the signed ID before reading any counts, even if inspection fails.
+    pub fn request_status(&self, name: &str) -> Result<RequestStatus, RequestError> {
+        let request = self.verified_request(name)?;
+        if request.content != STATUS {
+            return Err(WrongOperation);
+        }
+        // Release the writer lock before inspect can retry under a shared lock.
+        self.record_request(request, Utc::now)?;
+        Ok(match self.inspect() {
+            Ok(report) => RequestStatus::Available {
+                pending: report.pending,
+                receipts: report.receipts,
+                cursors: report.cursors,
+            },
+            Err(_) => RequestStatus::Unavailable,
+        })
+    }
+
+    fn verified_request(&self, name: &str) -> Result<OwnerRequest, RequestError> {
         let policy = self.owner_requests.as_ref().ok_or(Configuration)?;
         if policy.identity.is_empty()
             || !policy
@@ -270,7 +308,7 @@ impl Workspace {
         let request: OwnerRequest = object(&bytes).ok_or(Malformed)?;
         request.validate(policy)?;
         verify(policy, &dir.join(format!("{name}.sig")), &bytes)?;
-        self.record_request(request, Utc::now)
+        Ok(request)
     }
 
     fn record_request(
