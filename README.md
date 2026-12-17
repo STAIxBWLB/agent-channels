@@ -133,10 +133,12 @@ workspace. Every channel's `drop_paths` entry must be workspace-relative,
 resolved from the configured inbox root, with no parent traversal or
 symlinked components. Keep drops separate from `requests/`, state, the
 pending queue and all terminal paths (done, failed, duplicate and rejected).
-Use only ASCII characters in these configured drop, state, pending and
-terminal paths. This prevents overlaps on filesystems that normalize
-Unicode or ignore case. The restriction does not apply to the workspace
-name, item text or filenames within a drop.
+Use only ASCII characters in the configured drop, state, pending and
+terminal paths, in `inbox.paths.receipts` and `inbox.paths.cursors`, and
+in `inbox.owner_requests.allowed_signers`. These checks keep Unicode
+aliases out of path comparisons on case-insensitive filesystems. The
+restriction does not apply to the workspace name, item text or filenames
+within a drop.
 An overlap in either direction blocks workspace loading, including imports
 and status checks. Run `achan doctor` locally to identify the channel and
 zero-based entry to correct, for example `inbox.channels.incoming.drop_paths[0]`.
@@ -186,7 +188,8 @@ directory (default `_state/`). Preserve this history. Deleting it or restoring
 an older copy can allow replays until expiry. The same ID is refused even
 after renaming or signing again. A fresh signed ID may carry the same
 content. Refusals return `ok: false`, a reason and guidance (exit 1).
-Workspace read failures use `io`, while invalid settings use `configuration`.
+Missing workspaces, missing `workspace.config.yaml` and invalid settings
+return `configuration`. Other workspace read failures return `io`.
 For an I/O error, check the ledger before retrying because the replacement
 may already have happened.
 

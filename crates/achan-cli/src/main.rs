@@ -289,26 +289,35 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
     }
 }
 
+// Local diagnostics point to a configuration entry without echoing a filesystem path.
+fn drop_field(channel: &str, index: usize) -> String {
+    let simple = !channel.is_empty()
+        && channel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
+    let key = if simple {
+        format!(".{channel}")
+    } else {
+        format!("[{channel:?}]")
+    };
+    format!("inbox.channels{key}.drop_paths[{index}]")
+}
+
 fn reason(error: Error) -> String {
     match error {
         Error::Config => "invalid workspace configuration, check workspace.config.yaml",
         Error::NonAsciiPath(field) => {
             return format!(
-                "Invalid inbox.paths.{field}. With owner_requests enabled, use only ASCII characters."
+                "Invalid inbox.{field}. With owner_requests enabled, use only ASCII characters."
             );
         }
         Error::DropPath { channel, index, rule } => {
-            // Point to the configuration entry, never echo the filesystem path.
-            let simple = !channel.is_empty()
-                && channel.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
-            let key = if simple {
-                format!(".{channel}")
-            } else {
-                format!("[{channel:?}]")
-            };
-            return format!(
-                "Invalid inbox.channels{key}.drop_paths[{index}]. With owner_requests enabled, {rule}."
-            );
+            let field = drop_field(&channel, index);
+            return format!("Invalid {field}. With owner_requests enabled, {rule}.");
+        }
+        Error::DropPathIo { channel, index } => {
+            let field = drop_field(&channel, index);
+            return format!("Cannot inspect {field}. Check access to every drop path component.");
         }
         Error::Receipt => "invalid receipt log, check each JSONL row",
         Error::Cursor => "invalid cursor log, check each JSONL row",
@@ -383,7 +392,8 @@ fn request_reason(error: RequestError) -> &'static str {
 fn read_workspace(root: &Path) -> achan_core::Result<Workspace> {
     if !root
         .join("workspace.config.yaml")
-        .symlink_metadata()?
+        .symlink_metadata()
+        .map_err(Error::workspace_access)?
         .is_file()
     {
         return Err(Error::Config);
@@ -523,13 +533,17 @@ fn main() -> ExitCode {
             };
             let result = read_workspace(&args.workspace)
                 .map_err(|error| {
-                    let code = if error == Error::Io {
+                    let code = if matches!(error, Error::Io | Error::DropPathIo { .. }) {
                         RequestError::Io
                     } else {
                         RequestError::Configuration
                     };
                     // Only local intake diagnostics may identify a configured channel.
                     let message = match error {
+                        Error::DropPathIo { .. } if query => {
+                            "Cannot inspect a channel drop path. Check access to every component."
+                                .to_owned()
+                        }
                         Error::DropPath { rule, .. } if query => {
                             format!(
                                 "Invalid channel drop path. With owner_requests enabled, {rule}."

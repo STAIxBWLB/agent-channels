@@ -113,8 +113,9 @@ fn log(path: &Path, kind: Log) -> Result<Ledger> {
 
 impl Workspace {
     pub fn load(root: &Path) -> Result<Self> {
-        let root = root.canonicalize()?;
-        let bytes = fs::read(root.join("workspace.config.yaml"))?;
+        let root = root.canonicalize().map_err(Error::workspace_access)?;
+        let bytes =
+            fs::read(root.join("workspace.config.yaml")).map_err(Error::workspace_access)?;
         let Config { inbox } = serde_norway::from_slice(&bytes).map_err(|_| Error::Config)?;
         let dir = if let Ok(tail) = inbox.root.strip_prefix("~") {
             std::env::home_dir().ok_or(Error::Config)?.join(tail)
@@ -146,16 +147,27 @@ impl Workspace {
                 .rejected
                 .unwrap_or_else(|| "items/rejected".into()),
         ];
-        if inbox.owner_requests.is_some() {
+        let receipts = inbox
+            .paths
+            .receipts
+            .unwrap_or_else(|| state.join("index.jsonl"));
+        let cursors = inbox
+            .paths
+            .cursors
+            .unwrap_or_else(|| state.join("sync-cursors.jsonl"));
+        if let Some(policy) = &inbox.owner_requests {
             // Unicode case folding and normalization differ across filesystems.
             // Check these configured paths only, never the workspace's own name.
             for (field, path) in [
-                ("state", &state),
-                ("pending", &pending),
-                ("done", &terminal[0]),
-                ("failed", &terminal[1]),
-                ("duplicate", &terminal[2]),
-                ("rejected", &terminal[3]),
+                ("paths.state", &state),
+                ("paths.pending", &pending),
+                ("paths.done", &terminal[0]),
+                ("paths.failed", &terminal[1]),
+                ("paths.duplicate", &terminal[2]),
+                ("paths.rejected", &terminal[3]),
+                ("paths.receipts", &receipts),
+                ("paths.cursors", &cursors),
+                ("owner_requests.allowed_signers", &policy.allowed_signers),
             ] {
                 if !path.as_os_str().is_ascii() {
                     return Err(Error::NonAsciiPath(field));
@@ -173,14 +185,6 @@ impl Workspace {
             }
             check_path(&dir.join(path))?;
         }
-        let receipts = inbox
-            .paths
-            .receipts
-            .unwrap_or_else(|| state.join("index.jsonl"));
-        let cursors = inbox
-            .paths
-            .cursors
-            .unwrap_or_else(|| state.join("sync-cursors.jsonl"));
         let manifest = inbox
             .naming
             .manifest_file
@@ -245,6 +249,12 @@ impl Workspace {
                         match check_path(&dir.join(path)) {
                             Ok(()) => continue,
                             Err(Error::Config) => "use a path without symlinked components",
+                            Err(Error::Io) => {
+                                return Err(Error::DropPathIo {
+                                    channel: name.clone(),
+                                    index,
+                                });
+                            }
                             Err(error) => return Err(error),
                         }
                     };

@@ -59,9 +59,11 @@ receipt notes and cursor data. Removing the intake receipt must yield only
 `status_requires_verified_exact_content_and_shares_intake_replay_history`
 checks both directions of the command mismatch, near matches, unverified
 queries and replay across commands. The tests check both output streams.
-Separate cases distinguish workspace I/O failures from configuration
-errors and reject non-ASCII drop, state, queue and terminal paths only when
-the owner-request policy is enabled.
+Separate cases check missing workspace and config messages, distinguish
+I/O failures and keep channel details out of signed queries when drop
+paths cannot be read. With the owner-request policy enabled, the tests
+reject non-ASCII drop, state, queue, terminal, receipt, cursor and signer
+list paths, including a lookalike spelling of the replay ledger name.
 
 Run `cargo test --locked --offline -p achan-core -- request:: --test-threads=2`
 for the clock boundary and expiry just before ledger replacement. The Linux
