@@ -38,6 +38,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    Manifest,
     Sanitize {
         #[command(subcommand)]
         action: Option<sanitize::Sanitize>,
@@ -124,6 +125,7 @@ fn print_report(args: &Args, report: Report) -> ExitCode {
 
 fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
     let commands = [
+        ("manifest", "Show the tool manifest for Agent Suite."),
         ("drop import", "Copy a local file into the pending inbox."),
         ("meeting", "Import and inspect meeting source reviews."),
         ("ocr", "Extract local PDF or image lines on macOS."),
@@ -156,7 +158,9 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         let Some((cmd, text)) = commands.iter().find(|(cmd, _)| *cmd == topic) else {
             return usage();
         };
-        let (form, example) = if topic == "drop import" {
+        let (form, example) = if topic == "manifest" {
+            ("", " --json")
+        } else if topic == "drop import" {
             (
                 " <file> --channel <name> [--provider-id <id>]",
                 " note.txt --channel incoming",
@@ -296,6 +300,7 @@ fn main() -> ExitCode {
             &args,
             report,
             match cmd {
+                Some(Command::Manifest) => "manifest",
                 Some(Command::Meeting { .. }) => "meeting",
                 Some(Command::Ocr(_)) => "ocr",
                 Some(Command::Sanitize { .. }) => "sanitize",
@@ -308,6 +313,19 @@ fn main() -> ExitCode {
     }
     let workspace = || Workspace::load(&args.workspace);
     let (result, failed) = match cmd {
+        Some(Command::Manifest) => {
+            let version = env!("CARGO_PKG_VERSION");
+            report.header("achan", "Manifest", None);
+            report.kv(
+                &[
+                    ("Name", "achan".to_owned()),
+                    ("Version", version.to_owned()),
+                ],
+                2,
+                &Default::default(),
+            );
+            (json!({"name":"achan", "version":version}), false)
+        }
         Some(Command::Sanitize {
             action: Some(command),
         }) => match sanitize::run(&args.workspace, command, &mut report) {

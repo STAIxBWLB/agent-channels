@@ -4,6 +4,18 @@ Use synthetic data only in this repository and CI. Run the offline tests with
 `cargo test --locked --offline --workspace -- --test-threads=2` after dependencies
 are available.
 
+## Agent Suite manifest
+
+`manifest_matches_suite_schema` checks the CLI output against the
+[pinned schema](fixtures/tool-manifest-v1.schema.json) and requires exactly
+`name` and `version`. The schema comes from
+[Agent Suite v0.1.28](https://github.com/STAIxBWLB/agent-suite/blob/86fc9b3c0c9d0e15fe925f0056f8406607f4bb43/contracts/tool-manifest-v1.schema.json)
+at commit `86fc9b3c0c9d0e15fe925f0056f8406607f4bb43` with SHA-256
+`9a5fb8a1c8a01ff842f07d8c9c8678269e2a93c392dbc07939ce4d869733e632`.
+The test embeds the file and uses the validator with external retrieval
+disabled. Run both manifest checks offline with
+`cargo test --locked --offline -p achan-cli --test cli -- --exact manifest_matches_suite_schema manifest_help_without_workspace --test-threads=2`.
+
 ## Historical receipts without an event
 
 Run `cargo test --offline --locked --no-fail-fast -p achan-core -p achan-cli --test intake --test cli legacy_receipt -- --test-threads=2`.

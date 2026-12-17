@@ -119,6 +119,8 @@ fn manifest_help_without_workspace() {
         let topic = check(achan(tmp.path()).args(args).output().unwrap(), 0);
         assert!(topic.contains("achan manifest --json"));
     }
+    let human = check(achan(tmp.path()).arg("manifest").output().unwrap(), 0);
+    assert!(human.contains("achan") && human.contains(env!("CARGO_PKG_VERSION")));
     assert!(snapshot(tmp.path()).is_empty());
 }
 
