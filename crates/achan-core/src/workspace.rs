@@ -1,4 +1,4 @@
-use crate::{Error, Ledger, Log, Manifest, Result};
+use crate::{Error, Ledger, Log, Manifest, Result, request::RequestPolicy};
 use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,6 +16,7 @@ struct Config {
 #[derive(Deserialize)]
 struct Inbox {
     root: PathBuf,
+    owner_requests: Option<RequestPolicy>,
     schema_version: Option<u32>,
     #[serde(default)]
     paths: Paths,
@@ -55,6 +56,7 @@ pub(crate) struct Channel {
 
 pub struct Workspace {
     receipt_prefix: String,
+    pub(crate) owner_requests: Option<RequestPolicy>,
     pub(crate) root: PathBuf,
     pub(crate) pending: PathBuf,
     pub(crate) state: PathBuf,
@@ -80,6 +82,13 @@ pub(crate) fn single(name: &str) -> bool {
 
 fn relative(path: &Path) -> bool {
     !path.as_os_str().is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+// Reject aliases on case-insensitive filesystems as well.
+fn overlaps(left: &Path, right: &Path) -> bool {
+    left.components()
+        .zip(right.components())
+        .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
 }
 
 // Reject links in output paths, including a dangling link at the leaf.
@@ -187,6 +196,49 @@ impl Workspace {
         for file in [&pending, &state, &receipts, &cursors] {
             check_path(&dir.join(file))?;
         }
+        let mut owner_requests = inbox.owner_requests;
+        if let Some(policy) = &mut owner_requests {
+            let requests = Path::new("requests");
+            let ledger = state.join(crate::request::LEDGER);
+            if !relative(&policy.allowed_signers)
+                || overlaps(&root.join(&policy.allowed_signers), &dir)
+                || [&pending, &state, &receipts, &cursors]
+                    .into_iter()
+                    .chain(&terminal)
+                    .any(|p| overlaps(p, requests))
+                || overlaps(&ledger, &receipts)
+                || overlaps(&ledger, &cursors)
+            {
+                return Err(Error::Config);
+            }
+            for (name, channel) in &inbox.channels {
+                for (index, path) in channel.drop_paths.iter().enumerate() {
+                    let rule = if !relative(path) {
+                        "use a relative path under the inbox root without parent traversal"
+                    } else if overlaps(path, requests) {
+                        "keep the drop separate from requests/"
+                    } else if overlaps(path, &state) {
+                        "keep the drop separate from the state directory"
+                    } else if overlaps(path, &pending) {
+                        "keep the drop separate from the pending queue"
+                    } else if terminal.iter().any(|p| overlaps(path, p)) {
+                        "keep the drop separate from terminal directories"
+                    } else {
+                        match check_path(&dir.join(path)) {
+                            Ok(()) => continue,
+                            Err(Error::Config) => "use a path without symlinked components",
+                            Err(_) => "check access to every drop path component",
+                        }
+                    };
+                    return Err(Error::DropPath {
+                        channel: name.clone(),
+                        index,
+                        rule,
+                    });
+                }
+            }
+            policy.allowed_signers = root.join(&policy.allowed_signers);
+        }
         let pending = dir.join(pending);
         // A literal backslash on Unix is not a Windows separator. Reject
         // unrepresentable configured components before any publication.
@@ -198,6 +250,7 @@ impl Workspace {
             .collect::<Result<Vec<_>>>()?
             .join("/");
         Ok(Self {
+            owner_requests,
             pending,
             terminal: terminal.map(|p| dir.join(p)),
             state: dir.join(state),

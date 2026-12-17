@@ -2,7 +2,7 @@ mod mcp;
 mod meeting;
 mod ocr;
 mod sanitize;
-use achan_core::{Drop, Error, Outcome, Workspace};
+use achan_core::{Drop, Error, Outcome, RequestError, Workspace};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use staix_cli_output::{
@@ -41,6 +41,10 @@ struct Args {
 enum Command {
     Manifest,
     Mcp,
+    Request {
+        #[command(subcommand)]
+        action: Option<RequestAction>,
+    },
     Sanitize {
         #[command(subcommand)]
         action: Option<sanitize::Sanitize>,
@@ -62,6 +66,11 @@ enum Command {
     Help {
         topic: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum RequestAction {
+    Intake { file: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -132,6 +141,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
     let commands = [
         ("manifest", "Show the tool manifest for Agent Suite."),
         ("mcp", "Serve read-only workspace tools over stdio."),
+        ("request", "Record a signed owner request once."),
         ("drop import", "Copy a local file into the pending inbox."),
         ("meeting", "Import and inspect meeting source reviews."),
         ("ocr", "Extract local PDF or image lines on macOS."),
@@ -156,10 +166,10 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         } else {
             topic
         };
-        let topic = if topic == "drop" {
-            "drop import"
-        } else {
-            topic
+        let topic = match topic {
+            "drop" => "drop import",
+            "request intake" => "request",
+            _ => topic,
         };
         let Some((cmd, text)) = commands.iter().find(|(cmd, _)| *cmd == topic) else {
             return usage();
@@ -168,6 +178,8 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             ("", " --json")
         } else if topic == "status" {
             ("", " --channels --json")
+        } else if topic == "request" {
+            (" intake <file.json>", " intake sample.json --json")
         } else if topic == "drop import" {
             (
                 " <file> --channel <name> [--provider-id <id>]",
@@ -226,6 +238,10 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         if topic == "status" {
             flags.push("  --channels --json           Counts and last cursor time per channel");
         }
+        if topic == "request" {
+            flags.push("  <file.json>  Name in inbox requests/ with a detached .sig file");
+            flags.push("  Intake records the signed ID once. It never executes the content.");
+        }
         for (title, content) in [
             ("Usage", vec![format!("  achan {cmd}{form} [options]")]),
             ("Description", vec![format!("  {text}")]),
@@ -266,9 +282,22 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
     }
 }
 
-fn reason(error: Error) -> &'static str {
+fn reason(error: Error) -> String {
     match error {
         Error::Config => "invalid workspace configuration, check workspace.config.yaml",
+        Error::DropPath { channel, index, rule } => {
+            // Point to the configuration entry, never echo the filesystem path.
+            let simple = !channel.is_empty()
+                && channel.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
+            let key = if simple {
+                format!(".{channel}")
+            } else {
+                format!("[{channel:?}]")
+            };
+            return format!(
+                "Invalid inbox.channels{key}.drop_paths[{index}]. With owner_requests enabled, {rule}."
+            );
+        }
         Error::Receipt => "invalid receipt log, check each JSONL row",
         Error::Cursor => "invalid cursor log, check each JSONL row",
         Error::Manifest => "invalid item manifest, check its schema and item ID",
@@ -289,10 +318,53 @@ fn reason(error: Error) -> &'static str {
         }
         Error::Io => "file operation failed, check file access and free space",
     }
+    .to_owned()
 }
 
-// The core loader checks paths inside the config. Also check the config
-// itself before reading it on behalf of a console or MCP client.
+fn request_reason(error: RequestError) -> &'static str {
+    match error {
+        RequestError::Configuration => {
+            "Request intake is not configured safely. Check the owner, signer list and inbox paths."
+        }
+        RequestError::Location => {
+            "Invalid request file. Use a regular JSON file directly in the request directory."
+        }
+        RequestError::Malformed => {
+            "Invalid request record. Check the schema, required fields and time interval."
+        }
+        RequestError::Forwarded => {
+            "Forwarded request refused. Obtain the original directly from the owner."
+        }
+        RequestError::Edited => {
+            "Edited request or signature mismatch. Check the original bytes, fingerprint and signing namespace."
+        }
+        RequestError::LifetimeTooLong => {
+            "Request lifetime exceeds 1 hour. Sign a fresh request with a shorter validity period."
+        }
+        RequestError::Future => "Request creation time is in the future. Check the clocks.",
+        RequestError::Expired => "Request expired. Obtain a fresh signed request.",
+        RequestError::Unattributed => {
+            "Missing or unreadable signature. Supply the original detached signature."
+        }
+        RequestError::Unauthorized => {
+            "Unauthorized owner or key. Check the principal and allowed signers."
+        }
+        RequestError::VerifierUnavailable => {
+            "Signature verifier unavailable. Install OpenSSH with ssh-keygen -Y verify support."
+        }
+        RequestError::Duplicate => {
+            "Request ID already recorded. Check the replay ledger before proceeding."
+        }
+        RequestError::Ledger => {
+            "Invalid replay ledger. Check its integrity and restore trusted history."
+        }
+        RequestError::Io => {
+            "Cannot confirm request intake. Check storage and the replay ledger before retrying."
+        }
+    }
+}
+
+// The core loader checks paths inside the config. Also check the config itself.
 fn read_workspace(root: &Path) -> achan_core::Result<Workspace> {
     if !root
         .join("workspace.config.yaml")
@@ -329,6 +401,7 @@ fn main() -> ExitCode {
             match cmd {
                 Some(Command::Manifest) => "manifest",
                 Some(Command::Mcp) => "mcp",
+                Some(Command::Request { .. }) => "request",
                 Some(Command::Meeting { .. }) => "meeting",
                 Some(Command::Ocr(_)) => "ocr",
                 Some(Command::Sanitize { .. }) => "sanitize",
@@ -397,6 +470,29 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        Some(Command::Request {
+            action: Some(RequestAction::Intake { file: Some(name) }),
+        }) => {
+            let result = read_workspace(&args.workspace)
+                .map_err(|error| (RequestError::Configuration, reason(error)))
+                .and_then(|ws| {
+                    ws.intake_request(name)
+                        .map_err(|error| (error, request_reason(error).to_owned()))
+                });
+            match result {
+                Ok(()) => {
+                    report.bullet(MarkerName::Ok, "Recorded one signed owner request", false);
+                    (json!({"ok":true, "outcome":"recorded"}), false)
+                }
+                Err((e, message)) => {
+                    if !args.json {
+                        diagnostic(Some(&args), &message);
+                        return ExitCode::FAILURE;
+                    }
+                    (json!({"ok":false, "reason":e, "error":message}), true)
+                }
+            }
+        }
         Some(Command::Drop {
             action:
                 Some(Action::Import {
@@ -413,7 +509,7 @@ fn main() -> ExitCode {
             let outcome = match workspace().and_then(|ws| ws.import(input)) {
                 Ok(outcome) => outcome,
                 Err(e) => {
-                    diagnostic(Some(&args), reason(e));
+                    diagnostic(Some(&args), &reason(e));
                     return ExitCode::FAILURE;
                 }
             };
@@ -464,10 +560,11 @@ fn main() -> ExitCode {
                     json!({"ok":true, "counts": counts})
                 }
                 Err(e) => {
+                    let message = reason(e);
                     report
                         .section("Attention", None)
-                        .bullet(MarkerName::Fail, reason(e), false);
-                    json!({"ok":false, "error": reason(e)})
+                        .bullet(MarkerName::Fail, &message, false);
+                    json!({"ok":false, "error": message})
                 }
             };
             if doctor {

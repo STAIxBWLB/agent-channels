@@ -164,7 +164,7 @@ impl Ledger {
                 Log::Receipts => receipt_object(line),
                 Log::Cursors => serde_json::from_slice(line),
             }
-            .map_err(|_| error)?;
+            .map_err(|_| error.clone())?;
             let valid = match kind {
                 Log::Receipts => valid_receipt(&row),
                 Log::Cursors => row["schema"] == "sync-cursor/v1" && nonblank(&row["channel"]),

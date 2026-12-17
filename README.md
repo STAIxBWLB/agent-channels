@@ -104,6 +104,85 @@ Absolute paths, parent traversal and symlinks are refused. Use a workspace
 you control and keep its directories and links stable during reads.
 The server cannot import, strip, prepare delivery copies, approve or send.
 
+## Signed owner requests
+
+With a [source build](#standalone-from-source), run
+`achan --workspace samples request intake sample.json --json` to verify and
+record one request. This is a manual, local operation. It never executes
+content, answers a query, approves or sends a message, or admits an item.
+
+To enable intake, add this block under the existing `inbox` mapping in
+`workspace.config.yaml` (shown with its parent).
+
+```yaml
+inbox:
+  owner_requests:
+    identity: test-owner
+    allowed_signers: trust/allowed_signers
+```
+
+Use a single principal made of ASCII letters, digits or `@._+-`. Put the
+owner's public key under that principal in an
+[OpenSSH allowed signers file](https://man.openbsd.org/ssh-keygen#ALLOWED_SIGNERS)
+relative to the workspace, outside the inbox. Use a trusted `ssh-keygen`
+on `PATH` with `-Y verify` support. Protect the config, signer list, state
+directory and system clock. Keep directories and links stable during intake.
+
+Enabling `inbox.owner_requests` makes these checks apply to the entire
+workspace. Every channel's `drop_paths` entry must be workspace-relative,
+resolved from the configured inbox root, with no parent traversal or
+symlinked components. Keep drops separate from `requests/`, state, the
+pending queue and all terminal paths (done, failed, duplicate and rejected).
+An overlap in either direction blocks workspace loading, including imports
+and status checks. The error identifies the channel and zero-based entry
+to correct, for example `inbox.channels.incoming.drop_paths[0]`.
+
+Place `sample.json` and its detached signature `sample.json.sig` directly
+under `requests/` in the configured inbox root. Keep this directory separate
+from drops and writable only by trusted producers. Supply just the JSON
+filename to the CLI. Both inputs must be regular files without symlinks
+or, on Unix, additional hard links. Limits are 1 MiB for JSON and 64 KiB
+for the signature.
+
+Use a fresh ID and current times in this example. All fields are required
+exactly once. The fingerprint is `sha256:` followed by the lowercase hex
+digest of the UTF-8 content string. Sign the entire file, including any
+final newline, with `ssh-keygen -Y sign` in namespace `achan-owner-request`.
+
+```json
+{
+  "schema": "owner-request/v1",
+  "id": "sample-001",
+  "identity": "test-owner",
+  "created_at": "2026-01-01T12:00:00Z",
+  "expires_at": "2026-01-01T12:05:00Z",
+  "forwarded": false,
+  "edited": false,
+  "content": "sample",
+  "fingerprint": "sha256:af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf"
+}
+```
+
+Times use RFC 3339. Creation may be at most 30 seconds ahead. Expiry
+must be later than creation and at most **1 hour (3600 seconds)** after it.
+A longer lifetime returns `lifetime_too_long`. The clock skew allowance
+does not extend this limit. A request that expires before or at commit
+returns `expired`. The configured principal must match the signed identity
+and verify the exact file bytes.
+Sender names and local process markers grant no access. Either flag set
+to true blocks intake. A signature cannot distinguish the first arrival
+of a byte-for-byte copy of a valid signed pair from the original.
+
+Success returns `{"ok":true,"outcome":"recorded"}` (exit 0). Under the
+workspace lock, achan records the SHA-256 hash of the signed ID, content
+fingerprint and recording time in `owner-requests.jsonl` under the state
+directory (default `_state/`). Preserve this history. Deleting it or restoring
+an older copy can allow replays until expiry. The same ID is refused even
+after renaming or signing again. A fresh signed ID may carry the same
+content. Refusals return `ok: false`, a reason and guidance (exit 1).
+For an I/O error, check the ledger before retrying because the replacement
+may already have happened.
+
 ## Offline OCR on macOS
 
 Build with Xcode Command Line Tools (including Swift) for macOS 13 or later.
