@@ -228,20 +228,32 @@ fn status_projects_only_counts_and_state_and_consumes_unavailable_queries() {
         serde_json::from_str::<Value>(&answer("PRIVATE_QUERY", true)).unwrap(),
         json!({"state":"pending","counts":{"pending":1,"receipts":2,"cursors":1}})
     );
-    let human = answer("PRIVATE_HUMAN", false);
-    for expected in ["pending", "Pending", "Receipts", "Cursors", "1", "2"] {
-        assert!(human.contains(expected));
-    }
+    assert_eq!(
+        answer("PRIVATE_HUMAN", false)
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        [
+            "State:",
+            "pending",
+            "Pending:",
+            "1",
+            "Receipts:",
+            "2",
+            "Cursors:",
+            "1"
+        ]
+    );
     // Missing intake evidence forces the shared-lock retry during inspection.
     fs::remove_file(root.join("inbox/_state/index.jsonl")).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&answer("PRIVATE_NO_RECEIPT", true)).unwrap(),
         json!({"state":"unavailable"})
     );
-    let human = answer("PRIVATE_UNHEALTHY", false);
-    assert!(human.contains("unavailable"));
-    assert!(
-        !human.contains("Pending") && !human.contains("Receipts") && !human.contains("Cursors")
+    assert_eq!(
+        answer("PRIVATE_UNHEALTHY", false)
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["State:", "unavailable"]
     );
     assert_eq!(snapshot(&items), before);
     assert_eq!(
@@ -284,6 +296,10 @@ fn status_requires_verified_exact_content_and_shares_intake_replay_history() {
     expired["expires_at"] = json!((now - TimeDelta::minutes(1)).to_rfc3339());
     f.sign(&expired, "owner", NAMESPACE);
     f.refuse_query("expired");
+    let mut long = doc.clone();
+    long["expires_at"] = json!((now + TimeDelta::hours(2)).to_rfc3339());
+    f.sign(&long, "owner", NAMESPACE);
+    f.refuse_query("lifetime_too_long");
     for content in ["Status", " status", "status\n", "status PRIVATE_ITEM", BODY] {
         let mut intake = document();
         intake["content"] = json!(content);
