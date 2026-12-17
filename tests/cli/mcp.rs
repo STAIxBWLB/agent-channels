@@ -131,12 +131,21 @@ fn status_pending_and_inspection_do_not_disclose_item_text_or_write() {
         fs::write(item.join("note.txt"), BODY).unwrap();
     }
     fs::write(root.join("sample.pdf"), PDF).unwrap();
-    // The original fixture records only a custom event for 0002. Status
-    // must not treat it as an intake receipt or expose the missing ID.
+    // A custom event for 0002 is not intake evidence for either tool.
     let incomplete = snapshot(root);
-    let error = session(root, &[call(1, "achan_status", json!({}))]);
-    assert_eq!(error[0]["result"]["isError"], true);
-    assert!(!error[0].to_string().contains("0002"));
+    let errors = session(
+        root,
+        &[
+            call(1, "achan_status", json!({})),
+            call(2, "achan_pending", json!({})),
+        ],
+    );
+    for reply in errors {
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(reply["result"].get("structuredContent").is_none());
+        assert!(!reply.to_string().contains("0002"));
+        assert!(!reply.to_string().contains("legacy-001"));
+    }
     assert_eq!(snapshot(root), incomplete);
     let intake = json!({"event":"intake","item_id":"0002"});
     fs::write(&receipts, format!("{history}\n{intake}\n")).unwrap();
@@ -234,6 +243,22 @@ fn refuses_writes_extra_arguments_and_paths_outside_root() {
         for reply in errors {
             assert_eq!(reply["result"]["isError"], true);
         }
+    }
+}
+
+#[test]
+fn frame_limit_excludes_the_line_terminator() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ping = request(1, "ping", json!({})).to_string();
+    let exact = ping.clone() + &" ".repeat(1024 * 1024 - ping.len());
+    assert_eq!(exact.len(), 1024 * 1024);
+    for end in ["\n", "\r\n"] {
+        let wire = format!("{exact}{end}{exact} {end}{ping}{end}");
+        let replies = exchange(tmp.path(), &wire);
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["result"], json!({}));
+        assert_eq!(replies[1]["error"]["code"], -32700);
+        assert_eq!(replies[2]["result"], json!({}));
     }
 }
 
