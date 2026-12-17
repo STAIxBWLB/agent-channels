@@ -72,6 +72,57 @@ fn version_without_workspace() {
 }
 
 #[test]
+fn manifest_matches_suite_schema() {
+    use sha2::{Digest, Sha256};
+
+    let bytes = include_bytes!("fixtures/tool-manifest-v1.schema.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "9a5fb8a1c8a01ff842f07d8c9c8678269e2a93c392dbc07939ce4d869733e632"
+    );
+    let schema: Value = serde_json::from_slice(bytes).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    assert!(!validator.is_valid(&serde_json::json!({"version":"invalid"})));
+
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        &["manifest", "--json"][..],
+        &[
+            "--workspace",
+            "missing",
+            "--json",
+            "manifest",
+            "--color=always",
+        ],
+    ] {
+        let text = check(achan(tmp.path()).args(args).output().unwrap(), 0);
+        let value: Value = serde_json::from_str(&text).unwrap();
+        validator.validate(&value).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"name":"achan", "version":env!("CARGO_PKG_VERSION")})
+        );
+        assert!(snapshot(tmp.path()).is_empty());
+    }
+}
+
+#[test]
+fn manifest_help_without_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let help = check(achan(tmp.path()).arg("--help").output().unwrap(), 0);
+    // Suite checks the first token on each line when probing the CLI.
+    assert!(
+        help.lines()
+            .any(|line| line.split_whitespace().next() == Some("manifest"))
+    );
+    for args in [["help", "manifest"], ["manifest", "--help"]] {
+        let topic = check(achan(tmp.path()).args(args).output().unwrap(), 0);
+        assert!(topic.contains("achan manifest --json"));
+    }
+    assert!(snapshot(tmp.path()).is_empty());
+}
+
+#[test]
 fn race_two_processes_and_replay_by_hash() {
     let tmp = fixture();
     let root = tmp.path();
