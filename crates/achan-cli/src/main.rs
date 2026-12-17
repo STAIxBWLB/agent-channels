@@ -432,7 +432,7 @@ fn main() -> ExitCode {
             if !args.json {
                 diagnostic(
                     Some(&args),
-                    "channel status requires JSON, run achan status --channels --json",
+                    "missing --json, run achan status --channels --json",
                 );
                 return ExitCode::from(2);
             }
