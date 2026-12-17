@@ -393,6 +393,90 @@ fn workspace_load_io_is_distinct_from_invalid_configuration_for_both_commands() 
 }
 
 #[test]
+fn owner_request_root_checks_only_the_part_below_the_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("작업");
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let config = root.join("workspace.config.yaml");
+    let doctor = |inbox: &Path, policy: &str, code| {
+        let contents = CONFIG.replace(
+            "  root: inbox",
+            &format!("{policy}  root: {}", serde_json::to_string(inbox).unwrap()),
+        );
+        fs::write(&config, contents).unwrap();
+        let before = snapshot(&root);
+        let text = check(
+            achan(&root).args(["doctor", "--json"]).output().unwrap(),
+            code,
+        );
+        assert_eq!(snapshot(&root), before);
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    for base in [Path::new(""), root.as_path()] {
+        let inbox = base.join("nested/Keys/inbox");
+        let result = doctor(&inbox, POLICY, 1);
+        assert_eq!(result["ok"], false);
+        assert_eq!(
+            result["error"],
+            "Invalid inbox.root. With owner_requests enabled, use only ASCII characters."
+        );
+        assert_eq!(doctor(&inbox, "", 0)["ok"], true);
+        assert_eq!(
+            doctor(&base.join("nested/keys/inbox"), POLICY, 0)["ok"],
+            true
+        );
+    }
+}
+
+#[test]
+fn owner_request_failures_use_the_same_guidance_for_both_commands() {
+    let f = Fixture::new();
+    let root = f.work.path();
+    let config = root.join("workspace.config.yaml");
+    let enabled = fs::read(&config).unwrap();
+    // A directory at the lock filename reliably prevents opening it for writing.
+    fs::create_dir_all(root.join("inbox/_state/achan.lock")).unwrap();
+    for (action, doc) in [
+        ("intake", document()),
+        ("status", status_document(NATIVE_ID)),
+    ] {
+        f.sign(&doc, "owner", NAMESPACE);
+        for (settings, reason, message) in [
+            (
+                CONFIG.as_bytes(),
+                "configuration",
+                "Owner requests are not configured safely. Check the owner, signer list and inbox paths.",
+            ),
+            (
+                enabled.as_slice(),
+                "io",
+                "Cannot confirm that the owner request was recorded. Check storage and the replay ledger before retrying.",
+            ),
+        ] {
+            fs::write(&config, settings).unwrap();
+            let before = snapshot(root);
+            let run = || {
+                let mut cmd = achan(root);
+                cmd.args(["request", action, FILE]);
+                cmd
+            };
+            let text = check(run().arg("--json").output().unwrap(), 1);
+            let result: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(result, json!({"ok":false,"reason":reason,"error":message}));
+            let human = run().output().unwrap();
+            let error = String::from_utf8_lossy(&human.stderr)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(error.contains(message));
+            assert!(check(human, 1).is_empty());
+            assert_eq!(snapshot(root), before);
+        }
+    }
+}
+
+#[test]
 fn owner_requests_require_ascii_layout_paths_and_keep_channel_diagnostics_private() {
     let f = Fixture::new();
     let root = f.work.path();
