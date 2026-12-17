@@ -345,7 +345,7 @@ fn reason(error: Error) -> String {
 fn request_reason(error: RequestError) -> &'static str {
     match error {
         RequestError::Configuration => {
-            "Request intake is not configured safely. Check the owner, signer list and inbox paths."
+            "Owner requests are not configured safely. Check the owner, signer list and inbox paths."
         }
         RequestError::Location => {
             "Invalid request file. Use a regular JSON file directly in the request directory."
@@ -383,7 +383,7 @@ fn request_reason(error: RequestError) -> &'static str {
             "Invalid replay ledger. Check its integrity and restore trusted history."
         }
         RequestError::Io => {
-            "Cannot confirm request intake. Check storage and the replay ledger before retrying."
+            "Cannot confirm that the owner request was recorded. Check storage and the replay ledger before retrying."
         }
     }
 }

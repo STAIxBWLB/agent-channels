@@ -123,8 +123,9 @@ impl Workspace {
             root.join(&inbox.root)
         };
         // A copied config must not redirect the writer to another workspace.
+        let inbox_root = dir.strip_prefix(&root).map_err(|_| Error::Config)?;
         if inbox.schema_version.is_some_and(|v| v != 1)
-            || !dir.strip_prefix(&root).is_ok_and(relative)
+            || !relative(inbox_root)
             || inbox.channels.is_empty()
         {
             return Err(Error::Config);
@@ -159,6 +160,7 @@ impl Workspace {
             // Unicode case folding and normalization differ across filesystems.
             // Check these configured paths only, never the workspace's own name.
             for (field, path) in [
+                ("root", inbox_root),
                 ("paths.state", &state),
                 ("paths.pending", &pending),
                 ("paths.done", &terminal[0]),
