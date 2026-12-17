@@ -4,7 +4,7 @@ mod roles;
 use super::{Error, Report, Result};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use roles::Role::{self, *};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn inspect(data: &[u8], report: &mut Report, budget: &mut u64) -> Result<()> {
     match prepare(data, report, budget) {
@@ -481,6 +481,40 @@ fn detach_metadata(
     Ok(())
 }
 
+// The raw reader ruled out chains and the metadata checks used the original
+// graph. Visit each retained value once, without following references or
+// interpreting bytes inside a stream.
+fn redirect_aliases(doc: &mut Document) -> Result<()> {
+    let mut aliases = BTreeMap::new();
+    doc.objects.retain(|&id, value| {
+        if let Object::Reference(target) = value {
+            aliases.insert(id, *target);
+            return false;
+        }
+        true
+    });
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    doc.max_id = doc.objects.keys().next_back().ok_or(Error::Invalid)?.0;
+    let mut pending: Vec<_> = doc.objects.values_mut().collect();
+    pending.extend(doc.trailer.iter_mut().map(|(_, v)| v));
+    while let Some(value) = pending.pop() {
+        match value {
+            Object::Reference(id) => {
+                if let Some(target) = aliases.get(id) {
+                    *id = *target;
+                }
+            }
+            Object::Array(items) => pending.extend(items),
+            Object::Dictionary(dict) => pending.extend(dict.iter_mut().map(|(_, v)| v)),
+            Object::Stream(stream) => pending.extend(stream.dict.iter_mut().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn strip(data: &[u8]) -> Result<Vec<u8>> {
     let mut report = Report::new("pdf");
     let mut budget = crate::LIMIT;
@@ -488,6 +522,7 @@ pub(super) fn strip(data: &[u8]) -> Result<Vec<u8>> {
     if !report.refusals.is_empty() {
         return Err(Error::Refused);
     }
+    redirect_aliases(&mut doc)?;
     let mut bytes = vec![];
     doc.save_to(&mut bytes).map_err(|_| Error::Io)?;
     // Check the fresh serialization with a second reader before the caller

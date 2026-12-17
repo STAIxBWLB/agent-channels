@@ -34,8 +34,8 @@ table = re.sub(rb"startxref\n\d+", f"startxref\n{len(body)}".encode(), table)
 Path("indirect.pdf").write_bytes(body + b"xref\n" + table)
 
 # Add explicit alias records to qpdf's classic output, keeping
-# physical offsets stable. Pack a resource alias (7 -> 9) and an Info
-# alias (8 -> 2) so that one survives stripping and the other is cut.
+# physical offsets stable. Stripping redirects the resource reference
+# (7 -> 9) and drops the entire Info branch (8 -> 2).
 body, table = Path("classic.pdf").read_bytes().split(b"xref\n", 1)
 assert body.count(b"/Resources << >>") == 1
 body = body.replace(b"/Resources << >>", b"/Resources 7 0 R")

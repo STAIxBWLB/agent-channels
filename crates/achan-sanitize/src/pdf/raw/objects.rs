@@ -66,7 +66,7 @@ pub(super) fn expand(
 }
 
 // All member slots have matched this revision's xref. Check even unreachable
-// aliases, and keep the reference itself for the role walker and writer.
+// aliases, and keep the reference itself until metadata has been detached.
 pub(super) fn validate_aliases(index: &mut Index, rev: &Revision, shift: usize) -> Result<()> {
     for &member in rev.members.keys() {
         let Some(Object::Reference(target)) = index.packed.get(&(member as u32, 0)) else {

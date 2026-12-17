@@ -114,8 +114,9 @@ For a PDF, use `achan sanitize inspect source.pdf` followed by
 `achan sanitize strip source.pdf -o copy.pdf`. The reader supports object
 streams, cross-reference streams and indirect stream lengths. An alias
 in an object stream must point directly to a non-alias object in the
-same revision. The copy has a fixed header, one classic cross-reference
-table and no previous revisions, trailer Info, ID or XMP metadata.
+same revision. The writer redirects references to the target and omits
+the alias. The copy has a fixed header, one classic cross-reference table
+and no previous revisions, trailer Info, ID or XMP metadata.
 Review page content separately.
 Forms, layers, non-link annotations, `PieceInfo` and hybrid references
 block copying.

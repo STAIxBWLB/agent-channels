@@ -406,20 +406,23 @@ fn parse(
     let mut doc = Document::with_version("1.7");
     doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
     doc.trailer = trailer;
+    doc.objects = index.packed;
     for offset in index.active.into_values() {
         let (id, value) = index.physical.remove(&offset).ok_or(Error::Invalid)?;
         if let Some(value) = value {
-            // Also reject a chain whose first hop is an ordinary object.
-            if let Object::Reference(target) = &value
-                && matches!(index.packed.get(target), Some(Object::Reference(_)))
-            {
-                *label = "object_stream";
-                return Err(Error::Invalid);
-            }
             doc.objects.insert(id, value);
         }
     }
-    doc.objects.append(&mut index.packed);
+    // Ordinary objects can also be aliases. Require exactly one hop in the
+    // active graph before the role walker or writer can follow any of them.
+    for value in doc.objects.values() {
+        if let Object::Reference(target) = value
+            && matches!(doc.objects.get(target), None | Some(Object::Reference(_)))
+        {
+            *label = "object_stream";
+            return Err(Error::Invalid);
+        }
+    }
     if doc.page_iter().next().is_none() {
         return Err(Error::Invalid);
     }
