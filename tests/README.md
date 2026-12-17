@@ -24,6 +24,9 @@ manifest contract and check that the workspace stays unchanged. They use
 synthetic receipts, a custom queue and manifest filename, and a PDF with
 a marker in its author field. They check counts and IDs, metadata value
 redaction, write-tool refusals, malformed frames and workspace boundaries.
+Both status and pending queries refuse a queue with missing intake evidence.
+Valid JSON at exactly 1 MiB succeeds with LF or CRLF. One extra payload
+byte fails and the next request still succeeds.
 The Unix cases include links to an external file, directory and config.
 
 ## Historical receipts without an event

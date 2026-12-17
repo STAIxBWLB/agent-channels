@@ -110,7 +110,7 @@ fn call(root: &Path, params: &Value) -> Result<Value, RpcError> {
         PENDING if args.is_empty() => workspace(root)
             .and_then(|ws| ws.pending_ids())
             .map(|ids| json!({"count":ids.len(), "ids":ids}))
-            .map_err(|_| "Cannot list pending IDs. Check inbox records with achan doctor."),
+            .map_err(|_| "Cannot list pending IDs. Check inbox records and receipts with achan doctor."),
         INSPECT if args.len() == 1 => {
             let path = args
                 .get("path")
@@ -232,21 +232,26 @@ pub(super) fn run(root: &Path) -> io::Result<()> {
     let mut frame = Vec::new();
     loop {
         frame.clear();
+        // Reserve room for either LF or CRLF outside the payload limit.
         let n = input
             .by_ref()
-            .take(MAX_FRAME + 1)
+            .take(MAX_FRAME + 2)
             .read_until(b'\n', &mut frame)?;
         if n == 0 {
             return Ok(());
         }
-        let response = if n as u64 > MAX_FRAME {
+        let payload = frame
+            .strip_suffix(b"\r\n")
+            .or_else(|| frame.strip_suffix(b"\n"))
+            .unwrap_or(&frame);
+        let response = if payload.len() as u64 > MAX_FRAME {
             // Discard the whole line. A suffix cannot start another request.
             if !frame.ends_with(b"\n") {
                 input.skip_until(b'\n')?;
             }
             PARSE_ERROR.response(&Value::Null)
         } else {
-            match serde_json::from_slice(&frame) {
+            match serde_json::from_slice(payload) {
                 Ok(request) => match dispatch(&root, request, &mut phase) {
                     Some(response) => response,
                     None => continue,

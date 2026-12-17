@@ -305,7 +305,7 @@ impl Workspace {
 
     /// Read the configured pending queue without exposing manifest contents.
     pub fn pending_ids(&self) -> Result<Vec<String>> {
-        let (_, _, items) = self.read(true)?;
+        let (_, _, items) = self.checked_records(|| {})?;
         let mut ids: Vec<_> = items
             .iter()
             .map(|item| item.field("id").to_owned())
@@ -315,6 +315,18 @@ impl Workspace {
     }
 
     pub(crate) fn inspect_checked(&self, before_retry: impl FnOnce()) -> Result<Report> {
+        let (receipts, cursors, items) = self.checked_records(before_retry)?;
+        Ok(Report {
+            pending: items.len(),
+            receipts: receipts.rows().len(),
+            cursors: cursors.rows().len(),
+        })
+    }
+
+    fn checked_records(
+        &self,
+        before_retry: impl FnOnce(),
+    ) -> Result<(Ledger, Ledger, Vec<Manifest>)> {
         match self.inspect_once() {
             Err(Error::MissingReceipt) => before_retry(),
             result => return result,
@@ -330,7 +342,7 @@ impl Workspace {
         self.inspect_once()
     }
 
-    fn inspect_once(&self) -> Result<Report> {
+    fn inspect_once(&self) -> Result<(Ledger, Ledger, Vec<Manifest>)> {
         let (receipts, cursors, items) = self.read(true)?;
         let intake_ids: std::collections::HashSet<_> = receipts
             .rows()
@@ -344,10 +356,6 @@ impl Workspace {
         {
             return Err(Error::MissingReceipt);
         }
-        Ok(Report {
-            pending: items.len(),
-            receipts: receipts.rows().len(),
-            cursors: cursors.rows().len(),
-        })
+        Ok((receipts, cursors, items))
     }
 }

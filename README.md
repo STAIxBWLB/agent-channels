@@ -70,8 +70,8 @@ workspace. Agent Suite manages host registration.
 
 Start `achan --workspace samples mcp` from a client that speaks MCP over
 stdio. The workspace defaults to the launch directory. Requests cannot
-change it. The server reads one JSON-RPC message per line (up to 1 MiB)
-and writes only protocol messages to stdout.
+change it. The server reads one JSON-RPC message per line (up to 1 MiB
+excluding LF or CRLF) and writes only protocol messages to stdout.
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
@@ -80,7 +80,10 @@ and writes only protocol messages to stdout.
 | `achan_inspect` | `path` | The metadata report from `sanitize inspect` |
 
 Status and pending queries use the workspace inbox configuration and
-return no item text. Inspection requires a workspace-relative file path.
+return no item text. Both require an intake or ingest receipt for every
+pending item. If one is missing and a writer lock exists, both retry once
+under a shared lock before reporting a tool error. Inspection requires a
+workspace-relative file path.
 Absolute paths, parent traversal and symlinks are refused. Use a workspace
 you control and keep its directories and links stable during reads.
 The server cannot import, strip, prepare delivery copies, approve or send.
