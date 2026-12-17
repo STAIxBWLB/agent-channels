@@ -406,20 +406,26 @@ fn parse(
     let mut doc = Document::with_version("1.7");
     doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
     doc.trailer = trailer;
-    doc.objects = index.packed;
     for offset in index.active.into_values() {
         let (id, value) = index.physical.remove(&offset).ok_or(Error::Invalid)?;
         if let Some(value) = value {
+            // Packed aliases were checked in their revision. Detect a chain
+            // entering one before we lose track of which objects were packed.
+            if let Object::Reference(target) = &value
+                && matches!(index.packed.get(target), Some(Object::Reference(_)))
+            {
+                *label = "object_stream";
+                return Err(Error::Invalid);
+            }
             doc.objects.insert(id, value);
         }
     }
-    // Ordinary objects can also be aliases. Require exactly one hop in the
-    // active graph before the role walker or writer can follow any of them.
+    doc.objects.append(&mut index.packed);
+    // Remaining missing targets and chains are ordinary PDF structure errors.
     for value in doc.objects.values() {
         if let Object::Reference(target) = value
             && matches!(doc.objects.get(target), None | Some(Object::Reference(_)))
         {
-            *label = "object_stream";
             return Err(Error::Invalid);
         }
     }
