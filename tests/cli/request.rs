@@ -321,6 +321,66 @@ fn status_requires_verified_exact_content_and_shares_intake_replay_history() {
 }
 
 #[test]
+fn missing_workspace_or_config_points_to_the_config_for_all_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let expected = "invalid workspace configuration, check workspace.config.yaml";
+    for root in ["missing", "."] {
+        let run = |args: &[&str]| {
+            achan(dir.path())
+                .args(["--workspace", root])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        for (args, code) in [
+            (&["doctor", "--json"][..], 1),
+            (&["status", "--json"], 0),
+            (&["status", "--channels", "--json"], 0),
+            (&["request", "intake", FILE, "--json"], 1),
+            (&["request", "status", FILE, "--json"], 1),
+        ] {
+            let text = check(run(args), code);
+            let result: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["error"], expected);
+            if args[0] == "request" {
+                assert_eq!(result["reason"], "configuration");
+            }
+        }
+        let out = run(&["drop", "import", SECRET, "--channel", "incoming"]);
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains("invalid workspace configuration"));
+        assert!(message.contains("workspace.config.yaml"));
+        assert!(check(out, 1).is_empty());
+        assert!(snapshot(dir.path()).is_empty());
+    }
+}
+
+#[test]
+fn drop_path_io_identifies_the_entry_only_in_local_diagnostics() {
+    let f = Fixture::new();
+    let root = f.work.path();
+    let config = root.join("workspace.config.yaml");
+    let valid = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        valid.replace("drop/incoming", "drop/incoming/nested"),
+    )
+    .unwrap();
+    fs::create_dir(root.join("inbox/drop")).unwrap();
+    fs::write(root.join("inbox/drop/incoming"), SECRET).unwrap();
+    let message = f.refuse(f.command(FILE), "io");
+    assert!(message.contains("inbox.channels.incoming.drop_paths[0]"));
+    assert!(message.contains("access"));
+    let doctor = check(achan(root).args(["doctor", "--json"]).output().unwrap(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&doctor).unwrap()["error"],
+        message
+    );
+    assert!(f.refuse_query("io").contains("access"));
+}
+
+#[test]
 fn workspace_load_io_is_distinct_from_invalid_configuration_for_both_commands() {
     let f = Fixture::new();
     // A regular file used as a parent triggers an I/O error even when running as root.
@@ -340,6 +400,21 @@ fn owner_requests_require_ascii_layout_paths_and_keep_channel_diagnostics_privat
     let valid = fs::read_to_string(&config).unwrap();
     for (original, replacement, field) in [
         ("drop/incoming", "drop/État", "incoming.drop_paths[0]"),
+        (
+            "_state/index.jsonl",
+            "_state/owner-requeſts.jsonl",
+            "inbox.paths.receipts",
+        ),
+        (
+            "paths:\n",
+            "paths:\n    cursors: _state/owner-requeſts.jsonl\n",
+            "inbox.paths.cursors",
+        ),
+        (
+            "trust/allowed_signers",
+            "truſt/allowed_signers",
+            "inbox.owner_requests.allowed_signers",
+        ),
         ("state: _state", "state: _État", "state"),
         ("pending: items/pending", "pending: items/대기", "pending"),
         ("paths:\n", "paths:\n    done: items/완료\n", "done"),
@@ -356,7 +431,11 @@ fn owner_requests_require_ascii_layout_paths_and_keep_channel_diagnostics_privat
         let message = f.refuse(f.command(FILE), "configuration");
         assert!(message.contains("ASCII") && message.contains(field));
         assert!(f.refuse_query("configuration").contains("ASCII"));
-        fs::write(&config, changed.replace(POLICY, "")).unwrap();
+        fs::write(
+            &config,
+            valid.replace(POLICY, "").replacen(original, replacement, 1),
+        )
+        .unwrap();
         check(achan(root).arg("doctor").output().unwrap(), 0);
     }
     fs::write(
