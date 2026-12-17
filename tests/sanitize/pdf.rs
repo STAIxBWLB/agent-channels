@@ -1185,7 +1185,11 @@ fn compressed_alias_round_trip() {
         .get(b"Resources")
         .unwrap();
     assert_eq!(resources.as_reference().unwrap(), (9, 0));
-    assert!(doc.objects[&(9, 0)].as_dict().unwrap().is_empty());
+    let mut font = &doc.objects[&(9, 0)];
+    for key in ["Font", "F1", "BaseFont"] {
+        font = font.as_dict().unwrap().get(key.as_bytes()).unwrap();
+    }
+    assert_eq!(font.as_name().unwrap(), b"Helvetica");
     assert!(!doc.objects.contains_key(&(7, 0)));
     assert!(!doc.objects.contains_key(&(8, 0)));
     assert!(!doc.objects.contains_key(&(2, 0)));
@@ -1250,14 +1254,12 @@ fn strip_redirects_aliases_in_the_trailer_arrays_and_stream_dictionaries() {
 
 #[test]
 fn invalid_ordinary_aliases_are_not_rewritten() {
-    let invalid = |target| {
-        embedded_pdf(|doc, page| {
-            let alias = doc.add_object(Object::Reference(target));
-            doc.get_dictionary_mut(page)
-                .unwrap()
-                .set("Resources", alias);
-        })
-    };
+    let missing = embedded_pdf(|doc, page| {
+        let alias = doc.add_object(Object::Reference((999, 0)));
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", alias);
+    });
     let chain = embedded_pdf(|doc, page| {
         let resources = doc.add_object(dictionary! {});
         let first = doc.add_object(Object::Reference(resources));
@@ -1268,7 +1270,7 @@ fn invalid_ordinary_aliases_are_not_rewritten() {
     });
     assert_refused(vec![
         ("ordinary-chain.pdf", chain, "object_stream"),
-        ("ordinary-missing.pdf", invalid((999, 0)), "object_stream"),
+        ("ordinary-missing.pdf", missing, "object_stream"),
     ]);
 }
 
@@ -1276,7 +1278,7 @@ fn invalid_ordinary_aliases_are_not_rewritten() {
 fn invalid_compressed_aliases() {
     // Keep all offsets intact while changing only the alias edges.
     let members = |values: &[u8]| {
-        let original = b"9 0 R\n2 0 R\n<< >>";
+        let original = b"9 0 R\n2 0 R\n";
         assert_eq!(values.len(), original.len());
         replace_once(ALIAS, original, values)
     };
@@ -1291,24 +1293,16 @@ fn invalid_compressed_aliases() {
     };
     let mut free = ALIAS.to_vec();
     alias_xref(&mut free, 2)[0] = 0;
-    let inbound = physical_alias(&members(b"9 0 R\n9 0 R\n<< >>"), 7);
+    let inbound = physical_alias(&members(b"9 0 R\n9 0 R\n"), 7);
     assert_refused(vec![
-        (
-            "chain.pdf",
-            members(b"8 0 R\n2 0 R\n<< >>"),
-            "object_stream",
-        ),
+        ("chain.pdf", members(b"8 0 R\n2 0 R\n"), "object_stream"),
         (
             "physical-chain.pdf",
             physical_alias(ALIAS, 1),
             "object_stream",
         ),
-        (
-            "cycle.pdf",
-            members(b"8 0 R\n7 0 R\n<< >>"),
-            "object_stream",
-        ),
-        ("self.pdf", members(b"7 0 R\n2 0 R\n<< >>"), "object_stream"),
+        ("cycle.pdf", members(b"8 0 R\n7 0 R\n"), "object_stream"),
+        ("self.pdf", members(b"7 0 R\n2 0 R\n"), "object_stream"),
         (
             "inbound-chain.pdf",
             replace_once(&inbound, b"/Info 8 0 R", b"/Info 2 0 R"),
@@ -1317,7 +1311,7 @@ fn invalid_compressed_aliases() {
         (
             "unreachable.pdf",
             replace_once(
-                &members(b"7 0 R\n2 0 R\n<< >>"),
+                &members(b"7 0 R\n2 0 R\n"),
                 b"/Resources 7 0 R",
                 b"/Resources << >>",
             ),
@@ -1330,19 +1324,15 @@ fn invalid_compressed_aliases() {
         ),
         (
             "generation.pdf",
-            members(b"9 0 R\n2 1 R\n<< >>"),
+            members(b"9 0 R\n2 1 R\n"),
             "object_stream",
         ),
         (
             "packed-generation.pdf",
-            members(b"9 1 R\n2 0 R\n<< >>"),
+            members(b"9 1 R\n2 0 R\n"),
             "object_stream",
         ),
-        (
-            "container.pdf",
-            members(b"6 0 R\n2 0 R\n<< >>"),
-            "object_stream",
-        ),
+        ("container.pdf", members(b"6 0 R\n2 0 R\n"), "object_stream"),
         ("free.pdf", free, "object_stream"),
     ]);
 }

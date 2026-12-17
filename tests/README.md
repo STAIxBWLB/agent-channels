@@ -362,12 +362,13 @@ The script reads the adjacent synthetic `pypdf.pdf` and writes `classic.pdf`,
 `modern.pdf` (object stream and PNG-predicted cross-reference stream),
 `indirect.pdf` (forward length reference) and `alias.pdf`. For the last
 file it adds an object stream to the classic fixture by hand. The page
-resources alias points to another member and the Info alias points to
-an ordinary object. The script checks syntax without recovery and compares
-drawing bytes. The Rust tests check metadata fields, page content and
-clean reinspection. They parse the serialized copy to check that it has
-no alias objects and that references in the trailer, arrays, dictionaries
-and stream dictionaries point directly to their targets.
+resources alias points to a member containing a named Helvetica font.
+The Info alias points to an ordinary object. The script checks syntax
+without recovery and compares drawing bytes. The Rust tests check
+metadata fields, font lookup, page content and clean reinspection.
+They parse the serialized copy to check that it has no alias objects
+and that references in the trailer, arrays, dictionaries and stream
+dictionaries point directly to their targets.
 
 ## Release checks
 

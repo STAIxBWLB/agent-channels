@@ -43,7 +43,9 @@ offsets = [int(v) for v in re.findall(rb"(\d{10}) 00000 n", table)]
 assert len(offsets) == 5
 offsets.append(len(body))
 index = b"7 0 8 6 9 12\n"
-members = index + b"9 0 R\n2 0 R\n<< >>"
+# A named font makes resource lookup independently testable after stripping.
+resources = b"<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>"
+members = index + b"9 0 R\n2 0 R\n" + resources
 body += (f"6 0 obj\n<< /Type /ObjStm /N 3 /First {len(index)} /Length {len(members)} >>\n"
          "stream\n").encode() + members + b"\nendstream\nendobj\n"
 start = len(body)
