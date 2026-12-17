@@ -8,13 +8,23 @@ are available.
 
 `manifest_matches_suite_schema` checks the CLI output against the
 [pinned schema](fixtures/tool-manifest-v1.schema.json) and requires exactly
-`name` and `version`. The schema comes from
+`name`, `version` and the read-only `mcp` declaration. The schema comes from
 [Agent Suite v0.1.28](https://github.com/STAIxBWLB/agent-suite/blob/86fc9b3c0c9d0e15fe925f0056f8406607f4bb43/contracts/tool-manifest-v1.schema.json)
 at commit `86fc9b3c0c9d0e15fe925f0056f8406607f4bb43` with SHA-256
 `9a5fb8a1c8a01ff842f07d8c9c8678269e2a93c392dbc07939ce4d869733e632`.
 The test embeds the file and uses the validator with external retrieval
 disabled. Run both manifest checks offline with
 `cargo test --locked --offline -p achan-cli --test cli -- --exact manifest_matches_suite_schema manifest_help_without_workspace --test-threads=2`.
+
+## Read-only MCP
+
+Run `cargo test --locked --offline -p achan-cli --test cli -- mcp:: manifest_matches_suite_schema --test-threads=2`.
+The tests launch the binary over pipes, compare discovery with the pinned
+manifest contract and check that the workspace stays unchanged. They use
+synthetic receipts, a custom queue and manifest filename, and a PDF with
+a marker in its author field. They check counts and IDs, metadata value
+redaction, write-tool refusals, malformed frames and workspace boundaries.
+The Unix cases include links to an external file, directory and config.
 
 ## Historical receipts without an event
 

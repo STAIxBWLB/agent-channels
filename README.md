@@ -63,9 +63,27 @@ Suite installs only the binary from the published `achan` v0.1.0 release,
 which predates the manifest command.
 
 With a [source build](#standalone-from-source), run `achan manifest --json`
-to print the tool name and package version without a workspace. This
-`tool-manifest-v1` document declares no MCP server, skills, instruction
-block or console plugin. Agent Suite manages host registration.
+to print the tool name, package version and read-only MCP tools without a
+workspace. Agent Suite manages host registration.
+
+## Read-only MCP
+
+Start `achan --workspace samples mcp` from a client that speaks MCP over
+stdio. The workspace defaults to the launch directory. Requests cannot
+change it. The server reads one JSON-RPC message per line (up to 1 MiB)
+and writes only protocol messages to stdout.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `achan_status` | None | Counts of pending items, receipts and cursors |
+| `achan_pending` | None | Count and sorted pending item IDs |
+| `achan_inspect` | `path` | The metadata report from `sanitize inspect` |
+
+Status and pending queries use the workspace inbox configuration and
+return no item text. Inspection requires a workspace-relative file path.
+Absolute paths, parent traversal and symlinks are refused. Use a workspace
+you control and keep its directories and links stable during reads.
+The server cannot import, strip, prepare delivery copies, approve or send.
 
 ## Offline OCR on macOS
 

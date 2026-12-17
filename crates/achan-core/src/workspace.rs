@@ -303,6 +303,17 @@ impl Workspace {
         self.inspect_checked(|| {})
     }
 
+    /// Read the configured pending queue without exposing manifest contents.
+    pub fn pending_ids(&self) -> Result<Vec<String>> {
+        let (_, _, items) = self.read(true)?;
+        let mut ids: Vec<_> = items
+            .iter()
+            .map(|item| item.field("id").to_owned())
+            .collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
     pub(crate) fn inspect_checked(&self, before_retry: impl FnOnce()) -> Result<Report> {
         match self.inspect_once() {
             Err(Error::MissingReceipt) => before_retry(),

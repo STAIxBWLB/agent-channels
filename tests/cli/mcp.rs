@@ -124,14 +124,14 @@ fn status_pending_and_inspection_do_not_disclose_item_text_or_write() {
         include_bytes!("../fixtures/receipts.jsonl"),
     )
     .unwrap();
-    let item = root.join("inbox/queue/legacy-001");
-    fs::create_dir_all(&item).unwrap();
-    fs::write(
-        item.join("item.yml"),
-        include_bytes!("../fixtures/manifest.yaml"),
-    )
-    .unwrap();
-    fs::write(item.join("note.txt"), BODY).unwrap();
+    for id in ["legacy-001", "0002"] {
+        let item = root.join("inbox/queue").join(id);
+        fs::create_dir_all(&item).unwrap();
+        let manifest =
+            include_str!("../fixtures/manifest.yaml").replace("legacy-001", &format!("'{id}'"));
+        fs::write(item.join("item.yml"), manifest).unwrap();
+        fs::write(item.join("note.txt"), BODY).unwrap();
+    }
     fs::write(root.join("sample.pdf"), PDF).unwrap();
     let before = snapshot(root);
     let responses = session(
@@ -153,8 +153,8 @@ fn status_pending_and_inspection_do_not_disclose_item_text_or_write() {
             data
         })
         .collect();
-    assert_eq!(data[0], json!({"pending":1,"receipts":4,"cursors":0}));
-    assert_eq!(data[1], json!({"count":1,"ids":["legacy-001"]}));
+    assert_eq!(data[0], json!({"pending":2,"receipts":4,"cursors":0}));
+    assert_eq!(data[1], json!({"count":2,"ids":["0002","legacy-001"]}));
     assert_eq!(data[2]["contract"], "doc-sanitize-report-v1");
     assert_eq!(data[2]["fields"]["author"], 1);
     assert_eq!(snapshot(root), before);
@@ -189,6 +189,11 @@ fn refuses_writes_extra_arguments_and_paths_outside_root() {
             call(7, "achan_pending", json!({"workspace":".."})),
             call(8, "achan_status", json!({"path":".."})),
             call(9, "achan_inspect", json!({})),
+            request(
+                10,
+                "tools/call",
+                json!({"name":"achan_inspect","workspace":"..","arguments":{"path":"inside.pdf"}}),
+            ),
         ],
     );
     for reply in rejected {
