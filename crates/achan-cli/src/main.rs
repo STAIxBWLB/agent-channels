@@ -266,7 +266,9 @@ fn reason(error: Error) -> &'static str {
         Error::SourceChanged => {
             "nothing was imported. The source changed during copying. Wait until the file is stable, then retry."
         }
-        Error::Conflict => "inconsistent pending item, compare its manifest and files",
+        Error::Conflict => {
+            "import conflict. Check receipt history. If there is a pending item, compare its manifest and files."
+        }
         Error::Io => "file operation failed, check file access and free space",
     }
 }

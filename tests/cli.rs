@@ -679,10 +679,14 @@ fn legacy_receipt_conflict_keeps_a_lockless_workspace_untouched() {
     let root = tmp.path();
     let state = root.join("inbox/_state");
     fs::create_dir_all(&state).unwrap();
-    fs::write(state.join("index.jsonl"), r#"{"channel":"cloud","at":"2026-01-01T10:00:00Z","id":"SYNTHETIC_SECRET","status":"done","dedupe_key":"sandbox:synthetic-id:0042"}"#).unwrap();
+    fs::write(
+        state.join("index.jsonl"),
+        r#"{"channel":"cloud","at":"2026-01-01T10:00:00Z","id":"SYNTHETIC_SECRET","status":"done","dedupe_key":"sandbox:synthetic-id:0042","dest":"review/SYNTHETIC_BODY"}"#,
+    ).unwrap();
     let before = snapshot(root);
-    let out = achan(root)
-        .args([
+    for json in [false, true] {
+        let mut command = achan(root);
+        command.args([
             "drop",
             "import",
             SECRET,
@@ -690,10 +694,18 @@ fn legacy_receipt_conflict_keeps_a_lockless_workspace_untouched() {
             "cloud",
             "--provider-id",
             NATIVE_ID,
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(check(out, 1).is_empty());
-    assert_eq!(before, snapshot(root));
+        ]);
+        if json {
+            command.arg("--json");
+        }
+        let out = command.output().unwrap();
+        let message = String::from_utf8_lossy(&out.stderr)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(check(out, 1).is_empty());
+        assert!(message.contains("Check receipt history"));
+        assert!(message.contains("pending item, compare its manifest and files"));
+        assert_eq!(before, snapshot(root));
+    }
 }
