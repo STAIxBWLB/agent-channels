@@ -6,16 +6,19 @@
 
 ### Standalone from a release
 
-This example uses GitHub CLI to download [achan v0.1.0](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.0),
+This example uses GitHub CLI to download [achan v0.1.1](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.1),
 verify the checksum and build provenance, and install `achan` in
 `$HOME/.local/bin`. Use macOS 13 or later or Linux with glibc 2.17 or later.
 Alternatively, [build from source](#standalone-from-source).
+
+To install the [Channels panel](#channel-status) as well, uncomment the
+line that extracts `console/plugin.ts` before running the example.
 
 ```sh
 (
   set -eu
   repo=STAIxBWLB/agent-channels
-  tag=v0.1.0
+  tag=v0.1.1
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target=aarch64-apple-darwin ;;
     Darwin-x86_64) target=x86_64-apple-darwin ;;
@@ -37,6 +40,7 @@ Alternatively, [build from source](#standalone-from-source).
   tar -xzf "$stem.tar.gz" achan LICENSE
   mkdir -p "$HOME/.local/bin"
   install -m 755 achan "$HOME/.local/bin/achan"
+  # tar -xzf "$stem.tar.gz" -C "$HOME/.local/bin" console/plugin.ts
   "$HOME/.local/bin/achan" --version
 )
 ```
@@ -59,11 +63,11 @@ achan --help
 [Agent Suite](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml)
 0.1.27 and later offer `achan` as an opt-in install. Run
 `asuite install achan` to select it. `asuite install --all` skips it.
-Suite installs only the binary from the published `achan` v0.1.0 release,
-which predates the manifest command.
+The Suite catalog currently pins `achan` v0.1.0 and installs only the CLI.
 
-With a [source build](#standalone-from-source), run `achan manifest --json`
-to print the tool name, package version, read-only MCP tools and console
+With the [v0.1.1 release](#standalone-from-a-release) or a
+[source build](#standalone-from-source), run `achan manifest --json` to
+print the tool name, package version, read-only MCP tools and console
 plugin declaration without a workspace. Agent Suite manages host registration.
 
 ## Channel status
@@ -75,12 +79,15 @@ channel still count toward the totals in `achan status`. The latest valid
 RFC 3339 cursor `last_run_at` is shown in UTC, or as `null` if unavailable.
 The report omits item IDs, message text, paths and account details.
 
-For packages that include `console/plugin.ts`, set `ACHAN_WORKSPACE` to
-the absolute path of a workspace you control before starting Agent Console.
+The v0.1.1 release archives include `console/plugin.ts`. The optional step
+in the [standalone example](#standalone-from-a-release) installs it at
+`$HOME/.local/bin/console/plugin.ts`, where it finds the CLI at `../achan`.
+Set `ACHAN_WORKSPACE` to the absolute path of a workspace you control
+before starting Agent Console.
 The read-only **Channels** panel runs the packaged CLI on each console
 snapshot. It accepts no workspace override from the browser. Keep the
 workspace and its links stable during reads. The panel has no import or
-delivery actions. The published v0.1.0 archive predates this panel.
+delivery actions.
 
 ## Read-only MCP
 
