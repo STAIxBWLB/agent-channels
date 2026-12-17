@@ -1,0 +1,257 @@
+use super::*;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::process::Stdio;
+
+const NAMESPACE: &str = "achan-owner-request";
+const FILE: &str = "sample.json";
+const LEDGER: &str = "inbox/_state/owner-requests.jsonl";
+const POLICY: &str =
+    "  owner_requests:\n    identity: test-owner\n    allowed_signers: trust/allowed_signers\n";
+
+struct Fixture {
+    work: TempDir,
+    keys: TempDir,
+}
+
+fn keygen(dir: &Path) -> Command {
+    let mut cmd = Command::new("ssh-keygen");
+    cmd.current_dir(dir)
+        .env("HOME", dir)
+        .env_remove("SSH_AUTH_SOCK")
+        .stdin(Stdio::null())
+        .arg("-q");
+    cmd
+}
+
+fn generate(dir: &Path, name: &str) {
+    assert!(
+        keygen(dir)
+            .args(["-t", "ed25519", "-N", "", "-C", "fixture", "-f", name])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn document() -> Value {
+    json!({
+        "schema":"owner-request/v1", "id":NATIVE_ID, "identity":"test-owner",
+        "created_at":"2025-01-01T00:00:00Z", "expires_at":"2099-01-01T00:00:00Z",
+        "forwarded":false, "edited":false, "content":BODY,
+        "fingerprint":format!("sha256:{:x}", Sha256::digest(BODY.as_bytes()))
+    })
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let work = fixture();
+        let keys = tempfile::tempdir().unwrap();
+        generate(keys.path(), "owner");
+        let root = work.path();
+        fs::create_dir_all(root.join("inbox/requests")).unwrap();
+        fs::create_dir(root.join("trust")).unwrap();
+        let public = fs::read_to_string(keys.path().join("owner.pub")).unwrap();
+        fs::write(
+            root.join("trust/allowed_signers"),
+            format!("test-owner {public}"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("workspace.config.yaml"),
+            format!(
+                "{CONFIG_PREFIX}{POLICY}{}",
+                CONFIG.strip_prefix(CONFIG_PREFIX).unwrap()
+            ),
+        )
+        .unwrap();
+        Self { work, keys }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.work.path().join("inbox/requests").join(name)
+    }
+
+    fn sign(&self, doc: &Value, key: &str, namespace: &str) {
+        let sig = self.file("sample.json.sig");
+        if sig.exists() {
+            fs::remove_file(sig).unwrap();
+        }
+        fs::write(self.file(FILE), doc.to_string()).unwrap();
+        assert!(
+            keygen(self.keys.path())
+                .args(["-Y", "sign", "-f", key, "-n", namespace])
+                .arg(self.file(FILE))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    fn command(&self, name: &str) -> Command {
+        let mut cmd = achan(self.work.path());
+        cmd.args(["request", "intake", name, "--json"]);
+        cmd
+    }
+
+    fn refuse(&self, mut cmd: Command, reason: &str) {
+        let before = snapshot(self.work.path());
+        let text = check(cmd.output().unwrap(), 1);
+        let result: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["reason"], reason);
+        assert!(result["error"].as_str().is_some_and(|msg| !msg.is_empty()));
+        assert!(!text.contains("test-owner") && !text.contains(FILE));
+        assert_eq!(snapshot(self.work.path()), before);
+    }
+}
+
+const CONFIG_PREFIX: &str = "inbox:\n";
+
+#[test]
+fn records_once_across_races_renames_and_resigning() {
+    let f = Fixture::new();
+    let root = f.work.path();
+    f.sign(&document(), "owner", NAMESPACE);
+    let original = snapshot(&root.join("inbox/requests"));
+    let children: Vec<_> = (0..2)
+        .map(|_| {
+            f.command(FILE)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut outputs: Vec<_> = children
+        .into_iter()
+        .map(|child| child.wait_with_output().unwrap())
+        .collect();
+    outputs.sort_by_key(|o| o.status.code());
+    let success = check(outputs.remove(0), 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&success).unwrap(),
+        json!({"ok":true,"outcome":"recorded"})
+    );
+    let refusal = check(outputs.remove(0), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&refusal).unwrap()["reason"],
+        "duplicate"
+    );
+    assert_eq!(snapshot(&root.join("inbox/requests")), original);
+    let log = fs::read_to_string(root.join(LEDGER)).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    for private in [BODY, NATIVE_ID, "test-owner", FILE] {
+        assert!(!log.contains(private));
+    }
+    assert!(!root.join("inbox/items").exists());
+    assert!(!root.join("inbox/_state/index.jsonl").exists());
+    f.refuse(f.command(FILE), "duplicate");
+    fs::copy(f.file(FILE), f.file("copy.json")).unwrap();
+    fs::copy(f.file("sample.json.sig"), f.file("copy.json.sig")).unwrap();
+    f.refuse(f.command("copy.json"), "duplicate");
+    let mut revised = document();
+    revised["expires_at"] = json!("2098-01-01T00:00:00Z");
+    f.sign(&revised, "owner", NAMESPACE);
+    f.refuse(f.command(FILE), "duplicate");
+    revised["id"] = json!("second");
+    f.sign(&revised, "owner", NAMESPACE);
+    check(f.command(FILE).output().unwrap(), 0);
+    let next = fs::read_to_string(root.join(LEDGER)).unwrap();
+    assert!(next.starts_with(&log));
+    assert_eq!(next.lines().count(), 2);
+    fs::write(root.join(LEDGER), format!("{next}broken")).unwrap();
+    f.refuse(f.command(FILE), "ledger");
+}
+
+#[test]
+fn rejects_unattributed_foreign_edited_and_forwarded_input_without_writes() {
+    let f = Fixture::new();
+    let mut doc = document();
+    fs::write(f.file(FILE), doc.to_string()).unwrap();
+    f.refuse(f.command(FILE), "unattributed");
+    generate(f.keys.path(), "foreign");
+    f.sign(&doc, "foreign", NAMESPACE);
+    f.refuse(f.command(FILE), "unauthorized");
+    f.sign(&doc, "owner", "git");
+    f.refuse(f.command(FILE), "edited");
+    f.sign(&doc, "owner", NAMESPACE);
+    fs::write(f.file(FILE), format!("{doc}\n")).unwrap();
+    f.refuse(f.command(FILE), "edited");
+    doc["content"] = json!(SECRET);
+    f.sign(&doc, "owner", NAMESPACE);
+    f.refuse(f.command(FILE), "edited");
+    for (field, value, reason) in [
+        ("identity", json!("foreign"), "unauthorized"),
+        ("forwarded", json!(true), "forwarded"),
+        ("edited", json!(true), "edited"),
+        ("expires_at", json!("2025-01-02T00:00:00Z"), "expired"),
+        ("expires_at", json!("2025-01-01T00:00:00Z"), "malformed"),
+        ("created_at", json!("2098-01-01T00:00:00Z"), "future"),
+        ("created_at", json!("bad-time"), "malformed"),
+        ("extra", json!(SECRET), "malformed"),
+    ] {
+        let mut changed = document();
+        changed[field] = value;
+        f.sign(&changed, "owner", NAMESPACE);
+        f.refuse(f.command(FILE), reason);
+    }
+}
+
+#[test]
+fn requires_separate_request_and_trust_locations() {
+    let f = Fixture::new();
+    f.sign(&document(), "owner", NAMESPACE);
+    for name in [
+        "../drop/incoming/sample.json",
+        "sub/sample.json",
+        "/sample.json",
+    ] {
+        f.refuse(f.command(name), "location");
+    }
+    let config = f.work.path().join("workspace.config.yaml");
+    let valid = fs::read_to_string(&config).unwrap();
+    for bad in [
+        CONFIG.to_owned(),
+        valid.replace("drop/incoming", "requests/nested"),
+        valid.replace("items/pending", "requests"),
+        valid.replace("_state/index.jsonl", "_state/owner-requests.jsonl"),
+        valid.replace("trust/allowed_signers", "inbox/requests/signers"),
+        valid.replace("trust/allowed_signers", "../signers"),
+    ] {
+        fs::write(&config, bad).unwrap();
+        f.refuse(f.command(FILE), "configuration");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlinks_non_files_and_unavailable_verifiers() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let f = Fixture::new();
+    f.sign(&document(), "owner", NAMESPACE);
+    let mut cmd = f.command(FILE);
+    cmd.env("PATH", f.keys.path());
+    f.refuse(cmd, "verifier_unavailable");
+    let stub = f.keys.path().join("ssh-keygen");
+    fs::write(&stub, "#!/bin/sh\necho SYNTHETIC_SECRET >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = f.command(FILE);
+    cmd.env("PATH", f.keys.path());
+    f.refuse(cmd, "verifier_unavailable");
+    for (file, reason) in [
+        (f.file(FILE), "location"),
+        (f.file("sample.json.sig"), "unattributed"),
+        (f.work.path().join("trust/allowed_signers"), "configuration"),
+    ] {
+        let saved = f.keys.path().join("saved");
+        fs::rename(&file, &saved).unwrap();
+        symlink(&saved, &file).unwrap();
+        f.refuse(f.command(FILE), reason);
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        f.refuse(f.command(FILE), reason);
+        fs::remove_dir(&file).unwrap();
+        fs::rename(&saved, &file).unwrap();
+    }
+}

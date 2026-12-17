@@ -10,6 +10,8 @@ use tempfile::TempDir;
 
 #[path = "cli/mcp.rs"]
 mod mcp;
+#[path = "cli/request.rs"]
+mod request;
 
 const BODY: &str = "SYNTHETIC_BODY";
 const NATIVE_ID: &str = "synthetic-id:0042";
