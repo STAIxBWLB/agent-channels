@@ -654,6 +654,13 @@ fn legacy_receipt_diagnostics() {
     for (path, bad) in [
         (&log, format!("{original}\n{{SYNTHETIC_SECRET")),
         (&log, mixed[1].replace("\"at\":", "\"event\":null,\"at\":")),
+        // Both values are valid on their own. The last one must not hide the first.
+        (&log, r#"{"event":"route","event":"intake"}"#.into()),
+        (
+            &log,
+            r#"{"event":"intake","item_id":"SYNTHETIC_SECRET","item_id":"synthetic-id:0042"}"#
+                .into(),
+        ),
         (&log, mixed[4].replace("/v1", "/v9")),
         (&log, mixed[3].replace("\"dst\"", "\"unknown\"")),
         (&cursors, mixed[1].into()),

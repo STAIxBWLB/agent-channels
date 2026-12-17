@@ -25,10 +25,16 @@ and an RFC 3339 timestamp in `at`, `ts` or `processed_at`.
 
 Lists of items, files or destinations must contain nonblank strings and
 cannot be empty. A supplied `dedupe_key` must be a nonblank string.
-Incomplete records, repeated top-level receipt fields, other schema
-versions and malformed cursors still block inspection. No action or
-status proves intake, approval, delivery or completion. A pending item
-still needs an explicit intake or ingest event.
+Incomplete records, other schema versions and malformed cursors still
+block inspection. No action or status proves intake, approval, delivery
+or completion. A pending item still needs an explicit intake or ingest event.
+
+Every receipt now requires unique top-level field names. Previously, a
+row with an explicit `event` could repeat a field and the reader kept its
+last value. To prevent a second event, schema or ID from hiding conflicting
+evidence, `status`, `doctor` and import now reject such rows. The tests
+repeat `event` and `item_id` in explicit-event rows and check that `status`
+and `doctor` report the error without changing the workspace.
 
 An overlapping item ID, provider key or digest blocks a new import or
 receipt repair. Recovery checks the original manifest's file hashes
