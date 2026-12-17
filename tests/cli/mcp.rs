@@ -119,11 +119,9 @@ fn status_pending_and_inspection_do_not_disclose_item_text_or_write() {
     .unwrap();
     let state = root.join("inbox/_state");
     fs::create_dir_all(&state).unwrap();
-    fs::write(
-        state.join("index.jsonl"),
-        include_bytes!("../fixtures/receipts.jsonl"),
-    )
-    .unwrap();
+    let receipts = state.join("index.jsonl");
+    let history = include_str!("../fixtures/receipts.jsonl");
+    fs::write(&receipts, history).unwrap();
     for id in ["legacy-001", "0002"] {
         let item = root.join("inbox/queue").join(id);
         fs::create_dir_all(&item).unwrap();
@@ -133,6 +131,15 @@ fn status_pending_and_inspection_do_not_disclose_item_text_or_write() {
         fs::write(item.join("note.txt"), BODY).unwrap();
     }
     fs::write(root.join("sample.pdf"), PDF).unwrap();
+    // The original fixture records only a custom event for 0002. Status
+    // must not treat it as an intake receipt or expose the missing ID.
+    let incomplete = snapshot(root);
+    let error = session(root, &[call(1, "achan_status", json!({}))]);
+    assert_eq!(error[0]["result"]["isError"], true);
+    assert!(!error[0].to_string().contains("0002"));
+    assert_eq!(snapshot(root), incomplete);
+    let intake = json!({"event":"intake","item_id":"0002"});
+    fs::write(&receipts, format!("{history}\n{intake}\n")).unwrap();
     let before = snapshot(root);
     let responses = session(
         root,
@@ -153,7 +160,7 @@ fn status_pending_and_inspection_do_not_disclose_item_text_or_write() {
             data
         })
         .collect();
-    assert_eq!(data[0], json!({"pending":2,"receipts":4,"cursors":0}));
+    assert_eq!(data[0], json!({"pending":2,"receipts":5,"cursors":0}));
     assert_eq!(data[1], json!({"count":2,"ids":["0002","legacy-001"]}));
     assert_eq!(data[2]["contract"], "doc-sanitize-report-v1");
     assert_eq!(data[2]["fields"]["author"], 1);

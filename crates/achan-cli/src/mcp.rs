@@ -44,7 +44,7 @@ fn list() -> Value {
     json!({"tools":tools})
 }
 
-fn workspace(root: &Path) -> Result<Workspace, ()> {
+fn workspace(root: &Path) -> achan_core::Result<Workspace> {
     // The core loader checks paths inside the config. Also check the config
     // itself before reading it, including on subsequent requests.
     if !root
@@ -52,18 +52,30 @@ fn workspace(root: &Path) -> Result<Workspace, ()> {
         .symlink_metadata()
         .is_ok_and(|m| m.is_file())
     {
-        return Err(());
+        return Err(achan_core::Error::Config);
     }
-    Workspace::load(root).map_err(|_| ())
+    Workspace::load(root)
 }
 
 #[derive(Clone, Copy)]
 struct RpcError(i32, &'static str);
 
-const INVALID_PARAMS: RpcError = RpcError(-32602, "Invalid tool or parameters");
-const INVALID_REQUEST: RpcError = RpcError(-32600, "Invalid request");
-const PARSE_ERROR: RpcError = RpcError(-32700, "Invalid or oversized JSON frame");
-const UNKNOWN_METHOD: RpcError = RpcError(-32601, "Method not found");
+const INVALID_PARAMS: RpcError = RpcError(
+    -32602,
+    "Invalid parameters. Check the method and tool input schema.",
+);
+const INVALID_REQUEST: RpcError = RpcError(
+    -32600,
+    "Invalid request. Check JSON-RPC 2.0 and session initialization.",
+);
+const PARSE_ERROR: RpcError = RpcError(
+    -32700,
+    "Invalid JSON frame. Send one JSON object per line up to 1 MiB.",
+);
+const UNKNOWN_METHOD: RpcError = RpcError(
+    -32601,
+    "Method not found. Check the advertised capabilities.",
+);
 
 impl RpcError {
     fn response(self, id: &Value) -> Value {
@@ -89,13 +101,16 @@ fn call(root: &Path, params: &Value) -> Result<Value, RpcError> {
         .ok_or(INVALID_PARAMS)?;
     let result = match name {
         // Do not follow the launch directory if it has since become a link.
-        _ if !root.canonicalize().is_ok_and(|current| current == root) => Err(()),
+        _ if !root.canonicalize().is_ok_and(|current| current == root) =>
+            Err("Workspace moved or unavailable. Check the root and restart the server."),
         STATUS if args.is_empty() => workspace(root)
-            .and_then(|ws| ws.inspect().map_err(|_| ()))
-            .map(|report| json!(report)),
+            .and_then(|ws| ws.inspect())
+            .map(|report| json!(report))
+            .map_err(|_| "Cannot verify inbox counts. Check configuration and receipts with achan doctor."),
         PENDING if args.is_empty() => workspace(root)
-            .and_then(|ws| ws.pending_ids().map_err(|_| ()))
-            .map(|ids| json!({"count":ids.len(), "ids":ids})),
+            .and_then(|ws| ws.pending_ids())
+            .map(|ids| json!({"count":ids.len(), "ids":ids}))
+            .map_err(|_| "Cannot list pending IDs. Check inbox records with achan doctor."),
         INSPECT if args.len() == 1 => {
             let path = args
                 .get("path")
@@ -104,7 +119,10 @@ fn call(root: &Path, params: &Value) -> Result<Value, RpcError> {
                 .ok_or(INVALID_PARAMS)?;
             achan_sanitize::inspect(root, Path::new(path))
                 .map(|report| json!(report))
-                .map_err(|_| ())
+                .map_err(|error| match error {
+                    achan_sanitize::Error::Input => "Invalid path. Use a workspace-relative file without symlinks.",
+                    _ => "Metadata inspection failed. Check the file and supported formats with achan help sanitize.",
+                })
         }
         _ => return Err(INVALID_PARAMS),
     };
@@ -113,8 +131,8 @@ fn call(root: &Path, params: &Value) -> Result<Value, RpcError> {
             "content":[{"type":"text","text":data.to_string()}],
             "structuredContent":data, "isError":false
         }),
-        Err(()) => json!({
-            "content":[{"type":"text","text":"Cannot inspect the requested workspace or file."}],
+        Err(message) => json!({
+            "content":[{"type":"text","text":message}],
             "isError":true
         }),
     })

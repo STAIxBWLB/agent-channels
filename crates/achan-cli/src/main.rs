@@ -342,7 +342,7 @@ fn main() -> ExitCode {
                 Err(_) => {
                     diagnostic(
                         Some(&args),
-                        "cannot open the workspace or serve MCP over stdio",
+                        "MCP failed, check the workspace root and stdio connection",
                     );
                     ExitCode::FAILURE
                 }
