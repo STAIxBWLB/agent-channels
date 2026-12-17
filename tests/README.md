@@ -289,6 +289,11 @@ tests an invented key against each dictionary in the [role table](../crates/acha
   duplicate definitions and invalid offsets block copying (`object_stream`).
   Other structural errors use `pdf_structure`. The role checks still
   block `PieceInfo`, including inside compressed objects.
+- An object stream member can be an alias (a single indirect reference).
+  Its target must be a non-alias object defined and selected in the same
+  revision, with the exact generation. Alias chains, cycles, missing targets
+  and later replacements block copying (`object_stream`). A retained alias
+  becomes an ordinary indirect object in the classic copy.
 - Structural streams share the 64 MiB expansion budget with any enclosing
   ZIP archive. Limits include 16,384 objects counting compressed members,
   object numbers up to
@@ -353,10 +358,13 @@ directory using Python 3.11, pikepdf 10.3.0 and libqpdf 12.2.0. For
 example, with the packages cached and `repo` set to the checkout root, run
 `uv run --offline --no-project --python 3.11 --with pikepdf==10.3.0 python "$repo/tests/fixtures/sanitize/make-streams.py"`.
 The script reads the adjacent synthetic `pypdf.pdf` and writes `classic.pdf`,
-`modern.pdf` (object stream and PNG-predicted cross-reference stream)
-and `indirect.pdf` (forward length reference). It checks syntax without
-recovery and compares the drawing bytes. The integration tests compare
-metadata fields, page hashes and clean reinspection of each classic copy.
+`modern.pdf` (object stream and PNG-predicted cross-reference stream),
+`indirect.pdf` (forward length reference) and `alias.pdf`. For the last
+file it adds an object stream to the classic fixture by hand. The page
+resources alias points to another member and the Info alias points to
+an ordinary object. The script checks syntax without recovery and compares
+drawing bytes. The Rust tests check alias resolution, metadata fields,
+page content and clean reinspection of each classic copy.
 
 ## Release checks
 

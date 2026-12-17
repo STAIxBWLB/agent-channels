@@ -147,8 +147,8 @@ fn stream(stream: lopdf::Stream, entries: &mut Entries, budget: &mut u64) -> Res
 }
 
 // Keep the complete file separate from the revision being validated. Only
-// ordinary objects may be superseded. An offset used to find a stream's
-// boundary or its members must stay bound to that same definition.
+// ordinary objects may be superseded. Stream boundaries, member locations
+// and alias targets must stay bound to the definitions we validated.
 #[derive(Default)]
 struct Index {
     physical: BTreeMap<usize, (ObjectId, Option<Object>)>,
@@ -265,7 +265,7 @@ impl Index {
         }
         // Require a bijection, including slots, with the type-2 entries.
         *label = "object_stream";
-        for (member, expected) in rev.members {
+        for (&member, &expected) in &rev.members {
             if rev.entries.remove(&member) != Some(expected) {
                 return Err(Error::Invalid);
             }
@@ -277,12 +277,14 @@ impl Index {
                 return Err(Error::Invalid);
             }
         }
+        objects::validate_aliases(self, &rev, shift)?;
         for (number, selected) in rev.entries {
-            if let Some(&(offset, reason)) = self.pinned.get(&number)
-                && !matches!(selected, Entry::At(pos, _) if pos == offset + shift)
-            {
+            *label = section;
+            if let Some(&(offset, reason)) = self.pinned.get(&number) {
                 *label = reason;
-                return Err(Error::Invalid);
+                if !matches!(selected, Entry::At(pos, _) if pos == offset + shift) {
+                    return Err(Error::Invalid);
+                }
             }
             if self.packed.contains_key(&(number as u32, 0))
                 || matches!(selected, Entry::Member(..))
@@ -290,7 +292,6 @@ impl Index {
                 *label = "object_stream";
                 return Err(Error::Invalid);
             }
-            *label = section;
             if let Entry::At(offset, generation) = selected {
                 let offset = offset.checked_sub(shift).ok_or(Error::Invalid)?;
                 let expected = (number as u32, generation as u16);
@@ -405,13 +406,20 @@ fn parse(
     let mut doc = Document::with_version("1.7");
     doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
     doc.trailer = trailer;
-    doc.objects = index.packed;
     for offset in index.active.into_values() {
         let (id, value) = index.physical.remove(&offset).ok_or(Error::Invalid)?;
         if let Some(value) = value {
+            // Also reject a chain whose first hop is an ordinary object.
+            if let Object::Reference(target) = &value
+                && matches!(index.packed.get(target), Some(Object::Reference(_)))
+            {
+                *label = "object_stream";
+                return Err(Error::Invalid);
+            }
             doc.objects.insert(id, value);
         }
     }
+    doc.objects.append(&mut index.packed);
     if doc.page_iter().next().is_none() {
         return Err(Error::Invalid);
     }
