@@ -77,6 +77,81 @@ steps in [Channel status](#channel-status).
 From v0.1.1, `achan manifest --json` prints the tool name, package version,
 read-only MCP tools and console plugin declaration without a workspace.
 
+## Discover IO providers
+
+Use a build from source for [provider discovery](https://github.com/STAIxBWLB/agent-channels/issues/42).
+These commands read local configuration only. They do not open an auth cache,
+run a configured command, start a relay, inspect a bus or update the inbox.
+
+```sh
+achan --workspace samples io list --json
+achan --workspace samples io describe mso --json
+achan --workspace samples doctor --provider kakao --json
+```
+
+Use `gws`, `mso`, `telegram` or `kakao` exactly. Omit `--json` for a table.
+`list` and `describe` succeed when discovery succeeds, including for disabled
+providers. Provider diagnostics return 1 until readiness can be verified.
+The inbox-only `doctor` and `doctor --receipts --json` modes remain separate.
+
+A minimal synthetic `workspace.config.yaml` for these commands is
+
+```yaml
+io:
+  providers:
+    mso:
+      skill: io-mso
+      enabled: true
+      capabilities: [mail.read, mail.send]
+      granted_scopes: [Mail.ReadBasic]
+```
+
+Here `mail.send` is declared and reports `missing_scope`. `mail.read` reports
+`readiness_unknown`. Discovery accepts an optional list of scope names as
+negative evidence only. It cannot verify an account, consent or resource
+access. A scope hint is checked against every `required_scopes` entry
+and at least one alternative in a nonempty `any_of_scopes` list.
+An inferred scope is marked `inferred_scopes`. All provider
+operations have `implemented`, `authorized` and `runnable` set to false in
+this discovery build. No configuration can enable execution.
+
+- Each missing top-level section falls back to the same key in
+  `_meta/config/io.yaml`, `_meta/config/inbox.yaml` or
+  `_meta/config/channels.yaml`. A present primary section replaces the
+  whole split section, including when empty or null. Reports identify the
+  source of each section. Keep these files regular, stable and at most
+  2 MiB each. The primary file is required. An empty mapping is sufficient.
+- `inbox.channels` contributes a count of channels bound to the provider.
+  `channels.managed` contributes a count of enabled surfaces for automatic
+  collection only. Teams maps to `mso` and Google Chat to `gws`. Neither
+  count grants access. Explicit reads and sending require their own checks.
+- `missing_config`, `disabled`, `invalid_alias`, `not_declared`, `delegated`
+  and `unsupported` distinguish configuration and ownership decisions.
+  Unknown capability names contribute only to `unknown_capabilities`.
+  The `origin` field separates skill operations from configured extensions.
+  A broad `tasks.write` declaration cannot authorize individual task changes.
+- Kakao bus operations require a nonempty `relay_root`. Only its presence
+  is checked. Manual export intake is independent of the relay.
+- Names are case-sensitive. The only accepted alternative spellings are
+  `gmail.attachment.download` for `gmail.attachment_download`,
+  `drive.metadata.read` for `drive.metadata`, `calendar.search` for
+  `calendar.event.search`, `relay.status` for `relay.health` and
+  `rooms.list` for `room.list`. A configured `aliases` map may only repeat
+  these provider-local pairs. A skill name must match its provider.
+
+Rust callers can use `Workspace::io_registry`, `Provider::parse` and
+`Registry::resolve` without opening an intake workspace. Unknown operations
+resolve to `None`. See the [fixture guide](tests/README.md#provider-discovery)
+for the offline coverage.
+
+The next steps are [comparison](https://github.com/STAIxBWLB/agent-channels/issues/25)
+and [simulated delivery](https://github.com/STAIxBWLB/agent-channels/issues/26),
+then [Kakao reads](https://github.com/STAIxBWLB/agent-channels/issues/44),
+[other provider reads](https://github.com/STAIxBWLB/agent-channels/issues/45),
+[the dedicated relay](https://github.com/STAIxBWLB/agent-channels/issues/46),
+[verified writes](https://github.com/STAIxBWLB/agent-channels/issues/47) and
+[rollback rehearsal](https://github.com/STAIxBWLB/agent-channels/issues/48).
+
 ## Channel status
 
 Run `achan --workspace samples status --channels --json` to see pending
