@@ -101,25 +101,32 @@ establish desktop refresh.
 
 ## Historical receipts without an event
 
-Run `cargo test --offline --locked --no-fail-fast -p achan-core -p achan-cli --test intake --test cli legacy_receipt -- --test-threads=2`.
+Run `cargo test --offline --locked --no-fail-fast -p achan-core -p achan-cli --test intake --test cli receipt -- --test-threads=2`.
 The synthetic logs mix CRLF records, unknown fields, nonstandard events
 and a final row without a newline. Both `status` and `doctor` count the
 rows without modifying the workspace. A permitted append keeps every
 original byte and inserts a newline if needed.
 
-An explicit `event` must still be a nonblank string. Only receipts with
-no `event` can use the following forms. Each needs a nonblank `channel`
-and an RFC 3339 timestamp in `at`, `ts` or `processed_at`.
+An explicit `event` must be a nonblank string. Only receipts without
+`event` can use the following historical forms. Each needs a nonblank
+`channel` and a timestamp. Both schemas accept RFC 3339 timestamps in
+`at`, `ts` or `processed_at`. Untagged rows also accept RFC 3339 timestamps
+in `received_at` or `done_at` and a calendar date in `processed_at`
+(`YYYY-MM-DD`, with no inferred time or zone).
 
 | Schema | Evidence |
 | --- | --- |
-| Untagged | `status` and `id` or `item_id` |
+| Untagged | `status` with `id` or `item_id`, optionally with an `action` |
 | Untagged | `action` equal to `route`, with both `src` and `dst` |
 | `inbox-receipt/v1` | `action` and `items`, with matching `count` if present |
 | `inbox-receipt/v1` | `status` and `destinations` |
 
 Lists of items, files or destinations must contain nonblank strings and
-cannot be empty. A supplied `dedupe_key` must be a nonblank string.
+cannot be empty. Untagged historical rows also accept a nonnegative integer
+in `files`. A file count supplies no identity. A supplied `dedupe_key` must
+be a nonblank string. When both `id` and `item_id` appear they must agree.
+A supplied `count` must be a nonnegative integer and must match the length
+of `items` when present, including on explicit events.
 Incomplete records, other schema versions and malformed cursors still
 block inspection. No action or status proves intake, approval, delivery
 or completion. A pending item still needs an explicit intake or ingest event.
@@ -137,6 +144,23 @@ even if the retry supplies different bytes. A record without any ID or
 key blocks writes on its channel because a filename alone cannot identify
 an event. Keep the originals for separate reconciliation. There is no
 automatic conversion.
+
+### Read-only receipt diagnostics
+
+Run `achan doctor --receipts --json` in a synthetic workspace. The command
+scans every nonblank receipt row, including rows after an error. The
+`receipts` object reports `total`, `accepted` (`events` plus `historical`),
+`held` and `reasons`. Each held row contributes only its first failure.
+For example, the seven synthetic rows in #53 plus one valid event give
+eight rows, six accepted and two held. The held rows contribute one
+`missing_scope` and one `count_mismatch`. No row text, IDs, paths or
+channel names appear in the diagnostic.
+
+The diagnostic exits 0 only when the log and ordinary inbox checks pass.
+Held rows or other inspection failures give `ok: false` and exit 1.
+Omitting `--json` with `--receipts` gives usage exit 2. Ordinary
+`status --json` still reports `ok: false` with exit 0 on inspection failure,
+and `doctor --json` exits 1. A partial scan never authorizes a write.
 
 ## Private pre-cutover check
 

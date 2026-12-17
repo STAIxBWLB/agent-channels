@@ -393,6 +393,7 @@ fn legacy_receipt_conflicts_block_new_items_and_recovery() {
         json!({"item_id":"fixed","status":"approved","dedupe_key":"sandbox:other"}),
         json!({"id":"other","status":"failed","dedupe_key":"sandbox:new"}),
         json!({"id":"other","status":"done","dedupe_key":"new"}),
+        json!({"id":"other","status":"done","dedupe_key":"fixed","files":0}),
         json!({"schema":"inbox-receipt/v1","items":["other","fixed"],"action":"route"}),
         json!({"action":"route","src":"in","dst":"review","files":["drop.bin"]}),
         json!({"action":"route","src":"in","dst":"review","files":2}),

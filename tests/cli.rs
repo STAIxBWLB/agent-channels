@@ -875,6 +875,9 @@ fn historical_receipt_diagnostics_count_each_row_without_disclosure() {
         achan(root).args(["doctor", "--receipts"]).output().unwrap(),
         2,
     );
+    let before = snapshot(root);
+    assert_eq!(diagnose(0)["receipts"]["total"], 0);
+    assert_eq!(before, snapshot(root));
     for (input, historical, events, held, reasons) in [
         (rows.join("\r\n"), 5, 1, 0, json!({})),
         (missing.to_owned(), 0, 0, 1, json!({"missing_scope":1})),
@@ -900,11 +903,26 @@ fn historical_receipt_diagnostics_count_each_row_without_disclosure() {
             3,
             json!({"malformed":2,"invalid_event":1}),
         ),
+        (
+            [
+                r#"{"channel":"cloud","status":"done","id":"a","item_id":"b","processed_at":"2026-02-30"}"#,
+                r#"{"channel":"cloud","id":"a","status":"done","done_at":"2026-01-01T00:00:00+32:00"}"#,
+                r#"{"channel":"cloud","action":"route","src":"a","dst":"b","processed_at":"2026-02-03","files":-1}"#,
+                r#"{"channel":"cloud","id":"a","processed_at":"2026-02-03"}"#,
+                r#"{"schema":"SYNTHETIC_SECRET","event":"custom"}"#,
+                r#"{"channel":"cloud","id":" ","status":"done","processed_at":"2026-02-03"}"#,
+            ].join("\n"),
+            0, 0, 6,
+            json!({"conflicting_ids":1,"invalid_time":1,"invalid_count":1,"incomplete":1,"unknown_schema":1,"invalid_field":1}),
+        ),
     ] {
         fs::write(&log, input).unwrap();
         let before = snapshot(root);
         let ok = held == 0;
-        let counts = json!({"total":historical+events+held,"accepted":historical+events,"historical":historical,"events":events,"held":held,"reasons":reasons});
+        let counts = json!({
+            "total":historical+events+held, "accepted":historical+events,
+            "historical":historical, "events":events, "held":held, "reasons":reasons
+        });
         let mut expected = json!({"ok":ok,"receipts":counts});
         if !ok {
             expected["error"] = "invalid receipt log, check each JSONL row".into();
@@ -930,6 +948,18 @@ fn historical_receipt_diagnostics_count_each_row_without_disclosure() {
     let result = diagnose(1);
     assert_eq!(result["ok"], false);
     assert!(result["error"].as_str().unwrap().contains("cursor"));
+    assert_eq!(before, snapshot(root));
+
+    // Normal doctor names the offending channel. This projection must not.
+    let config = CONFIG.replace("  root: inbox", "  root: inbox\n  owner_requests:\n    identity: test-owner\n    allowed_signers: trust/allowed_signers")
+        .replace("    cloud:", "    SYNTHETIC_SECRET:")
+        .replace("drop/cloud", "../SYNTHETIC_BODY");
+    fs::write(root.join("workspace.config.yaml"), config).unwrap();
+    let before = snapshot(root);
+    assert_eq!(
+        diagnose(1),
+        json!({"ok":false, "error":"invalid workspace configuration, check inbox settings"})
+    );
     assert_eq!(before, snapshot(root));
 }
 

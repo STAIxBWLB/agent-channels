@@ -159,36 +159,37 @@ impl<'a> Candidate<'a> {
     // A status or action can contradict a proposed write, but cannot prove
     // intake. In particular, never return Duplicate on this evidence alone.
     fn legacy_overlap(&self, row: &serde_json::Value, pending: Option<&Manifest>) -> bool {
-        let key = row["dedupe_key"].as_str();
-        let mut ids = [row["id"].as_str(), row["item_id"].as_str()]
-            .into_iter()
-            .flatten()
-            .chain(
-                row["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str()),
-            )
-            .peekable();
+        let mut identities = [
+            row["id"].as_str(),
+            row["item_id"].as_str(),
+            row["dedupe_key"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(
+            row["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str()),
+        )
+        .peekable();
         // Routing evidence without any identity cannot disambiguate writes
-        // on that channel. Filenames are not stable identifiers.
-        if key.is_none() && ids.peek().is_none() {
+        // on that channel. Neither filenames nor file counts identify items.
+        if identities.peek().is_none() {
             return row["channel"] == self.channel
                 || pending.is_some_and(|m| row["channel"] == m.field("channel"));
         }
-        let overlaps = |value: &str| {
-            value == self.key
+        identities.any(|value| {
+            value == self.id
+                || pending.is_some_and(|m| value == m.field("id"))
+                || value == self.key
                 || value.eq_ignore_ascii_case(&self.digest_key)
                 || value.eq_ignore_ascii_case(&self.digest)
                 || (Some(value) == self.native
                     && row["provider"].as_str().is_none_or(|p| p == self.provider))
                 || pending.is_some_and(|m| matches_published_digest(m, value))
-        };
-        key.is_some_and(overlaps)
-            || ids.any(|id| {
-                id == self.id || pending.is_some_and(|m| id == m.field("id")) || overlaps(id)
-            })
+        })
     }
 }
 
