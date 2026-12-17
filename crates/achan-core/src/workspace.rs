@@ -1,7 +1,8 @@
 use crate::{Error, Ledger, Log, Manifest, Result};
+use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
@@ -66,7 +67,7 @@ pub struct Workspace {
     pub(crate) channels: HashMap<String, Channel>,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct Report {
     pub pending: usize,
     pub receipts: usize,
@@ -301,6 +302,56 @@ impl Workspace {
     /// Opening read-only never creates a directory, a lock file or a ledger.
     pub fn inspect(&self) -> Result<Report> {
         self.inspect_checked(|| {})
+    }
+
+    /// Only configured names may leave the workspace. Never use a ledger
+    /// value as a new channel label or pass through a raw cursor string.
+    pub fn channel_status(&self) -> Result<impl Serialize> {
+        #[derive(Serialize)]
+        struct ChannelStatus {
+            channel: String,
+            #[serde(flatten)]
+            counts: Report,
+            last_run_at: Option<String>,
+        }
+
+        let (receipts, cursors, items) = self.checked_records(|| {})?;
+        let mut channels: BTreeMap<_, _> = self
+            .channels
+            .keys()
+            .map(|name| (name.as_str(), (Report::default(), None)))
+            .collect();
+        for item in &items {
+            if let Some((counts, _)) = channels.get_mut(item.field("channel")) {
+                counts.pending += 1;
+            }
+        }
+        for row in receipts.rows() {
+            if let Some((counts, _)) = row["channel"].as_str().and_then(|c| channels.get_mut(c)) {
+                counts.receipts += 1;
+            }
+        }
+        for row in cursors.rows() {
+            let Some((counts, latest)) = row["channel"].as_str().and_then(|c| channels.get_mut(c))
+            else {
+                continue;
+            };
+            counts.cursors += 1;
+            if let Some(time) = row["last_run_at"]
+                .as_str()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            {
+                *latest = (*latest).max(Some(time.to_utc()));
+            }
+        }
+        Ok(channels
+            .into_iter()
+            .map(|(name, (counts, latest))| ChannelStatus {
+                channel: name.to_owned(),
+                counts,
+                last_run_at: latest.map(|time| time.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+            })
+            .collect::<Vec<_>>())
     }
 
     /// Read the configured pending queue without exposing manifest contents.

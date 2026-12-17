@@ -12,7 +12,7 @@ use staix_cli_output::{
 use std::{
     env,
     io::{self, IsTerminal},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -50,7 +50,10 @@ enum Command {
         #[command(subcommand)]
         action: Option<meeting::Meeting>,
     },
-    Status,
+    Status {
+        #[arg(long)]
+        channels: bool,
+    },
     Doctor,
     Drop {
         #[command(subcommand)]
@@ -163,6 +166,8 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         };
         let (form, example) = if topic == "manifest" {
             ("", " --json")
+        } else if topic == "status" {
+            ("", " --channels --json")
         } else if topic == "drop import" {
             (
                 " <file> --channel <name> [--provider-id <id>]",
@@ -217,6 +222,9 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         }
         if topic == "mcp" {
             flags.push("  Stdio uses newline-delimited JSON-RPC. Set --workspace at launch.");
+        }
+        if topic == "status" {
+            flags.push("  --channels --json           Counts and last cursor time per channel");
         }
         for (title, content) in [
             ("Usage", vec![format!("  achan {cmd}{form} [options]")]),
@@ -283,6 +291,19 @@ fn reason(error: Error) -> &'static str {
     }
 }
 
+// The core loader checks paths inside the config. Also check the config
+// itself before reading it on behalf of a console or MCP client.
+fn read_workspace(root: &Path) -> achan_core::Result<Workspace> {
+    if !root
+        .join("workspace.config.yaml")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file())
+    {
+        return Err(Error::Config);
+    }
+    Workspace::load(root)
+}
+
 fn main() -> ExitCode {
     if env::args_os().skip(1).eq(["--version"]) {
         println!("achan {}", env!("CARGO_PKG_VERSION"));
@@ -311,7 +332,7 @@ fn main() -> ExitCode {
                 Some(Command::Meeting { .. }) => "meeting",
                 Some(Command::Ocr(_)) => "ocr",
                 Some(Command::Sanitize { .. }) => "sanitize",
-                Some(Command::Status) => "status",
+                Some(Command::Status { .. }) => "status",
                 Some(Command::Doctor) => "doctor",
                 Some(Command::Drop { .. }) => "drop import",
                 _ => "",
@@ -332,7 +353,10 @@ fn main() -> ExitCode {
                 &Default::default(),
             );
             (
-                json!({"name":"achan", "version":version, "mcp":mcp::manifest()}),
+                json!({
+                    "name":"achan", "version":version, "mcp":mcp::manifest(),
+                    "consolePlugin":{"path":"console/plugin.ts","api":1}
+                }),
                 false,
             )
         }
@@ -404,7 +428,24 @@ fn main() -> ExitCode {
             );
             (json!({"outcome": outcome}), false)
         }
-        Some(Command::Status | Command::Doctor) => {
+        Some(Command::Status { channels: true }) => {
+            if !args.json {
+                diagnostic(
+                    Some(&args),
+                    "channel status requires JSON, run achan status --channels --json",
+                );
+                return ExitCode::from(2);
+            }
+            let value = read_workspace(&args.workspace).and_then(|ws| {
+                let channels = ws.channel_status()?;
+                Ok(json!({"ok":true, "channels":channels}))
+            });
+            (
+                value.unwrap_or_else(|e| json!({"ok":false, "error":reason(e)})),
+                false,
+            )
+        }
+        Some(Command::Status { channels: false } | Command::Doctor) => {
             let doctor = matches!(cmd, Some(Command::Doctor));
             report.header("achan", if doctor { "Doctor" } else { "Status" }, None);
             let snapshot = workspace().and_then(|ws| ws.inspect());

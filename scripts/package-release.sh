@@ -15,7 +15,7 @@ trap 'rm -rf "$work"' EXIT
 cat LICENSE >"$work/LICENSE"
 scripts/notices.py "$target" >>"$work/LICENSE"
 mkdir -p dist
-# Create the two ustar headers from scratch. Never inherit user names, xattrs,
+# Create the ustar headers from scratch. Never inherit user names, xattrs,
 # PAX records, resource forks or the name of the temporary directory.
 python3 - "$binary" "$work/LICENSE" "dist/achan-$tag-$target" <<'PY'
 import gzip
@@ -28,7 +28,11 @@ binary, license_file, stem = sys.argv[1:]
 archive = Path(stem + ".tar.gz")
 with archive.open("wb") as output, gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as gz:
     with tarfile.open(mode="w|", fileobj=gz, format=tarfile.USTAR_FORMAT) as tar:
-        for source, name, mode in [(binary, "achan", 0o755), (license_file, "LICENSE", 0o644)]:
+        for source, name, mode in [
+            (binary, "achan", 0o755),
+            (license_file, "LICENSE", 0o644),
+            ("console/plugin.ts", "console/plugin.ts", 0o644),
+        ]:
             info = tarfile.TarInfo(name)
             info.uname = info.gname = "root"
             info.mode = mode

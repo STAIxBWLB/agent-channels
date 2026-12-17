@@ -121,6 +121,11 @@ fn manifest_matches_suite_schema() {
 fn channel_status_is_read_only_and_projects_only_counts_and_times() {
     let tmp = fixture();
     let root = tmp.path();
+    let help = check(achan(root).args(["status", "--help"]).output().unwrap(), 0);
+    assert!(help.contains("--channels --json"));
+    let human = achan(root).args(["status", "--channels"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&human.stderr).contains("--channels --json"));
+    assert!(check(human, 2).is_empty());
     fs::write(
         root.join("workspace.config.yaml"),
         CONFIG.replace("items/pending", "queue").replace(

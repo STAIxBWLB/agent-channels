@@ -1,0 +1,83 @@
+import { expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+test("the packaged status panel renders safe snapshots from the launch workspace only", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "achan-panel-"));
+  const original = process.env.ACHAN_WORKSPACE;
+  try {
+    const binary = join(dir, "achan");
+    const root = join(dir, "synthetic workspace");
+    mkdirSync(root);
+    copyFileSync("tests/fixtures/workspace.config.yaml", join(root, "workspace.config.yaml"));
+    copyFileSync(resolve(process.env.CARGO_TARGET_DIR ?? "target", "debug/achan"), binary);
+    const run = (...args: string[]) =>
+      JSON.parse(execFileSync(binary, [...args, "--json"], { cwd: root, encoding: "utf8" }));
+    const manifest = run("manifest");
+    const module = join(dir, manifest.consolePlugin.path);
+    mkdirSync(join(dir, "console"));
+    copyFileSync("console/plugin.ts", module);
+    const plugin = (await import(module)).default;
+    expect(plugin.manifest).toEqual({
+      api: manifest.consolePlugin.api, tool: manifest.name, version: manifest.version,
+      title: "Channels", panels: [{ id: "status", title: "Status" }],
+    });
+
+    const context = { home: dir, log() { throw new Error("unexpected log"); } };
+    const request = { panel: "status", after: 0, workspace: dir, path: "ignored" };
+    process.env.ACHAN_WORKSPACE = ".";
+    expect(await (await plugin.open(context)).snapshot(request)).toEqual({ error: "workspace" });
+    process.env.ACHAN_WORKSPACE = root;
+    const provider = await plugin.open(context);
+    process.env.ACHAN_WORKSPACE = dir;
+    expect(await provider.snapshot({ panel: "inbox", after: 0 })).toEqual({});
+    expect((await provider.action({ action: "send" })).ok).toBe(false);
+    expect((await provider.snapshot(request)).channels[1].pending).toBe(0);
+
+    writeFileSync(join(root, "private.txt"), "SYNTHETIC_BODY");
+    expect(run("drop", "import", "private.txt", "--channel", "incoming").outcome).toBe("imported");
+    const log = join(root, "inbox/_state/sync-cursors.jsonl");
+    writeFileSync(log, JSON.stringify({
+      schema: "sync-cursor/v1", channel: "cloud", last_run_at: "2026-01-02T00:00:00Z",
+      account: "SYNTHETIC_SECRET",
+    }));
+    const data = await provider.snapshot(request);
+    expect(data).toEqual({ channels: [
+      { channel: "cloud", pending: 0, receipts: 0, cursors: 1, last_run_at: "2026-01-02T00:00:00Z" },
+      { channel: "incoming", pending: 1, receipts: 1, cursors: 0, last_run_at: null },
+    ] });
+
+    // Evaluate the actual browser module with the three host methods it uses.
+    const source = Buffer.from(provider.assets.js).toString("base64");
+    const render = (await import("data:text/javascript;base64," + source)).default;
+    let view: any;
+    let publish!: (snapshot: unknown) => void;
+    const panel = render({
+      mount: { replaceChildren(value: unknown) { view = value; } },
+      ui: { table: (value: unknown) => value, empty: (title: string, hint: string) => ({ title, hint }) },
+      onSnapshot(callback: typeof publish) { publish = callback; },
+    });
+    panel.show("status");
+    publish(data);
+    expect(view.rows).toEqual([data.channels[0], { ...data.channels[1], last_run_at: "No timestamp" }]);
+    expect(view.columns.map((column: { key: string }) => column.key))
+      .toEqual(["channel", "pending", "receipts", "cursors", "last_run_at"]);
+    writeFileSync(log, "SYNTHETIC_SECRET");
+    const failed = await provider.snapshot(request);
+    expect(failed).toEqual({ error: "status" });
+    publish(failed);
+    expect(view.hint).toContain("achan doctor");
+    expect(view.rows).toBeUndefined();
+    panel.hide();
+    panel.destroy();
+    expect(view).toBeUndefined();
+    rmSync(binary);
+    expect(await provider.snapshot(request)).toEqual({ error: "status" });
+  } finally {
+    if (original === undefined) delete process.env.ACHAN_WORKSPACE;
+    else process.env.ACHAN_WORKSPACE = original;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
