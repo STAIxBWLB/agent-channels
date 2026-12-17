@@ -954,13 +954,34 @@ fn historical_receipt_diagnostics_count_each_row_without_disclosure() {
     let config = CONFIG.replace("  root: inbox", "  root: inbox\n  owner_requests:\n    identity: test-owner\n    allowed_signers: trust/allowed_signers")
         .replace("    cloud:", "    SYNTHETIC_SECRET:")
         .replace("drop/cloud", "../SYNTHETIC_BODY");
-    fs::write(root.join("workspace.config.yaml"), config).unwrap();
+    fs::write(root.join("workspace.config.yaml"), &config).unwrap();
     let before = snapshot(root);
     assert_eq!(
         diagnose(1),
         json!({"ok":false, "error":"invalid workspace configuration, check inbox settings"})
     );
     assert_eq!(before, snapshot(root));
+
+    #[cfg(unix)]
+    {
+        // A regular file blocks traversal even when running as root.
+        fs::write(root.join("inbox/blocked"), BODY).unwrap();
+        fs::write(
+            root.join("workspace.config.yaml"),
+            config.replace("../SYNTHETIC_BODY", "blocked/SYNTHETIC_BODY"),
+        )
+        .unwrap();
+        let before = snapshot(root);
+        assert!(matches!(
+            achan_core::Workspace::load(root),
+            Err(achan_core::Error::DropPathIo { .. })
+        ));
+        assert_eq!(
+            diagnose(1),
+            json!({"ok":false, "error":"file operation failed, check file access and free space"})
+        );
+        assert_eq!(before, snapshot(root));
+    }
 
     fs::remove_file(root.join("workspace.config.yaml")).unwrap();
     let before = snapshot(root);
