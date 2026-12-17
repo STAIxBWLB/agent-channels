@@ -1,4 +1,4 @@
-use super::{Error, Input, Object, Result, decode, integer};
+use super::{Entry, Error, Index, Input, Object, Result, Revision, decode, integer};
 use lopdf::Stream;
 use std::collections::BTreeSet;
 
@@ -51,9 +51,7 @@ pub(super) fn expand(
             return Err(Error::Invalid);
         }
         let value = input.value(0)?;
-        if matches!(value, Object::Reference(_))
-            || matches!(value.type_name().ok(), Some(b"ObjStm" | b"XRef"))
-        {
+        if matches!(value.type_name().ok(), Some(b"ObjStm" | b"XRef")) {
             return Err(Error::Invalid);
         }
         members.push((id, value));
@@ -65,4 +63,39 @@ pub(super) fn expand(
     parent.discarded += input.discarded;
     parent.tokens = input.tokens;
     Ok(members)
+}
+
+// All member slots have matched this revision's xref. Check even unreachable
+// aliases, and keep the reference itself until metadata has been detached.
+pub(super) fn validate_aliases(index: &mut Index, rev: &Revision, shift: usize) -> Result<()> {
+    for &member in rev.members.keys() {
+        let Some(Object::Reference(target)) = index.packed.get(&(member as u32, 0)) else {
+            continue;
+        };
+        let number = target.0 as usize;
+        let value = if rev.members.contains_key(&number) {
+            index.packed.get(target).ok_or(Error::Invalid)?
+        } else {
+            let &offset = rev.definitions.get(&number).ok_or(Error::Invalid)?;
+            let Some((id, Some(value))) = index.physical.get(&offset) else {
+                return Err(Error::Invalid);
+            };
+            if id != target
+                || rev.entries.get(&number) != Some(&Entry::At(offset + shift, target.1 as usize))
+            {
+                return Err(Error::Invalid);
+            }
+            // A later update must not free or replace the checked definition.
+            index
+                .pinned
+                .entry(number)
+                .or_insert((offset, "object_stream"));
+            value
+        };
+        // A second hop includes self-references and every alias cycle.
+        if matches!(value, Object::Reference(_)) {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(())
 }

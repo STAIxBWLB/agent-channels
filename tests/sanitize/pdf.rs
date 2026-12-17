@@ -1148,3 +1148,225 @@ fn xref_stream_update_can_retain_an_earlier_packed_catalog() {
     write!(data, "\nendstream\nendobj\nstartxref\n{start}\n%%EOF").unwrap();
     discarded(data, MARK.as_bytes());
 }
+
+const ALIAS: &[u8] = include_bytes!("../fixtures/sanitize/alias.pdf");
+
+// The last stream has 7-byte records (/W [1 4 2]) starting with object 0.
+fn alias_xref(data: &mut [u8], number: usize) -> &mut [u8] {
+    let start = data.windows(8).rposition(|w| w == b"\nstream\n").unwrap() + 8;
+    &mut data[start + 7 * number..][..7]
+}
+
+#[test]
+fn compressed_alias_round_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("classic.pdf"), CLASSIC).unwrap();
+    fs::write(root.join("alias.pdf"), ALIAS).unwrap();
+    let expected = run(root, &["inspect", "classic.pdf"], true);
+    let actual = run(root, &["inspect", "alias.pdf"], true);
+    assert_eq!(actual["refusals"], serde_json::json!([]));
+    assert_eq!(actual["fields"], expected["fields"]);
+    let copy = round_trip(root, "alias.pdf", "author");
+    assert_eq!(pages(&copy), pages(CLASSIC));
+    assert_eq!(copy.windows(9).filter(|w| *w == b"startxref").count(), 1);
+    assert!(copy.windows(5).any(|w| w == b"\nxref"));
+    assert!(!copy.windows(7).any(|w| w == b"/ObjStm"));
+    // Check the serialized copy, including the raw reference before dereferencing.
+    let doc = Document::load_mem(&copy).unwrap();
+    assert!(
+        doc.objects
+            .values()
+            .all(|obj| !matches!(obj, Object::Reference(_)))
+    );
+    let resources = doc
+        .get_dictionary((4, 0))
+        .unwrap()
+        .get(b"Resources")
+        .unwrap();
+    assert_eq!(resources.as_reference().unwrap(), (9, 0));
+    let mut font = &doc.objects[&(9, 0)];
+    for key in ["Font", "F1", "BaseFont"] {
+        font = font.as_dict().unwrap().get(key.as_bytes()).unwrap();
+    }
+    assert_eq!(font.as_name().unwrap(), b"Helvetica");
+    assert!(!doc.objects.contains_key(&(7, 0)));
+    assert!(!doc.objects.contains_key(&(8, 0)));
+    assert!(!doc.objects.contains_key(&(2, 0)));
+
+    // Only compressed objects are required to have generation zero.
+    let data = replace_once(ALIAS, b"2 0 obj", b"2 1 obj");
+    let mut data = replace_once(&data, b"2 0 R", b"2 1 R");
+    alias_xref(&mut data, 2)[6] = 1;
+    fs::write(root.join("generation.pdf"), data).unwrap();
+    round_trip(root, "generation.pdf", "author");
+}
+
+#[test]
+fn strip_redirects_aliases_in_the_trailer_arrays_and_stream_dictionaries() {
+    let mut input = Document::load_mem(CLASSIC).unwrap();
+    let root = input.add_object(Object::Reference((1, 0)));
+    let tree = input.add_object(Object::Reference((3, 0)));
+    let contents = input.add_object(Object::Reference((5, 0)));
+    let filter = input.add_object("FlateDecode");
+    let filter_alias = input.add_object(Object::Reference(filter));
+    input.trailer.set("Root", root);
+    input.get_dictionary_mut((1, 0)).unwrap().set("Pages", tree);
+    let page = input.get_dictionary_mut((4, 0)).unwrap();
+    page.set("Parent", tree);
+    page.set("Contents", vec![Object::Reference(contents)]);
+    input
+        .get_object_mut((5, 0))
+        .unwrap()
+        .as_stream_mut()
+        .unwrap()
+        .dict
+        .set("Filter", filter_alias);
+
+    let tmp = tempfile::tempdir().unwrap();
+    input.save(tmp.path().join("edges.pdf")).unwrap();
+    let copy = round_trip(tmp.path(), "edges.pdf", "author");
+    let doc = Document::load_mem(&copy).unwrap();
+    assert!(
+        doc.objects
+            .values()
+            .all(|obj| !matches!(obj, Object::Reference(_)))
+    );
+    let reference = |value: &Object| value.as_reference().unwrap();
+    assert_eq!(reference(doc.trailer.get(b"Root").unwrap()), (1, 0));
+    assert_eq!(
+        reference(doc.catalog().unwrap().get(b"Pages").unwrap()),
+        (3, 0)
+    );
+    let page = doc.get_dictionary((4, 0)).unwrap();
+    assert_eq!(reference(page.get(b"Parent").unwrap()), (3, 0));
+    assert_eq!(
+        reference(&page.get(b"Contents").unwrap().as_array().unwrap()[0]),
+        (5, 0)
+    );
+    let stream = doc.objects[&(5, 0)].as_stream().unwrap();
+    assert_eq!(reference(stream.dict.get(b"Filter").unwrap()), filter);
+    assert_eq!(
+        stream.content,
+        input.objects[&(5, 0)].as_stream().unwrap().content
+    );
+}
+
+#[test]
+fn invalid_ordinary_aliases_are_not_rewritten() {
+    let missing = embedded_pdf(|doc, page| {
+        let alias = doc.add_object(Object::Reference((999, 0)));
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", alias);
+    });
+    let chain = embedded_pdf(|doc, page| {
+        let resources = doc.add_object(dictionary! {});
+        let first = doc.add_object(Object::Reference(resources));
+        let second = doc.add_object(Object::Reference(first));
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", second);
+    });
+    assert_refused(vec![
+        ("ordinary-chain.pdf", chain, "object_stream"),
+        ("ordinary-missing.pdf", missing, "object_stream"),
+    ]);
+}
+
+#[test]
+fn invalid_compressed_aliases() {
+    // Keep all offsets intact while changing only the alias edges.
+    let members = |values: &[u8]| {
+        let original = b"9 0 R\n2 0 R\n";
+        assert_eq!(values.len(), original.len());
+        replace_once(ALIAS, original, values)
+    };
+    let info = b"<< /Author (PRIVATE_MARKER) /Producer (pypdf) >>";
+    let physical_alias = |data: &[u8], target| {
+        let value = format!("{target} 0 R");
+        replace_once(
+            data,
+            info,
+            format!("{value:<width$}", width = info.len()).as_bytes(),
+        )
+    };
+    let mut free = ALIAS.to_vec();
+    alias_xref(&mut free, 2)[0] = 0;
+    let inbound = physical_alias(&members(b"9 0 R\n9 0 R\n"), 7);
+    assert_refused(vec![
+        ("chain.pdf", members(b"8 0 R\n2 0 R\n"), "object_stream"),
+        (
+            "physical-chain.pdf",
+            physical_alias(ALIAS, 1),
+            "object_stream",
+        ),
+        ("cycle.pdf", members(b"8 0 R\n7 0 R\n"), "object_stream"),
+        ("self.pdf", members(b"7 0 R\n2 0 R\n"), "object_stream"),
+        (
+            "inbound-chain.pdf",
+            replace_once(&inbound, b"/Info 8 0 R", b"/Info 2 0 R"),
+            "object_stream",
+        ),
+        (
+            "unreachable.pdf",
+            replace_once(
+                &members(b"7 0 R\n2 0 R\n"),
+                b"/Resources 7 0 R",
+                b"/Resources << >>",
+            ),
+            "object_stream",
+        ),
+        (
+            "missing.pdf",
+            packed("2 0 ", "9 0 R", "", 0),
+            "object_stream",
+        ),
+        (
+            "generation.pdf",
+            members(b"9 0 R\n2 1 R\n"),
+            "object_stream",
+        ),
+        (
+            "packed-generation.pdf",
+            members(b"9 1 R\n2 0 R\n"),
+            "object_stream",
+        ),
+        ("container.pdf", members(b"6 0 R\n2 0 R\n"), "object_stream"),
+        ("free.pdf", free, "object_stream"),
+    ]);
+}
+
+#[test]
+fn compressed_alias_targets_must_belong_to_the_same_revision() {
+    let prev = ALIAS.windows(8).position(|w| w == b"10 0 obj").unwrap();
+    let update = |target: u32| {
+        let mut data = ALIAS.to_vec();
+        let container = data.len() as u32;
+        writeln!(data, "11 0 obj\n<< /Type /ObjStm /N 1 /First 5 /Length 10 >>\nstream\n12 0 {target} 0 R\nendstream\nendobj").unwrap();
+        let start = data.len() as u32;
+        writeln!(data, "13 0 obj\n<< /Type /XRef /Size 14 /Root 1 0 R /Info 12 0 R /Index [11 3] /W [1 4 1] /Length 18 /Prev {prev} >>\nstream").unwrap();
+        for (kind, offset) in [(1, container), (2, 11), (1, start)] {
+            data.push(kind);
+            data.extend(offset.to_be_bytes());
+            data.push(0);
+        }
+        write!(data, "\nendstream\nendobj\nstartxref\n{start}\n%%EOF").unwrap();
+        data
+    };
+    let mut superseded = ALIAS.to_vec();
+    let offset = superseded.len();
+    writeln!(superseded, "2 0 obj\n<<>>\nendobj").unwrap();
+    let start = superseded.len();
+    write!(superseded, "xref\n2 1\n{offset:010} 00000 n \ntrailer\n<< /Root 1 0 R /Size 11 /Prev {prev} >>\nstartxref\n{start}\n%%EOF").unwrap();
+    let mut reindexed = ALIAS.to_vec();
+    let offset = ALIAS.windows(7).position(|w| w == b"2 0 obj").unwrap();
+    let start = reindexed.len();
+    write!(reindexed, "xref\n2 1\n{offset:010} 00001 n \ntrailer\n<< /Root 1 0 R /Size 11 /Prev {prev} >>\nstartxref\n{start}\n%%EOF").unwrap();
+    assert_refused(vec![
+        ("earlier-physical.pdf", update(2), "object_stream"),
+        ("earlier-packed.pdf", update(9), "object_stream"),
+        ("superseded.pdf", superseded, "object_stream"),
+        ("reindexed.pdf", reindexed, "object_stream"),
+    ]);
+}
