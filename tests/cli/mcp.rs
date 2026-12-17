@@ -107,6 +107,69 @@ fn tool_list_matches_read_only_manifest_without_workspace() {
 }
 
 #[test]
+fn invalid_initialize_reports_session_error_without_changing_phase() {
+    let tmp = tempfile::tempdir().unwrap();
+    let params = json!({"protocolVersion":"2025-11-25","capabilities":{},
+        "clientInfo":{"name":"test","version":"1"}});
+    let mut stateless = params.clone();
+    stateless["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28"});
+    let wire = [
+        request(1, "initialize", stateless),
+        request(2, "initialize", params.clone()),
+        request(3, "initialize", params.clone()),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        request(4, "initialize", params),
+        request(5, "tools/list", json!({})),
+        request(6, "unknown", json!({})),
+    ];
+    let replies = exchange(
+        tmp.path(),
+        &wire.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    );
+    assert_eq!(replies.len(), 6);
+    for id in [1, 3, 4] {
+        let reply = &replies[id - 1];
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["error"]["code"], -32600);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("session initialization")
+        );
+    }
+    assert_eq!(replies[1]["result"]["protocolVersion"], "2025-11-25");
+    assert!(replies[4]["result"]["tools"].is_array());
+    assert_eq!(replies[5]["error"]["code"], -32601);
+}
+
+#[test]
+fn unsupported_version_preserves_the_request_and_explains_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    for version in [json!(42), json!("unknown"), json!({"other":true})] {
+        let discover = |id, value| {
+            request(
+                id,
+                "server/discover",
+                json!({"_meta":{"io.modelcontextprotocol/protocolVersion":value}}),
+            )
+        };
+        let invalid = discover(1, version.clone());
+        let retry = discover(2, json!("2026-07-28"));
+        let replies = exchange(tmp.path(), &format!("{invalid}\n{retry}\n"));
+        assert_eq!(replies.len(), 2);
+        let error = &replies[0]["error"];
+        assert_eq!(replies[0]["id"], 1);
+        assert_eq!(error["code"], -32022);
+        assert_eq!(error["data"]["requested"], version);
+        assert_eq!(error["data"]["supported"], json!(["2026-07-28"]));
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("Retry") && message.contains("supported version"));
+        assert_eq!(replies[1]["result"]["resultType"], "complete");
+    }
+}
+
+#[test]
 fn status_pending_and_inspection_do_not_disclose_item_text_or_write() {
     let tmp = fixture();
     let root = tmp.path();
