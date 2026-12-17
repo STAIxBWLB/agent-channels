@@ -182,8 +182,12 @@ fn dispatch(root: &Path, request: Value, phase: &mut Phase) -> Option<Value> {
         Some(version) if version == STATELESS => true,
         Some(version) => {
             return Some(json!({"jsonrpc":"2.0","id":id,"error":{
-                "code":-32022,"message":"Unsupported protocol version",
-                "data":{"supported":[STATELESS],"requested":version.as_str()}
+                "code":-32022,
+                "message":concat!(
+                    "Unsupported protocol version. Retry with a supported version from ",
+                    "data.supported or initialize without the version in _meta."
+                ),
+                "data":{"supported":[STATELESS],"requested":version}
             }}));
         }
     };
@@ -195,7 +199,8 @@ fn dispatch(root: &Path, request: Value, phase: &mut Phase) -> Option<Value> {
             "supportedVersions":[STATELESS],"capabilities":capabilities,
             "_meta":{"io.modelcontextprotocol/serverInfo":info}
         })),
-        "initialize" if !stateless && *phase == Phase::New => {
+        "initialize" if stateless || *phase != Phase::New => Err(INVALID_REQUEST),
+        "initialize" => {
             let Some(requested) = params["protocolVersion"].as_str() else {
                 return Some(INVALID_PARAMS.response(id));
             };

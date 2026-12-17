@@ -27,6 +27,9 @@ redaction, write-tool refusals, malformed frames and workspace boundaries.
 Both status and pending queries refuse a queue with missing intake evidence.
 Valid JSON at exactly 1 MiB succeeds with LF or CRLF. One extra payload
 byte fails and the next request still succeeds.
+The session tests distinguish invalid initialization from an unknown method
+and verify that a rejected protocol version keeps its JSON type in the
+error response. A retry with a supported version succeeds.
 The Unix cases include links to an external file, directory and config.
 
 ## Historical receipts without an event

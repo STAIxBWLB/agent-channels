@@ -113,7 +113,8 @@ fn invalid_initialize_reports_session_error_without_changing_phase() {
         "clientInfo":{"name":"test","version":"1"}});
     let mut stateless = params.clone();
     stateless["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28"});
-    let wire = [
+    let mut wire = String::new();
+    for message in [
         request(1, "initialize", stateless),
         request(2, "initialize", params.clone()),
         request(3, "initialize", params.clone()),
@@ -121,11 +122,10 @@ fn invalid_initialize_reports_session_error_without_changing_phase() {
         request(4, "initialize", params),
         request(5, "tools/list", json!({})),
         request(6, "unknown", json!({})),
-    ];
-    let replies = exchange(
-        tmp.path(),
-        &wire.iter().map(|r| format!("{r}\n")).collect::<String>(),
-    );
+    ] {
+        wire.push_str(&format!("{message}\n"));
+    }
+    let replies = exchange(tmp.path(), &wire);
     assert_eq!(replies.len(), 6);
     for id in [1, 3, 4] {
         let reply = &replies[id - 1];
