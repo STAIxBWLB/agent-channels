@@ -58,7 +58,10 @@ enum Command {
         #[arg(long)]
         channels: bool,
     },
-    Doctor,
+    Doctor {
+        #[arg(long)]
+        receipts: bool,
+    },
     Drop {
         #[command(subcommand)]
         action: Option<Action>,
@@ -182,6 +185,8 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             ("", " --json")
         } else if topic == "status" {
             ("", " --channels --json")
+        } else if topic == "doctor" {
+            ("", " --receipts --json")
         } else if topic == "request" {
             (" <intake|status> <file.json>", " status sample.json --json")
         } else if topic == "drop import" {
@@ -241,6 +246,11 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         }
         if topic == "status" {
             flags.push("  --channels --json           Counts and last cursor time per channel");
+        }
+        if topic == "doctor" {
+            flags.push(
+                "  --receipts --json           Count events, historical rows and holds by reason",
+            );
         }
         if topic == "request" {
             flags.push("  request intake <file.json>  Record a signed non-query request once");
@@ -401,6 +411,35 @@ fn read_workspace(root: &Path) -> achan_core::Result<Workspace> {
     Workspace::load(root)
 }
 
+fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
+    let scan = read_workspace(root).and_then(|ws| {
+        let counts = ws.receipt_diagnostics()?;
+        // A complete scan is not a health check. A clean receipt log still
+        // needs the normal cursor, manifest and pending receipt checks.
+        let error = if counts.held > 0 {
+            Some(Error::Receipt)
+        } else {
+            ws.inspect().err()
+        };
+        Ok((json!({"receipts":counts}), error))
+    });
+    let (mut result, error) = scan.unwrap_or_else(|e| (json!({}), Some(e)));
+    let failed = error.is_some();
+    result["ok"] = (!failed).into();
+    if let Some(error) = error {
+        // Redact only errors whose normal guidance names a channel or path.
+        let message = match error {
+            Error::DropPath { .. } | Error::NonAsciiPath(_) => {
+                "invalid workspace configuration, check inbox settings".to_owned()
+            }
+            Error::DropPathIo { .. } => reason(Error::Io),
+            e => reason(e),
+        };
+        result["error"] = message.into();
+    }
+    (result, failed)
+}
+
 fn request_status_report(report: &mut Report, status: RequestStatus) -> serde_json::Value {
     let RequestStatus::Available {
         pending,
@@ -459,7 +498,7 @@ fn main() -> ExitCode {
                 Some(Command::Ocr(_)) => "ocr",
                 Some(Command::Sanitize { .. }) => "sanitize",
                 Some(Command::Status { .. }) => "status",
-                Some(Command::Doctor) => "doctor",
+                Some(Command::Doctor { .. }) => "doctor",
                 Some(Command::Drop { .. }) => "drop import",
                 _ => "",
             },
@@ -624,8 +663,18 @@ fn main() -> ExitCode {
                 false,
             )
         }
-        Some(Command::Status { channels: false } | Command::Doctor) => {
-            let doctor = matches!(cmd, Some(Command::Doctor));
+        Some(Command::Doctor { receipts: true }) => {
+            if !args.json {
+                diagnostic(
+                    Some(&args),
+                    "missing --json, run achan doctor --receipts --json",
+                );
+                return ExitCode::from(2);
+            }
+            receipt_report(&args.workspace)
+        }
+        Some(Command::Status { channels: false } | Command::Doctor { receipts: false }) => {
+            let doctor = matches!(cmd, Some(Command::Doctor { .. }));
             report.header("achan", if doctor { "Doctor" } else { "Status" }, None);
             let snapshot = workspace().and_then(|ws| ws.inspect());
             let failed = snapshot.is_err();

@@ -214,6 +214,109 @@ fn legacy_receipt_history() {
 }
 
 #[test]
+fn historical_receipt_forms_are_evidence_only() {
+    let rows = [
+        r#"{"channel":"cloud","status":"done","item_id":"ex-a","action":"move","ts":"2026-01-07T10:00:00Z","dedupe_key":"example-a","files":2}"#,
+        r#"{"channel":"cloud","status":"done","id":"ex-b","dedupe_key":"example-b","received_at":"2026-01-07T10:00:00Z"}"#,
+        r#"{"channel":"cloud","status":"done","item_id":"ex-c","done_at":"2026-01-07T10:00:00Z","routed_to":"review"}"#,
+        r#"{"channel":"cloud","action":"route","id":"ex-d","status":"done","processed_at":"2026-01-07","destination":"review"}"#,
+        r#"{"channel":"cloud","action":"route","src":"incoming","dst":"review","files":2,"ts":"2026-01-07T10:00:00Z"}"#,
+        r#"{"channel":"incoming","id":"a","item_id":"a","status":"done","processed_at":"2024-02-29","files":0,"extra":[null,1]}"#,
+    ];
+    for line in rows {
+        let ledger = Ledger::parse(line.as_bytes(), Log::Receipts).unwrap();
+        assert_eq!(ledger.as_bytes(), line.as_bytes());
+        assert_eq!(
+            ledger.rows(),
+            &[serde_json::from_str::<serde_json::Value>(line).unwrap()]
+        );
+        assert!(ledger.rows()[0].get("event").is_none());
+        assert!(matches!(
+            Ledger::parse(line.as_bytes(), Log::Cursors),
+            Err(Error::Cursor)
+        ));
+    }
+    let tmp = fixture();
+    let root = tmp.path();
+    let state = root.join("inbox/_state");
+    fs::create_dir_all(&state).unwrap();
+    let log = state.join("index.jsonl");
+    // Leave the identity-free route out of the permitted append.
+    let old = [rows[0], rows[1], rows[2], rows[3], rows[5]].join("\r\n");
+    fs::write(&log, &old).unwrap();
+    assert_eq!(import(root, Some("new")), Ok(Outcome::Imported));
+    let saved = receipts(root);
+    let appended = saved.strip_prefix(format!("{old}\n").as_bytes()).unwrap();
+    let row: serde_json::Value = serde_json::from_slice(appended).unwrap();
+    assert_eq!(row["event"], "intake");
+    assert_eq!(import(root, Some("new")), Ok(Outcome::Duplicate));
+    assert_eq!(receipts(root), saved);
+    fs::write(&log, &old).unwrap();
+    assert_eq!(import(root, Some("new")), Ok(Outcome::Recovered));
+    assert_eq!(receipts(root), saved);
+}
+
+#[test]
+fn historical_receipt_holds_invalid_types_scope_and_conflicts() {
+    use serde_json::json;
+    let valid = json!({"channel":"cloud","status":"done","id":"a","ts":"2026-01-07T10:00:00Z"});
+    for invalid in [
+        json!({"item_id":"b"}),
+        json!({"event":"other","item_id":"b"}),
+        json!({"processed_at":"2026-02-29"}),
+        json!({"processed_at":"2026-1-07"}),
+        json!({"processed_at":"2026-01-07Z"}),
+        json!({"received_at":"2026-01-07"}),
+        json!({"received_at":"2026-01-07T10:00:00+24:00"}),
+        json!({"done_at":"2026-01-07T10:00:00+01:60"}),
+        json!({"done_at":"2026-01-07T10:00:00"}),
+        json!({"action":true}),
+        json!({"files":-1}),
+        json!({"files":2.0}),
+        json!({"files":"2"}),
+        json!({"count":0.5}),
+        json!({"count":-1}),
+        json!({"count":"1","items":["a"]}),
+        json!({"count":2,"items":["a"]}),
+        json!({"event":"route","count":2,"items":["a"]}),
+        json!({"schema":"inbox-receipt/v1","destinations":["review"],"count":2,"items":["a"]}),
+        json!({"schema":"inbox-receipt/v1","destinations":["review"],"files":2}),
+        json!({"schema":"inbox-receipt/v1","destinations":["review"],"processed_at":"2026-01-07"}),
+        json!({"event":null,"files":2}),
+        json!({"event":" ","action":"move"}),
+        json!({"schema":"unknown","action":"move"}),
+    ] {
+        let mut row = valid.clone();
+        row.as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        assert!(
+            matches!(
+                Ledger::parse(row.to_string().as_bytes(), Log::Receipts),
+                Err(Error::Receipt)
+            ),
+            "{row}"
+        );
+    }
+    for line in [
+        r#"{"status":"done","id":"ex-e","action":"move","completed_at":"2026-01-07T10:00:00Z"}"#,
+        r#"{"schema":"inbox-receipt/v1","channel":"cloud","action":"route","ts":"2026-01-07T10:00:00Z","items":["ex-f"],"count":2}"#,
+        r#"{"channel":"cloud","status":"done","files":2,"ts":"2026-01-07T10:00:00Z"}"#,
+        r#"{"channel":"cloud","action":"route","src":"a","files":2,"done_at":"2026-01-07T10:00:00Z"}"#,
+        r#"{"channel":"cloud","id":"a","id":"a","status":"done","processed_at":"2026-01-07"}"#,
+        r#"{"schema":"inbox-receipt/v1","channel":"cloud","status":"done","destinations":["a"],"done_at":"2026-01-07T10:00:00Z"}"#,
+    ] {
+        assert!(
+            matches!(
+                Ledger::parse(line.as_bytes(), Log::Receipts),
+                Err(Error::Receipt)
+            ),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn legacy_receipt_incomplete_shapes_do_not_bypass_validation() {
     for bad in [
         "{",
@@ -290,8 +393,12 @@ fn legacy_receipt_conflicts_block_new_items_and_recovery() {
         json!({"item_id":"fixed","status":"approved","dedupe_key":"sandbox:other"}),
         json!({"id":"other","status":"failed","dedupe_key":"sandbox:new"}),
         json!({"id":"other","status":"done","dedupe_key":"new"}),
+        json!({"id":"other","status":"done","dedupe_key":"fixed","files":0}),
         json!({"schema":"inbox-receipt/v1","items":["other","fixed"],"action":"route"}),
         json!({"action":"route","src":"in","dst":"review","files":["drop.bin"]}),
+        json!({"action":"route","src":"in","dst":"review","files":2}),
+        json!({"action":"move","status":"done","item_id":"fixed","files":2}),
+        json!({"status":"done","id":"other","dedupe_key":"sandbox:new","received_at":"2026-01-07T10:00:00Z"}),
     ]
     .map(|mut row| {
         row["at"] = "2026-01-01T10:00:00Z".into();

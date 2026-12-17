@@ -1,6 +1,8 @@
-use crate::{Error, Result};
+use crate::{Error, Result, Workspace, workspace::check_path};
+use serde::Serialize;
 use serde_json::Value as Json;
 use serde_norway::Value as Yaml;
+use std::{collections::BTreeMap, fs, io::ErrorKind};
 
 /// Keep the source, including comments, alongside the decoded view. Never
 /// regenerate historical documents from the subset of fields intake uses.
@@ -95,83 +97,178 @@ fn names(value: &Json) -> bool {
         .is_some_and(|a| !a.is_empty() && a.iter().all(nonblank))
 }
 
-// Historical shapes are evidence only. Never synthesize an event, even in
-// the decoded view used by diagnostics and by recovery.
-fn valid_receipt(row: &Json) -> bool {
-    let tagged = match row.get("schema") {
-        Some(schema) if schema == "inbox-receipt/v1" => true,
-        Some(_) => return false,
-        None => false,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HoldReason {
+    Malformed,
+    UnknownSchema,
+    InvalidEvent,
+    MissingScope,
+    ConflictingIds,
+    InvalidCount,
+    CountMismatch,
+    InvalidTime,
+    InvalidField,
+    Incomplete,
+}
+
+fn valid_time(value: &Json, allow_date: bool) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
     };
-    if let Some(event) = row.get("event") {
-        return nonblank(event);
+    if allow_date && text.len() == 10 {
+        // The date parser alone accepts unpadded fields and whitespace.
+        return chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+            .is_ok_and(|date| date.to_string() == text);
+    }
+    chrono::DateTime::parse_from_rfc3339(text).is_ok()
+}
+
+fn historical(row: &Json, tagged: bool) -> std::result::Result<(), HoldReason> {
+    let mut has_time = false;
+    for key in ["at", "ts", "processed_at", "received_at", "done_at"] {
+        if let Some(value) = row.get(key) {
+            if !valid_time(value, !tagged && key == "processed_at") {
+                return Err(HoldReason::InvalidTime);
+            }
+            has_time |= !tagged || matches!(key, "at" | "ts" | "processed_at");
+        }
+    }
+    for key in [
+        "id",
+        "item_id",
+        "provider",
+        "dedupe_key",
+        "action",
+        "status",
+        "src",
+        "dst",
+    ] {
+        if row.get(key).is_some_and(|v| !nonblank(v)) {
+            return Err(HoldReason::InvalidField);
+        }
+    }
+    for key in ["items", "files", "destinations"] {
+        if let Some(value) = row.get(key) {
+            if !tagged && key == "files" && value.is_number() {
+                value.as_u64().ok_or(HoldReason::InvalidCount)?;
+            } else if !names(value) {
+                return Err(HoldReason::InvalidField);
+            }
+        }
     }
 
-    let times = ["at", "ts", "processed_at"];
-    if !nonblank(&row["channel"])
-        || !times.iter().any(|k| row.get(k).is_some())
-        || times.iter().filter_map(|k| row.get(k)).any(|v| {
-            v.as_str()
-                .is_none_or(|s| chrono::DateTime::parse_from_rfc3339(s).is_err())
-        })
-        || [
-            "id",
-            "item_id",
-            "provider",
-            "dedupe_key",
-            "action",
-            "status",
-            "src",
-            "dst",
-        ]
-        .iter()
-        .filter_map(|k| row.get(k))
-        .any(|v| !nonblank(v))
-        || ["items", "files", "destinations"]
-            .iter()
-            .filter_map(|k| row.get(k))
-            .any(|v| !names(v))
-    {
-        return false;
+    let has = |key: &str| row.get(key).is_some();
+    let evidence = if tagged {
+        if has("action") {
+            has("items")
+        } else {
+            has("status") && has("destinations")
+        }
+    } else {
+        (has("status") && (has("id") || has("item_id")))
+            || (row["action"] == "route" && has("src") && has("dst"))
+    };
+    if has_time && evidence {
+        Ok(())
+    } else {
+        Err(HoldReason::Incomplete)
     }
-    match (tagged, row.get("action")) {
-        (false, None) => {
-            nonblank(&row["status"]) && (nonblank(&row["id"]) || nonblank(&row["item_id"]))
+}
+
+// Return the original decoded object, never a reconstructed event. Each
+// held row contributes its first failure to the aggregate exactly once.
+fn classify_receipt(line: &[u8]) -> std::result::Result<Json, HoldReason> {
+    let row = receipt_object(line).map_err(|_| HoldReason::Malformed)?;
+    let tagged = match row.get("schema") {
+        Some(schema) if schema == "inbox-receipt/v1" => true,
+        Some(_) => return Err(HoldReason::UnknownSchema),
+        None => false,
+    };
+    let event = row.get("event");
+    if event.is_some_and(|value| !nonblank(value)) {
+        return Err(HoldReason::InvalidEvent);
+    }
+    if event.is_none() && !nonblank(&row["channel"]) {
+        return Err(HoldReason::MissingScope);
+    }
+    if let (Some(id), Some(item_id)) = (row.get("id"), row.get("item_id"))
+        && id != item_id
+    {
+        return Err(HoldReason::ConflictingIds);
+    }
+    if let Some(count) = row.get("count") {
+        let count = count.as_u64().ok_or(HoldReason::InvalidCount)?;
+        if let Some(items) = row.get("items") {
+            let items = items.as_array().ok_or(HoldReason::InvalidField)?;
+            if count != items.len() as u64 {
+                return Err(HoldReason::CountMismatch);
+            }
         }
-        (false, Some(action)) => {
-            action == "route" && nonblank(&row["src"]) && nonblank(&row["dst"])
+    }
+    if event.is_none() {
+        historical(&row, tagged)?;
+    }
+    Ok(row)
+}
+
+fn records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+}
+
+#[derive(Default, Serialize)]
+pub struct ReceiptDiagnostics {
+    total: usize,
+    accepted: usize,
+    events: usize,
+    historical: usize,
+    pub held: usize,
+    reasons: BTreeMap<HoldReason, usize>,
+}
+
+impl Workspace {
+    /// Inspect the entire receipt log without exposing a partial Ledger
+    /// that could be used for deduplication, writes or recovery.
+    pub fn receipt_diagnostics(&self) -> Result<ReceiptDiagnostics> {
+        check_path(&self.receipts)?;
+        let bytes = match fs::read(&self.receipts) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ReceiptDiagnostics::default()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut counts = ReceiptDiagnostics::default();
+        for line in records(&bytes) {
+            counts.total += 1;
+            match classify_receipt(line) {
+                Ok(row) if row.get("event").is_some() => counts.events += 1,
+                Ok(_) => counts.historical += 1,
+                Err(reason) => {
+                    counts.held += 1;
+                    *counts.reasons.entry(reason).or_default() += 1;
+                }
+            }
         }
-        (true, Some(_)) => row["items"].as_array().is_some_and(|items| {
-            row.get("count")
-                .is_none_or(|n| n.as_u64() == Some(items.len() as u64))
-        }),
-        (true, None) => nonblank(&row["status"]) && names(&row["destinations"]),
+        counts.accepted = counts.events + counts.historical;
+        Ok(counts)
     }
 }
 
 impl Ledger {
     pub fn parse(bytes: &[u8], kind: Log) -> Result<Self> {
-        let error = match kind {
-            Log::Receipts => Error::Receipt,
-            Log::Cursors => Error::Cursor,
-        };
         let mut rows = Vec::new();
-        for line in bytes.split(|&b| b == b'\n') {
-            if line.trim_ascii().is_empty() {
-                continue;
-            }
+        for line in records(bytes) {
             let row = match kind {
-                Log::Receipts => receipt_object(line),
-                Log::Cursors => serde_json::from_slice(line),
-            }
-            .map_err(|_| error.clone())?;
-            let valid = match kind {
-                Log::Receipts => valid_receipt(&row),
-                Log::Cursors => row["schema"] == "sync-cursor/v1" && nonblank(&row["channel"]),
+                Log::Receipts => classify_receipt(line).map_err(|_| Error::Receipt)?,
+                Log::Cursors => {
+                    let row: Json = serde_json::from_slice(line).map_err(|_| Error::Cursor)?;
+                    if row["schema"] != "sync-cursor/v1" || !nonblank(&row["channel"]) {
+                        return Err(Error::Cursor);
+                    }
+                    row
+                }
             };
-            if !valid {
-                return Err(error);
-            }
             rows.push(row);
         }
         Ok(Self {

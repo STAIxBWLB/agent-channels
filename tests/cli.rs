@@ -839,6 +839,201 @@ fn legacy_receipt_diagnostics() {
 }
 
 #[test]
+fn historical_receipt_diagnostics_count_each_row_without_disclosure() {
+    use serde_json::json;
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::write(
+        root.join("workspace.config.yaml"),
+        CONFIG.replace("_state/index.jsonl", "history/rows.jsonl"),
+    )
+    .unwrap();
+    let log = root.join("inbox/history/rows.jsonl");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let rows = [
+        r#"{"channel":"cloud","status":"done","item_id":"ex-a","action":"move","ts":"2026-01-07T10:00:00Z","dedupe_key":"example-a","files":2}"#,
+        r#"{"event":"legacy/custom","note":"SYNTHETIC_BODY"}"#,
+        r#"{"channel":"cloud","status":"done","id":"ex-b","dedupe_key":"SYNTHETIC_SECRET","received_at":"2026-01-07T10:00:00Z"}"#,
+        r#"{"channel":"cloud","status":"done","item_id":"ex-c","done_at":"2026-01-07T10:00:00Z","routed_to":"review"}"#,
+        r#"{"channel":"cloud","action":"route","id":"ex-d","status":"done","processed_at":"2026-01-07","destination":"review"}"#,
+        r#"{"channel":"cloud","action":"route","src":"incoming","dst":"review","files":2,"ts":"2026-01-07T10:00:00Z"}"#,
+    ];
+    let missing =
+        r#"{"status":"done","id":"ex-e","action":"move","completed_at":"2026-01-07T10:00:00Z"}"#;
+    let mismatch = r#"{"schema":"inbox-receipt/v1","channel":"cloud","action":"route","ts":"2026-01-07T10:00:00Z","items":["ex-f"],"count":2}"#;
+    let diagnose = |exit| {
+        let output = achan(root)
+            .args(["doctor", "--receipts", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.stderr.is_empty());
+        serde_json::from_str::<Value>(&check(output, exit)).unwrap()
+    };
+    let help = check(achan(root).args(["doctor", "--help"]).output().unwrap(), 0);
+    assert!(help.contains("--receipts"));
+    check(
+        achan(root).args(["doctor", "--receipts"]).output().unwrap(),
+        2,
+    );
+    let before = snapshot(root);
+    assert_eq!(diagnose(0)["receipts"]["total"], 0);
+    assert_eq!(before, snapshot(root));
+    for (input, historical, events, held, reasons) in [
+        (rows.join("\r\n"), 5, 1, 0, json!({})),
+        (missing.to_owned(), 0, 0, 1, json!({"missing_scope":1})),
+        (mismatch.to_owned(), 0, 0, 1, json!({"count_mismatch":1})),
+        (
+            [missing, &rows.join("\r\n"), "", mismatch].join("\r\n"),
+            5,
+            1,
+            2,
+            json!({"missing_scope":1,"count_mismatch":1}),
+        ),
+        (
+            [
+                "{SYNTHETIC_SECRET",
+                r#"{"event":"x","event":"y"}"#,
+                r#"{"event":null,"status":"done","id":"synthetic-id:0042"}"#,
+                rows[0],
+                rows[1],
+            ]
+            .join("\n"),
+            1,
+            1,
+            3,
+            json!({"malformed":2,"invalid_event":1}),
+        ),
+        (
+            [
+                r#"{"channel":"cloud","status":"done","id":"a","item_id":"b","processed_at":"2026-02-30"}"#,
+                r#"{"channel":"cloud","id":"a","status":"done","done_at":"2026-01-01T00:00:00+32:00"}"#,
+                r#"{"channel":"cloud","action":"route","src":"a","dst":"b","processed_at":"2026-02-03","files":-1}"#,
+                r#"{"channel":"cloud","id":"a","processed_at":"2026-02-03"}"#,
+                r#"{"schema":"SYNTHETIC_SECRET","event":"custom"}"#,
+                r#"{"channel":"cloud","id":" ","status":"done","processed_at":"2026-02-03"}"#,
+            ].join("\n"),
+            0, 0, 6,
+            json!({"conflicting_ids":1,"invalid_time":1,"invalid_count":1,"incomplete":1,"unknown_schema":1,"invalid_field":1}),
+        ),
+    ] {
+        fs::write(&log, input).unwrap();
+        let before = snapshot(root);
+        let ok = held == 0;
+        let counts = json!({
+            "total":historical+events+held, "accepted":historical+events,
+            "historical":historical, "events":events, "held":held, "reasons":reasons
+        });
+        let mut expected = json!({"ok":ok,"receipts":counts});
+        if !ok {
+            expected["error"] = "invalid receipt log, check each JSONL row".into();
+        }
+        assert_eq!(diagnose(i32::from(!ok)), expected);
+        for cmd in ["status", "doctor"] {
+            let text = check(
+                achan(root).args([cmd, "--json"]).output().unwrap(),
+                i32::from(!ok && cmd == "doctor"),
+            );
+            let result: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(result["ok"], ok);
+            if ok {
+                assert_eq!(result["counts"]["receipts"], historical + events);
+            }
+        }
+        assert_eq!(before, snapshot(root));
+    }
+    fs::write(&log, rows[0]).unwrap();
+    fs::create_dir_all(root.join("inbox/_state")).unwrap();
+    fs::write(root.join("inbox/_state/sync-cursors.jsonl"), rows[2]).unwrap();
+    let before = snapshot(root);
+    let result = diagnose(1);
+    assert_eq!(result["ok"], false);
+    assert!(result["error"].as_str().unwrap().contains("cursor"));
+    assert_eq!(before, snapshot(root));
+
+    // Normal doctor names the offending channel. This projection must not.
+    let config = CONFIG.replace("  root: inbox", "  root: inbox\n  owner_requests:\n    identity: test-owner\n    allowed_signers: trust/allowed_signers")
+        .replace("    cloud:", "    SYNTHETIC_SECRET:")
+        .replace("drop/cloud", "../SYNTHETIC_BODY");
+    fs::write(root.join("workspace.config.yaml"), &config).unwrap();
+    let before = snapshot(root);
+    assert_eq!(
+        diagnose(1),
+        json!({"ok":false, "error":"invalid workspace configuration, check inbox settings"})
+    );
+    assert_eq!(before, snapshot(root));
+
+    #[cfg(unix)]
+    {
+        // A regular file blocks traversal even when running as root.
+        fs::write(root.join("inbox/blocked"), BODY).unwrap();
+        fs::write(
+            root.join("workspace.config.yaml"),
+            config.replace("../SYNTHETIC_BODY", "blocked/SYNTHETIC_BODY"),
+        )
+        .unwrap();
+        let before = snapshot(root);
+        assert!(matches!(
+            achan_core::Workspace::load(root),
+            Err(achan_core::Error::DropPathIo { .. })
+        ));
+        assert_eq!(
+            diagnose(1),
+            json!({"ok":false, "error":"file operation failed, check file access and free space"})
+        );
+        assert_eq!(before, snapshot(root));
+    }
+
+    fs::remove_file(root.join("workspace.config.yaml")).unwrap();
+    let before = snapshot(root);
+    assert_eq!(
+        diagnose(1),
+        json!({"ok":false, "error":"invalid workspace configuration, check workspace.config.yaml"})
+    );
+    assert_eq!(before, snapshot(root));
+}
+
+#[test]
+fn historical_receipt_holds_block_append_and_recovery_without_mutation() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let state = root.join("inbox/_state");
+    fs::create_dir_all(&state).unwrap();
+    let log = state.join("index.jsonl");
+    let import = || {
+        achan(root)
+            .args([
+                "drop",
+                "import",
+                SECRET,
+                "--channel",
+                "cloud",
+                "--provider-id",
+                NATIVE_ID,
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    for recovering in [false, true] {
+        if recovering {
+            fs::remove_file(&log).unwrap();
+            check(import(), 0);
+        }
+        for row in [
+            r#"{"status":"done","id":"ex-e","action":"move","completed_at":"2026-01-07T10:00:00Z"}"#,
+            r#"{"schema":"inbox-receipt/v1","channel":"cloud","action":"route","ts":"2026-01-07T10:00:00Z","items":["ex-f"],"count":2}"#,
+            r#"{"channel":"cloud","action":"route","src":"a","dst":"b","files":2,"ts":"2026-01-07T10:00:00Z"}"#,
+            r#"{"channel":"cloud","status":"done","id":"synthetic-id:0042","processed_at":"2026-01-07"}"#,
+        ] {
+            fs::write(&log, row).unwrap();
+            let before = snapshot(root);
+            assert!(check(import(), 1).is_empty());
+            assert_eq!(before, snapshot(root));
+        }
+    }
+}
+
+#[test]
 fn legacy_receipt_conflict_keeps_a_lockless_workspace_untouched() {
     let tmp = fixture();
     let root = tmp.path();
