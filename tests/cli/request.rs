@@ -98,7 +98,7 @@ impl Fixture {
         cmd
     }
 
-    fn refuse(&self, mut cmd: Command, reason: &str) {
+    fn refuse(&self, mut cmd: Command, reason: &str) -> String {
         let before = snapshot(self.work.path());
         let text = check(cmd.output().unwrap(), 1);
         let result: Value = serde_json::from_str(&text).unwrap();
@@ -107,6 +107,7 @@ impl Fixture {
         assert!(result["error"].as_str().is_some_and(|msg| !msg.is_empty()));
         assert!(!text.contains("test-owner") && !text.contains(FILE));
         assert_eq!(snapshot(self.work.path()), before);
+        result["error"].as_str().unwrap().to_owned()
     }
 }
 
@@ -289,6 +290,43 @@ fn requires_separate_request_and_trust_locations() {
     }
 }
 
+#[test]
+fn unsafe_drop_errors_point_to_the_channel_entry_and_rule_without_echoing_paths() {
+    let f = Fixture::new();
+    let root = f.work.path();
+    let config = root.join("workspace.config.yaml");
+    let valid = fs::read_to_string(&config).unwrap();
+    for (path, rule) in [
+        ("/SYNTHETIC_SECRET", "relative"),
+        ("../SYNTHETIC_SECRET", "relative"),
+        ("requests/nested", "requests"),
+        ("_state", "state"),
+        ("items/pending/drop", "pending"),
+        ("items/done", "terminal"),
+        ("items/rejected/drop", "terminal"),
+    ] {
+        fs::write(
+            &config,
+            valid.replace("drop/cloud", &format!("drop/cloud, {path}")),
+        )
+        .unwrap();
+        let before = snapshot(root);
+        let message = f.refuse(f.command(FILE), "configuration");
+        assert!(message.contains("inbox.channels.cloud.drop_paths[1]"));
+        assert!(message.contains(rule));
+        for (cmd, code) in [("doctor", 1), ("status", 0)] {
+            let text = check(achan(root).args([cmd, "--json"]).output().unwrap(), code);
+            let result: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["error"], message);
+        }
+        assert_eq!(before, snapshot(root));
+    }
+    // Without the opt-in policy, preserve the existing workspace behavior.
+    fs::write(&config, CONFIG.replace("drop/cloud", "/SYNTHETIC_SECRET")).unwrap();
+    check(achan(root).arg("doctor").output().unwrap(), 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn refuses_symlinks_non_files_and_unavailable_verifiers() {
@@ -322,5 +360,15 @@ fn refuses_symlinks_non_files_and_unavailable_verifiers() {
     let drop_dir = f.work.path().join("inbox/drop");
     fs::create_dir(&drop_dir).unwrap();
     symlink(f.file(""), drop_dir.join("incoming")).unwrap();
-    f.refuse(f.command(FILE), "configuration");
+    let message = f.refuse(f.command(FILE), "configuration");
+    assert!(message.contains("inbox.channels.incoming.drop_paths[0]"));
+    assert!(message.contains("symlink"));
+    let out = achan(f.work.path())
+        .args(["request", "intake", FILE])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("inbox.channels.incoming.drop_paths[0]"));
+    assert!(error.contains("symlink"));
+    assert!(check(out, 1).is_empty());
 }
