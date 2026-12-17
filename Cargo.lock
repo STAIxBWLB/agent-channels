@@ -10,6 +10,7 @@ dependencies = [
  "achan-meeting",
  "achan-ocr",
  "achan-sanitize",
+ "chrono",
  "clap",
  "crc32fast",
  "image",

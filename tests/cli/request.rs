@@ -1,4 +1,5 @@
 use super::*;
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
@@ -35,9 +36,14 @@ fn generate(dir: &Path, name: &str) {
 }
 
 fn document() -> Value {
+    let created = Utc::now();
+    timed_document(created, created + TimeDelta::minutes(10))
+}
+
+fn timed_document(created: DateTime<Utc>, expires: DateTime<Utc>) -> Value {
     json!({
         "schema":"owner-request/v1", "id":NATIVE_ID, "identity":"test-owner",
-        "created_at":"2025-01-01T00:00:00Z", "expires_at":"2099-01-01T00:00:00Z",
+        "created_at":created.to_rfc3339(), "expires_at":expires.to_rfc3339(),
         "forwarded":false, "edited":false, "content":BODY,
         "fingerprint":format!("sha256:{:x}", Sha256::digest(BODY.as_bytes()))
     })
@@ -161,8 +167,8 @@ fn records_once_across_races_renames_and_resigning() {
     fs::copy(f.file(FILE), f.file("copy.json")).unwrap();
     fs::copy(f.file("sample.json.sig"), f.file("copy.json.sig")).unwrap();
     f.refuse(f.command("copy.json"), "duplicate");
-    let mut revised = document();
-    revised["expires_at"] = json!("2098-01-01T00:00:00Z");
+    let now = Utc::now();
+    let mut revised = timed_document(now, now + TimeDelta::minutes(5));
     f.sign(&revised, "owner", NAMESPACE);
     f.refuse(f.command(FILE), "duplicate");
     revised["content"] = json!(SECRET);
@@ -250,10 +256,6 @@ fn rejects_unattributed_foreign_edited_and_forwarded_input_without_writes() {
         ("identity", json!("foreign"), "unauthorized"),
         ("forwarded", json!(true), "forwarded"),
         ("edited", json!(true), "edited"),
-        ("expires_at", json!("2025-01-02T00:00:00Z"), "expired"),
-        ("expires_at", json!("2025-01-01T00:00:00Z"), "malformed"),
-        ("expires_at", json!("2024-12-31T23:59:59Z"), "malformed"),
-        ("created_at", json!("2098-01-01T00:00:00Z"), "future"),
         ("created_at", json!("bad-time"), "malformed"),
         ("extra", json!(SECRET), "malformed"),
     ] {
@@ -262,6 +264,31 @@ fn rejects_unattributed_foreign_edited_and_forwarded_input_without_writes() {
         f.sign(&changed, "owner", NAMESPACE);
         f.refuse(f.command(FILE), reason);
     }
+}
+
+#[test]
+fn enforces_one_hour_lifetime_without_rounding_or_consuming_refused_ids() {
+    let f = Fixture::new();
+    let now = Utc::now();
+    let minute = TimeDelta::minutes(1);
+    for (created, expires, reason) in [
+        (now - minute * 2, now - minute, "expired"),
+        (now, now, "malformed"),
+        (now, now - minute, "malformed"),
+        (now + minute * 5, now + minute * 10, "future"),
+    ] {
+        f.sign(&timed_document(created, expires), "owner", NAMESPACE);
+        f.refuse(f.command(FILE), reason);
+    }
+    let limit = now + TimeDelta::seconds(3600);
+    for excess in [TimeDelta::seconds(1), TimeDelta::nanoseconds(1)] {
+        f.sign(&timed_document(now, limit + excess), "owner", NAMESPACE);
+        let message = f.refuse(f.command(FILE), "lifetime_too_long");
+        assert!(message.contains("1 hour"));
+    }
+    f.sign(&timed_document(now, limit), "owner", NAMESPACE);
+    check(f.command(FILE).output().unwrap(), 0);
+    f.refuse(f.command(FILE), "duplicate");
 }
 
 #[test]
