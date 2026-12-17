@@ -301,12 +301,16 @@ tests an invented key against each dictionary in the [role table](../crates/acha
   duplicate definitions and invalid offsets block copying (`object_stream`).
   Other structural errors use `pdf_structure`. The role checks still
   block `PieceInfo`, including inside compressed objects.
-- An object stream member can be an alias (a single indirect reference).
-  Its target must be a non-alias object defined and selected in the same
-  revision, with the exact generation. Alias chains, cycles, missing targets
-  and later replacements block copying (`object_stream`). After removing
-  metadata, the writer redirects each remaining reference to the target
-  and omits all alias objects from the classic copy.
+- A classic object or a compressed object stream member can be an alias
+  (a single indirect reference). It must point directly to an existing
+  non-alias object with the exact generation. Chains, cycles and missing
+  targets block copying. A failure involving only ordinary aliases uses
+  `pdf_structure`, even if the file contains an unrelated object stream.
+  A failure involving a compressed alias uses `object_stream`. Its target
+  must be defined and selected in the same revision and cannot be replaced
+  later. Re-export with direct references to valid targets and inspect the
+  new PDF again. After removing metadata, the writer redirects each
+  remaining reference to the target and omits all aliases from the copy.
 - Structural streams share the 64 MiB expansion budget with any enclosing
   ZIP archive. Limits include 16,384 objects counting compressed members,
   object numbers up to
