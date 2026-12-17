@@ -63,11 +63,21 @@ fn digest(value: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(value.as_bytes()))
 }
 
+fn object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    // Derived structs also accept positional arrays. Both formats here
+    // require named fields, and direct deserialization rejects duplicates.
+    if bytes.trim_ascii_start().first() != Some(&b'{') {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
 impl OwnerRequest {
     fn validate(&self, policy: &RequestPolicy) -> Result<(), RequestError> {
         if self.schema != "owner-request/v1"
             || self.id.trim().is_empty()
             || self.id != self.id.trim()
+            || self.id.chars().any(char::is_control)
             || self.content.trim().is_empty()
         {
             return Err(Malformed);
@@ -106,14 +116,16 @@ fn regular(path: &Path, error: RequestError) -> Result<File, RequestError> {
     if !metadata.is_file() {
         return Err(error);
     }
+    let file = File::open(path).map_err(|_| error)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() != 1 {
+        let opened = file.metadata().map_err(|_| error)?;
+        if opened.nlink() != 1 || opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
             return Err(error);
         }
     }
-    File::open(path).map_err(|_| error)
+    Ok(file)
 }
 
 fn read_once(path: &Path, limit: u64, error: RequestError) -> Result<Vec<u8>, RequestError> {
@@ -166,11 +178,7 @@ fn verify(policy: &RequestPolicy, signature: &Path, bytes: &[u8]) -> Result<(), 
         let status = child.wait().map_err(|_| VerifierUnavailable)?;
         Ok(status.success() && written.is_ok())
     };
-    if run("verify")? {
-        return Ok(());
-    }
-    // A failed verify can only lead to a refusal. Distinguish an older
-    // ssh-keygen from a foreign key or a signature over different bytes.
+    // Check support independently of the exit status for a particular file.
     let usage = keygen()
         .arg("-?")
         .stderr(Stdio::piped())
@@ -179,6 +187,11 @@ fn verify(policy: &RequestPolicy, signature: &Path, bytes: &[u8]) -> Result<(), 
     if !String::from_utf8_lossy(&usage.stderr).contains("-Y verify") {
         return Err(VerifierUnavailable);
     }
+    if run("verify")? {
+        return Ok(());
+    }
+    // A signature from a foreign key can be intact. This diagnostic
+    // distinguishes it from a byte mismatch and can never grant access.
     if run("check-novalidate")? {
         Err(Unauthorized)
     } else {
@@ -217,7 +230,7 @@ fn history(path: &Path, id_hash: &str) -> Result<Vec<u8>, RequestError> {
     let rows = bytes.strip_suffix(b"\n").ok_or(Ledger)?;
     let mut seen = HashSet::new();
     for line in rows.split(|&byte| byte == b'\n') {
-        let row: ReplayEntry = serde_json::from_slice(line).map_err(|_| Ledger)?;
+        let row: ReplayEntry = object(line).ok_or(Ledger)?;
         if !valid_digest(&row.id_hash)
             || !valid_digest(&row.fingerprint)
             || DateTime::parse_from_rfc3339(&row.recorded_at).is_err()
@@ -250,11 +263,18 @@ impl Workspace {
         }
         let dir = self.root.join("requests");
         let bytes = read_once(&dir.join(name), 1024 * 1024, Location)?;
-        let request: OwnerRequest = serde_json::from_slice(&bytes).map_err(|_| Malformed)?;
+        let request: OwnerRequest = object(&bytes).ok_or(Malformed)?;
         request.validate(policy)?;
         verify(policy, &dir.join(format!("{name}.sig")), &bytes)?;
-        request.check_time(Utc::now())?;
+        self.record_request(request, Utc::now)
+    }
 
+    fn record_request(
+        &self,
+        request: OwnerRequest,
+        now: impl Fn() -> DateTime<Utc>,
+    ) -> Result<(), RequestError> {
+        request.check_time(now())?;
         let id_hash = digest(&request.id);
         let ledger = self.state.join(LEDGER);
         // A copied history may have no lock yet. Refuse a replay or damage
@@ -269,13 +289,58 @@ impl Workspace {
         let entry = ReplayEntry {
             id_hash,
             fingerprint: request.fingerprint.clone(),
-            recorded_at: Utc::now().to_rfc3339(),
+            recorded_at: now().to_rfc3339(),
         };
         serde_json::to_writer(&mut next, &entry).map_err(|_| Io)?;
         next.write_all(b"\n").map_err(|_| Io)?;
         next.as_file().sync_all().map_err(|_| Io)?;
-        request.check_time(Utc::now())?;
+        request.check_time(now())?;
         next.persist(ledger).map_err(|_| Io)?;
         sync_dir(&self.state).map_err(|_| Io)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, fs};
+
+    #[test]
+    fn checks_skew_and_expiry_again_before_publishing_the_ledger() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("workspace.config.yaml"),
+            include_str!("../../../tests/fixtures/workspace.config.yaml"),
+        )
+        .unwrap();
+        let workspace = Workspace::load(root.path()).unwrap();
+        let created: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        let expiry = created + TimeDelta::minutes(1);
+        let request = OwnerRequest {
+            schema: "owner-request/v1".into(),
+            id: "sample".into(),
+            identity: "test-owner".into(),
+            created_at: created.to_rfc3339(),
+            expires_at: expiry.to_rfc3339(),
+            forwarded: false,
+            edited: false,
+            content: "sample".into(),
+            fingerprint: digest("sample"),
+        };
+        assert_eq!(
+            request.check_time(created - TimeDelta::seconds(31)),
+            Err(Future)
+        );
+        assert_eq!(request.check_time(created - TimeDelta::seconds(30)), Ok(()));
+        let clock = Cell::new(created);
+        let result = workspace.record_request(request, || {
+            let now = clock.get();
+            clock.set(now + TimeDelta::seconds(30));
+            now
+        });
+        assert_eq!(result, Err(Expired));
+        assert!(!workspace.state.join(LEDGER).exists());
+        assert_eq!(fs::read_dir(&workspace.state).unwrap().count(), 1);
+        assert!(workspace.state.join("achan.lock").is_file());
     }
 }

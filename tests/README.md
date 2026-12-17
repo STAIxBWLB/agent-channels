@@ -33,6 +33,26 @@ and verify that a rejected protocol version keeps its JSON type in the
 error response. A retry with a supported version succeeds.
 The Unix cases include links to an external file, directory and config.
 
+## Signed owner requests
+
+Run the CLI cases with `cargo test --locked --offline -p achan-cli --test cli -- request:: --test-threads=2`.
+They need local OpenSSH with `ssh-keygen -Y sign` and `-Y verify`. Each
+fixture creates disposable Ed25519 keys in a temporary directory, disables
+agent use and signs only synthetic JSON. No keys are checked in.
+
+For #29 AC1 the tests compare workspace snapshots around refusals, including
+missing and foreign signatures, wrong namespace, edits, signed forwarding
+flags, invalid times, path overlap, damaged history and malformed objects.
+Unix cases also cover symlinks and an absent or unsupported verifier.
+For AC2 two CLI processes race on one signed ID. Exactly one records it.
+Copying the files or signing changes under that ID still yields `duplicate`.
+The ledger and diagnostics exclude request text, raw IDs and keys.
+
+Run `cargo test --locked --offline -p achan-core -- request:: --test-threads=2`
+for the clock boundary and expiry just before ledger replacement. The Linux
+CLI job exercises OpenSSH. The Windows core job uses only the clock test
+for this feature and requires no SSH installation.
+
 ## Channel status and Inbox refresh
 
 Run the CLI checks and API 1 panel test from the repository root with

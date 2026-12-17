@@ -322,7 +322,7 @@ fn request_reason(error: RequestError) -> &'static str {
             "Forwarded request refused. Obtain the original directly from the owner."
         }
         RequestError::Edited => {
-            "Content or signature mismatch. Check the original bytes, fingerprint and signing namespace."
+            "Edited request or signature mismatch. Check the original bytes, fingerprint and signing namespace."
         }
         RequestError::Future => "Request creation time is in the future. Check the clocks.",
         RequestError::Expired => "Request expired. Obtain a fresh signed request.",
@@ -466,7 +466,10 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     let message = request_reason(e);
-                    report.bullet(MarkerName::Fail, message, false);
+                    if !args.json {
+                        diagnostic(Some(&args), message);
+                        return ExitCode::FAILURE;
+                    }
                     (json!({"ok":false, "reason":e, "error":message}), true)
                 }
             }

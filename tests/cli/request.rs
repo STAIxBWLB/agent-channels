@@ -73,11 +73,15 @@ impl Fixture {
     }
 
     fn sign(&self, doc: &Value, key: &str, namespace: &str) {
+        self.sign_bytes(&doc.to_string(), key, namespace);
+    }
+
+    fn sign_bytes(&self, bytes: &str, key: &str, namespace: &str) {
         let sig = self.file("sample.json.sig");
         if sig.exists() {
             fs::remove_file(sig).unwrap();
         }
-        fs::write(self.file(FILE), doc.to_string()).unwrap();
+        fs::write(self.file(FILE), bytes).unwrap();
         assert!(
             keygen(self.keys.path())
                 .args(["-Y", "sign", "-f", key, "-n", namespace])
@@ -141,6 +145,12 @@ fn records_once_across_races_renames_and_resigning() {
     assert_eq!(snapshot(&root.join("inbox/requests")), original);
     let log = fs::read_to_string(root.join(LEDGER)).unwrap();
     assert_eq!(log.lines().count(), 1);
+    let entry: Value = serde_json::from_str(&log).unwrap();
+    assert_eq!(entry["fingerprint"], document()["fingerprint"]);
+    assert_eq!(
+        entry["id_hash"],
+        format!("sha256:{:x}", Sha256::digest(NATIVE_ID.as_bytes()))
+    );
     for private in [BODY, NATIVE_ID, "test-owner", FILE] {
         assert!(!log.contains(private));
     }
@@ -154,14 +164,66 @@ fn records_once_across_races_renames_and_resigning() {
     revised["expires_at"] = json!("2098-01-01T00:00:00Z");
     f.sign(&revised, "owner", NAMESPACE);
     f.refuse(f.command(FILE), "duplicate");
+    revised["content"] = json!(SECRET);
+    revised["fingerprint"] = json!(format!("sha256:{:x}", Sha256::digest(SECRET.as_bytes())));
+    f.sign(&revised, "owner", NAMESPACE);
+    f.refuse(f.command(FILE), "duplicate");
+    revised = document();
     revised["id"] = json!("second");
     f.sign(&revised, "owner", NAMESPACE);
     check(f.command(FILE).output().unwrap(), 0);
     let next = fs::read_to_string(root.join(LEDGER)).unwrap();
     assert!(next.starts_with(&log));
     assert_eq!(next.lines().count(), 2);
-    fs::write(root.join(LEDGER), format!("{next}broken")).unwrap();
-    f.refuse(f.command(FILE), "ledger");
+    for broken in [
+        format!("{next}broken"),
+        format!("{log}{log}"),
+        String::new(),
+    ] {
+        fs::write(root.join(LEDGER), broken).unwrap();
+        f.refuse(f.command(FILE), "ledger");
+    }
+}
+
+#[test]
+fn requires_named_fields_once_and_explains_refusals_without_echoing_input() {
+    let f = Fixture::new();
+    let root = f.work.path();
+    let help = check(
+        achan(root)
+            .args(["request", "intake", "--help"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(help.contains("request intake <file.json>"));
+    let doc = document();
+    let array = json!([
+        doc["schema"],
+        doc["id"],
+        doc["identity"],
+        doc["created_at"],
+        doc["expires_at"],
+        false,
+        false,
+        doc["content"],
+        doc["fingerprint"]
+    ]);
+    let duplicate = doc.to_string().replacen('{', r#"{"forwarded":true,"#, 1);
+    for bytes in [array.to_string(), duplicate] {
+        f.sign_bytes(&bytes, "owner", NAMESPACE);
+        f.refuse(f.command(FILE), "malformed");
+    }
+    let before = snapshot(root);
+    let out = achan(root)
+        .args(["request", "intake", FILE])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("Invalid request record") && error.contains("Check the schema"));
+    assert!(!error.contains(FILE) && !error.contains("test-owner"));
+    assert!(check(out, 1).is_empty());
+    assert_eq!(before, snapshot(root));
 }
 
 #[test]
@@ -182,11 +244,14 @@ fn rejects_unattributed_foreign_edited_and_forwarded_input_without_writes() {
     f.sign(&doc, "owner", NAMESPACE);
     f.refuse(f.command(FILE), "edited");
     for (field, value, reason) in [
+        ("id", json!(" "), "malformed"),
+        ("schema", json!("owner-request/v2"), "malformed"),
         ("identity", json!("foreign"), "unauthorized"),
         ("forwarded", json!(true), "forwarded"),
         ("edited", json!(true), "edited"),
         ("expires_at", json!("2025-01-02T00:00:00Z"), "expired"),
         ("expires_at", json!("2025-01-01T00:00:00Z"), "malformed"),
+        ("expires_at", json!("2024-12-31T23:59:59Z"), "malformed"),
         ("created_at", json!("2098-01-01T00:00:00Z"), "future"),
         ("created_at", json!("bad-time"), "malformed"),
         ("extra", json!(SECRET), "malformed"),
@@ -254,4 +319,8 @@ fn refuses_symlinks_non_files_and_unavailable_verifiers() {
         fs::remove_dir(&file).unwrap();
         fs::rename(&saved, &file).unwrap();
     }
+    let drop_dir = f.work.path().join("inbox/drop");
+    fs::create_dir(&drop_dir).unwrap();
+    symlink(f.file(""), drop_dir.join("incoming")).unwrap();
+    f.refuse(f.command(FILE), "configuration");
 }

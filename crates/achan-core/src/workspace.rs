@@ -212,7 +212,12 @@ impl Workspace {
                     .channels
                     .values()
                     .flat_map(|c| &c.drop_paths)
-                    .any(|p| !relative(p) || overlaps(p, requests) || overlaps(p, &state))
+                    .any(|p| {
+                        !relative(p)
+                            || overlaps(p, requests)
+                            || overlaps(p, &state)
+                            || check_path(&dir.join(p)).is_err()
+                    })
             {
                 return Err(Error::Config);
             }
