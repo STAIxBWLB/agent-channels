@@ -92,6 +92,12 @@ export GIT_DIR
 mkdir -p "$work/bin" "$work/tested/dist" "$work/tested/evidence"
 mkdir "$work/scripts"
 cp scripts/{check-versions.sh,draft-release.sh,verify-release.py} "$work/scripts/"
+mkdir "$work/console"
+cp console/plugin.ts "$work/console/"
+grep -Fq "version: \"$version\"," console/plugin.ts || {
+  echo "Console version mismatch. Update console/plugin.ts to $version." >&2
+  exit 1
+}
 cp Cargo.toml "$work/"
 cat > "$work/bin/gh" <<'FAKE'
 #!/usr/bin/env bash
@@ -162,6 +168,7 @@ for system in ("apple-darwin", "unknown-linux-gnu"):
             for name, data, mode in [
                 ("achan", b"fixture", 0o755),
                 ("LICENSE", b"Third-party notices for achan\nRust standard library\nstaix-cli-output", 0o644),
+                ("console/plugin.ts", Path("console/plugin.ts").read_bytes(), 0o644),
             ]:
                 item = tarfile.TarInfo(name)
                 item.size, item.mode = len(data), mode
@@ -175,6 +182,11 @@ PY
 
 verify=(scripts/verify-release.py "$rc" tested/dist --evidence tested/evidence)
 test "$("${verify[@]}")" = signed=true
+cp console/plugin.ts original
+echo changed >> console/plugin.ts
+reject "${verify[@]}"
+grep -q "Console plugin differs" "$work/rejected"
+mv original console/plugin.ts
 proof=tested/evidence/aarch64-apple-darwin
 sed 's/signed=true/signed=false/' "$proof" > unsigned
 mv unsigned "$proof"

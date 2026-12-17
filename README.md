@@ -63,8 +63,24 @@ Suite installs only the binary from the published `achan` v0.1.0 release,
 which predates the manifest command.
 
 With a [source build](#standalone-from-source), run `achan manifest --json`
-to print the tool name, package version and read-only MCP tools without a
-workspace. Agent Suite manages host registration.
+to print the tool name, package version, read-only MCP tools and console
+plugin declaration without a workspace. Agent Suite manages host registration.
+
+## Channel status
+
+Run `achan --workspace samples status --channels --json` to see pending
+items, receipt rows and cursor rows as counts for each configured channel.
+Channels with no activity have zero counts. Rows without a configured
+channel still count toward the totals in `achan status`. The latest valid
+RFC 3339 cursor `last_run_at` is shown in UTC, or as `null` if unavailable.
+The report omits item IDs, message text, paths and account details.
+
+For packages that include `console/plugin.ts`, set `ACHAN_WORKSPACE` to
+the absolute path of a workspace you control before starting Agent Console.
+The read-only **Channels** panel runs the packaged CLI on each console
+snapshot. It accepts no workspace override from the browser. Keep the
+workspace and its links stable during reads. The panel has no import or
+delivery actions. The published v0.1.0 archive predates this panel.
 
 ## Read-only MCP
 

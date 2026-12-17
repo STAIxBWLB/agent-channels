@@ -1,5 +1,5 @@
 //! Read-only MCP over stdio. Never print diagnostics or CLI reports to stdout.
-use achan_core::Workspace;
+use super::read_workspace;
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Read, Write},
@@ -42,19 +42,6 @@ fn list() -> Value {
         })
         .collect();
     json!({"tools":tools})
-}
-
-fn workspace(root: &Path) -> achan_core::Result<Workspace> {
-    // The core loader checks paths inside the config. Also check the config
-    // itself before reading it, including on subsequent requests.
-    if !root
-        .join("workspace.config.yaml")
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file())
-    {
-        return Err(achan_core::Error::Config);
-    }
-    Workspace::load(root)
 }
 
 #[derive(Clone, Copy)]
@@ -103,11 +90,11 @@ fn call(root: &Path, params: &Value) -> Result<Value, RpcError> {
         // Do not follow the launch directory if it has since become a link.
         _ if !root.canonicalize().is_ok_and(|current| current == root) =>
             Err("Workspace moved or unavailable. Check the root and restart the server."),
-        STATUS if args.is_empty() => workspace(root)
+        STATUS if args.is_empty() => read_workspace(root)
             .and_then(|ws| ws.inspect())
             .map(|report| json!(report))
             .map_err(|_| "Cannot verify inbox counts. Check configuration and receipts with achan doctor."),
-        PENDING if args.is_empty() => workspace(root)
+        PENDING if args.is_empty() => read_workspace(root)
             .and_then(|ws| ws.pending_ids())
             .map(|ids| json!({"count":ids.len(), "ids":ids}))
             .map_err(|_| "Cannot list pending IDs. Check inbox records and receipts with achan doctor."),

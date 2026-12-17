@@ -8,7 +8,8 @@ are available.
 
 `manifest_matches_suite_schema` checks the CLI output against the
 [pinned schema](fixtures/tool-manifest-v1.schema.json) and requires exactly
-`name`, `version` and the read-only `mcp` declaration. The schema comes from
+`name`, `version`, the read-only `mcp` declaration and `consolePlugin`.
+The schema comes from
 [Agent Suite v0.1.28](https://github.com/STAIxBWLB/agent-suite/blob/86fc9b3c0c9d0e15fe925f0056f8406607f4bb43/contracts/tool-manifest-v1.schema.json)
 at commit `86fc9b3c0c9d0e15fe925f0056f8406607f4bb43` with SHA-256
 `9a5fb8a1c8a01ff842f07d8c9c8678269e2a93c392dbc07939ce4d869733e632`.
@@ -31,6 +32,35 @@ The session tests distinguish invalid initialization from an unknown method
 and verify that a rejected protocol version keeps its JSON type in the
 error response. A retry with a supported version succeeds.
 The Unix cases include links to an external file, directory and config.
+
+## Channel status and Inbox refresh
+
+Run the CLI checks and API 1 panel test from the repository root with
+Rust 1.93 and Bun 1.4.4. No console registration is needed.
+
+```sh
+CARGO_BUILD_JOBS=2 cargo test --locked --offline -p achan-cli --test cli -- channel_status manifest_matches_suite_schema --test-threads=2
+bun test tests/console.test.ts
+```
+
+The CLI checks use a custom queue and cursor path, mixed timestamp
+offsets, a malformed time, unassigned rows and a missing receipt. They
+compare all workspace bytes before and after each read. The panel test
+stages the debug binary beside the declared module in a temporary package,
+imports a synthetic file, and renders the browser module with a test host.
+It checks the launch workspace, counts, UTC time, action refusal and error
+display. Only the console requests snapshots.
+
+To check desktop refresh separately, create a temporary workspace with
+`tests/fixtures/workspace.config.yaml`, an empty `inbox/items/pending`
+and a synthetic `sample.txt` at the workspace root, outside the watched
+drop paths. Start Maru's Inbox watcher on that workspace. Confirm a file
+created directly under pending produces an `inbox://file_events` batch.
+From the temporary root run `achan drop import sample.txt --channel incoming --json`.
+Check for a new pending manifest and a separate event batch within five
+seconds, then repeat the direct-file control. Check that the open Inbox
+refreshes without a manual rescan. A successful CLI read alone does not
+establish desktop refresh.
 
 ## Historical receipts without an event
 
@@ -406,8 +436,9 @@ dictionaries point directly to their targets.
 
 Run `scripts/test-release.sh v0.1.0-rc.1` from the repository root. The
 test uses synthetic archives and a fake GitHub CLI. It checks mismatched
-versions, missing signing values, checksum and smoke evidence failures,
-draft differences, moved tags and the stable publication decision.
+versions, changed console plugin bytes, missing signing values, checksum
+and smoke evidence failures, draft differences, moved tags and the stable
+publication decision.
 Fake signing tools check the Developer ID and notarization requirements,
 immediate and delayed ticket availability, a missing ticket and a rejected
 signature. The test creates no tag or release.

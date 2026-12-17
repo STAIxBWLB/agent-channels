@@ -25,12 +25,15 @@ def verify(directory, stem):
     require(checksum.read_bytes() == f"{digest}  {archive.name}\n".encode(),
             f"Incorrect checksum or filename for {stem}")
     with tarfile.open(archive, "r:gz") as tar:
-        require(tar.getnames() == ["achan", "LICENSE"], "Unexpected archive members")
-        for member, mode in zip(tar.getmembers(), (0o755, 0o644)):
+        plugin = "console/plugin.ts"
+        require(tar.getnames() == ["achan", "LICENSE", plugin], "Unexpected archive members")
+        for member, mode in zip(tar.getmembers(), (0o755, 0o644, 0o644)):
             require(member.isfile() and member.size > 0 and member.mode == mode
                     and member.uid == member.gid == 0
                     and member.uname == member.gname == "root"
                     and not member.pax_headers, "Unexpected metadata for " + member.name)
+        require(tar.extractfile(plugin).read() == (Path(__file__).resolve().parents[1] / plugin).read_bytes(),
+                "Console plugin differs from the release source. Rebuild the archive.")
         license_text = tar.extractfile("LICENSE").read()
         require(b"Third-party notices for achan" in license_text and
                 b"Rust standard library" in license_text and b"staix-cli-output" in license_text,

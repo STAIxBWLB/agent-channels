@@ -105,6 +105,7 @@ fn manifest_matches_suite_schema() {
             value,
             serde_json::json!({
                 "name":"achan", "version":env!("CARGO_PKG_VERSION"),
+                "consolePlugin":{"api":1,"path":"console/plugin.ts"},
                 "mcp":{"server":"achan","tools":[
                     {"name":"achan_status","readOnly":true},
                     {"name":"achan_pending","readOnly":true},
@@ -114,6 +115,98 @@ fn manifest_matches_suite_schema() {
         );
         assert!(snapshot(tmp.path()).is_empty());
     }
+}
+
+#[test]
+fn channel_status_is_read_only_and_projects_only_counts_and_times() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let help = check(achan(root).args(["status", "--help"]).output().unwrap(), 0);
+    assert!(help.contains("--channels --json"));
+    let human = achan(root).args(["status", "--channels"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&human.stderr).contains("--channels --json"));
+    assert!(check(human, 2).is_empty());
+    fs::write(
+        root.join("workspace.config.yaml"),
+        CONFIG.replace("items/pending", "queue").replace(
+            "    receipts:",
+            "    cursors: history/runs.jsonl\n    receipts:",
+        ),
+    )
+    .unwrap();
+    let read = || {
+        let before = snapshot(root);
+        let text = check(
+            achan(root)
+                .args(["status", "--channels", "--json"])
+                .output()
+                .unwrap(),
+            0,
+        );
+        assert_eq!(snapshot(root), before);
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    assert_eq!(
+        read(),
+        serde_json::json!({"ok":true,"channels":[
+            {"channel":"cloud","pending":0,"receipts":0,"cursors":0,"last_run_at":null},
+            {"channel":"incoming","pending":0,"receipts":0,"cursors":0,"last_run_at":null}
+        ]})
+    );
+
+    assert!(import_file(root).contains("imported"));
+    let log = root.join("inbox/_state/index.jsonl");
+    let mut rows = fs::read_to_string(&log).unwrap();
+    rows.push_str(
+        r#"{"channel":"cloud","id":"SYNTHETIC_SECRET","at":"2026-01-01T10:00:00Z","status":"done"}
+{"event":"reroute","note":"SYNTHETIC_BODY"}
+{"event":"legacy","channel":"SYNTHETIC_SECRET"}"#,
+    );
+    fs::write(&log, rows).unwrap();
+    fs::create_dir(root.join("inbox/history")).unwrap();
+    fs::write(root.join("inbox/history/runs.jsonl"), r#"{"schema":"sync-cursor/v1","channel":"cloud","last_run_at":"2026-01-02T02:00:00+02:00","account":"SYNTHETIC_SECRET"}
+{"schema":"sync-cursor/v1","channel":"cloud","last_run_at":"2026-01-02T08:00:00+09:00"}
+{"schema":"sync-cursor/v1","channel":"cloud","last_run_at":"SYNTHETIC_BODY"}
+{"schema":"sync-cursor/v1","channel":"incoming","seen_ids":["SYNTHETIC_SECRET"]}
+{"schema":"sync-cursor/v1","channel":"SYNTHETIC_BODY","last_run_at":"2026-01-03T00:00:00Z"}"#).unwrap();
+    assert_eq!(
+        read(),
+        serde_json::json!({"ok":true,"channels":[
+            {"channel":"cloud","pending":0,"receipts":1,"cursors":3,"last_run_at":"2026-01-02T00:00:00Z"},
+            {"channel":"incoming","pending":1,"receipts":1,"cursors":1,"last_run_at":null}
+        ]})
+    );
+
+    fs::remove_file(log).unwrap();
+    let error = read();
+    assert_eq!(error["ok"], false);
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("no intake receipt")
+    );
+    assert!(error.get("channels").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn channel_status_rejects_linked_configuration() {
+    let tmp = fixture();
+    let other = fixture();
+    let config = tmp.path().join("workspace.config.yaml");
+    fs::remove_file(&config).unwrap();
+    std::os::unix::fs::symlink(other.path().join("workspace.config.yaml"), config).unwrap();
+    let text = check(
+        achan(tmp.path())
+            .args(["status", "--channels", "--json"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let error: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(error["ok"], false);
+    assert!(error.get("channels").is_none());
 }
 
 #[test]
