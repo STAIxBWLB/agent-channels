@@ -338,6 +338,9 @@ fn request_reason(error: RequestError) -> &'static str {
         RequestError::Edited => {
             "Edited request or signature mismatch. Check the original bytes, fingerprint and signing namespace."
         }
+        RequestError::LifetimeTooLong => {
+            "Request lifetime exceeds 1 hour. Sign a fresh request with a shorter validity period."
+        }
         RequestError::Future => "Request creation time is in the future. Check the clocks.",
         RequestError::Expired => "Request expired. Obtain a fresh signed request.",
         RequestError::Unattributed => {

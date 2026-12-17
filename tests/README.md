@@ -43,6 +43,10 @@ agent use and signs only synthetic JSON. No keys are checked in.
 For #29 AC1 the tests compare workspace snapshots around refusals, including
 missing and foreign signatures, wrong namespace, edits, signed forwarding
 flags, invalid times, path overlap, damaged history and malformed objects.
+Signed fixtures use the current UTC time. The lifetime test rejects 3600
+seconds plus one second or one nanosecond, accepts exactly 3600 seconds
+with the same ID, then refuses replay. Expired and future requests use
+short intervals to exercise their own refusal reasons.
 Unix cases also cover symlinks and an absent or unsupported verifier.
 For AC2 two CLI processes race on one signed ID. Exactly one records it.
 Copying the files or signing changes under that ID still yields `duplicate`.

@@ -164,8 +164,11 @@ final newline, with `ssh-keygen -Y sign` in namespace `achan-owner-request`.
 ```
 
 Times use RFC 3339. Creation may be at most 30 seconds ahead. Expiry
-must follow creation and still be in the future at commit. The configured
-principal must match the signed identity and verify the exact file bytes.
+must be later than creation and at most **1 hour (3600 seconds)** after it.
+A longer lifetime returns `lifetime_too_long`. The clock skew allowance
+does not extend this limit. A request that expires before or at commit
+returns `expired`. The configured principal must match the signed identity
+and verify the exact file bytes.
 Sender names and local process markers grant no access. Either flag set
 to true blocks intake. A signature cannot distinguish the first arrival
 of a byte-for-byte copy of a valid signed pair from the original.
@@ -174,10 +177,11 @@ Success returns `{"ok":true,"outcome":"recorded"}` (exit 0). Under the
 workspace lock, achan records the SHA-256 hash of the signed ID, content
 fingerprint and recording time in `owner-requests.jsonl` under the state
 directory (default `_state/`). Preserve this history. Deleting it or restoring
-an older copy can allow replays. The same ID is refused even after renaming
-or signing again. A fresh signed ID may carry the same content. Refusals
-return `ok: false`, a reason and guidance (exit 1). For an I/O error, check
-the ledger before retrying because the replacement may already have happened.
+an older copy can allow replays until expiry. The same ID is refused even
+after renaming or signing again. A fresh signed ID may carry the same
+content. Refusals return `ok: false`, a reason and guidance (exit 1).
+For an I/O error, check the ledger before retrying because the replacement
+may already have happened.
 
 ## Offline OCR on macOS
 

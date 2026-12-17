@@ -27,6 +27,7 @@ pub enum RequestError {
     Malformed,
     Forwarded,
     Edited,
+    LifetimeTooLong,
     Future,
     Expired,
     Unattributed,
@@ -99,6 +100,9 @@ impl OwnerRequest {
         let expires = DateTime::parse_from_rfc3339(&self.expires_at).map_err(|_| Malformed)?;
         if expires <= created {
             return Err(Malformed);
+        }
+        if expires - created > TimeDelta::hours(1) {
+            return Err(LifetimeTooLong);
         }
         if created > now + TimeDelta::seconds(30) {
             return Err(Future);
