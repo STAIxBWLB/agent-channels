@@ -56,7 +56,16 @@ achan --help
 
 ### Suite availability
 
-The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) does not yet include `achan`. If you have Suite installed, check `asuite list` for the IDs supported by your version.
+[Agent Suite](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml)
+0.1.27 and later offer `achan` as an opt-in install. Run
+`asuite install achan` to select it. `asuite install --all` skips it.
+Suite installs only the binary from the published `achan` v0.1.0 release,
+which predates the manifest command.
+
+With a [source build](#standalone-from-source), run `achan manifest --json`
+to print the tool name and package version without a workspace. This
+`tool-manifest-v1` document declares no MCP server, skills, instruction
+block or console plugin. Agent Suite manages host registration.
 
 ## Offline OCR on macOS
 

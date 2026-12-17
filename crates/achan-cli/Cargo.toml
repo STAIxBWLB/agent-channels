@@ -22,6 +22,7 @@ terminal_size = "0.4"
 [dev-dependencies]
 crc32fast = "1"
 image.workspace = true
+jsonschema = { version = "0.33", default-features = false }
 lopdf.workspace = true
 zip.workspace = true
 sha2 = "0.10"
