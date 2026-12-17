@@ -6,12 +6,13 @@ mod workspace;
 
 pub use codec::{Ledger, Log, Manifest};
 pub use import::{Drop, Outcome};
-pub use request::RequestError;
+pub use request::{RequestError, RequestStatus};
 pub use workspace::{Report, Workspace};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Config,
+    NonAsciiPath(&'static str),
     DropPath {
         channel: String,
         index: usize,

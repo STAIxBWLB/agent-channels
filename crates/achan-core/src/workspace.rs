@@ -84,7 +84,7 @@ fn relative(path: &Path) -> bool {
     !path.as_os_str().is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
-// Reject aliases on case-insensitive filesystems as well.
+// Owner-request drop and queue paths must be ASCII for this comparison.
 fn overlaps(left: &Path, right: &Path) -> bool {
     left.components()
         .zip(right.components())
@@ -113,8 +113,8 @@ fn log(path: &Path, kind: Log) -> Result<Ledger> {
 
 impl Workspace {
     pub fn load(root: &Path) -> Result<Self> {
-        let root = root.canonicalize().map_err(|_| Error::Config)?;
-        let bytes = fs::read(root.join("workspace.config.yaml")).map_err(|_| Error::Config)?;
+        let root = root.canonicalize()?;
+        let bytes = fs::read(root.join("workspace.config.yaml"))?;
         let Config { inbox } = serde_norway::from_slice(&bytes).map_err(|_| Error::Config)?;
         let dir = if let Ok(tail) = inbox.root.strip_prefix("~") {
             std::env::home_dir().ok_or(Error::Config)?.join(tail)
@@ -146,6 +146,22 @@ impl Workspace {
                 .rejected
                 .unwrap_or_else(|| "items/rejected".into()),
         ];
+        if inbox.owner_requests.is_some() {
+            // Unicode case folding and normalization differ across filesystems.
+            // Check these configured paths only, never the workspace's own name.
+            for (field, path) in [
+                ("state", &state),
+                ("pending", &pending),
+                ("done", &terminal[0]),
+                ("failed", &terminal[1]),
+                ("duplicate", &terminal[2]),
+                ("rejected", &terminal[3]),
+            ] {
+                if !path.as_os_str().is_ascii() {
+                    return Err(Error::NonAsciiPath(field));
+                }
+            }
+        }
         for path in &terminal {
             if !relative(path)
                 || path.starts_with(&pending)
@@ -213,7 +229,9 @@ impl Workspace {
             }
             for (name, channel) in &inbox.channels {
                 for (index, path) in channel.drop_paths.iter().enumerate() {
-                    let rule = if !relative(path) {
+                    let rule = if !path.as_os_str().is_ascii() {
+                        "use only ASCII characters in the drop path"
+                    } else if !relative(path) {
                         "use a relative path under the inbox root without parent traversal"
                     } else if overlaps(path, requests) {
                         "keep the drop separate from requests/"
@@ -227,7 +245,7 @@ impl Workspace {
                         match check_path(&dir.join(path)) {
                             Ok(()) => continue,
                             Err(Error::Config) => "use a path without symlinked components",
-                            Err(_) => "check access to every drop path component",
+                            Err(error) => return Err(error),
                         }
                     };
                     return Err(Error::DropPath {
