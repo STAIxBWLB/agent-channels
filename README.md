@@ -64,11 +64,11 @@ With Agent Suite 0.1.29 or later, run `asuite install achan` to install
 `achan` 0.1.1 or newer. `asuite install --all` skips this opt-in tool.
 
 To use a specific workspace, set `workspace` under `[tools.achan]` in the
-Suite configuration. To register the read-only MCP server, name `achan`
-in the sync command. Preview with `asuite sync --tools achan`, then run
-`asuite sync --tools achan --apply`. See
-[Install achan on request](https://github.com/STAIxBWLB/agent-suite/blob/main/README.md#install-achan-on-request)
-for workspace and registration details.
+Suite configuration. Preview registration of the read-only MCP server with
+`asuite sync --tools achan`, then run `asuite sync --tools achan --apply`
+to register it. For workspace and sync details, see the README for your
+installed Suite version, for example
+[Install achan on request in Suite 0.1.29](https://github.com/STAIxBWLB/agent-suite/blob/v0.1.29/README.md#install-achan-on-request).
 
 Suite leaves the Channels panel unregistered because console registration
 cannot pass `ACHAN_WORKSPACE` to an individual plugin. Follow the manual
@@ -91,10 +91,15 @@ in the [standalone example](#standalone-from-a-release) installs it at
 `$HOME/.local/bin/console/plugin.ts`, where it finds the CLI at `../achan`.
 To [register the plugin](https://github.com/STAIxBWLB/agent-console/blob/main/README.md#writing-a-plugin)
 manually, create `$AGENTHUB_HOME/console/plugins/achan.json` (default home
-`~/.agenthub`). Set `api` to `1`, `tool` to `achan`, `module` to the absolute
-path of `plugin.ts` and `sha256` to the digest of that file.
+`~/.agenthub`). Use mode `0700` for the `plugins` directory. Set `api` to `1`,
+`tool` to `achan`, `module` to the absolute path of `plugin.ts` and `sha256`
+to the digest of that file.
 Export `ACHAN_WORKSPACE` as the absolute path of a workspace you control before
 starting Agent Console.
+
+Rerunning the standalone example with the plugin line uncommented overwrites
+`plugin.ts`. After each upgrade, recompute its SHA-256 and update `sha256`
+in `achan.json`. Agent Console refuses to load the module if the hashes differ.
 
 The read-only **Channels** panel runs the packaged CLI on each console
 snapshot. It accepts no workspace override from the browser. Keep the
