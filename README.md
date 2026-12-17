@@ -6,19 +6,19 @@
 
 ### Standalone from a release
 
-This example uses GitHub CLI to download [achan v0.1.1](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.1),
+This example uses GitHub CLI to download [achan v0.1.2](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.2),
 verify the checksum and build provenance, and install `achan` in
 `$HOME/.local/bin`. Use macOS 13 or later or Linux with glibc 2.17 or later.
 Alternatively, [build from source](#standalone-from-source).
 
-To install the [Channels panel](#channel-status) as well, uncomment the
-line that extracts `console/plugin.ts` before running the example.
+For the [Channels panel](#channel-status), uncomment the line that extracts
+`console/plugin.ts` before running the example, then register the plugin manually.
 
 ```sh
 (
   set -eu
   repo=STAIxBWLB/agent-channels
-  tag=v0.1.1
+  tag=v0.1.2
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target=aarch64-apple-darwin ;;
     Darwin-x86_64) target=x86_64-apple-darwin ;;
@@ -60,15 +60,22 @@ achan --help
 
 ### Suite availability
 
-[Agent Suite](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml)
-0.1.27 and later offer `achan` as an opt-in install. Run
-`asuite install achan` to select it. `asuite install --all` skips it.
-The Suite catalog currently pins `achan` v0.1.0 and installs only the CLI.
+With Agent Suite 0.1.29 or later, run `asuite install achan` to install
+`achan` 0.1.1 or newer. `asuite install --all` skips this opt-in tool.
 
-With the [v0.1.1 release](#standalone-from-a-release) or a
-[source build](#standalone-from-source), run `achan manifest --json` to
-print the tool name, package version, read-only MCP tools and console
-plugin declaration without a workspace. Agent Suite manages host registration.
+To use a specific workspace, set `workspace` under `[tools.achan]` in the
+Suite configuration. Preview registration of the read-only MCP server with
+`asuite sync --tools achan`, then run `asuite sync --tools achan --apply`
+to register it. For workspace and sync details, see the README for your
+installed Suite version, for example
+[Install achan on request in Suite 0.1.29](https://github.com/STAIxBWLB/agent-suite/blob/v0.1.29/README.md#install-achan-on-request).
+
+Suite leaves the Channels panel unregistered because console registration
+cannot pass `ACHAN_WORKSPACE` to an individual plugin. Follow the manual
+steps in [Channel status](#channel-status).
+
+From v0.1.1, `achan manifest --json` prints the tool name, package version,
+read-only MCP tools and console plugin declaration without a workspace.
 
 ## Channel status
 
@@ -79,11 +86,21 @@ channel still count toward the totals in `achan status`. The latest valid
 RFC 3339 cursor `last_run_at` is shown in UTC, or as `null` if unavailable.
 The report omits item IDs, message text, paths and account details.
 
-The v0.1.1 release archives include `console/plugin.ts`. The optional step
+Release archives from v0.1.1 include `console/plugin.ts`. The optional step
 in the [standalone example](#standalone-from-a-release) installs it at
 `$HOME/.local/bin/console/plugin.ts`, where it finds the CLI at `../achan`.
-Set `ACHAN_WORKSPACE` to the absolute path of a workspace you control
-before starting Agent Console.
+To [register the plugin](https://github.com/STAIxBWLB/agent-console/blob/main/README.md#writing-a-plugin)
+manually, create `$AGENTHUB_HOME/console/plugins/achan.json` (default home
+`~/.agenthub`). Use mode `0700` for the `plugins` directory. Set `api` to `1`,
+`tool` to `achan`, `module` to the absolute path of `plugin.ts` and `sha256`
+to the digest of that file.
+Export `ACHAN_WORKSPACE` as the absolute path of a workspace you control before
+starting Agent Console.
+
+Rerunning the standalone example with the plugin line uncommented overwrites
+`plugin.ts`. After each upgrade, recompute its SHA-256 and update `sha256`
+in `achan.json`. Agent Console refuses to load the module if the hashes differ.
+
 The read-only **Channels** panel runs the packaged CLI on each console
 snapshot. It accepts no workspace override from the browser. Keep the
 workspace and its links stable during reads. The panel has no import or
