@@ -1268,9 +1268,18 @@ fn invalid_ordinary_aliases_are_not_rewritten() {
             .unwrap()
             .set("Resources", second);
     });
+    let cycle = embedded_pdf(|doc, page| {
+        let first = doc.new_object_id();
+        let second = doc.add_object(Object::Reference(first));
+        doc.objects.insert(first, Object::Reference(second));
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", first);
+    });
     assert_refused(vec![
-        ("ordinary-chain.pdf", chain, "object_stream"),
-        ("ordinary-missing.pdf", missing, "object_stream"),
+        ("ordinary-chain.pdf", chain, "pdf_structure"),
+        ("ordinary-cycle.pdf", cycle, "pdf_structure"),
+        ("ordinary-missing.pdf", missing, "pdf_structure"),
     ]);
 }
 
@@ -1294,6 +1303,8 @@ fn invalid_compressed_aliases() {
     let mut free = ALIAS.to_vec();
     alias_xref(&mut free, 2)[0] = 0;
     let inbound = physical_alias(&members(b"9 0 R\n9 0 R\n"), 7);
+    // Neither packed alias refers to the malformed ordinary Info object.
+    let unrelated = physical_alias(&members(b"9 0 R\n9 0 R\n"), 0);
     assert_refused(vec![
         ("chain.pdf", members(b"8 0 R\n2 0 R\n"), "object_stream"),
         (
@@ -1307,6 +1318,11 @@ fn invalid_compressed_aliases() {
             "inbound-chain.pdf",
             replace_once(&inbound, b"/Info 8 0 R", b"/Info 2 0 R"),
             "object_stream",
+        ),
+        (
+            "unrelated-stream.pdf",
+            replace_once(&unrelated, b"/Info 8 0 R", b"/Info 2 0 R"),
+            "pdf_structure",
         ),
         (
             "unreachable.pdf",
