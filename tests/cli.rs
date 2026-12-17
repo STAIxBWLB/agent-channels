@@ -961,6 +961,14 @@ fn historical_receipt_diagnostics_count_each_row_without_disclosure() {
         json!({"ok":false, "error":"invalid workspace configuration, check inbox settings"})
     );
     assert_eq!(before, snapshot(root));
+
+    fs::remove_file(root.join("workspace.config.yaml")).unwrap();
+    let before = snapshot(root);
+    assert_eq!(
+        diagnose(1),
+        json!({"ok":false, "error":"invalid workspace configuration, check workspace.config.yaml"})
+    );
+    assert_eq!(before, snapshot(root));
 }
 
 #[test]
