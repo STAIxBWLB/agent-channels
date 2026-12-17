@@ -218,6 +218,9 @@ fn legacy_receipt_incomplete_shapes_do_not_bypass_validation() {
     for bad in [
         "{",
         r#"{"other":"anything"}"#,
+        r#"{"event":null,"event":"intake"}"#,
+        r#"{"at":"2026-01-01T10:00:00Z","channel":"cloud","status":"done","id":"fixed","id":"other"}"#,
+        r#"{"at":"not a date","channel":"cloud","status":"done","id":"fixed"}"#,
         r#"{"status":"done","id":"x"}"#,
         r#"{"at":"2026-01-01T10:00:00Z","channel":"cloud","status":"done"}"#,
         r#"{"ts":"2026-01-01T10:00:00Z","channel":"cloud","action":"route","src":"in"}"#,
@@ -232,7 +235,7 @@ fn legacy_receipt_incomplete_shapes_do_not_bypass_validation() {
             Err(Error::Receipt)
         ));
     }
-    let mut row =
+    let valid =
         serde_json::json!({"channel":"cloud","at":"2026-01-01T10:00:00Z","id":"x","status":"done"});
     for key in [
         "event",
@@ -247,16 +250,16 @@ fn legacy_receipt_incomplete_shapes_do_not_bypass_validation() {
             .as_array()
             .unwrap()
         {
+            let mut row = valid.clone();
             row[key] = invalid.clone();
             assert!(
                 Ledger::parse(row.to_string().as_bytes(), Log::Receipts).is_err(),
                 "{key}"
             );
         }
-        row = serde_json::json!({"channel":"cloud","at":"2026-01-01T10:00:00Z","id":"x","status":"done"});
     }
     for bad in [
-        row,
+        valid,
         serde_json::json!({"schema":"sync-cursor/v2","channel":"cloud"}),
         serde_json::json!({"schema":"sync-cursor/v1","channel":" "}),
     ] {
@@ -322,4 +325,28 @@ fn legacy_receipt_conflicts_block_new_items_and_recovery() {
             b"synthetic payload"
         );
     }
+}
+
+#[test]
+fn legacy_receipt_digest_covers_original_bytes_during_recovery() {
+    use sha2::{Digest, Sha256};
+    let tmp = fixture();
+    let root = tmp.path();
+    let state = root.join("inbox/_state");
+    fs::create_dir_all(&state).unwrap();
+    let log = state.join("index.jsonl");
+    let key = format!("sha256:{:X}", Sha256::digest(b"synthetic payload"));
+    let history=serde_json::json!({"channel":"incoming","at":"2026-01-01T10:00:00Z","id":"earlier","status":"done","dedupe_key":key}).to_string();
+    fs::write(&log, &history).unwrap();
+    for native in [None, Some("new")] {
+        assert_eq!(import(root, native), Err(Error::Conflict));
+        assert_eq!(receipts(root), history.as_bytes());
+        assert!(!root.join("inbox/items").exists());
+    }
+    fs::remove_file(&log).unwrap();
+    assert_eq!(import(root, Some("new")), Ok(Outcome::Imported));
+    fs::write(&log, &history).unwrap();
+    fs::write(root.join("drop.bin"), b"replacement bytes").unwrap();
+    assert_eq!(import(root, Some("new")), Err(Error::Conflict));
+    assert_eq!(receipts(root), history.as_bytes());
 }
