@@ -40,6 +40,14 @@ fn document() -> Value {
     timed_document(created, created + TimeDelta::minutes(10))
 }
 
+fn status_document(id: &str) -> Value {
+    let mut doc = document();
+    doc["id"] = json!(id);
+    doc["content"] = json!("status");
+    doc["fingerprint"] = json!(format!("sha256:{:x}", Sha256::digest(b"status")));
+    doc
+}
+
 fn timed_document(created: DateTime<Utc>, expires: DateTime<Utc>) -> Value {
     json!({
         "schema":"owner-request/v1", "id":NATIVE_ID, "identity":"test-owner",
@@ -104,6 +112,78 @@ impl Fixture {
         cmd
     }
 
+    fn populate(&self) {
+        let root = self.work.path().join("inbox");
+        let item = root.join("items/pending/PRIVATE_ITEM");
+        fs::create_dir_all(item.join("raw")).unwrap();
+        fs::write(item.join("raw/PRIVATE_FILENAME.txt"), BODY).unwrap();
+        fs::write(
+            item.join("manifest.yaml"),
+            json!({
+                "schema":"inbox-item/v1", "id":"PRIVATE_ITEM", "status":"pending",
+                "channel":"incoming", "provider":"local", "kind":"file",
+                "received_at":"2026-01-02T03:04:05Z", "dedupe_key":"PRIVATE_KEY",
+                "text":"PRIVATE_MESSAGE_TEXT", "files":[{"path":"raw/PRIVATE_FILENAME.txt"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("_state")).unwrap();
+        fs::write(
+            root.join("_state/index.jsonl"),
+            r#"{"event":"intake","item_id":"PRIVATE_ITEM","note":"PRIVATE_RECEIPT"}
+{"event":"legacy","message":"PRIVATE_LEGACY"}"#,
+        )
+        .unwrap();
+        fs::write(root.join("_state/sync-cursors.jsonl"),
+            r#"{"schema":"sync-cursor/v1","channel":"incoming","last_run_at":"2026-01-02T03:04:05Z","account":"PRIVATE_ACCOUNT"}"#).unwrap();
+    }
+
+    fn query(&self, json: bool, code: i32) -> String {
+        let mut command = achan(self.work.path());
+        command.args(["request", "status", FILE]);
+        if json {
+            command.arg("--json");
+        }
+        let out = command.output().unwrap();
+        for bytes in [&out.stdout, &out.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            for private in [
+                "PRIVATE_",
+                "incoming",
+                "test-owner",
+                FILE,
+                "2026-01-02",
+                "sha256:",
+            ] {
+                assert!(!text.contains(private), "sensitive status output");
+            }
+        }
+        let error = String::from_utf8(out.stderr.clone()).unwrap();
+        let text = check(out, code);
+        if !json && code != 0 {
+            assert!(text.is_empty());
+            error
+        } else {
+            assert!(error.is_empty());
+            text
+        }
+    }
+
+    fn refuse_query(&self, reason: &str) -> String {
+        let before = snapshot(self.work.path());
+        let result: Value = serde_json::from_str(&self.query(true, 1)).unwrap();
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["reason"], reason);
+        assert_eq!(result.as_object().unwrap().len(), 3);
+        let message = result["error"].as_str().unwrap();
+        assert!(!message.is_empty());
+        let human = self.query(false, 1);
+        assert!(human.contains("achan:"));
+        assert_eq!(before, snapshot(self.work.path()));
+        message.to_owned()
+    }
+
     fn refuse(&self, mut cmd: Command, reason: &str) -> String {
         let before = snapshot(self.work.path());
         let text = check(cmd.output().unwrap(), 1);
@@ -118,6 +198,161 @@ impl Fixture {
 }
 
 const CONFIG_PREFIX: &str = "inbox:\n";
+
+#[test]
+fn status_projects_only_counts_and_state_and_consumes_unavailable_queries() {
+    let f = Fixture::new();
+    let root = f.work.path();
+    let help = check(
+        achan(root)
+            .args(["help", "request", "status"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(help.contains("request status <file.json>"));
+    let answer = |id, json| {
+        f.sign(&status_document(id), "owner", NAMESPACE);
+        let result = f.query(json, 0);
+        f.refuse_query("duplicate");
+        result
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer("PRIVATE_EMPTY", true)).unwrap(),
+        json!({"state":"empty","counts":{"pending":0,"receipts":0,"cursors":0}})
+    );
+    f.populate();
+    let items = root.join("inbox/items");
+    let before = snapshot(&items);
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer("PRIVATE_QUERY", true)).unwrap(),
+        json!({"state":"pending","counts":{"pending":1,"receipts":2,"cursors":1}})
+    );
+    let human = answer("PRIVATE_HUMAN", false);
+    for expected in ["pending", "Pending", "Receipts", "Cursors", "1", "2"] {
+        assert!(human.contains(expected));
+    }
+    // Missing intake evidence forces the shared-lock retry during inspection.
+    fs::remove_file(root.join("inbox/_state/index.jsonl")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer("PRIVATE_NO_RECEIPT", true)).unwrap(),
+        json!({"state":"unavailable"})
+    );
+    let human = answer("PRIVATE_UNHEALTHY", false);
+    assert!(human.contains("unavailable"));
+    assert!(
+        !human.contains("Pending") && !human.contains("Receipts") && !human.contains("Cursors")
+    );
+    assert_eq!(snapshot(&items), before);
+    assert_eq!(
+        fs::read_to_string(root.join(LEDGER))
+            .unwrap()
+            .lines()
+            .count(),
+        5
+    );
+}
+
+#[test]
+fn status_requires_verified_exact_content_and_shares_intake_replay_history() {
+    let f = Fixture::new();
+    f.populate();
+    let doc = status_document(NATIVE_ID);
+    fs::write(f.file(FILE), doc.to_string()).unwrap();
+    f.refuse_query("unattributed");
+    generate(f.keys.path(), "foreign");
+    f.sign(&doc, "foreign", NAMESPACE);
+    f.refuse_query("unauthorized");
+    f.sign(&doc, "owner", NAMESPACE);
+    fs::write(f.file(FILE), format!("{doc}\n")).unwrap();
+    f.refuse_query("edited");
+    for (field, value, reason) in [
+        ("identity", json!("PRIVATE_OTHER"), "unauthorized"),
+        ("forwarded", json!(true), "forwarded"),
+        ("edited", json!(true), "edited"),
+        ("fingerprint", json!("PRIVATE_WRONG"), "edited"),
+        ("selector", json!("PRIVATE_ITEM"), "malformed"),
+    ] {
+        let mut changed = doc.clone();
+        changed[field] = value;
+        f.sign(&changed, "owner", NAMESPACE);
+        f.refuse_query(reason);
+    }
+    let mut expired = doc.clone();
+    let now = Utc::now();
+    expired["created_at"] = json!((now - TimeDelta::minutes(5)).to_rfc3339());
+    expired["expires_at"] = json!((now - TimeDelta::minutes(1)).to_rfc3339());
+    f.sign(&expired, "owner", NAMESPACE);
+    f.refuse_query("expired");
+    for content in ["Status", " status", "status\n", "status PRIVATE_ITEM", BODY] {
+        let mut intake = document();
+        intake["content"] = json!(content);
+        intake["fingerprint"] = json!(format!("sha256:{:x}", Sha256::digest(content.as_bytes())));
+        f.sign(&intake, "owner", NAMESPACE);
+        f.refuse_query("wrong_operation");
+    }
+    f.sign(&doc, "owner", NAMESPACE);
+    f.refuse(f.command(FILE), "wrong_operation");
+    f.query(true, 0);
+    f.sign(&document(), "owner", NAMESPACE);
+    f.refuse(f.command(FILE), "duplicate");
+    let mut intake = document();
+    intake["id"] = json!("PRIVATE_INTAKE");
+    f.sign(&intake, "owner", NAMESPACE);
+    check(f.command(FILE).output().unwrap(), 0);
+    f.sign(&status_document("PRIVATE_INTAKE"), "owner", NAMESPACE);
+    f.refuse_query("duplicate");
+}
+
+#[test]
+fn workspace_load_io_is_distinct_from_invalid_configuration_for_both_commands() {
+    let f = Fixture::new();
+    // A regular file used as a parent triggers an I/O error even when running as root.
+    fs::write(f.work.path().join("inbox/items"), SECRET).unwrap();
+    f.refuse(f.command(FILE), "io");
+    f.refuse_query("io");
+    fs::write(f.work.path().join("workspace.config.yaml"), "inbox: [").unwrap();
+    f.refuse(f.command(FILE), "configuration");
+    f.refuse_query("configuration");
+}
+
+#[test]
+fn owner_requests_require_ascii_layout_paths_and_keep_channel_diagnostics_private() {
+    let f = Fixture::new();
+    let root = f.work.path();
+    let config = root.join("workspace.config.yaml");
+    let valid = fs::read_to_string(&config).unwrap();
+    for (original, replacement, field) in [
+        ("drop/incoming", "drop/État", "incoming.drop_paths[0]"),
+        ("state: _state", "state: _État", "state"),
+        ("pending: items/pending", "pending: items/대기", "pending"),
+        ("paths:\n", "paths:\n    done: items/완료\n", "done"),
+        ("paths:\n", "paths:\n    failed: items/실패\n", "failed"),
+        (
+            "paths:\n",
+            "paths:\n    duplicate: items/중복\n",
+            "duplicate",
+        ),
+        ("paths:\n", "paths:\n    rejected: items/거부\n", "rejected"),
+    ] {
+        let changed = valid.replacen(original, replacement, 1);
+        fs::write(&config, &changed).unwrap();
+        let message = f.refuse(f.command(FILE), "configuration");
+        assert!(message.contains("ASCII") && message.contains(field));
+        assert!(f.refuse_query("configuration").contains("ASCII"));
+        fs::write(&config, changed.replace(POLICY, "")).unwrap();
+        check(achan(root).arg("doctor").output().unwrap(), 0);
+    }
+    fs::write(
+        config,
+        valid
+            .replace("state: _state", "state: _État")
+            .replace("drop/incoming", "_état"),
+    )
+    .unwrap();
+    f.refuse(f.command(FILE), "configuration");
+    f.refuse_query("configuration");
+}
 
 #[test]
 fn records_once_across_races_renames_and_resigning() {
