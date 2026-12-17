@@ -1172,11 +1172,21 @@ fn compressed_alias_round_trip() {
     assert_eq!(copy.windows(9).filter(|w| *w == b"startxref").count(), 1);
     assert!(copy.windows(5).any(|w| w == b"\nxref"));
     assert!(!copy.windows(7).any(|w| w == b"/ObjStm"));
-    // The resource alias survives as an ordinary reference. The Info alias
-    // and its physical target disappear with the metadata.
+    // Check the serialized copy, including the raw reference before dereferencing.
     let doc = Document::load_mem(&copy).unwrap();
-    assert_eq!(doc.objects[&(7, 0)].as_reference().unwrap(), (9, 0));
+    assert!(
+        doc.objects
+            .values()
+            .all(|obj| !matches!(obj, Object::Reference(_)))
+    );
+    let resources = doc
+        .get_dictionary((4, 0))
+        .unwrap()
+        .get(b"Resources")
+        .unwrap();
+    assert_eq!(resources.as_reference().unwrap(), (9, 0));
     assert!(doc.objects[&(9, 0)].as_dict().unwrap().is_empty());
+    assert!(!doc.objects.contains_key(&(7, 0)));
     assert!(!doc.objects.contains_key(&(8, 0)));
     assert!(!doc.objects.contains_key(&(2, 0)));
 
@@ -1186,6 +1196,80 @@ fn compressed_alias_round_trip() {
     alias_xref(&mut data, 2)[6] = 1;
     fs::write(root.join("generation.pdf"), data).unwrap();
     round_trip(root, "generation.pdf", "author");
+}
+
+#[test]
+fn strip_redirects_aliases_in_the_trailer_arrays_and_stream_dictionaries() {
+    let mut input = Document::load_mem(CLASSIC).unwrap();
+    let root = input.add_object(Object::Reference((1, 0)));
+    let tree = input.add_object(Object::Reference((3, 0)));
+    let contents = input.add_object(Object::Reference((5, 0)));
+    let filter = input.add_object("FlateDecode");
+    let filter_alias = input.add_object(Object::Reference(filter));
+    input.trailer.set("Root", root);
+    input.get_dictionary_mut((1, 0)).unwrap().set("Pages", tree);
+    let page = input.get_dictionary_mut((4, 0)).unwrap();
+    page.set("Parent", tree);
+    page.set("Contents", vec![Object::Reference(contents)]);
+    input
+        .get_object_mut((5, 0))
+        .unwrap()
+        .as_stream_mut()
+        .unwrap()
+        .dict
+        .set("Filter", filter_alias);
+
+    let tmp = tempfile::tempdir().unwrap();
+    input.save(tmp.path().join("edges.pdf")).unwrap();
+    let copy = round_trip(tmp.path(), "edges.pdf", "author");
+    let doc = Document::load_mem(&copy).unwrap();
+    assert!(
+        doc.objects
+            .values()
+            .all(|obj| !matches!(obj, Object::Reference(_)))
+    );
+    let reference = |value: &Object| value.as_reference().unwrap();
+    assert_eq!(reference(doc.trailer.get(b"Root").unwrap()), (1, 0));
+    assert_eq!(
+        reference(doc.catalog().unwrap().get(b"Pages").unwrap()),
+        (3, 0)
+    );
+    let page = doc.get_dictionary((4, 0)).unwrap();
+    assert_eq!(reference(page.get(b"Parent").unwrap()), (3, 0));
+    assert_eq!(
+        reference(&page.get(b"Contents").unwrap().as_array().unwrap()[0]),
+        (5, 0)
+    );
+    let stream = doc.objects[&(5, 0)].as_stream().unwrap();
+    assert_eq!(reference(stream.dict.get(b"Filter").unwrap()), filter);
+    assert_eq!(
+        stream.content,
+        input.objects[&(5, 0)].as_stream().unwrap().content
+    );
+}
+
+#[test]
+fn invalid_ordinary_aliases_are_not_rewritten() {
+    let invalid = |target| {
+        embedded_pdf(|doc, page| {
+            let alias = doc.add_object(Object::Reference(target));
+            doc.get_dictionary_mut(page)
+                .unwrap()
+                .set("Resources", alias);
+        })
+    };
+    let chain = embedded_pdf(|doc, page| {
+        let resources = doc.add_object(dictionary! {});
+        let first = doc.add_object(Object::Reference(resources));
+        let second = doc.add_object(Object::Reference(first));
+        doc.get_dictionary_mut(page)
+            .unwrap()
+            .set("Resources", second);
+    });
+    assert_refused(vec![
+        ("ordinary-chain.pdf", chain, "object_stream"),
+        ("ordinary-missing.pdf", invalid((999, 0)), "object_stream"),
+    ]);
 }
 
 #[test]
