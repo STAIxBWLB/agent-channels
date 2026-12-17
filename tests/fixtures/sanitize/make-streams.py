@@ -2,6 +2,7 @@
 from io import BytesIO
 from pathlib import Path
 import re
+import struct
 
 import pikepdf
 
@@ -31,7 +32,31 @@ table = table.replace(b"0 6\n", b"0 7\n", 1).replace(b"/Size 6 ", b"/Size 7 ")
 table = table.replace(b"trailer", f"{offset:010} 00000 n \ntrailer".encode())
 table = re.sub(rb"startxref\n\d+", f"startxref\n{len(body)}".encode(), table)
 Path("indirect.pdf").write_bytes(body + b"xref\n" + table)
-for name in ("modern", "classic", "indirect"):
+
+# Add explicit alias records to qpdf's classic output, keeping
+# physical offsets stable. Pack a resource alias (7 -> 9) and an Info
+# alias (8 -> 2) so that one survives stripping and the other is cut.
+body, table = Path("classic.pdf").read_bytes().split(b"xref\n", 1)
+assert body.count(b"/Resources << >>") == 1
+body = body.replace(b"/Resources << >>", b"/Resources 7 0 R")
+offsets = [int(v) for v in re.findall(rb"(\d{10}) 00000 n", table)]
+assert len(offsets) == 5
+offsets.append(len(body))
+index = b"7 0 8 6 9 12\n"
+members = index + b"9 0 R\n2 0 R\n<< >>"
+body += (f"6 0 obj\n<< /Type /ObjStm /N 3 /First {len(index)} /Length {len(members)} >>\n"
+         "stream\n").encode() + members + b"\nendstream\nendobj\n"
+start = len(body)
+records = [(0, 0, 65535)] + [(1, pos, 0) for pos in offsets]
+records += [(2, 6, slot) for slot in range(3)] + [(1, start, 0)]
+xref = b"".join(struct.pack(">BIH", *record) for record in records)
+ids, = re.findall(rb"/ID (\[.*?\])", table)
+body += (f"10 0 obj\n<< /Type /XRef /Size 11 /W [1 4 2] /Length {len(xref)} "
+         "/Root 1 0 R /Info 8 0 R /ID ").encode() + ids + b" >>\nstream\n"
+body += xref + f"\nendstream\nendobj\nstartxref\n{start}\n%%EOF\n".encode()
+Path("alias.pdf").write_bytes(body)
+
+for name in ("modern", "classic", "indirect", "alias"):
     with pikepdf.open(name + ".pdf", attempt_recovery=False) as pdf:
         assert not pdf.check_pdf_syntax()
         assert pdf.pages[0].Contents.read_bytes() == b"0 0 20 20 re f"
