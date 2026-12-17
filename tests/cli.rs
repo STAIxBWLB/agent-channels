@@ -8,6 +8,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "cli/mcp.rs"]
+mod mcp;
+
 const BODY: &str = "SYNTHETIC_BODY";
 const NATIVE_ID: &str = "synthetic-id:0042";
 const SECRET: &str = "SYNTHETIC_SECRET";
@@ -100,7 +103,14 @@ fn manifest_matches_suite_schema() {
         validator.validate(&value).unwrap();
         assert_eq!(
             value,
-            serde_json::json!({"name":"achan", "version":env!("CARGO_PKG_VERSION")})
+            serde_json::json!({
+                "name":"achan", "version":env!("CARGO_PKG_VERSION"),
+                "mcp":{"server":"achan","tools":[
+                    {"name":"achan_status","readOnly":true},
+                    {"name":"achan_pending","readOnly":true},
+                    {"name":"achan_inspect","readOnly":true}
+                ]}
+            })
         );
         assert!(snapshot(tmp.path()).is_empty());
     }

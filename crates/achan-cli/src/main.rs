@@ -1,3 +1,4 @@
+mod mcp;
 mod meeting;
 mod ocr;
 mod sanitize;
@@ -39,6 +40,7 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     Manifest,
+    Mcp,
     Sanitize {
         #[command(subcommand)]
         action: Option<sanitize::Sanitize>,
@@ -126,6 +128,7 @@ fn print_report(args: &Args, report: Report) -> ExitCode {
 fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
     let commands = [
         ("manifest", "Show the tool manifest for Agent Suite."),
+        ("mcp", "Serve read-only workspace tools over stdio."),
         ("drop import", "Copy a local file into the pending inbox."),
         ("meeting", "Import and inspect meeting source reviews."),
         ("ocr", "Extract local PDF or image lines on macOS."),
@@ -211,6 +214,9 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         }
         if topic == "meeting" {
             flags.push("  --kind note|transcript      Select the source kind for import");
+        }
+        if topic == "mcp" {
+            flags.push("  Stdio uses newline-delimited JSON-RPC. Set --workspace at launch.");
         }
         for (title, content) in [
             ("Usage", vec![format!("  achan {cmd}{form} [options]")]),
@@ -301,6 +307,7 @@ fn main() -> ExitCode {
             report,
             match cmd {
                 Some(Command::Manifest) => "manifest",
+                Some(Command::Mcp) => "mcp",
                 Some(Command::Meeting { .. }) => "meeting",
                 Some(Command::Ocr(_)) => "ocr",
                 Some(Command::Sanitize { .. }) => "sanitize",
@@ -324,7 +331,22 @@ fn main() -> ExitCode {
                 2,
                 &Default::default(),
             );
-            (json!({"name":"achan", "version":version}), false)
+            (
+                json!({"name":"achan", "version":version, "mcp":mcp::manifest()}),
+                false,
+            )
+        }
+        Some(Command::Mcp) => {
+            return match mcp::run(&args.workspace) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => {
+                    diagnostic(
+                        Some(&args),
+                        "MCP failed, check the workspace root and stdio connection",
+                    );
+                    ExitCode::FAILURE
+                }
+            };
         }
         Some(Command::Sanitize {
             action: Some(command),
