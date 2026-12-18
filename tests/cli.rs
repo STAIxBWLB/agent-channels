@@ -18,6 +18,8 @@ mod kakao;
 mod mcp;
 #[path = "cli/read.rs"]
 mod read;
+#[path = "cli/relay.rs"]
+mod relay;
 #[path = "cli/request.rs"]
 mod request;
 

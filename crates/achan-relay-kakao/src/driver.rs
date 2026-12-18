@@ -59,30 +59,42 @@ struct Frame {
 pub struct Observation(Frame);
 
 impl Observation {
-    /// Recheck against a fresh clock and the original target before use.
+    /// Validate the original frame, retaining the driver-level refusal contract.
     pub fn verify(&self, target: &Target) -> Result<()> {
+        self.verify_at(target, target.now_ms)
+            .map_err(|_| Error::Driver)
+    }
+
+    /// A later check never renews the five-second observation lifetime.
+    pub fn verify_at(&self, target: &Target, now_ms: u64) -> Result<()> {
         let frame = &self.0;
         let helper = &frame.helper;
-        if frame.schema != "achan-kakao-swift-observation/v1"
+        if frame.send_enabled
+            || frame.test_send_enabled
+            || frame.mutations_enabled
             || frame.operation != "observe"
+        {
+            return Err(Error::Forbidden);
+        }
+        if frame.schema != "achan-kakao-swift-observation/v1"
             || frame.result != "observed"
             || helper.identity != "synthetic-swift-ax"
             || helper.version != "1.0.0"
             || helper.sha256 != PIN
             || !helper.signature_valid
-            || !frame.accessibility
-            || !frame.automation
         {
-            return Err(Error::Driver);
+            return Err(Error::Helper);
+        }
+        if !frame.accessibility || !frame.automation {
+            return Err(Error::Permission);
+        }
+        if frame.protected_dialog {
+            return Err(Error::Protected);
         }
         if !frame.scan_ok
             || frame.scan_id == 0
             || frame.scan_id != target.scan_id
             || frame.observed_ms == 0
-            || !matches!(
-                target.now_ms.checked_sub(frame.observed_ms),
-                Some(0..=MAX_AGE_MS)
-            )
             || frame.matches != 1
             || frame.title != target.title
             || frame.id != target.id
@@ -90,12 +102,14 @@ impl Observation {
             || frame.window_id != target.window_id
             || !frame.foreground
             || !frame.focused
-            || frame.protected_dialog
-            || frame.send_enabled
-            || frame.test_send_enabled
-            || frame.mutations_enabled
         {
-            return Err(Error::Driver);
+            return Err(Error::Selection);
+        }
+        if now_ms < target.now_ms {
+            return Err(Error::Clock);
+        }
+        if now_ms.checked_sub(frame.observed_ms).ok_or(Error::Clock)? > MAX_AGE_MS {
+            return Err(Error::Expired);
         }
         Ok(())
     }
@@ -104,6 +118,12 @@ impl Observation {
 pub struct FakeDriver(Option<Observation>);
 
 impl FakeDriver {
+    pub(crate) fn observe_checked(&mut self, target: &Target) -> Result<Observation> {
+        let response = self.0.take().ok_or(Error::Driver)?;
+        response.verify_at(target, target.now_ms)?;
+        Ok(response)
+    }
+
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_RESPONSE || !bytes.trim_ascii_start().starts_with(b"{") {
             return Err(Error::Invalid);
@@ -124,9 +144,7 @@ impl FakeDriver {
 impl Driver for FakeDriver {
     fn observe(&mut self, target: &Target) -> Result<Observation> {
         // A refusal consumes the scan too. No follow-up action or fallback.
-        let response = self.0.take().ok_or(Error::Driver)?;
-        response.verify(target)?;
-        Ok(response)
+        self.observe_checked(target).map_err(|_| Error::Driver)
     }
 }
 
@@ -153,10 +171,13 @@ mod tests {
         let mut expected = target();
         let obs = driver.observe(&expected).unwrap();
         assert!(driver.observe(&expected).is_err());
+        assert_eq!(obs.verify_at(&expected, 9_999), Err(Error::Clock));
+        assert_eq!(obs.verify_at(&expected, 14_900), Ok(()));
+        assert_eq!(obs.verify_at(&expected, 14_901), Err(Error::Expired));
         expected.now_ms = 14_900;
         obs.verify(&expected).unwrap();
         expected.now_ms += 1;
-        assert!(obs.verify(&expected).is_err());
+        assert_eq!(obs.verify(&expected), Err(Error::Driver));
         expected = target();
         expected.scan_id += 1;
         assert!(obs.verify(&expected).is_err());

@@ -1,25 +1,81 @@
-//! A marked synthetic copy stores only its local binding, with no lock files on the bus.
+//! Directory locks and device numbers are session-local. Persistent identity
+//! must survive a remount without accepting a replacement at the same path.
 use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{File, Metadata, TryLockError},
     io::{self, ErrorKind, Read, Write},
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Component, Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 const MARKER: &[u8] = b"achan-relay-fixture/v1\n";
+const LEGACY: &str = "achan-relay-binding/v1";
+const CURRENT: &str = "achan-relay-binding/v2";
 type Identity = (u64, u64);
 
 fn identity(meta: &Metadata) -> Identity {
     (meta.dev(), meta.ino())
 }
 
-fn directory(path: &Path) -> Result<Identity> {
-    let meta = path.symlink_metadata().map_err(|_| Error::Isolation)?;
-    if !meta.is_dir() {
-        return Err(Error::Isolation);
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Persistent {
+    location: String,
+    inode: u64,
+    birth: (u64, u32),
+}
+
+#[derive(PartialEq, Eq)]
+struct Observation {
+    runtime: [Identity; 3],
+    persistent: [Persistent; 3],
+}
+
+fn birth(meta: &Metadata) -> Result<(u64, u32)> {
+    let age = meta
+        .created()
+        .map_err(|_| Error::IdentityUnavailable)?
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::IdentityUnavailable)?;
+    if age.is_zero() || meta.ino() == 0 {
+        return Err(Error::IdentityUnavailable);
     }
-    Ok(identity(&meta))
+    Ok((age.as_secs(), age.subsec_nanos()))
+}
+
+fn directory(path: &Path, ancestor: bool) -> Result<Metadata> {
+    let meta = path.symlink_metadata().map_err(|e| match e.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => Error::MissingDirectory,
+        _ => Error::Storage,
+    })?;
+    if meta.is_symlink() {
+        return Err(if ancestor {
+            Error::NonCanonical
+        } else {
+            Error::Isolation
+        });
+    }
+    if !meta.is_dir() {
+        return Err(Error::MissingDirectory);
+    }
+    Ok(meta)
+}
+
+fn observed_directory(path: &Path) -> Result<(Identity, Persistent)> {
+    let meta = directory(path, false)?;
+    let canonical = path.canonicalize()?;
+    if canonical != path {
+        return Err(Error::NonCanonical);
+    }
+    let persistent = Persistent {
+        location: format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes())),
+        inode: meta.ino(),
+        birth: birth(&meta)?,
+    };
+    Ok((identity(&meta), persistent))
 }
 
 pub(crate) fn exact(path: &Path, expected: &[u8]) -> io::Result<bool> {
@@ -40,7 +96,15 @@ fn absent(path: &Path) -> bool {
     matches!(path.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
-fn inspect(root: &Path) -> Result<[Identity; 3]> {
+fn absolute(root: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(root)?;
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Err(Error::NonCanonical);
+    }
+    Ok(path.components().collect())
+}
+
+fn inspect(root: &Path) -> Result<Observation> {
     for parent in root
         .ancestors()
         .skip(1)
@@ -48,22 +112,107 @@ fn inspect(root: &Path) -> Result<[Identity; 3]> {
         .into_iter()
         .rev()
     {
-        directory(parent)?;
+        directory(parent, true)?;
     }
     let local = root.join("local");
-    let ids = [
-        directory(root)?,
-        directory(&local)?,
-        directory(&root.join("bus"))?,
-    ];
-    if !exact(&root.join(".achan-relay"), MARKER).unwrap_or(false) {
+    let (a, first) = observed_directory(root)?;
+    let (b, second) = observed_directory(&local)?;
+    let (c, third) = observed_directory(&root.join("bus"))?;
+    if a == b || b == c || a == c {
+        return Err(Error::IdentityUnavailable);
+    }
+    let marker = root.join(".achan-relay");
+    if marker
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_symlink() || m.is_file() && m.nlink() != 1)
+    {
         return Err(Error::Isolation);
+    }
+    if !exact(&marker, MARKER).unwrap_or(false) {
+        return Err(Error::Marker);
     }
     // Even a dangling link or an unreadable status leaves ownership uncertain.
     if !absent(&local.join("incumbent.running")) {
         return Err(Error::Incumbent);
     }
-    Ok(ids)
+    Ok(Observation {
+        runtime: [a, b, c],
+        persistent: [first, second, third],
+    })
+}
+
+fn binding(ids: &[Persistent; 3]) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(ids).map_err(|_| Error::Storage)?;
+    let checksum = format!("{:x}", Sha256::digest(bytes));
+    serde_json::to_vec(&(CURRENT, ids, checksum)).map_err(|_| Error::Storage)
+}
+
+#[derive(PartialEq, Eq)]
+enum Existing {
+    Empty,
+    Legacy(Identity),
+    Current,
+}
+
+// A missing binding is only a fresh start if no previous publication is visible.
+// In particular, runtime.json is a fixture input, not a commit record.
+fn existing(root: &Path, observed: &Observation) -> Result<Existing> {
+    let local = root.join("local");
+    let path = local.join("binding.json");
+    let meta = match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if [
+                "dedupe.json",
+                "snapshot.sha256",
+                "pending.json",
+                "progress.json",
+            ]
+            .iter()
+            .any(|file| !absent(&local.join(file)))
+                || std::fs::read_dir(root.join("bus"))?.next().is_some()
+            {
+                return Err(Error::Binding);
+            }
+            return Ok(Existing::Empty);
+        }
+        Err(_) => return Err(Error::Storage),
+        Ok(meta) => meta,
+    };
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(Error::Isolation);
+    }
+    let file = File::open(&path)?;
+    let opened = file.metadata()?;
+    if identity(&meta) != identity(&opened) || opened.nlink() != 1 {
+        return Err(Error::Isolation);
+    }
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len() > 4096 {
+        return Err(Error::BindingCorrupt);
+    }
+    if let Ok((version, ids)) = serde_json::from_slice::<(String, [Identity; 3])>(&bytes) {
+        let exact = serde_json::to_vec(&(LEGACY, ids)).map_err(|_| Error::Storage)?;
+        if version != LEGACY || bytes != exact {
+            return Err(Error::BindingCorrupt);
+        }
+        // A v1 device change is ambiguous. Never infer continuity, even if
+        // inode numbers happen to agree after a replacement or remount.
+        let written = birth(&opened)?;
+        if ids != observed.runtime || observed.persistent.iter().any(|id| id.birth > written) {
+            return Err(Error::Binding);
+        }
+        return Ok(Existing::Legacy(identity(&opened)));
+    }
+    let (version, ids, _): (String, [Persistent; 3], String) =
+        serde_json::from_slice(&bytes).map_err(|_| Error::BindingCorrupt)?;
+    if version != CURRENT || binding(&ids)? != bytes {
+        return Err(Error::BindingCorrupt);
+    }
+    if ids != observed.persistent {
+        return Err(Error::Binding);
+    }
+    Ok(Existing::Current)
 }
 
 fn lock(path: &Path, expected: Identity) -> Result<File> {
@@ -82,17 +231,25 @@ pub struct Session {
     root: PathBuf,
     local: PathBuf,
     bus: PathBuf,
-    ids: [Identity; 3],
+    ids: Observation,
     locks: [File; 2],
 }
 
 impl Session {
+    /// Check an uninitialized copy or verify its existing evidence without
+    /// taking ownership, creating a binding, or upgrading a v1 binding.
+    pub(crate) fn inspect_only(root: &Path) -> Result<()> {
+        let root = absolute(root)?;
+        existing(&root, &inspect(&root)?)?;
+        Ok(())
+    }
+
     pub fn acquire(root: &Path) -> Result<Self> {
-        let root: PathBuf = std::path::absolute(root)?.components().collect();
+        let root = absolute(root)?;
         let ids = inspect(&root)?;
         let local = root.join("local");
         let bus = root.join("bus");
-        let locks = [lock(&local, ids[1])?, lock(&bus, ids[2])?];
+        let locks = [lock(&local, ids.runtime[1])?, lock(&bus, ids.runtime[2])?];
         let session = Self {
             root,
             local,
@@ -100,34 +257,39 @@ impl Session {
             ids,
             locks,
         };
-        let file = session.local().join("binding.json");
-        if absent(&file) {
-            if !absent(&session.local().join("dedupe.json"))
-                || !absent(&session.local().join("snapshot.sha256"))
-                || std::fs::read_dir(session.bus())?.next().is_some()
-            {
-                return Err(Error::Binding);
-            }
-            let bytes = session.binding()?;
+        let prior = session.check()?;
+        if prior != Existing::Current {
+            let file = session.local().join("binding.json");
+            let bytes = binding(&session.ids.persistent)?;
             let mut tmp = tempfile::NamedTempFile::new_in(session.local())?;
             tmp.write_all(&bytes)?;
             tmp.as_file().sync_all()?;
-            tmp.persist_noclobber(&file).map_err(|_| Error::Storage)?;
+            // Repeat the entire check under both locks immediately before
+            // publishing, including the original inode on a legacy upgrade.
+            if session.check()? != prior {
+                return Err(Error::Binding);
+            }
+            match prior {
+                Existing::Empty => tmp.persist_noclobber(&file),
+                Existing::Legacy(_) => tmp.persist(&file),
+                Existing::Current => unreachable!(),
+            }
+            .map_err(|_| Error::Storage)?;
             session.locks[0].sync_all()?;
         }
         session.verify_binding()?;
         Ok(session)
     }
 
-    fn binding(&self) -> Result<Vec<u8>> {
+    fn check(&self) -> Result<Existing> {
         if inspect(&self.root)? != self.ids {
             return Err(Error::Binding);
         }
-        serde_json::to_vec(&("achan-relay-binding/v1", self.ids)).map_err(|_| Error::Storage)
+        existing(&self.root, &self.ids)
     }
 
     pub fn verify_binding(&self) -> Result<()> {
-        if exact(&self.local().join("binding.json"), &self.binding()?).unwrap_or(false) {
+        if self.check()? == Existing::Current {
             Ok(())
         } else {
             Err(Error::Binding)
@@ -155,6 +317,128 @@ mod tests {
         fs::create_dir(root.join("bus")).unwrap();
         fs::write(root.join(".achan-relay"), MARKER).unwrap();
         (tmp, root)
+    }
+
+    fn refused(root: &Path, error: Error) {
+        assert_eq!(Session::inspect_only(root), Err(error));
+        assert_eq!(Session::acquire(root).err(), Some(error));
+    }
+
+    #[test]
+    fn remount_can_change_device_numbers_only_between_sessions() {
+        let (_tmp, root) = fixture();
+        let path = root.join("local/binding.json");
+        let mut session = Session::acquire(&root).unwrap();
+        let original = fs::read(&path).unwrap();
+        let inode = path.metadata().unwrap().ino();
+        assert!(Session::inspect_only(&root).is_ok());
+        // Pretend the live session was opened before a device renumbering.
+        // The old runtime view still agrees with the persistent document.
+        for (device, _) in &mut session.ids.runtime {
+            *device ^= 1;
+        }
+        assert!(matches!(
+            existing(&root, &session.ids),
+            Ok(Existing::Current)
+        ));
+        assert_eq!(session.verify_binding(), Err(Error::Binding));
+        drop(session);
+        let fresh = Session::acquire(&root).unwrap();
+        fresh.verify_binding().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(path.metadata().unwrap().ino(), inode);
+    }
+
+    #[test]
+    fn only_the_exact_v1_binding_can_upgrade_under_both_locks() {
+        let (_tmp, root) = fixture();
+        let file = root.join("local/binding.json");
+        let ids = inspect(&root).unwrap();
+        let legacy = serde_json::to_vec(&("achan-relay-binding/v1", ids.runtime)).unwrap();
+        fs::write(&file, &legacy).unwrap();
+        let bus = File::open(root.join("bus")).unwrap();
+        bus.try_lock().unwrap();
+        Session::inspect_only(&root).unwrap();
+        assert_eq!(Session::acquire(&root).err(), Some(Error::Busy));
+        assert_eq!(fs::read(&file).unwrap(), legacy);
+        drop(bus);
+        let mut wrong = ids.runtime;
+        wrong[2].0 ^= 1;
+        let different = serde_json::to_vec(&(LEGACY, wrong)).unwrap();
+        fs::write(&file, &different).unwrap();
+        refused(&root, Error::Binding);
+        assert_eq!(fs::read(&file).unwrap(), different);
+        let mut changed = legacy.clone();
+        changed.push(b' ');
+        fs::write(&file, &changed).unwrap();
+        refused(&root, Error::BindingCorrupt);
+        assert_eq!(fs::read(&file).unwrap(), changed);
+        fs::write(&file, &legacy).unwrap();
+        Session::acquire(&root).unwrap().verify_binding().unwrap();
+        assert_eq!(fs::read(&file).unwrap(), binding(&ids.persistent).unwrap());
+        Session::inspect_only(&root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_binding_never_adopts_existing_runtime_progress() {
+        let (_tmp, root) = fixture();
+        let local = root.join("local");
+        let file = local.join("binding.json");
+        fs::write(local.join("runtime.json"), b"{}").unwrap();
+        Session::inspect_only(&root).unwrap();
+        assert!(!file.exists());
+        for name in [
+            "progress.json",
+            "pending.json",
+            "dedupe.json",
+            "snapshot.sha256",
+        ] {
+            let orphan = local.join(name);
+            fs::write(&orphan, b"").unwrap();
+            refused(&root, Error::Binding);
+            assert!(!file.exists());
+            fs::remove_file(orphan).unwrap();
+        }
+        fs::write(root.join("bus/unknown"), b"").unwrap();
+        refused(&root, Error::Binding);
+        fs::remove_file(root.join("bus/unknown")).unwrap();
+        let session = Session::acquire(&root).unwrap();
+        fs::remove_file(&file).unwrap();
+        assert_eq!(session.verify_binding(), Err(Error::Binding));
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn linked_ancestors_and_leaf_links_are_distinguished_from_missing_directories() {
+        let (_tmp, root) = fixture();
+        // A private stand-in for macOS /tmp -> /private/tmp.
+        let alias = root.join("tmp");
+        symlink(root.parent().unwrap(), &alias).unwrap();
+        refused(&alias.join(root.file_name().unwrap()), Error::NonCanonical);
+        refused(&alias, Error::Isolation);
+        fs::remove_dir(root.join("bus")).unwrap();
+        refused(&root, Error::MissingDirectory);
+        assert!(!root.join("local/binding.json").exists());
+    }
+
+    #[test]
+    fn an_identical_inode_at_a_new_location_or_with_a_different_birth_is_not_rebound() {
+        let (_tmp, root) = fixture();
+        let mut ids = inspect(&root).unwrap().persistent;
+        let file = root.join("local/binding.json");
+        ids[2].birth.0 += 1;
+        let different = binding(&ids).unwrap();
+        fs::write(&file, &different).unwrap();
+        refused(&root, Error::Binding);
+        assert_eq!(fs::read(&file).unwrap(), different);
+        fs::remove_file(&file).unwrap();
+        drop(Session::acquire(&root).unwrap());
+        let saved = fs::read(&file).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let moved = target.path().canonicalize().unwrap().join("moved");
+        fs::rename(&root, &moved).unwrap();
+        refused(&moved, Error::Binding);
+        assert_eq!(fs::read(moved.join("local/binding.json")).unwrap(), saved);
     }
 
     #[test]
@@ -191,11 +475,30 @@ mod tests {
         let (_tmp, root) = fixture();
         let session = Session::acquire(&root).unwrap();
         let file = session.local().join("binding.json");
+        let original = fs::read(&file).unwrap();
         fs::write(&file, b"{}").unwrap();
-        assert_eq!(session.verify_binding(), Err(Error::Binding));
+        assert_eq!(session.verify_binding(), Err(Error::BindingCorrupt));
         drop(session);
-        assert!(matches!(Session::acquire(&root), Err(Error::Binding)));
-        assert_eq!(fs::read(file).unwrap(), b"{}");
+        let mut damaged: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        damaged[2] = serde_json::json!("0".repeat(64));
+        for bytes in [
+            b"{}".to_vec(),
+            damaged.to_string().into_bytes(),
+            vec![b'x'; 4097],
+        ] {
+            fs::write(&file, &bytes).unwrap();
+            refused(&root, Error::BindingCorrupt);
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+        fs::remove_file(&file).unwrap();
+        let copy = root.join("other");
+        fs::write(&copy, &original).unwrap();
+        symlink(&copy, &file).unwrap();
+        refused(&root, Error::Isolation);
+        fs::remove_file(&file).unwrap();
+        fs::hard_link(&copy, &file).unwrap();
+        refused(&root, Error::Isolation);
+        assert_eq!(fs::read(copy).unwrap(), original);
     }
 
     #[test]
@@ -203,7 +506,7 @@ mod tests {
         let (_tmp, root) = fixture();
         let running = root.join("local/incumbent.running");
         symlink("unknown", &running).unwrap();
-        assert!(matches!(Session::acquire(&root), Err(Error::Incumbent)));
+        refused(&root, Error::Incumbent);
         fs::remove_file(&running).unwrap();
         let session = Session::acquire(&root).unwrap();
         fs::write(&running, b"").unwrap();
@@ -211,9 +514,12 @@ mod tests {
         fs::remove_file(running).unwrap();
         let marker = root.join(".achan-relay");
         fs::remove_file(&marker).unwrap();
-        assert!(matches!(session.verify_binding(), Err(Error::Isolation)));
+        assert_eq!(session.verify_binding(), Err(Error::Marker));
         drop(session);
-        assert!(matches!(Session::acquire(&root), Err(Error::Isolation)));
+        refused(&root, Error::Marker);
+        fs::write(&marker, b"bad").unwrap();
+        refused(&root, Error::Marker);
+        fs::remove_file(&marker).unwrap();
         fs::write(root.join("copy"), MARKER).unwrap();
         symlink("copy", marker).unwrap();
         assert!(matches!(Session::acquire(&root), Err(Error::Isolation)));

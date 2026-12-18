@@ -48,7 +48,7 @@ pub struct Snapshot {
     file: Attachment,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RelayState {
     pub rings: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -57,7 +57,7 @@ pub struct RelayState {
     pub retry: BTreeMap<String, Vec<String>>,
 }
 
-fn timestamp(s: &str) -> Result<DateTime<FixedOffset>> {
+pub(crate) fn timestamp(s: &str) -> Result<DateTime<FixedOffset>> {
     let at = DateTime::parse_from_rfc3339(s).map_err(|_| Error::Invalid)?;
     if at.offset().local_minus_utc() != 9 * 3600 || at.to_rfc3339() != s {
         return Err(Error::Invalid);
@@ -140,13 +140,25 @@ impl Session {
         target: &Target,
         driver: &mut impl Driver,
         data: &Snapshot,
+        clock: &mut impl crate::Clock,
     ) -> Result<()> {
         self.verify_binding()?;
         let room = &data.room;
         if room.name != target.title || room.chat_id != target.id {
             return Err(Error::Driver);
         }
-        driver.observe(target)?.verify(target)?;
+        let observation = driver.observe(target)?;
+        let mut previous = target.now_ms;
+        let mut recheck = || {
+            let now = clock.now_ms()?;
+            if now < previous {
+                return Err(Error::Clock);
+            }
+            observation.verify_at(target, now)?;
+            previous = now;
+            Ok(())
+        };
+        recheck()?;
         self.verify_binding()?;
 
         let sent = timestamp(&data.sent_at)?;
@@ -214,17 +226,28 @@ impl Session {
             pending.insert(0, (pin, digest));
         }
         for (path, bytes) in pending {
+            recheck()?;
             self.verify_binding()?;
-            let parent = path.parent().ok_or(Error::Isolation)?;
-            fs::create_dir_all(parent)?;
             if !missing(&path, &bytes)? {
                 continue;
             }
-            let mut tmp = NamedTempFile::new_in(self.local())?;
+            let parent = path.parent().ok_or(Error::Isolation)?;
+            fs::create_dir_all(parent)?;
+            // The local state and synchronized bus can be on different
+            // filesystems. Stage beside the final name for atomic install.
+            let mut tmp = NamedTempFile::new_in(parent)?;
             tmp.write_all(&bytes)?;
             tmp.as_file().sync_all()?;
-            tmp.persist_noclobber(path.as_path())
-                .map_err(|_| Error::Storage)?;
+            recheck()?;
+            self.verify_binding()?;
+            if !missing(&path, &bytes)? {
+                continue;
+            }
+            tmp.persist_noclobber(&path)
+                .map_err(|e| match e.error.kind() {
+                    ErrorKind::AlreadyExists => Error::Conflict,
+                    _ => Error::Storage,
+                })?;
             File::open(parent)?.sync_all()?;
         }
         Ok(())

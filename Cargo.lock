@@ -9,6 +9,7 @@ dependencies = [
  "achan-core",
  "achan-meeting",
  "achan-ocr",
+ "achan-relay-kakao",
  "achan-sanitize",
  "chrono",
  "clap",
@@ -67,6 +68,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "unicode-normalization",
 ]
 
 [[package]]

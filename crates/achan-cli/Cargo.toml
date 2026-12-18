@@ -9,6 +9,12 @@ license.workspace = true
 name = "achan"
 path = "src/main.rs"
 
+[features]
+relay = ["dep:achan-relay-kakao"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+achan-relay-kakao = { path = "../achan-relay-kakao", optional = true, features = ["fixture"] }
+
 [dependencies]
 achan-sanitize = { path = "../achan-sanitize" }
 achan-ocr = { path = "../achan-ocr" }

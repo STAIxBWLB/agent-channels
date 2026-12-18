@@ -1,0 +1,321 @@
+//! Restart the fixture role between calls and consume its bus through the portable reader.
+use crate::{Error, RelayAction::*, Session, run};
+use achan_core::io::kakao;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+};
+
+const RUNTIME: &[u8] = include_bytes!("../../../tests/fixtures/relay/runtime.json");
+const INPUT: &str = "local/runtime.json";
+const MESSAGE: &str = "bus/messages/alpha/2026-01-10/114000-2a53a97b.json";
+
+fn setup() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("bus")).unwrap();
+    fs::create_dir(root.join("local")).unwrap();
+    fs::write(root.join(".achan-relay"), b"achan-relay-fixture/v1\n").unwrap();
+    fs::write(root.join(INPUT), RUNTIME).unwrap();
+    (tmp, root)
+}
+
+fn read(root: &Path, file: &str) -> Value {
+    serde_json::from_slice(&fs::read(root.join(file)).unwrap()).unwrap()
+}
+
+fn redacted(value: &Value) {
+    let text = value.to_string();
+    for marker in [
+        "Fixture A",
+        "fixture-alpha",
+        "fixture-source",
+        "SYNTHETIC_BODY",
+        "synthetic-swift-ax",
+    ] {
+        assert!(!text.contains(marker), "private relay output");
+    }
+}
+
+#[test]
+fn restart_replays_each_tick_once_and_the_reader_imports_one_message() {
+    let (_tmp, root) = setup();
+    let first = run(&root, Once).unwrap();
+    assert_eq!((first.cycles, first.messages), (1, 1));
+    let original = fs::read(root.join(MESSAGE)).unwrap();
+    for _ in 0..2 {
+        let health = run(&root, Run).unwrap();
+        assert_eq!((health.cycles, health.messages), (2, 1));
+        assert!(!health.send_enabled);
+        redacted(&json!(health));
+        assert_eq!(fs::read(root.join(MESSAGE)).unwrap(), original);
+    }
+    let status = read(&root, "bus/status/relay.json");
+    assert_eq!(status["send_enabled"], false);
+    fs::write(root.join(".achan-kakao"), b"achan-kakao/v1\n").unwrap();
+    fs::write(
+        root.join("workspace.config.yaml"),
+        include_bytes!("../../../tests/fixtures/io/kakao/workspace.config.yaml"),
+    )
+    .unwrap();
+    let mut config: Value = serde_json::from_slice(include_bytes!(
+        "../../../tests/fixtures/io/kakao/kakao.json"
+    ))
+    .unwrap();
+    config["registry"].as_array_mut().unwrap().truncate(1);
+    config["now"] = status["heartbeat_at"].clone();
+    fs::write(root.join("kakao.json"), config.to_string()).unwrap();
+    let health = kakao::health(&root).unwrap();
+    assert_eq!(
+        (health.heartbeat, health.selected, health.ready),
+        ("fresh", 1, Some(true))
+    );
+    for added in [1, 0] {
+        let result = json!(kakao::collect(&root, false).unwrap());
+        assert_eq!(result["messages"], 1);
+        assert_eq!(result["added"], added);
+        assert_eq!(result["captures"]["linked"], 0);
+        redacted(&result);
+    }
+    let index = read(&root, "inbox/auto/kakao/_index.json");
+    let envelope: Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(
+        index["surfaces"][0]["messages"][0]["id"],
+        envelope["message"]["id"]
+    );
+}
+
+#[test]
+fn pause_keeps_the_heartbeat_current_until_a_new_tick_after_resume() {
+    let (_tmp, root) = setup();
+    let mut input = read(&root, INPUT);
+    run(&root, Pause).unwrap();
+    let paused = run(&root, Run).unwrap();
+    assert!(paused.paused);
+    assert_eq!((paused.cycles, paused.messages), (0, 0));
+    let heartbeat = read(&root, "bus/status/relay.json");
+    assert_eq!(heartbeat["state"], "paused");
+    assert_eq!(heartbeat["heartbeat_at"], paused.heartbeat_at);
+    let last_ms = input["ticks"][1]["at_ms"].as_i64().unwrap();
+    assert_eq!(
+        chrono::DateTime::parse_from_rfc3339(&paused.heartbeat_at)
+            .unwrap()
+            .timestamp_millis(),
+        last_ms
+    );
+    assert!(!root.join(MESSAGE).exists());
+
+    run(&root, Resume).unwrap();
+    let mut next = input["ticks"][1].clone();
+    next["at_ms"] = json!(last_ms + 60_000);
+    let scan = &mut next["scans"][0];
+    scan["scan_id"] = json!(3);
+    scan["observation"]["scan_id"] = json!(3);
+    scan["observation"]["observed_ms"] = json!(last_ms + 59_900);
+    input["ticks"].as_array_mut().unwrap().push(next);
+    fs::write(root.join(INPUT), input.to_string()).unwrap();
+    let resumed = run(&root, Run).unwrap();
+    assert!(!resumed.paused);
+    assert_eq!((resumed.cycles, resumed.messages), (1, 1));
+    assert_ne!(resumed.heartbeat_at, paused.heartbeat_at);
+    assert!(root.join(MESSAGE).is_file());
+}
+
+#[test]
+fn held_session_blocks_manual_collection_without_consuming_a_tick() {
+    let (_tmp, root) = setup();
+    let session = Session::acquire(&root).unwrap();
+    assert!(matches!(run(&root, Once), Err(Error::Busy)));
+    assert_eq!(fs::read_dir(root.join("bus")).unwrap().count(), 0);
+    drop(session);
+    assert_eq!(run(&root, Once).unwrap().messages, 1);
+}
+
+#[test]
+fn expired_observation_and_duplicate_room_name_never_publish_messages() {
+    let (_tmp, root) = setup();
+    let mut expired = read(&root, INPUT);
+    expired["ticks"][0]["scans"][0]["observation"]["observed_ms"] = json!(1);
+    fs::write(root.join(INPUT), expired.to_string()).unwrap();
+    assert!(matches!(run(&root, Once), Err(Error::Expired)));
+    assert!(!root.join(MESSAGE).exists());
+
+    let (_other, root) = setup();
+    let mut duplicate = read(&root, INPUT);
+    let mut room = duplicate["rooms"][0].clone();
+    room["slug"] = json!("beta");
+    room["chat_id"] = json!("fixture-beta");
+    duplicate["rooms"].as_array_mut().unwrap().push(room);
+    fs::write(root.join(INPUT), duplicate.to_string()).unwrap();
+    assert!(matches!(run(&root, Once), Err(Error::Registry)));
+    assert!(!root.join(MESSAGE).exists());
+}
+
+#[test]
+fn linked_runtime_recording_is_refused_before_collection() {
+    let (_tmp, root) = setup();
+    let file = root.join(INPUT);
+    fs::rename(&file, root.join("local/other.json")).unwrap();
+    symlink("other.json", file).unwrap();
+    assert!(matches!(run(&root, Once), Err(Error::Isolation)));
+    assert_eq!(fs::read_dir(root.join("bus")).unwrap().count(), 0);
+}
+
+fn recording(root: &Path, value: &Value) {
+    fs::write(root.join(INPUT), value.to_string()).unwrap();
+}
+
+#[test]
+fn a_block_does_not_consume_the_daily_slot_and_success_does() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    data["schedule"] = json!({"mode":"daily","at":"11:40"});
+    data["ticks"][0]["scans"][0]["observation"]["protected_dialog"] = json!(true);
+    recording(&root, &data);
+    assert_eq!(run(&root, Once).unwrap_err(), Error::Protected);
+    let status = run(&root, Status).unwrap();
+    assert_eq!(
+        (status.cycles, status.messages, status.failed_rooms),
+        (0, 0, 1)
+    );
+    assert!(status.schedule_due);
+    assert!(!root.join("bus/rooms").exists());
+    let health = run(&root, Run).unwrap();
+    assert_eq!(
+        (health.cycles, health.messages, health.failed_rooms),
+        (1, 1, 0)
+    );
+    assert!(!health.schedule_due);
+    let mut extra = data["ticks"][1].clone();
+    let at = extra["at_ms"].as_u64().unwrap() + 60_000;
+    extra["at_ms"] = json!(at);
+    extra["scans"][0]["observation"]["observed_ms"] = json!(at - 10);
+    extra["scans"][0]["rows"][0]["text"] = json!("PRIVATE_LATER");
+    data["ticks"].as_array_mut().unwrap().push(extra);
+    recording(&root, &data);
+    let health = run(&root, Run).unwrap();
+    assert_eq!((health.cycles, health.messages), (1, 1));
+    assert!(!health.schedule_due);
+}
+
+#[test]
+fn no_daily_claim_or_pin_if_freshness_is_lost_before_install() {
+    for error in [Error::Expired, Error::Clock] {
+        let (_tmp, root) = setup();
+        let mut data = read(&root, INPUT);
+        data["schedule"] = json!({"mode":"daily","at":"11:40"});
+        let tick = &mut data["ticks"][0];
+        let at = tick["at_ms"].as_u64().unwrap();
+        let bad = if error == Error::Expired {
+            at + 5_000
+        } else {
+            at + 1
+        };
+        tick["checks_ms"] = json!([at + 2, at + 3, bad]);
+        recording(&root, &data);
+        assert_eq!(run(&root, Once).unwrap_err(), error);
+        let status = run(&root, Status).unwrap();
+        assert!(status.schedule_due && !status.pending);
+        assert_eq!(fs::read_dir(root.join("bus")).unwrap().count(), 0);
+        data["ticks"][0]["checks_ms"] = json!([]);
+        recording(&root, &data);
+        assert_eq!(run(&root, Run).unwrap().cycles, 1);
+    }
+}
+
+#[test]
+fn interrupted_publication_pins_the_batch_and_retries_without_a_second_message() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    let tick = &mut data["ticks"][0];
+    let at = tick["at_ms"].as_u64().unwrap();
+    // One post-observation sample, two samples at each of intent, registry
+    // and message. Expire as the dedupe mirror is about to be staged.
+    let mut checks = vec![at; 7];
+    checks.push(at + 5_000);
+    tick["checks_ms"] = json!(checks);
+    recording(&root, &data);
+    assert_eq!(run(&root, Once).unwrap_err(), Error::Expired);
+    let original = fs::read(root.join(MESSAGE)).unwrap();
+    let status = run(&root, Status).unwrap();
+    assert!(status.pending && status.schedule_due);
+    assert_eq!((status.messages, status.cycles), (0, 0));
+    let checkpoint = read(&root, "local/progress.json");
+    assert_eq!(
+        checkpoint[2]["dedupe"]["retry"]["Fixture A"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    data["ticks"][0]["checks_ms"] = json!([]);
+    let mut changed = data.clone();
+    changed["ticks"][0]["scans"][0]["rows"][0]["text"] = json!("PRIVATE_CHANGED");
+    recording(&root, &changed);
+    assert_eq!(run(&root, Run).unwrap_err(), Error::Conflict);
+    assert_eq!(read(&root, "local/progress.json"), checkpoint);
+    recording(&root, &data);
+    run(&root, Pause).unwrap();
+    assert!(run(&root, Run).unwrap().pending);
+    run(&root, Resume).unwrap();
+    let done = run(&root, Run).unwrap();
+    assert_eq!((done.messages, done.cycles), (1, 1));
+    assert!(!done.pending);
+    assert_eq!(fs::read(root.join(MESSAGE)).unwrap(), original);
+    assert_eq!(
+        fs::read_dir(root.join(MESSAGE).parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(
+        read(&root, "local/dedupe.json")["retry"]["Fixture A"],
+        json!([])
+    );
+}
+
+#[test]
+fn a_failed_destination_is_retryable_and_never_writes_through_a_link() {
+    let (_tmp, root) = setup();
+    let other = tempfile::tempdir().unwrap();
+    run(&root, Resume).unwrap();
+    let link = root.join("bus/messages");
+    symlink(other.path(), &link).unwrap();
+    assert_eq!(run(&root, Once).unwrap_err(), Error::Isolation);
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+    assert!(run(&root, Status).unwrap().pending);
+    fs::remove_file(link).unwrap();
+    let health = run(&root, Once).unwrap();
+    assert!(!health.pending);
+    assert_eq!((health.messages, health.cycles), (1, 1));
+    assert_eq!(run(&root, Run).unwrap().messages, 1);
+}
+
+#[test]
+fn doctor_distinguishes_recorded_causes_without_disclosing_or_writing() {
+    let (_tmp, root) = setup();
+    let original = read(&root, INPUT);
+    for (field, value, expected) in [
+        ("/helper/identity", json!("PRIVATE_HELPER"), "helper"),
+        ("/accessibility", json!(false), "permission"),
+        ("/matches", json!(2), "selection"),
+        ("/window_id", json!(8), "selection"),
+        ("/focused", json!(false), "selection"),
+        ("/test_send_enabled", json!(true), "forbidden"),
+        ("/operation", json!("save"), "forbidden"),
+        ("/protected_dialog", json!(true), "protected"),
+    ] {
+        let mut data = original.clone();
+        *data["ticks"][0]["scans"][0]["observation"]
+            .pointer_mut(field)
+            .unwrap() = value;
+        recording(&root, &data);
+        let error = run(&root, Doctor).unwrap_err();
+        assert_eq!(error.code(), expected);
+        assert!(!error.advice().is_empty() && !error.advice().contains("PRIVATE_"));
+        assert_eq!(fs::read_dir(root.join("local")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(root.join("bus")).unwrap().count(), 0);
+    }
+}
