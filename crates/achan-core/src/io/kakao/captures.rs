@@ -1,6 +1,6 @@
 //! Reconcile a full manifest snapshot, including rewrites. Remote saved_path
 //! and sender fields are never inputs to local path resolution or attribution.
-use super::{Error, Result, optional};
+use super::{Asset, Error, Result, SCAN_LIMIT, asset, optional};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -11,6 +11,8 @@ pub struct Captures {
     pub linked: usize,
     pub inferred: usize,
     pub unmatched: usize,
+    pub oversized: usize,
+    pub over_budget: usize,
     pub ambiguous: usize,
     pub malformed: usize,
     pub pending: bool,
@@ -87,7 +89,7 @@ pub(super) fn reconcile(
                 continue;
             }
         };
-        if !safe_name(&row.name) {
+        if row.name.contains(['/', '\\']) || matches!(row.name.as_str(), "." | "..") {
             return Err(Error::Isolation);
         }
         *names.entry(row.name.to_lowercase()).or_default() += 1;
@@ -118,7 +120,7 @@ pub(super) fn reconcile(
             *names.entry(name.to_lowercase()).or_default() += 1;
         }
     }
-    let mut budget = 32 * 1024 * 1024usize;
+    let mut budget = SCAN_LIMIT;
     for row in &rows {
         if row.adopted {
             out.inferred += 1;
@@ -154,7 +156,8 @@ pub(super) fn reconcile(
         }
         let local = verified.get(handle);
         let expected = row.sha256.as_ref().or(local);
-        if file_names(message).next() != Some(row.name.as_str())
+        if !safe_name(&row.name)
+            || file_names(message).next() != Some(row.name.as_str())
             || expected.is_none()
             || row.size_bytes.is_none()
             || (local.is_some() && local != expected)
@@ -162,11 +165,15 @@ pub(super) fn reconcile(
             out.unmatched += 1;
             continue;
         }
-        let Some(bytes) = optional(&intake.join(&row.name))? else {
-            out.unmatched += 1;
-            continue;
+        let bytes = match asset(&intake.join(&row.name), row.size_bytes, &mut budget)? {
+            Asset::Bytes(bytes) => bytes,
+            held => {
+                out.oversized += usize::from(matches!(held, Asset::Oversized));
+                out.over_budget += usize::from(matches!(held, Asset::OverBudget));
+                out.unmatched += 1;
+                continue;
+            }
         };
-        budget = budget.checked_sub(bytes.len()).ok_or(Error::Invalid)?;
         if row.size_bytes != Some(bytes.len() as u64)
             || expected != Some(&format!("{:x}", Sha256::digest(&bytes)))
         {
@@ -177,4 +184,54 @@ pub(super) fn reconcile(
         out.linked += 1;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn kakao_over_budget_candidate_does_not_block_a_later_file_that_fits() {
+        let copy = tempfile::tempdir().unwrap();
+        let root = copy.path();
+        fs::create_dir_all(root.join("bus/media")).unwrap();
+        fs::create_dir(root.join("intake")).unwrap();
+        let mut messages = BTreeMap::new();
+        let mut manifest = String::new();
+        let large = vec![b'a'; 8 * 1024 * 1024 - 1];
+        let large_hash = format!("{:x}", Sha256::digest(&large));
+        // Four files leave four bytes. The fifth needs five. The sixth fits.
+        for i in 0..6 {
+            let id = format!("file-{i}");
+            let name = format!("{id}.txt");
+            let bytes: &[u8] = match i {
+                4 => b"12345",
+                5 => b"1234",
+                _ => &large,
+            };
+            let digest = if i < 4 {
+                large_hash.clone()
+            } else {
+                format!("{:x}", Sha256::digest(bytes))
+            };
+            fs::write(root.join("intake").join(&name), bytes).unwrap();
+            messages.insert(
+                id.clone(),
+                json!({"id":id,"room_slug":"alpha","chat":"Fixture A",
+                "attachments":[{"type":"file","name":name}]}),
+            );
+            let claim = json!({"schema":"kakao-file/v1","chat":"Fixture A","room_slug":"alpha",
+                "message_id":id,"name":name,"sha256":digest,"size_bytes":bytes.len()});
+            manifest.push_str(&format!("{claim}\n"));
+        }
+        fs::write(root.join("bus/media/captured.jsonl"), manifest).unwrap();
+        let report = reconcile(root, &messages, &BTreeMap::new()).unwrap();
+        assert_eq!(report.linked, 5);
+        assert_eq!(report.unmatched, 1);
+        assert_eq!(report.over_budget, 1);
+        assert!(!report.files.contains_key("file-4"));
+        assert_eq!(report.files["file-5"], b"1234");
+    }
 }
