@@ -4,7 +4,11 @@ mod captures;
 mod health;
 
 use super::{State, compare};
-use crate::{Drop, Outcome, Workspace, import::create_dir, workspace::check_path};
+use crate::{
+    Outcome, Workspace,
+    import::{Bundle, Primary, create_dir},
+    workspace::check_path,
+};
 use captures::Captures;
 use chrono::{DateTime, Days, FixedOffset, NaiveDate, SecondsFormat};
 pub use health::Health;
@@ -588,7 +592,12 @@ pub fn exports(root: &Path) -> Result<Summary> {
 }
 
 pub fn stage(root: &Path, selection: &str) -> Result<Summary> {
+    stage_checked(root, selection, || {})
+}
+
+fn stage_checked(root: &Path, selection: &str, on_locked: impl FnOnce()) -> Result<Summary> {
     let bus = KakaoBus::open(root)?;
+    require_replay(root)?;
     let ws = bus.workspace()?;
     let (name, bytes, attachment, provider_id) = if selection.starts_with("export-") {
         (
@@ -598,7 +607,6 @@ pub fn stage(root: &Path, selection: &str) -> Result<Summary> {
             None,
         )
     } else {
-        require_replay(root)?;
         let scan = bus.scan()?;
         let mut prior = Progress::load(&ws.state.join("kakao.json"))?;
         prior.retain_window(&scan)?;
@@ -617,22 +625,27 @@ pub fn stage(root: &Path, selection: &str) -> Result<Summary> {
             Some(selection),
         )
     };
-    let temp = tempfile::tempdir_in(&bus.root).map_err(|_| Storage)?;
-    let file = temp.path().join(name);
-    fs::write(&file, &bytes).map_err(|_| Storage)?;
-    let input = Drop {
-        file: &file,
+    let input = Bundle {
+        primary: Primary::Recorded {
+            name,
+            bytes: &bytes,
+        },
         channel: &bus.channel,
         provider_id,
     };
+    let mut refusal = None;
     let outcome = ws
         .import_bundle(input, attachment.as_deref(), || {
+            on_locked();
+            require_replay(root).map_err(|e| {
+                refusal = Some(e);
+                crate::Error::Conflict
+            })?;
+            let current = KakaoBus::open(root).map_err(|_| crate::Error::Conflict)?;
+            if current.channel != bus.channel || current.root != bus.root {
+                return Err(crate::Error::Conflict);
+            }
             if provider_id.is_some() {
-                require_replay(root).map_err(|_| crate::Error::Conflict)?;
-                let current = KakaoBus::open(root).map_err(|_| crate::Error::Conflict)?;
-                if current.channel != bus.channel || current.root != bus.root {
-                    return Err(crate::Error::Conflict);
-                }
                 let mut state = Progress::load(&ws.state.join("kakao.json"))
                     .map_err(|_| crate::Error::Conflict)?;
                 let msg: Value = serde_json::from_slice(&bytes).map_err(|_| crate::Error::Input)?;
@@ -656,10 +669,16 @@ pub fn stage(root: &Path, selection: &str) -> Result<Summary> {
                 {
                     return Err(crate::Error::Conflict);
                 }
+            } else {
+                let (_, found) =
+                    manual(&current, Some(selection)).map_err(|_| crate::Error::Conflict)?;
+                if found.as_ref() != Some(&bytes) {
+                    return Err(crate::Error::SourceChanged);
+                }
             }
             Ok(())
         })
-        .map_err(|_| Conflict)?;
+        .map_err(|_| refusal.unwrap_or(Conflict))?;
     Ok(Summary {
         outcome: Some(if outcome == Outcome::Duplicate {
             "replayed"
@@ -709,6 +728,51 @@ mod tests {
             assert_eq!(restored.reconcile(&scan), Err(Conflict));
             scan.messages.insert(handle.clone(), msg.clone());
         }
+    }
+
+    #[test]
+    fn kakao_stage_rechecks_both_selections_under_lock_without_plaintext_scratch() {
+        let copy = tempfile::tempdir().unwrap();
+        let root = copy.path();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/io/kakao");
+        fs::write(root.join(".achan-kakao"), "achan-kakao/v1\n").unwrap();
+        for file in [
+            "workspace.config.yaml",
+            "kakao.json",
+            "bus/rooms/rooms.json",
+            "bus/messages/alpha/2026-01-10/114000-7e9b4bcb.json",
+            "exports/manual.txt",
+        ] {
+            let dest = root.join(file);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::copy(fixtures.join(file), dest).unwrap();
+        }
+        let message = collect(root, false).unwrap().selections.remove(0);
+        let export = exports(root).unwrap().selections.remove(0);
+        let state = root.join("inbox/_state");
+        let config = root.join("workspace.config.yaml");
+        let enabled = fs::read_to_string(&config).unwrap();
+        let disabled = enabled.replace("enabled: true", "enabled: false");
+        let tree = || (entries(root).unwrap(), entries(&state).unwrap());
+        let before = tree();
+        for handle in [&message, &export] {
+            let result = stage_checked(root, handle, || {
+                let lock = fs::File::open(state.join("achan.lock")).unwrap();
+                assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                assert_eq!(tree(), before);
+                fs::write(&config, &disabled).unwrap();
+            });
+            assert!(matches!(result, Err(Provider(State::Disabled))));
+            assert_eq!(tree(), before);
+            fs::write(&config, &enabled).unwrap();
+        }
+        let result = stage_checked(root, &export, || {
+            fs::write(root.join("exports/manual.txt"), "changed").unwrap();
+        });
+        assert!(matches!(result, Err(Conflict)));
+        assert_eq!(tree(), before);
+        assert!(!root.join("inbox/items").exists());
+        assert!(!state.join("index.jsonl").exists());
     }
 
     #[test]

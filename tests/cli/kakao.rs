@@ -438,6 +438,34 @@ fn retry_manifest_tail_rewrites_and_delayed_file_without_unsafe_association() {
 }
 
 #[test]
+fn export_stage_rechecks_the_provider_before_creating_state_or_taking_a_lock() {
+    let dir = isolated();
+    let root = dir.path();
+    let config = root.join("workspace.config.yaml");
+    let listing = run(root, &["exports"], 0);
+    let id = listing["selections"][0].as_str().unwrap();
+    assert!(id.starts_with("export-"));
+    for (yaml, expected) in [
+        (CONFIG.to_owned(), "missing_config"),
+        (
+            KAKAO_CONFIG.replace("enabled: true", "enabled: false"),
+            "disabled",
+        ),
+        (
+            KAKAO_CONFIG.replace("message.scan", "message.send"),
+            "not_declared",
+        ),
+    ] {
+        fs::write(&config, yaml).unwrap();
+        refusal(root, &["stage", id], expected);
+        assert!(!root.join("inbox/_state/achan.lock").exists());
+        assert!(!root.join("inbox/_state").exists());
+    }
+    fs::write(config, KAKAO_CONFIG).unwrap();
+    assert_eq!(run(root, &["stage", id], 0)["outcome"], "staged");
+}
+
+#[test]
 fn export_handles_follow_file_bytes_and_preserve_every_row() {
     let dir = isolated();
     let root = dir.path();

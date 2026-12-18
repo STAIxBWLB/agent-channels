@@ -749,8 +749,13 @@ The status and envelope shapes follow relay source revision
 lists manual text files by content digest. Pass one handle to
 `io kakao stage` to publish a pending item and receipt. Manual exports
 preserve all bytes and rows. A message bundle contains the envelope
-and at most one verified file. Staging rechecks local evidence under
-the import lock and honors terminal manifests.
+and at most one verified file. Staging either type requires the same
+offline replay permission as collection (enabled Kakao with a relay
+root and declared `message.scan`). Listing export handles is read-only.
+Staging checks permission before creating a lock, then rechecks it and
+the selected bytes under the import lock. The writer keeps the primary
+payload in memory until it stages files under `inbox/_state` and honors
+terminal manifests.
 
 The capture reader rescans complete manifest lines, counts malformed
 rows and waits for a newline on the tail. Inferred, ambiguous and
