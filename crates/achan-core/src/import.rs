@@ -231,6 +231,28 @@ impl Workspace {
         input: Drop<'_>,
         step: impl Fn(&str) -> Result<()>,
     ) -> Result<Outcome> {
+        self.import_transaction(input, None, || Ok(()), step)
+    }
+
+    // A collected attachment is already a private, verified byte snapshot.
+    // Publish it in the same raw directory and under the same receipt as
+    // its message. Existing drop callers keep their single-file contract.
+    pub(crate) fn import_bundle(
+        &self,
+        input: Drop<'_>,
+        attachment: Option<&[u8]>,
+        recheck: impl FnOnce() -> Result<()>,
+    ) -> Result<Outcome> {
+        self.import_transaction(input, attachment, recheck, |_| Ok(()))
+    }
+
+    fn import_transaction(
+        &self,
+        input: Drop<'_>,
+        attachment: Option<&[u8]>,
+        recheck: impl FnOnce() -> Result<()>,
+        step: impl Fn(&str) -> Result<()>,
+    ) -> Result<Outcome> {
         let channel = self.channels.get(input.channel).ok_or(Error::Channel)?;
         if !single(input.channel)
             || channel.provider.trim().is_empty()
@@ -271,6 +293,7 @@ impl Workspace {
         }
         let _lock = self.lock_checked(|| step("state"))?;
         step("lock")?;
+        recheck()?;
         let (receipts, items, candidate, mut file) = read()?;
         let id = candidate.id.as_str();
         if receipts.rows().iter().any(|r| {
@@ -365,19 +388,28 @@ impl Workspace {
                 .source_kinds
                 .get(source_kind)
                 .unwrap_or(&channel.kind);
+            let mut files = vec![
+                json!({"path":format!("{}/{name}", self.raw), "role":"primary",
+                "mime":"application/octet-stream", "sha256":candidate.digest}),
+            ];
+            if let Some(bytes) = attachment {
+                files.push(
+                    json!({"path":format!("{}/attachment.bin",self.raw), "role":"attachment",
+                    "mime":"application/octet-stream","sha256":hash(bytes)}),
+                );
+            }
             let data = json!({
                 "schema": "inbox-item/v1", "id": id, "status": "pending",
                 "channel": input.channel, "provider": channel.provider, "kind": kind,
                 "received_at": candidate.received_at, "dedupe_key": candidate.key,
                 "source": {"uri": "", "original_name": name, "message_id": input.provider_id.unwrap_or_default(), "thread_id": ""},
-                "files": [{"path": format!("{}/{name}", self.raw), "role": "primary",
-                    "mime": "application/octet-stream", "sha256": candidate.digest}],
+                "files": files,
                 "metadata": {"source_kind": source_kind, "processing_hints": {}}
             });
             let yaml = serde_norway::to_string(&data).map_err(|_| Error::Manifest)?;
             staged = Manifest::parse(yaml.as_bytes())?;
             file.rewind()?;
-            self.stage(&staged, name, file, &step)?;
+            self.stage(&staged, name, file, attachment, &step)?;
             (&staged, Outcome::Imported)
         };
         self.record(&receipts, item, &step)?;
@@ -415,6 +447,7 @@ impl Workspace {
         item: &Manifest,
         name: &str,
         input: File,
+        attachment: Option<&[u8]>,
         step: &impl Fn(&str) -> Result<()>,
     ) -> Result<()> {
         create_dir(&self.pending)?;
@@ -432,6 +465,9 @@ impl Workspace {
         }
         copy.sync_all()?;
         drop(copy);
+        if let Some(bytes) = attachment {
+            save(&raw.join("attachment.bin"), bytes)?;
+        }
         step("raw file")?;
         sync_dir(&raw)?;
         save(&stage.path().join(&self.manifest), item.as_bytes())?;

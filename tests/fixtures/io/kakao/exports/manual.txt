@@ -1,0 +1,2 @@
+SYNTHETIC_BODY first row
+SYNTHETIC_BODY second row

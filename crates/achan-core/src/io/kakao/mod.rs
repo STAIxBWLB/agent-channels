@@ -1,13 +1,16 @@
 //! One-shot synthetic bus consumer. All inputs have fixed roots in a marked
 //! copy. The registry cannot supply a relay path, queue or executable.
+mod captures;
 mod health;
 
 use super::{State, compare};
-use crate::{Workspace, import::create_dir, workspace::check_path};
+use crate::{Drop, Outcome, Workspace, import::create_dir, workspace::check_path};
+use captures::Captures;
 use chrono::{DateTime, Days, FixedOffset, NaiveDate, SecondsFormat};
 pub use health::Health;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -391,6 +394,10 @@ pub struct Summary {
     messages: usize,
     added: usize,
     incomplete: usize,
+    captures: Captures,
+    selections: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<&'static str>,
 }
 
 pub fn health(root: &Path) -> Result<Health> {
@@ -433,7 +440,7 @@ fn transaction(
             .try_exists()
             .map_err(|_| Storage)?
         {
-            bus.scan()?;
+            eligible(&bus, &bus.scan()?, &BTreeMap::new())?;
         }
         Some(ws.lock().map_err(|_| Storage)?)
     };
@@ -464,6 +471,7 @@ fn transaction(
     } else {
         state.reconcile(&scan)?
     };
+    let (captures, selections) = eligible(&bus, &scan, &state.evidence)?;
     // Both commands project this scan alone. Retained rows can block a
     // conflicting replay but cannot invent a message on a partial bus.
     let mut envelopes = Vec::new();
@@ -497,6 +505,16 @@ fn transaction(
     };
     let result = compare::normalize(page, scan.messages.keys().cloned(), reference.as_ref())?;
     if !compare_only {
+        for (handle, bytes) in &captures.files {
+            let hash = format!("{:x}", Sha256::digest(bytes));
+            if state
+                .links
+                .insert(handle.clone(), hash.clone())
+                .is_some_and(|old| old != hash)
+            {
+                return Err(Conflict);
+            }
+        }
         state.cursor = result.cursor;
         state.checksum = compare::digest(&state);
         // Detect capacity refusal before changing either published file.
@@ -515,6 +533,140 @@ fn transaction(
         messages: result.index["message_count"].as_u64().ok_or(Invalid)? as usize,
         added,
         incomplete: scan.incomplete,
+        captures,
+        selections,
+        outcome: None,
+    })
+}
+
+fn eligible(
+    bus: &KakaoBus,
+    scan: &Scan,
+    retained: &BTreeMap<String, Value>,
+) -> Result<(Captures, Vec<String>)> {
+    let captures = captures::reconcile(&bus.root, &scan.messages, retained)?;
+    let selections = scan
+        .messages
+        .iter()
+        .filter(|(k, msg)| {
+            msg["attachments"].as_array().is_none_or(Vec::is_empty)
+                || (msg["attachments"].as_array().is_some_and(|a| a.len() == 1)
+                    && captures.files.contains_key(*k))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    Ok((captures, selections))
+}
+
+fn manual(bus: &KakaoBus, wanted: Option<&str>) -> Result<(Vec<String>, Option<Vec<u8>>)> {
+    let mut handles = BTreeSet::new();
+    let mut found = None;
+    let mut budget = 32 * 1024 * 1024usize;
+    for file in entries(&bus.root.join("exports"))? {
+        if file.extension().is_none_or(|s| s != "txt") {
+            continue;
+        }
+        let bytes = compare::read(&file)?;
+        budget = budget.checked_sub(bytes.len()).ok_or(Invalid)?;
+        if bytes.is_empty() {
+            continue;
+        }
+        let id = format!("export-{:x}", Sha256::digest(&bytes));
+        if wanted == Some(&id) {
+            found = Some(bytes)
+        }
+        handles.insert(id);
+    }
+    Ok((handles.into_iter().collect(), found))
+}
+
+pub fn exports(root: &Path) -> Result<Summary> {
+    Ok(Summary {
+        selections: manual(&KakaoBus::open(root)?, None)?.0,
+        ..Summary::default()
+    })
+}
+
+pub fn stage(root: &Path, selection: &str) -> Result<Summary> {
+    let bus = KakaoBus::open(root)?;
+    let ws = bus.workspace()?;
+    let (name, bytes, attachment, provider_id) = if selection.starts_with("export-") {
+        (
+            "export.txt",
+            manual(&bus, Some(selection))?.1.ok_or(Unavailable)?,
+            None,
+            None,
+        )
+    } else {
+        require_replay(root)?;
+        let scan = bus.scan()?;
+        let mut prior = Progress::load(&ws.state.join("kakao.json"))?;
+        prior.retain_window(&scan)?;
+        let (mut captures, handles) = eligible(&bus, &scan, &prior.evidence)?;
+        if !handles.iter().any(|h| h == selection) {
+            return Err(Unavailable);
+        }
+        let msg = &scan.messages[selection];
+        let attachment = captures.files.remove(selection);
+        let data =
+            json!({"schema":"kakao-msg/v1","provider":"kakao","kind":"message","message":msg});
+        (
+            "message.json",
+            serde_json::to_vec(&data).map_err(|_| Invalid)?,
+            attachment,
+            Some(selection),
+        )
+    };
+    let temp = tempfile::tempdir_in(&bus.root).map_err(|_| Storage)?;
+    let file = temp.path().join(name);
+    fs::write(&file, &bytes).map_err(|_| Storage)?;
+    let input = Drop {
+        file: &file,
+        channel: &bus.channel,
+        provider_id,
+    };
+    let outcome = ws
+        .import_bundle(input, attachment.as_deref(), || {
+            if provider_id.is_some() {
+                require_replay(root).map_err(|_| crate::Error::Conflict)?;
+                let current = KakaoBus::open(root).map_err(|_| crate::Error::Conflict)?;
+                if current.channel != bus.channel || current.root != bus.root {
+                    return Err(crate::Error::Conflict);
+                }
+                let mut state = Progress::load(&ws.state.join("kakao.json"))
+                    .map_err(|_| crate::Error::Conflict)?;
+                let msg: Value = serde_json::from_slice(&bytes).map_err(|_| crate::Error::Input)?;
+                let fresh = current.scan().map_err(|_| crate::Error::Conflict)?;
+                state
+                    .retain_window(&fresh)
+                    .map_err(|_| crate::Error::Conflict)?;
+                let (checked, handles) = eligible(&current, &fresh, &state.evidence)
+                    .map_err(|_| crate::Error::Conflict)?;
+                let slug = msg["message"]["room_slug"]
+                    .as_str()
+                    .ok_or(crate::Error::Input)?;
+                if !handles.iter().any(|h| h == selection)
+                    || fresh.messages.get(selection) != Some(&msg["message"])
+                    || state.rooms.get(slug) != fresh.ids.get(slug)
+                    || checked.files.get(selection) != attachment.as_ref()
+                    || state.evidence.get(selection) != Some(&msg["message"])
+                    || attachment.as_ref().is_some_and(|a| {
+                        state.links.get(selection) != Some(&format!("{:x}", Sha256::digest(a)))
+                    })
+                {
+                    return Err(crate::Error::Conflict);
+                }
+            }
+            Ok(())
+        })
+        .map_err(|_| Conflict)?;
+    Ok(Summary {
+        outcome: Some(if outcome == Outcome::Duplicate {
+            "replayed"
+        } else {
+            "staged"
+        }),
+        ..Summary::default()
     })
 }
 

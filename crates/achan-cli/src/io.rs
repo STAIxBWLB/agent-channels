@@ -175,16 +175,23 @@ fn offline(root: &Path, action: &crate::KakaoAction, report: &mut Report) -> (Va
     use crate::KakaoAction::*;
     let outcome = match action {
         Collect | Compare => kakao::collect(root, matches!(action, Compare)),
+        Exports => kakao::exports(root),
+        Stage { selection } => kakao::stage(root, selection),
     };
     match outcome {
         Ok(summary) => {
             let mut value = json!(summary);
             value["ok"] = true.into();
-            report.section("Kakao", None);
-            let _ = report.line(&format!(
-                "Messages {}  Added {}  Incomplete {}",
-                value["messages"], value["added"], value["incomplete"]
-            ));
+            report.section("Kakao", value["outcome"].as_str());
+            if matches!(action, Collect | Compare) {
+                let _ = report.line(&format!(
+                    "Messages {}  Added {}  Incomplete {}",
+                    value["messages"], value["added"], value["incomplete"]
+                ));
+            }
+            for item in value["selections"].as_array().unwrap() {
+                let _ = report.line(item.as_str().unwrap());
+            }
             (value, false)
         }
         Err(e) => refusal(e, report, json!({})),
