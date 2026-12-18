@@ -239,6 +239,10 @@ fn refusal(reason: kakao::Error, report: &mut Report, mut value: Value) -> (Valu
             "Invalid recording. Check the schema and the 8 MiB limit per input file and message batch."
         }
         Unavailable => "Incomplete selection. Check rooms and verified local files.",
+        ExportScanIncomplete => concat!(
+            "Some exports were held. Run 'achan io kakao exports' again. ",
+            "Keep files over 8 MiB on hold. For the 32 MiB scan limit, use a smaller isolated copy."
+        ),
         CollectionRequired => {
             "Missing collection evidence. Run 'achan io kakao collect' and check the handle before staging."
         }

@@ -666,14 +666,18 @@ fn export_stage_distinguishes_an_incomplete_scan_from_a_missing_export() {
         .unwrap();
     let reply = run(root, &stage, 1);
     assert_eq!(reply["error"], "export_scan_incomplete");
+    assert_eq!(reply["reason"], reply["error"]);
     let advice = reply["advice"].as_str().unwrap();
     assert!(
-        advice.contains("io kakao exports")
+        advice.contains("held")
+            && advice.contains("io kakao exports")
             && advice.contains("smaller")
             && advice.contains("copy")
     );
 
-    assert!(kakao_text(root, &["exports"], 0).contains("Exports held 1"));
+    let listing = kakao_text(root, &["exports"], 0);
+    assert!(listing.contains("Exports held 1"));
+    assert!(listing.contains("8 MiB") && listing.contains("32 MiB"));
     let guidance = kakao_text(root, &stage, 1);
     assert!(!guidance.contains(id));
     assert!(
@@ -723,6 +727,14 @@ fn export_scan_skips_a_budget_overflow_and_keeps_a_later_exact_fit() {
     );
     assert!(selected.contains(&json!(id)));
     assert!(!root.join("inbox").exists());
+    assert_eq!(run(root, &["stage", &id], 0)["outcome"], "staged");
+    assert_eq!(
+        fs::read_to_string(root.join(RECEIPTS))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }
 
 #[test]

@@ -28,6 +28,7 @@ pub enum Error {
     Invalid,
     Isolation,
     Unavailable,
+    ExportScanIncomplete,
     Conflict,
     Mismatch,
     Stale,
@@ -434,6 +435,16 @@ impl Progress {
         Ok(())
     }
 
+    // Collection can establish a binding or replace a slug fallback with
+    // a native ID. Staging must wait for that binding to be committed.
+    fn room_needs_collection(&self, slug: &str, current: &str) -> Result<bool> {
+        match self.rooms.get(slug).map(String::as_str) {
+            Some(saved) if saved == current => Ok(false),
+            Some(saved) if saved != slug => Err(Conflict),
+            _ => Ok(true),
+        }
+    }
+
     fn reconcile(&mut self, scan: &Scan) -> Result<usize> {
         self.retain_window(scan)?;
         let previous = self.evidence.len();
@@ -442,16 +453,11 @@ impl Progress {
                 .iter()
                 .map(|(key, day)| (key.clone(), day.to_string())),
         );
-        // Room selection expires independently of in-window conflict
-        // evidence. A slug fallback can graduate to a native chat ID.
+        // Room selection expires independently of in-window conflict evidence.
         self.rooms.retain(|slug, _| scan.ids.contains_key(slug));
         for (slug, id) in &scan.ids {
-            if self
-                .rooms
-                .insert(slug.clone(), id.clone())
-                .is_some_and(|old| old != *id && old != *slug)
-            {
-                return Err(Conflict);
+            if self.room_needs_collection(slug, id)? {
+                self.rooms.insert(slug.clone(), id.clone());
             }
         }
         if self.rooms.values().collect::<BTreeSet<_>>().len() != self.rooms.len() {
@@ -664,6 +670,11 @@ fn manual(bus: &KakaoBus, wanted: Option<&str>) -> Result<(Summary, Option<Vec<u
         }
         handles.insert(id);
     }
+    // Skipped bytes have no verified digest. A miss in a partial scan
+    // cannot establish which file, if any, matches the requested handle.
+    if wanted.is_some() && found.is_none() && summary.exports_held > 0 {
+        return Err(ExportScanIncomplete);
+    }
     summary.selections = handles.into_iter().collect();
     Ok((summary, found))
 }
@@ -699,16 +710,20 @@ fn selected(bus: &KakaoBus, ws: &Workspace, handle: &str) -> Result<Selection> {
     let msg = &scan.messages[handle];
     let slug = msg["room_slug"].as_str().ok_or(Invalid)?;
     let saved = state.evidence.get(handle).ok_or(CollectionRequired)?;
-    let room = state.rooms.get(slug).ok_or(CollectionRequired)?;
-    if saved != msg || Some(room) != scan.ids.get(slug) {
+    if saved != msg {
         return Err(Conflict);
     }
+    let needs_collection =
+        state.room_needs_collection(slug, scan.ids.get(slug).ok_or(Conflict)?)?;
     let attachment = captures.files.remove(handle);
     if let Some(file) = &attachment {
         let digest = state.links.get(handle).ok_or(CollectionRequired)?;
         if digest != &format!("{:x}", Sha256::digest(file)) {
             return Err(Conflict);
         }
+    }
+    if needs_collection {
+        return Err(CollectionRequired);
     }
     let envelope =
         json!({"schema":"kakao-msg/v1","provider":"kakao","kind":"message","message":msg});
@@ -875,6 +890,15 @@ mod tests {
             fs::write(root.join("exports/manual.txt"), "changed").unwrap();
         });
         assert!(matches!(result, Err(SourceChanged)));
+        let file = root.join("exports/manual.txt");
+        fs::copy(fixtures.join("exports/manual.txt"), &file).unwrap();
+        let result = stage_checked(root, &export, || {
+            fs::File::create(file)
+                .unwrap()
+                .set_len(compare::LIMIT + 1)
+                .unwrap();
+        });
+        assert!(matches!(result, Err(ExportScanIncomplete)));
         assert_eq!(tree(), before);
         assert!(!root.join("inbox/items").exists());
         assert!(!state.join("index.jsonl").exists());
