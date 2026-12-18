@@ -106,7 +106,7 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
                         ));
                     }
                 }
-                Err(e) => return refusal(e, report),
+                Err(e) => return refusal(e, report, value),
             }
         }
         let ok = detail.state == State::Ready;
@@ -122,7 +122,7 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
     (value, false)
 }
 
-fn refusal(reason: kakao::Error, report: &mut Report) -> (Value, bool) {
+fn refusal(reason: kakao::Error, report: &mut Report, mut value: Value) -> (Value, bool) {
     use kakao::Error::*;
     let advice = match reason {
         Isolation => "Unsafe input. Check the copy marker, directories and links.",
@@ -131,10 +131,17 @@ fn refusal(reason: kakao::Error, report: &mut Report) -> (Value, bool) {
         Mismatch => "Comparison failed. Check the reference index and cursor.",
         Conflict => "Conflicting evidence. Reconcile the saved records before continuing.",
         Stale => "Older recording. Check the collection clock.",
+        CheckpointLimit => {
+            "The checkpoint exceeds 8 MiB. Shorten the collection window or use a smaller isolated copy."
+        }
         Storage => "Cannot access the recording. Check local files and permissions.",
     };
     report.bullet(MarkerName::Fail, advice, false);
-    (json!({"ok":false,"reason":reason,"error":advice}), true)
+    value["ok"] = false.into();
+    value["error"] = json!(reason);
+    value["reason"] = json!(reason);
+    value["advice"] = advice.into();
+    (value, true)
 }
 
 fn offline(root: &Path, action: &crate::KakaoAction, report: &mut Report) -> (Value, bool) {
@@ -153,6 +160,6 @@ fn offline(root: &Path, action: &crate::KakaoAction, report: &mut Report) -> (Va
             ));
             (value, false)
         }
-        Err(e) => refusal(e, report),
+        Err(e) => refusal(e, report, json!({})),
     }
 }

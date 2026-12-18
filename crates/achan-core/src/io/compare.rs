@@ -16,7 +16,7 @@ use tempfile::NamedTempFile;
 const MARKER: &str = ".achan-compare";
 const STATE: &str = ".achan-compare-state.json";
 const VERSION: &str = "achan-compare/v1";
-const LIMIT: u64 = 8 * 1024 * 1024;
+pub(super) const LIMIT: u64 = 8 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -604,15 +604,23 @@ pub(super) fn publish(
     value: &impl Serialize,
     before_commit: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(|_| Failure::Storage)?;
+    publish_bytes(file, &bytes, before_commit)
+}
+
+pub(super) fn publish_bytes(
+    file: &Path,
+    bytes: &[u8],
+    before_commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let root = file.parent().ok_or(Failure::Isolation)?;
     check_path(file).map_err(|_| Failure::Isolation)?;
-    let bytes = serde_json::to_vec(value).map_err(|_| Failure::Storage)?;
     if bytes.len() as u64 > LIMIT {
         return Err(Failure::Storage);
     }
 
     let mut tmp = NamedTempFile::new_in(root)?;
-    tmp.write_all(&bytes)?;
+    tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     before_commit()?;
     tmp.persist(file).map_err(|_| Failure::Storage)?;

@@ -688,18 +688,24 @@ The marker opts in only this copy. The fixed roots and frozen clock in
 The doctor retains the offline provider verdict (exit 1 for this fixture).
 Its `relay` field reports heartbeat age, collection age, schedule, pause,
 driver readiness, failed rooms, truncation and registry counts separately.
-A heartbeat older than three one-minute intervals is stale.
+A heartbeat older than three one-minute intervals is stale. If only the
+relay read fails, the doctor keeps the provider details. Kakao refusals put
+the machine code in `error` and guidance in `advice`.
 
 The comparison reads the bus and independent `kakao.reference.json`
-without writing. Collection takes the workspace lock, checks for conflicting
+without writing and always reports zero additions. Both commands project
+the current scan alone. Collection takes the workspace lock, checks for conflicting
 IDs and publishes `inbox/auto/kakao/_index.json` before the private
 `inbox/_state/kakao.json` checkpoint. The latter holds the collection
-cursor, full evidence, room bindings and incomplete count. Each pass
-rescans the configured window including partial files. Repeated rows
-are idempotent. Conflicting records require explicit reconciliation.
-Collection leaves the bus, intake receipts and downstream cursors alone.
-Keep the copy private. Each file, the message batch and the checkpoint
-are bounded at 8 MiB each.
+cursor, full evidence, day directories, room bindings and incomplete count.
+Conflict evidence survives partial reads until its source day leaves the
+scan window, even for messages with no sent time. Legacy entries without
+directory dates use the last scan day until refreshed or expired.
+Collection rejects output paths that overlap a configured queue, drop or
+cursor before acquiring the lock. The bus and downstream cursors stay
+unchanged. Keep the copy private. Each file, the message batch and the
+checkpoint are bounded at 8 MiB each. A `checkpoint_limit` refusal occurs
+before either the index or cursor is replaced.
 
 ### Independent recording
 

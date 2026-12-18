@@ -24,6 +24,7 @@ pub enum Error {
     Conflict,
     Mismatch,
     Stale,
+    CheckpointLimit,
     Storage,
 }
 type Result<T> = std::result::Result<T, Error>;
@@ -123,6 +124,10 @@ impl KakaoBus {
             || ws.state != ws.root.join("_state")
             || ws.receipts != ws.state.join("index.jsonl")
             || !ws.channels.contains_key(&self.channel)
+            || !ws.collection_paths_available(
+                &ws.state.join("kakao.json"),
+                &ws.root.join("auto/kakao"),
+            )
         {
             return Err(Isolation);
         }
@@ -140,8 +145,12 @@ impl KakaoBus {
             .now
             .checked_sub_days(Days::new(self.window_days.into()))
             .ok_or(Invalid)?;
-        let mut scan = Scan::default();
-        let mut budget = 8 * 1024 * 1024usize;
+        let mut scan = Scan {
+            first_day: start.date_naive(),
+            last_day: self.now.date_naive(),
+            ..Scan::default()
+        };
+        let mut budget = compare::LIMIT as usize;
         for room in rooms.iter().filter(|r| r["ambiguous"] != true) {
             let slug = room["slug"].as_str().ok_or(Invalid)?;
             scan.ids.insert(
@@ -160,7 +169,7 @@ impl KakaoBus {
                 else {
                     continue;
                 };
-                if date < start.date_naive() || date > self.now.date_naive() {
+                if !scan.in_window(date) {
                     continue;
                 }
                 for path in entries(&day)? {
@@ -179,6 +188,12 @@ impl KakaoBus {
                         continue;
                     }
                     let handle = key(slug, msg["id"].as_str().ok_or(Invalid)?);
+                    // The same envelope can appear in two day directories.
+                    // Keep its newest directory independently of display time.
+                    scan.days
+                        .entry(handle.clone())
+                        .and_modify(|d| *d = (*d).max(date))
+                        .or_insert(date);
                     if let Some(old) = scan.messages.insert(handle, msg.clone())
                         && old != msg
                     {
@@ -235,10 +250,19 @@ fn message(bytes: &[u8], slug: &str, room: &Value) -> Result<Option<Value>> {
 
 #[derive(Default)]
 struct Scan {
+    first_day: NaiveDate,
+    last_day: NaiveDate,
+    days: BTreeMap<String, NaiveDate>,
     rooms: Vec<Value>,
     ids: BTreeMap<String, String>,
     messages: BTreeMap<String, Value>,
     incomplete: usize,
+}
+
+impl Scan {
+    fn in_window(&self, date: NaiveDate) -> bool {
+        (self.first_day..=self.last_day).contains(&date)
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -246,6 +270,9 @@ struct Scan {
 struct Progress {
     cursor: Value,
     evidence: BTreeMap<String, Value>,
+    // Preserve the checksum of earlier checkpoints until their first refresh.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    days: BTreeMap<String, String>,
     rooms: BTreeMap<String, String>,
     links: BTreeMap<String, String>,
     incomplete: usize,
@@ -254,6 +281,13 @@ struct Progress {
 
 impl Progress {
     fn load(path: &Path) -> Result<Self> {
+        check_path(path).map_err(|_| Isolation)?;
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > compare::LIMIT)
+        {
+            return Err(CheckpointLimit);
+        }
         let Some(bytes) = optional(path)? else {
             return Ok(Self::default());
         };
@@ -269,7 +303,28 @@ impl Progress {
     }
 
     fn reconcile(&mut self, scan: &Scan) -> Result<usize> {
+        // Retain in-window conflict evidence across temporary sync gaps. An
+        // old checkpoint has no day keys, so use its last scan as an upper
+        // bound for one window. Never infer a day from sent_at or captured_at.
+        if self.days.is_empty() && !self.evidence.is_empty() {
+            let last =
+                DateTime::parse_from_rfc3339(self.cursor["last_run_at"].as_str().ok_or(Conflict)?)
+                    .map_err(|_| Conflict)?
+                    .date_naive()
+                    .to_string();
+            self.days
+                .extend(self.evidence.keys().map(|id| (id.clone(), last.clone())));
+        }
+        self.days
+            .retain(|_, day| day.parse().is_ok_and(|d| scan.in_window(d)));
+        self.evidence.retain(|id, _| self.days.contains_key(id));
+        self.links.retain(|id, _| self.days.contains_key(id));
         let previous = self.evidence.len();
+        self.days.extend(
+            scan.days
+                .iter()
+                .map(|(key, day)| (key.clone(), day.to_string())),
+        );
         for (slug, id) in &scan.ids {
             if self
                 .rooms
@@ -337,13 +392,15 @@ fn transaction(
     {
         return Err(Stale);
     }
-    let added = state.reconcile(&scan)?;
+    let added = if compare_only {
+        0
+    } else {
+        state.reconcile(&scan)?
+    };
+    // Both commands project this scan alone. Retained rows can block a
+    // conflicting replay but cannot invent a message on a partial bus.
     let mut envelopes = Vec::new();
-    for msg in state.evidence.values().filter(|m| {
-        m["room_slug"]
-            .as_str()
-            .is_some_and(|s| scan.ids.contains_key(s))
-    }) {
+    for msg in scan.messages.values() {
         let mut row = msg.clone();
         row.as_object_mut().ok_or(Invalid)?.retain(|k, _| {
             matches!(
@@ -372,15 +429,20 @@ fn transaction(
         None
     };
     let result = compare::normalize(&page, reference.as_ref())?;
-    state.cursor = result.cursor;
-    state.checksum = compare::digest(&state);
     if !compare_only {
+        state.cursor = result.cursor;
+        state.checksum = compare::digest(&state);
+        // Detect capacity refusal before changing either published file.
+        let bytes = serde_json::to_vec(&state).map_err(|_| Storage)?;
+        if bytes.len() as u64 > compare::LIMIT {
+            return Err(CheckpointLimit);
+        }
         let dir = ws.root.join("auto/kakao");
         check_path(&dir).map_err(|_| Isolation)?;
         create_dir(&dir).map_err(|_| Storage)?;
         compare::publish(&dir.join("_index.json"), &result.index, || Ok(()))?;
         before_cursor()?;
-        compare::publish(&file, &state, || Ok(()))?;
+        compare::publish_bytes(&file, &bytes, || Ok(()))?;
     }
     Ok(Summary {
         messages: result.index["message_count"].as_u64().ok_or(Invalid)? as usize,

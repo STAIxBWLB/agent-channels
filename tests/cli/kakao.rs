@@ -65,6 +65,16 @@ fn collect(root: &Path) -> Value {
     run(root, &["collect"], 0)
 }
 
+fn refusal(root: &Path, args: &[&str], expected: &str) -> Value {
+    let before = snapshot(root);
+    let reply = run(root, args, 1);
+    assert_eq!(snapshot(root), before);
+    assert_eq!(reply["error"], expected);
+    let advice = reply["advice"].as_str().unwrap().trim();
+    assert!(!advice.is_empty() && advice != expected);
+    reply
+}
+
 #[test]
 fn relay_health_distinguishes_schedule_freshness_and_registry_drift() {
     let dir = isolated();
@@ -128,9 +138,7 @@ fn reference_parity_keeps_the_bus_and_digest_cursor_read_only() {
     assert!(!root.join(RECEIPTS).exists());
     expected["index"]["surfaces"][0]["messages"][0]["text"] = json!(SECRET);
     write(root, REFERENCE, &expected);
-    let before = snapshot(root);
-    assert_eq!(run(root, &["compare"], 1)["reason"], "mismatch");
-    assert_eq!(snapshot(root), before);
+    refusal(root, &["compare"], "mismatch");
 }
 
 #[test]
@@ -146,22 +154,16 @@ fn retry_a_late_same_minute_message_and_hold_conflicting_identity() {
     assert_eq!(collect(root)["added"], 1);
     assert_eq!(read(root, INDEX), read(root, REFERENCE)["index"]);
     assert_eq!(collect(root)["added"], 0);
-    let before = snapshot(&root.join("inbox"));
     row["message"]["text"] = json!(SECRET);
     write(root, REPEAT, &row);
-    assert_eq!(run(root, &["collect"], 1)["reason"], "conflict");
-    assert_eq!(snapshot(&root.join("inbox")), before);
+    refusal(root, &["collect"], "conflict");
 }
 
 #[test]
 fn refuses_unsafe_slugs_before_publication() {
     let dir = isolated();
     let root = dir.path();
-    let reject = || {
-        let before = snapshot(root);
-        assert_eq!(run(root, &["collect"], 1)["reason"], "isolation");
-        assert_eq!(snapshot(root), before);
-    };
+    let reject = || refusal(root, &["collect"], "isolation");
     let marker = root.join(".achan-kakao");
     fs::write(&marker, "PRIVATE_INVALID").unwrap();
     reject();
@@ -191,4 +193,175 @@ fn repeated_and_wrong_room_envelopes_cannot_create_an_extra_identity() {
     let report = collect(root);
     assert_eq!(report["messages"], 1);
     assert!(!root.join(RECEIPTS).exists());
+}
+
+#[test]
+fn rejects_index_and_checkpoint_aliases_before_creating_the_workspace_lock() {
+    let dir = isolated();
+    let root = dir.path();
+    let check_config = |text: String| {
+        assert_ne!(text, CONFIG);
+        fs::write(root.join("workspace.config.yaml"), text).unwrap();
+        refusal(root, &["collect"], "isolation");
+    };
+    for (key, value) in [
+        ("cursors", "_state/kakao.json"),
+        ("cursors", "_STATE/KAKAO.JSON"),
+        ("cursors", "auto/kakao/_index.json"),
+        ("done", "auto/kakao"),
+        ("failed", "auto/kakao"),
+        ("duplicate", "auto/kakao"),
+        ("rejected", "auto/kakao"),
+        ("done", "AUTO/Kakao/PRIVATE_CHILD"),
+    ] {
+        check_config(CONFIG.replace("  paths:", &format!("  paths:\n    {key}: {value}")));
+    }
+    for target in [
+        "auto",
+        "auto/kakao",
+        "auto/kakao/PRIVATE_CHILD",
+        "Auto/KAKAO",
+    ] {
+        check_config(CONFIG.replace("items/pending", target));
+        for drop in ["drop/incoming", "drop/cloud"] {
+            check_config(CONFIG.replace(drop, target));
+        }
+    }
+    check_config(CONFIG.replace("drop/cloud", "./auto/kakao"));
+    check_config(CONFIG.replace("drop/incoming", "drop/../auto/kakao"));
+    // Shared string prefixes alone do not imply path-component overlap.
+    fs::write(
+        root.join("workspace.config.yaml"),
+        CONFIG.replace("drop/cloud", "./auto/kakao-old"),
+    )
+    .unwrap();
+    assert_eq!(collect(root)["added"], 4);
+}
+
+#[test]
+fn invalid_room_registry_slugs_refuse_collection_without_writes() {
+    let dir = isolated();
+    let root = dir.path();
+    let file = "bus/rooms/rooms.json";
+    let mut rooms = read(root, file);
+    for slug in ["../x", "ALPHA"] {
+        rooms["rooms"][0]["slug"] = json!(slug);
+        write(root, file, &rooms);
+        refusal(root, &["collect"], "unavailable");
+    }
+}
+
+#[test]
+fn comparing_never_claims_new_records_even_before_the_first_collection() {
+    let dir = isolated();
+    let root = dir.path();
+    let compare_twice = || {
+        let before = snapshot(root);
+        for _ in 0..2 {
+            let result = run(root, &["compare"], 0);
+            assert_eq!(result["messages"], 4);
+            assert_eq!(result["added"], 0);
+            assert_eq!(snapshot(root), before);
+        }
+    };
+    compare_twice();
+    assert_eq!(collect(root)["added"], 4);
+    compare_twice();
+}
+
+#[test]
+fn invalid_copy_marker_preserves_doctor_metadata_and_redacts_advice() {
+    let dir = isolated();
+    let root = dir.path();
+    let args = ["doctor", "--provider", "kakao"];
+    let valid = run(root, &args, 1);
+    assert_eq!(valid["relay"]["heartbeat"], "fresh");
+    assert!(valid.get("error").is_none() && valid.get("advice").is_none());
+    fs::write(root.join(".achan-kakao"), "PRIVATE_INVALID").unwrap();
+    let refused = refusal(root, &args, "isolation");
+    assert_eq!(refused["provider"], "kakao");
+    assert!(refused.get("relay").is_none());
+    for key in [
+        "state",
+        "sources",
+        "inbox_channels",
+        "managed_surfaces",
+        "operations",
+    ] {
+        assert_eq!(refused.get(key).unwrap(), &valid[key], "{key}");
+    }
+}
+
+#[test]
+fn expired_directory_evidence_cannot_add_undated_rows_to_the_checked_index() {
+    let dir = isolated();
+    let root = dir.path();
+    let config = read(root, "kakao.json");
+    let mut earlier = config.clone();
+    earlier["now"] = json!("2026-01-09T12:00:00+09:00");
+    write(root, "kakao.json", &earlier);
+    let old = "bus/messages/alpha/2026-01-02/120000-old.json";
+    fs::create_dir_all(root.join(old).parent().unwrap()).unwrap();
+    let mut row = read(root, REPEAT);
+    row["message"]["id"] = json!("old-no-time");
+    row["message"]["sent_at"] = Value::Null;
+    // The directory date governs membership, independently of capture time.
+    write(root, old, &row);
+    assert_eq!(collect(root)["messages"], 1);
+    let old_handle = handle(root, old);
+    assert!(read(root, STATE)["evidence"].get(&old_handle).is_some());
+
+    write(root, "kakao.json", &config);
+    assert_eq!(run(root, &["compare"], 0)["messages"], 4);
+    let current = collect(root);
+    assert_eq!(current["messages"], 4);
+    assert_eq!(current["added"], 4);
+    let expected = read(root, REFERENCE);
+    assert_eq!(read(root, INDEX), expected["index"]);
+    let state = read(root, STATE);
+    assert_eq!(state["cursor"], expected["cursor"]);
+    assert!(state["evidence"].get(&old_handle).is_none());
+}
+
+#[test]
+fn temporarily_incomplete_in_window_rows_keep_their_conflict_evidence() {
+    let dir = isolated();
+    let root = dir.path();
+    let mut row = read(root, REPEAT);
+    let id = handle(root, REPEAT);
+    collect(root);
+    fs::write(root.join(REPEAT), "{").unwrap();
+    let partial = collect(root);
+    assert_eq!(partial["incomplete"], 1);
+    assert_eq!(partial["messages"], 3);
+    assert_eq!(read(root, STATE)["evidence"][&id], row["message"]);
+    row["message"]["text"] = json!("PRIVATE_CHANGE");
+    write(root, REPEAT, &row);
+    refusal(root, &["collect"], "conflict");
+    assert_eq!(read(root, STATE)["evidence"][&id]["text"], BODY);
+}
+
+#[test]
+fn checkpoint_limit_preserves_last_good_index_and_cursor() {
+    let dir = isolated();
+    let root = dir.path();
+    collect(root);
+    let before = read(root, STATE);
+    let index = read(root, INDEX);
+    // Use a single valid input just below the scan cap. Only the private
+    // checkpoint overflows, as the extra evidence is absent from the index.
+    let mut row = read(root, REPEAT);
+    row["message"]["id"] = json!("large-private-evidence");
+    row["message"]["extra"] = json!("");
+    let overhead = row.to_string().len();
+    row["message"]["extra"] = json!("a".repeat(8 * 1024 * 1024 - overhead - 1));
+    fs::remove_file(root.join(FIRST)).unwrap();
+    fs::remove_file(root.join(LONG)).unwrap();
+    fs::remove_file(root.join("bus/messages/beta/2026-01-10/114200-dee7e2e5.json")).unwrap();
+    write(root, REPEAT, &row);
+    let response = run(root, &["collect"], 1);
+    assert_eq!(response["error"], "checkpoint_limit");
+    assert!(response["advice"].as_str().unwrap().contains("8 MiB"));
+    assert_eq!(read(root, STATE), before);
+    assert_eq!(read(root, INDEX), index);
 }
