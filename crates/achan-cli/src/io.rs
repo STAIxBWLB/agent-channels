@@ -151,7 +151,9 @@ fn refusal(reason: kakao::Error, report: &mut Report, mut value: Value) -> (Valu
         }
         InvalidConfig => "Check workspace access and the provider configuration.",
         Isolation => "Unsafe input. Check the copy marker, directories and links.",
-        Invalid => "Invalid recording. Check the synthetic schema and size limits.",
+        Invalid => {
+            "Invalid recording. Check the schema and the 8 MiB limit per input file and message batch."
+        }
         Unavailable => "Incomplete selection. Check rooms and verified local files.",
         Mismatch => "Comparison failed. Check the reference index and cursor.",
         Conflict => "Conflicting evidence. Reconcile the saved records before continuing.",
