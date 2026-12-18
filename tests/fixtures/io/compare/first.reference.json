@@ -1,0 +1,112 @@
+{
+  "index": {
+    "schema": "chat-index/v1",
+    "channel": "kakao",
+    "source_kind": "messages",
+    "generated_at": "2026-01-10T12:00:00+09:00",
+    "window": {
+      "start": "2026-01-03T12:00:00+09:00",
+      "end": "2026-01-10T12:00:00+09:00"
+    },
+    "surface_count": 2,
+    "message_count": 3,
+    "surfaces": [
+      {
+        "type": "room",
+        "id": "fixture-alpha",
+        "name": "Fixture A",
+        "slug": "alpha",
+        "priority": "high",
+        "contexts": [
+          "fixture"
+        ],
+        "dedupe_key": "kakao:fixture-alpha:sha256:9a7062f36e6a123f1d1412fd7cee5379f8e3b5555015379e4a7a955ea08f6b08",
+        "message_count": 2,
+        "messages": [
+          {
+            "id": "sha256:11ccf532264709804ca16abf1f68d2c240cddf4b7ffe997f1a6cc1fc2db646c3",
+            "reply_to": null,
+            "sender": "fixture-source",
+            "is_me": false,
+            "text": "SYNTHETIC_BODY",
+            "sent_at": "2026-01-10T11:40:00+09:00",
+            "captured_at": "2026-01-10T11:41:01+09:00",
+            "attachments": [
+              {
+                "type": "file",
+                "name": "sample.txt",
+                "size": 13,
+                "sha256": "06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0"
+              }
+            ]
+          },
+          {
+            "id": "sha256:9a7062f36e6a123f1d1412fd7cee5379f8e3b5555015379e4a7a955ea08f6b08",
+            "reply_to": null,
+            "sender": "fixture-source",
+            "is_me": false,
+            "text": "SYNTHETIC_BODY",
+            "sent_at": "2026-01-10T11:40:00+09:00",
+            "captured_at": "2026-01-10T11:41:02+09:00",
+            "attachments": []
+          }
+        ]
+      },
+      {
+        "type": "room",
+        "id": "beta",
+        "name": "Fixture B",
+        "slug": "beta",
+        "priority": "medium",
+        "contexts": [],
+        "dedupe_key": "kakao:beta:sha256:4f19d6421cea457d95332c6949b945770291e4e2d37f8f6451cf6e3460b337a4",
+        "message_count": 1,
+        "messages": [
+          {
+            "id": "sha256:4f19d6421cea457d95332c6949b945770291e4e2d37f8f6451cf6e3460b337a4",
+            "reply_to": null,
+            "sender": "",
+            "is_me": true,
+            "text": "fixture note",
+            "sent_at": "2026-01-10T11:42:00+09:00",
+            "captured_at": "2026-01-10T11:43:00+09:00",
+            "attachments": []
+          }
+        ]
+      }
+    ],
+    "missing_surfaces": [
+      "Fixture Missing"
+    ],
+    "ambiguous_surfaces": [
+      "Fixture Ambiguous"
+    ]
+  },
+  "cursor": {
+    "schema": "sync-cursor/v1",
+    "channel": "kakao",
+    "provider": "kakao",
+    "source_kind": "messages",
+    "last_run_at": "2026-01-10T12:00:00+09:00",
+    "window_start": "2026-01-03T12:00:00+09:00",
+    "window_end": "2026-01-10T12:00:00+09:00",
+    "items_new": 2,
+    "messages_seen": 3,
+    "surfaces": [
+      {
+        "id": "fixture-alpha",
+        "slug": "alpha",
+        "seen": 2
+      },
+      {
+        "id": "beta",
+        "slug": "beta",
+        "seen": 1
+      }
+    ],
+    "missing_surfaces": [
+      "Fixture Missing"
+    ],
+    "errors": []
+  }
+}
