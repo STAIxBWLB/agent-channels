@@ -17,6 +17,9 @@ mod mcp;
 #[path = "cli/request.rs"]
 mod request;
 
+#[path = "cli/delivery.rs"]
+mod delivery;
+
 const BODY: &str = "SYNTHETIC_BODY";
 const NATIVE_ID: &str = "synthetic-id:0042";
 const SECRET: &str = "SYNTHETIC_SECRET";

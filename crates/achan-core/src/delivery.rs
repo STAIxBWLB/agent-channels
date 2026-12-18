@@ -1,0 +1,670 @@
+//! Local preparation and simulated dispatch only. The operator policy and
+//! human signer registry are outside the request and approval drop directories.
+use crate::{
+    RequestError, Workspace,
+    import::sync_dir,
+    signature::{read_once, verify},
+    workspace::{check_path, single},
+};
+use chrono::{DateTime, TimeDelta, Timelike, Utc};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    fs,
+    io::{ErrorKind, Write},
+    path::Path,
+};
+use tempfile::NamedTempFile;
+
+const LIMIT: u64 = 1024 * 1024;
+const APPROVAL_NAMESPACE: &str = "achan-delivery-approval";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryError {
+    InvalidInput,
+    InvalidPolicy,
+    Unsupported,
+    MissingCc,
+    UncleanAttachment,
+    NotPrepared,
+    Changed,
+    MissingApproval,
+    InvalidApproval,
+    Expired,
+    QuietHours,
+    Held,
+}
+use DeliveryError::*;
+type Result<T> = std::result::Result<T, DeliveryError>;
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Prepared,
+    Simulated,
+    Replayed,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    schema: String,
+    operation_id: String,
+    provider: String,
+    account: String,
+    action: String,
+    recipients: Vec<String>,
+    cc: Vec<String>,
+    body: String,
+    attachments: Vec<String>,
+    expires_at: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    schema: String,
+    revision: String,
+    principal: String,
+    required_cc: Vec<String>,
+    utc_offset_minutes: i32,
+    quiet_hours: Quiet,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Quiet {
+    Disabled(()),
+    Window { start: String, end: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approval {
+    schema: String,
+    surface: String,
+    operation_id: String,
+    fingerprint: String,
+    issued_at: String,
+    expires_at: String,
+}
+
+#[derive(Serialize)]
+struct Attachment {
+    name: String,
+    sha256: String,
+    report: Value,
+}
+
+#[derive(Serialize)]
+struct Delivery {
+    schema: &'static str,
+    operation_id: String,
+    provider: String,
+    account: String,
+    action: String,
+    recipients: Vec<String>,
+    cc: Vec<String>,
+    body_hash: String,
+    attachments: Vec<Attachment>,
+    expires_at: String,
+    policy_revision: String,
+    policy_hash: String,
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+fn encode(data: &impl Serialize) -> Result<Vec<u8>> {
+    serde_json::to_vec(data).map_err(|_| InvalidInput)
+}
+
+fn read(path: &Path, error: DeliveryError) -> Result<Vec<u8>> {
+    read_once(path, LIMIT, RequestError::Io).map_err(|_| error)
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8], error: DeliveryError) -> Result<T> {
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(error);
+    }
+    serde_json::from_slice(bytes).map_err(|_| error)
+}
+
+fn valid(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 512
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
+fn distinct(values: &[String]) -> bool {
+    let mut seen = HashSet::new();
+    values.len() <= 100 && values.iter().all(|s| valid(s) && seen.insert(s))
+}
+
+fn instant(s: &str, error: DeliveryError) -> Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| d.to_utc())
+        .map_err(|_| error)
+}
+
+fn minute(s: &str) -> Result<i32> {
+    let (h, m) = s.split_once(':').ok_or(InvalidPolicy)?;
+    if [h, m]
+        .iter()
+        .any(|v| v.len() != 2 || !v.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(InvalidPolicy);
+    }
+    let h: i32 = h.parse().map_err(|_| InvalidPolicy)?;
+    let m: i32 = m.parse().map_err(|_| InvalidPolicy)?;
+    if h > 23 || m > 59 {
+        return Err(InvalidPolicy);
+    }
+    Ok(h * 60 + m)
+}
+
+impl Policy {
+    fn load(root: &Path) -> Result<Self> {
+        let bytes = read(&root.join("operator/delivery.json"), InvalidPolicy)?;
+        let policy: Self = decode(&bytes, InvalidPolicy)?;
+        if policy.schema != "achan-delivery-policy/v1"
+            || !valid(&policy.revision)
+            || !valid(&policy.principal)
+            || !policy
+                .principal
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-@".contains(&c))
+            || !distinct(&policy.required_cc)
+            || !(-720..=840).contains(&policy.utc_offset_minutes)
+        {
+            return Err(InvalidPolicy);
+        }
+        if let Quiet::Window { start, end } = &policy.quiet_hours
+            && minute(start)? == minute(end)?
+        {
+            return Err(InvalidPolicy);
+        }
+        Ok(policy)
+    }
+
+    fn is_quiet(&self, now: DateTime<Utc>) -> Result<bool> {
+        let Quiet::Window { start, end } = &self.quiet_hours else {
+            return Ok(false);
+        };
+        let (start, end) = (minute(start)?, minute(end)?);
+        let local = (now.num_seconds_from_midnight() as i32 / 60 + self.utc_offset_minutes)
+            .rem_euclid(1440);
+        Ok(if start < end {
+            (start..end).contains(&local)
+        } else {
+            local >= start || local < end
+        })
+    }
+}
+
+/// The CLI passes its in-process sanitizer. Only the private snapshot is
+/// inspected. A submitted report can never substitute for an inspection.
+pub type Inspector = fn(&Path, &Path) -> Option<Value>;
+
+fn attachments(dir: &Path, names: Vec<String>, inspect: Inspector) -> Result<Vec<Attachment>> {
+    if names.len() > 16 || !distinct(&names) {
+        return Err(InvalidInput);
+    }
+    let mut budget = 64 * LIMIT;
+    names
+        .into_iter()
+        .map(|name| {
+            if !single(&name) {
+                return Err(InvalidInput);
+            }
+            let ext = Path::new(&name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .ok_or(UncleanAttachment)?;
+            if !matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "pdf" | "docx" | "pptx" | "xlsx"
+            ) {
+                return Err(UncleanAttachment);
+            }
+            let bytes = read_once(&dir.join("files").join(&name), budget, RequestError::Io)
+                .map_err(|_| UncleanAttachment)?;
+            budget -= bytes.len() as u64;
+            let tmp = tempfile::tempdir_in(dir).map_err(|_| UncleanAttachment)?;
+            let file = Path::new(&name);
+            fs::write(tmp.path().join(file), &bytes).map_err(|_| UncleanAttachment)?;
+            let report = inspect(tmp.path(), file)
+                .filter(|r| r["contract"] == "doc-sanitize-report-v1" && r["clean"] == true)
+                .ok_or(UncleanAttachment)?;
+            Ok(Attachment {
+                name,
+                sha256: digest(&bytes),
+                report,
+            })
+        })
+        .collect()
+}
+
+impl Delivery {
+    fn load(dir: &Path, name: &str, policy: &Policy, inspect: Inspector) -> Result<Self> {
+        let bytes = read(&dir.join("requests").join(name), InvalidInput)?;
+        let r: Request = decode(&bytes, InvalidInput)?;
+        if r.schema != "achan-delivery/v1"
+            || !valid(&r.operation_id)
+            || !valid(&r.account)
+            || r.recipients.is_empty()
+            || !distinct(&r.recipients)
+            || !distinct(&r.cc)
+            || r.cc.iter().any(|cc| r.recipients.contains(cc))
+            || r.body.trim().is_empty()
+        {
+            return Err(InvalidInput);
+        }
+        instant(&r.expires_at, InvalidInput)?;
+        if !policy.required_cc.iter().all(|cc| r.cc.contains(cc)) {
+            return Err(MissingCc);
+        }
+        match (r.provider.as_str(), r.action.as_str()) {
+            ("kakao", "message.send")
+                if r.recipients.len() == 1 && r.cc.is_empty() && r.attachments.is_empty() => {}
+            // Exercise CC and file policy without introducing a mail adapter.
+            ("fixture", "mail.send") => {}
+            _ => return Err(Unsupported),
+        }
+        Ok(Self {
+            schema: "achan-prepared/v1",
+            operation_id: r.operation_id,
+            provider: r.provider,
+            account: r.account,
+            action: r.action,
+            recipients: r.recipients,
+            cc: r.cc,
+            body_hash: digest(r.body.as_bytes()),
+            attachments: attachments(dir, r.attachments, inspect)?,
+            expires_at: r.expires_at,
+            policy_revision: policy.revision.clone(),
+            policy_hash: digest(&encode(policy)?),
+        })
+    }
+}
+
+impl Approval {
+    fn verify(
+        root: &Path,
+        name: &str,
+        policy: &Policy,
+        delivery: &Delivery,
+        fingerprint: &str,
+    ) -> Result<Self> {
+        let approvals = root.join("delivery/approvals");
+        let path = approvals.join(name);
+        if !present(&path)? {
+            return Err(MissingApproval);
+        }
+        let bytes = read(&path, InvalidApproval)?;
+        let approval: Self = decode(&bytes, InvalidApproval)?;
+        if approval.schema != "achan-approval/v1"
+            || approval.surface != "human"
+            || approval.operation_id != delivery.operation_id
+            || approval.fingerprint != fingerprint
+        {
+            return Err(InvalidApproval);
+        }
+        verify(
+            APPROVAL_NAMESPACE,
+            &policy.principal,
+            &root.join("operator/allowed_signers"),
+            &approvals.join(format!("{name}.sig")),
+            &bytes,
+        )
+        .map_err(|_| InvalidApproval)?;
+        Ok(approval)
+    }
+
+    fn authorize(&self, policy: &Policy, delivery: &Delivery, now: DateTime<Utc>) -> Result<()> {
+        let issue = instant(&self.issued_at, InvalidApproval)?;
+        let end = instant(&self.expires_at, InvalidApproval)?;
+        if issue > now || end <= issue || end - issue > TimeDelta::minutes(15) {
+            return Err(InvalidApproval);
+        }
+        if now >= end || now >= instant(&delivery.expires_at, InvalidInput)? {
+            return Err(Expired);
+        }
+        if policy.is_quiet(now)? {
+            return Err(QuietHours);
+        }
+        Ok(())
+    }
+}
+
+fn present(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(Held),
+    }
+}
+
+fn ensure_dir(dir: &Path) -> Result<()> {
+    check_path(dir).map_err(|_| Held)?;
+    if !present(dir)? {
+        fs::create_dir(dir).map_err(|_| Held)?;
+        sync_dir(dir.parent().ok_or(Held)?).map_err(|_| Held)?;
+    }
+    if !dir.is_dir() {
+        return Err(Held);
+    }
+    Ok(())
+}
+
+fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().ok_or(Held)?;
+    let mut tmp = NamedTempFile::new_in(dir).map_err(|_| Held)?;
+    tmp.write_all(bytes).map_err(|_| Held)?;
+    tmp.as_file().sync_all().map_err(|_| Held)?;
+    tmp.persist_noclobber(path).map_err(|_| Held)?;
+    sync_dir(dir).map_err(|_| Held)
+}
+
+// A missing or malformed record after intent must never be treated as permission
+// to try again. A confirmed simulation can repair an interrupted receipt write.
+fn matches_record(path: &Path, expected: &[u8]) -> Result<bool> {
+    if !present(path)? {
+        return Ok(false);
+    }
+    if read(path, Held)? != expected {
+        return Err(Held);
+    }
+    Ok(true)
+}
+
+trait Transport {
+    fn attempt(&mut self, delivery: &Delivery) -> Result<()>;
+}
+
+struct Simulation;
+impl Transport for Simulation {
+    fn attempt(&mut self, _: &Delivery) -> Result<()> {
+        Ok(())
+    }
+}
+
+type Clock<'a> = &'a dyn Fn() -> DateTime<Utc>;
+
+fn dispatch(
+    state: &Path,
+    delivery: &Delivery,
+    fingerprint: &str,
+    authorize: impl Fn() -> Result<()>,
+    transport: &mut dyn Transport,
+) -> Result<Outcome> {
+    let record = |schema: &str, status: &str| {
+        encode(&json!({
+            "schema":schema, "operation_id":delivery.operation_id, "fingerprint":fingerprint, "status":status
+        }))
+    };
+    let intent = record("achan-delivery-intent/v1", "in_flight")?;
+    let result = record("achan-delivery-result/v1", "simulated")?;
+    let receipt = record("achan-delivery-receipt/v1", "simulated")?;
+    let intent_path = state.join("intent.json");
+    let result_path = state.join("result.json");
+    let receipt_path = state.join("receipt.json");
+    let started = matches_record(&intent_path, &intent)?;
+    let confirmed = matches_record(&result_path, &result)?;
+    let recorded = matches_record(&receipt_path, &receipt)?;
+    if started {
+        if !confirmed {
+            return Err(Held);
+        }
+        if !recorded {
+            publish(&receipt_path, &receipt)?;
+        }
+        return Ok(Outcome::Replayed);
+    }
+    if confirmed || recorded {
+        return Err(Held);
+    }
+    authorize()?;
+    publish(&intent_path, &intent)?;
+    // The durable write can cross an approval expiry or quiet-hours boundary.
+    authorize().map_err(|_| Held)?;
+    transport.attempt(delivery).map_err(|_| Held)?;
+    publish(&result_path, &result)?;
+    publish(&receipt_path, &receipt)?;
+    Ok(Outcome::Simulated)
+}
+
+fn run(
+    root: &Path,
+    name: &str,
+    inspect: Inspector,
+    clock: Clock<'_>,
+    send: bool,
+) -> Result<(Outcome, String)> {
+    if !single(name) || !valid(name) || !name.ends_with(".json") {
+        return Err(InvalidInput);
+    }
+    let root = root.canonicalize().map_err(|_| InvalidInput)?;
+    let _lock = Workspace::load(&root)
+        .map_err(|_| InvalidInput)?
+        .lock()
+        .map_err(|_| Held)?;
+    let dir = root.join("delivery");
+    let policy = Policy::load(&root)?;
+    let delivery = Delivery::load(&dir, name, &policy, inspect)?;
+    let fingerprint = digest(&encode(&json!(delivery))?);
+    let prepared = encode(&json!({"fingerprint":fingerprint, "delivery":delivery}))?;
+    if prepared.len() as u64 > LIMIT {
+        return Err(InvalidInput);
+    }
+    let state = dir.join("state").join(format!(
+        "{:x}",
+        Sha256::digest(delivery.operation_id.as_bytes())
+    ));
+    check_path(&state).map_err(|_| Held)?;
+    let plan = state.join("prepared.json");
+    if present(&plan)? {
+        if read(&plan, Held)? != prepared {
+            return Err(Changed);
+        }
+    } else {
+        for file in ["intent.json", "result.json", "receipt.json"] {
+            if present(&state.join(file))? {
+                return Err(Held);
+            }
+        }
+        if send {
+            return Err(NotPrepared);
+        }
+    }
+    let outcome = if send {
+        // Replay is resolved from the committed evidence even if approval files
+        // have since been removed. Only a new attempt needs a fresh signature.
+        dispatch(
+            &state,
+            &delivery,
+            &fingerprint,
+            || {
+                // Re-read operator policy as well as the proof after publishing intent.
+                let current = Policy::load(&root)?;
+                if digest(&encode(&current)?) != delivery.policy_hash {
+                    return Err(Changed);
+                }
+                let signed = Approval::verify(&root, name, &policy, &delivery, &fingerprint)?;
+                signed.authorize(&policy, &delivery, clock())
+            },
+            &mut Simulation,
+        )?
+    } else {
+        if clock() >= instant(&delivery.expires_at, InvalidInput)? {
+            return Err(Expired);
+        }
+        if !present(&plan)? {
+            ensure_dir(&dir.join("state"))?;
+            ensure_dir(&state)?;
+            publish(&plan, &prepared)?;
+        }
+        Outcome::Prepared
+    };
+    Ok((outcome, fingerprint))
+}
+
+/// Freeze and fingerprint an offline request without issuing an approval.
+pub fn prepare(root: &Path, name: &str, inspect: Inspector) -> Result<(Outcome, String)> {
+    run(root, name, inspect, &Utc::now, false)
+}
+
+/// Simulate an approved request. No provider transport is selectable.
+pub fn send(root: &Path, name: &str, inspect: Inspector) -> Result<(Outcome, String)> {
+    run(root, name, inspect, &Utc::now, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Counter<'a> {
+        dir: &'a Path,
+        calls: usize,
+        fail: bool,
+    }
+
+    impl Transport for Counter<'_> {
+        fn attempt(&mut self, _: &Delivery) -> Result<()> {
+            let intent = read(&self.dir.join("intent.json"), Held)?;
+            assert_eq!(decode::<Value>(&intent, Held)?["status"], "in_flight");
+            assert!(!self.dir.join("result.json").exists());
+            assert!(!self.dir.join("receipt.json").exists());
+            self.calls += 1;
+            if self.fail { Err(Held) } else { Ok(()) }
+        }
+    }
+
+    fn sample() -> Delivery {
+        Delivery {
+            schema: "achan-prepared/v1",
+            operation_id: "one".into(),
+            provider: "kakao".into(),
+            account: "fixture".into(),
+            action: "message.send".into(),
+            recipients: vec!["room".into()],
+            cc: vec![],
+            body_hash: digest(b"example"),
+            attachments: vec![],
+            expires_at: "2026-12-18T00:15:00Z".into(),
+            policy_revision: "one".into(),
+            policy_hash: digest(b"policy"),
+        }
+    }
+
+    #[test]
+    fn replay_and_receipt_repair_never_repeat_an_attempt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut fake = Counter {
+            dir,
+            calls: 0,
+            fail: false,
+        };
+        let d = sample();
+        let first = dispatch(dir, &d, "original", || Ok(()), &mut fake);
+        assert_eq!(first, Ok(Outcome::Simulated));
+        let file = dir.join("receipt.json");
+        let receipt = fs::read(&file).unwrap();
+        let retry =
+            |hash, fake: &mut Counter| dispatch(dir, &d, hash, || panic!("new attempt"), fake);
+        assert_eq!(retry("original", &mut fake), Ok(Outcome::Replayed));
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(retry("original", &mut fake), Ok(Outcome::Replayed));
+        assert_eq!(fs::read(&file).unwrap(), receipt);
+        assert_eq!(retry("other", &mut fake), Err(Held));
+        fs::write(&file, b"{}").unwrap();
+        assert_eq!(retry("original", &mut fake), Err(Held));
+        fs::write(&file, receipt).unwrap();
+        fs::remove_file(dir.join("intent.json")).unwrap();
+        assert_eq!(retry("original", &mut fake), Err(Held));
+        assert_eq!(fake.calls, 1);
+    }
+
+    #[test]
+    fn interruption_before_or_after_an_attempt_holds_on_restart() {
+        for reached_transport in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let mut fake = Counter {
+                dir,
+                calls: 0,
+                fail: true,
+            };
+            let d = sample();
+            let authorize = || {
+                if !reached_transport && dir.join("intent.json").exists() {
+                    Err(Expired)
+                } else {
+                    Ok(())
+                }
+            };
+            assert_eq!(dispatch(dir, &d, "fp", authorize, &mut fake), Err(Held));
+            assert!(dir.join("intent.json").exists());
+            assert!(!dir.join("receipt.json").exists());
+            fake.fail = false;
+            assert_eq!(dispatch(dir, &d, "fp", || Ok(()), &mut fake), Err(Held));
+            assert_eq!(fake.calls, usize::from(reached_transport));
+        }
+    }
+
+    #[test]
+    fn clock_crosses_expiry_during_commit_and_quiet_window_wraps_midnight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut policy = Policy {
+            schema: "achan-delivery-policy/v1".into(),
+            revision: "one".into(),
+            principal: "human".into(),
+            required_cc: vec![],
+            utc_offset_minutes: 540,
+            quiet_hours: Quiet::Window {
+                start: "22:00".into(),
+                end: "06:00".into(),
+            },
+        };
+        for (utc, quiet) in [
+            ("2026-12-17T12:59:59Z", false),
+            ("2026-12-17T13:00:00Z", true),
+            ("2026-12-17T20:59:59Z", true),
+            ("2026-12-17T21:00:00Z", false),
+        ] {
+            assert_eq!(
+                policy.is_quiet(instant(utc, InvalidInput).unwrap()),
+                Ok(quiet)
+            );
+        }
+        policy.quiet_hours = Quiet::Disabled(());
+        let d = sample();
+        let approval = Approval {
+            schema: "achan-approval/v1".into(),
+            surface: "human".into(),
+            operation_id: "one".into(),
+            fingerprint: "fp".into(),
+            issued_at: "2026-12-18T00:00:00Z".into(),
+            expires_at: d.expires_at.clone(),
+        };
+        let last = instant(&d.expires_at, InvalidInput).unwrap();
+        let clock = Cell::new(last - TimeDelta::seconds(1));
+        let authorize = || approval.authorize(&policy, &d, clock.replace(last));
+        let mut fake = Counter {
+            dir,
+            calls: 0,
+            fail: false,
+        };
+        assert_eq!(dispatch(dir, &d, "fp", authorize, &mut fake), Err(Held));
+        assert_eq!(fake.calls, 0);
+    }
+}
