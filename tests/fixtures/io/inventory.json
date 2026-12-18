@@ -1,0 +1,72 @@
+{
+  "gws": {
+    "skill": [
+      "calendar.write",
+      "drive.download",
+      "drive.search",
+      "gmail.attachment_download",
+      "gmail.read",
+      "gmail.search",
+      "tasks.write"
+    ],
+    "extension": [
+      "people.contacts.read"
+    ]
+  },
+  "mso": {
+    "skill": [
+      "calendar.read",
+      "calendar.write",
+      "file.share_link",
+      "file.upload",
+      "mail.draft",
+      "mail.move",
+      "mail.read",
+      "mail.search",
+      "mail.send",
+      "mailbox.settings.read",
+      "mailbox.settings.write",
+      "onedrive.download",
+      "onedrive.list",
+      "onedrive.upload",
+      "onenote.read",
+      "onenote.write",
+      "sharepoint.download",
+      "sharepoint.search",
+      "sharepoint.upload",
+      "tasks.planner.read",
+      "tasks.planner.write",
+      "tasks.todo.read",
+      "tasks.todo.write",
+      "teams.chat.read",
+      "teams.chat.send",
+      "teams.directory.read"
+    ],
+    "extension": [
+      "onedrive.search",
+      "teams.channel.list",
+      "teams.channel.post",
+      "teams.channel.read",
+      "teams.chat.list"
+    ]
+  },
+  "telegram": {
+    "skill": [
+      "attachment.download",
+      "bot.notify",
+      "message.scan"
+    ],
+    "extension": [
+      "message.send"
+    ]
+  },
+  "kakao": {
+    "skill": [
+      "attachment.reference",
+      "export.import",
+      "message.scan",
+      "message.send"
+    ],
+    "extension": []
+  }
+}

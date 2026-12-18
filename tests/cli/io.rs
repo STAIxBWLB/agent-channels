@@ -1,0 +1,293 @@
+use super::*;
+
+// Discovery must leave the entire tree intact, including on a failed probe.
+fn query(root: &Path, args: &[&str], code: i32) -> Value {
+    let before = snapshot(root);
+    let out = achan(root)
+        .env("HOME", root)
+        .env("PATH", root)
+        .args(args)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(snapshot(root), before);
+    serde_json::from_str(&check(out, code)).unwrap()
+}
+
+fn operation<'a>(report: &'a Value, name: &str) -> &'a Value {
+    report["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["name"] == name)
+        .unwrap()
+}
+
+#[test]
+fn lists_all_providers_without_settings_or_runnable_operations() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let result = query(root, &["io", "list"], 0);
+    let reports = result["providers"].as_array().unwrap();
+    let mut names = Vec::new();
+    for report in reports {
+        let provider = report["provider"].as_str().unwrap();
+        names.push(provider);
+        assert_eq!(report["state"], "missing_config");
+        let operations = report["operations"].as_array().unwrap();
+        assert!(!operations.is_empty());
+        for op in operations {
+            assert_eq!(op["declared"], false);
+            assert_eq!(op["implemented"], false);
+            assert_eq!(op["authorized"], false);
+            assert_eq!(op["runnable"], false);
+        }
+    }
+    names.sort_unstable();
+    assert_eq!(names, ["gws", "kakao", "mso", "telegram"]);
+    let doctor = query(root, &["doctor", "--provider", "telegram"], 1);
+    assert_eq!(doctor["ok"], false);
+    assert_eq!(doctor["state"], "missing_config");
+}
+
+#[test]
+fn primary_sections_replace_split_sections_and_management_only_scopes_collection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let main = root.join("workspace.config.yaml");
+    fs::write(&main, "{}").unwrap();
+    let split = root.join("_meta/config");
+    fs::create_dir_all(&split).unwrap();
+    fs::write(
+        split.join("io.yaml"),
+        r#"io:
+  providers:
+    kakao:
+      skill: io-kakao
+      enabled: true
+      relay_root: SYNTHETIC_SECRET
+      capabilities: [message.scan]
+    gws: {enabled: true, skill: io-gws, capabilities: [gmail.read]}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        split.join("inbox.yaml"),
+        r#"inbox:
+  root: inbox
+  channels:
+    SYNTHETIC_SECRET: {provider: kakao, kind: message}
+    other: {provider: gws, kind: mail}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        split.join("channels.yaml"),
+        r#"channels:
+  managed:
+    kakao:
+      mode: relay-owned
+      surfaces:
+        - {name: SYNTHETIC_BODY, enabled: true}
+        - {name: SYNTHETIC_SECRET, enabled: false}
+"#,
+    )
+    .unwrap();
+    let describe = || query(root, &["io", "describe", "kakao"], 0);
+    let managed = describe();
+    assert_eq!(managed["state"], "readiness_unknown");
+    assert_eq!(managed["managed_surfaces"], 1);
+    assert_eq!(managed["inbox_channels"], 1);
+    assert_eq!(operation(&managed, "message.scan")["declared"], true);
+    assert_eq!(operation(&managed, "message.send")["declared"], false);
+
+    fs::write(&main, "channels: {managed: {}}\n").unwrap();
+    let manual = describe();
+    assert_eq!(manual["managed_surfaces"], 0);
+    assert_eq!(manual["inbox_channels"], 1);
+    assert_eq!(manual["operations"], managed["operations"]);
+
+    fs::write(
+        &main,
+        "io: {providers: {kakao: {enabled: false, skill: io-kakao}}}\ninbox: {channels: {}}\n",
+    )
+    .unwrap();
+    let disabled = describe();
+    assert_eq!(disabled["state"], "disabled");
+    assert_eq!(disabled["inbox_channels"], 0);
+    assert_eq!(operation(&disabled, "message.scan")["runnable"], false);
+    let omitted = query(root, &["io", "describe", "gws"], 0);
+    assert_eq!(omitted["state"], "missing_config");
+}
+
+#[test]
+fn mismatched_skill_and_missing_scope_cannot_launch_a_command() {
+    let tmp = fixture();
+    let root = tmp.path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let canary = root.join(SECRET);
+        fs::write(&canary, "#!/bin/sh\n: > launched\nexit 73\n").unwrap();
+        fs::set_permissions(canary, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(
+        root.join("workspace.config.yaml"),
+        r#"io:
+  providers:
+    gws: {enabled: true, skill: io-mso, gws_binary: ./SYNTHETIC_SECRET, capabilities: [gmail.read]}
+    mso:
+      enabled: true
+      skill: io-mso
+      command: ./SYNTHETIC_SECRET
+      accounts: {SYNTHETIC_BODY: {id: "synthetic-id:0042"}}
+      capabilities: [mail.read, mail.send, SYNTHETIC_SECRET]
+      granted_scopes: [Mail.ReadBasic]
+"#,
+    )
+    .unwrap();
+    let list = query(root, &["io", "list"], 0);
+    assert_eq!(list["providers"].as_array().unwrap().len(), 4);
+    let denied = query(root, &["io", "describe", "gws"], 0);
+    assert_eq!(denied["state"], "invalid_alias");
+    assert_eq!(operation(&denied, "gmail.read")["runnable"], false);
+    let report = query(root, &["doctor", "--provider", "mso"], 1);
+    assert_eq!(report["ok"], false);
+    let read = operation(&report, "mail.read");
+    assert_eq!(read["declared"], true);
+    assert_eq!(read["implemented"], false);
+    assert_eq!(read["runnable"], false);
+    let send = operation(&report, "mail.send");
+    assert_eq!(send["state"], "missing_scope");
+    assert_eq!(send["declared"], true);
+    assert_eq!(send["authorized"], false);
+    assert_eq!(send["implemented"], false);
+    assert_eq!(send["runnable"], false);
+}
+
+#[test]
+fn invalid_provider_and_malformed_config_return_redacted_errors() {
+    let tmp = fixture();
+    let root = tmp.path();
+    for args in [["io", "describe", SECRET], ["doctor", "--provider", BODY]] {
+        let error = query(root, &args, 1);
+        assert_eq!(error["ok"], false);
+        assert_eq!(error["error"], "unknown_provider");
+    }
+    fs::write(root.join("workspace.config.yaml"), "io: [SYNTHETIC_BODY").unwrap();
+    let error = query(root, &["io", "list"], 1);
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["error"], "invalid_config");
+}
+
+#[test]
+fn discovery_help_and_invalid_invocations_do_not_open_a_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for args in [
+        vec!["io", "--help"],
+        vec!["io", "describe", "--help"],
+        vec!["help", "io", "list"],
+    ] {
+        let output = check(achan(root).args(args).output().unwrap(), 0);
+        assert!(output.contains("describe") && output.contains("list"));
+    }
+    for args in [
+        vec!["io", "describe"],
+        vec!["io", "read", SECRET],
+        vec!["doctor", "--receipts", "--provider", SECRET, "--json"],
+    ] {
+        check(achan(root).args(args).output().unwrap(), 2);
+    }
+    assert!(snapshot(root).is_empty());
+}
+
+#[test]
+fn primary_null_and_empty_sections_never_fall_back() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let split = root.join("_meta/config");
+    fs::create_dir_all(&split).unwrap();
+    fs::write(split.join("io.yaml"), "io: [SYNTHETIC_SECRET").unwrap();
+    for yaml in ["io: null", "io: {}", "io: {providers: {}}"] {
+        fs::write(root.join("workspace.config.yaml"), yaml).unwrap();
+        let report = query(root, &["io", "describe", "gws"], 0);
+        assert_eq!(report["state"], "missing_config");
+        assert_eq!(report["sources"]["io"], "primary");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn links_to_configuration_are_refused_and_credential_references_are_inert() {
+    use std::os::unix::fs::symlink;
+    let tmp = fixture();
+    let root = tmp.path();
+    let split = root.join("_meta/config");
+    fs::create_dir_all(&split).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("io.yaml"), "io: {}").unwrap();
+    symlink(outside.path().join("io.yaml"), split.join("io.yaml")).unwrap();
+    fs::write(root.join("workspace.config.yaml"), "{}").unwrap();
+    let error = query(root, &["io", "list"], 1);
+    assert_eq!(error["error"], "invalid_config");
+    fs::write(root.join("workspace.config.yaml"), "io: {providers: {telegram: {enabled: true, capabilities: [session.read], secrets: {session: SYNTHETIC_SECRET}}}}").unwrap();
+    let output = check(
+        achan(root)
+            .args(["io", "describe", "telegram"])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(output.contains("session.read"));
+    fs::remove_file(root.join("workspace.config.yaml")).unwrap();
+    symlink(
+        outside.path().join("io.yaml"),
+        root.join("workspace.config.yaml"),
+    )
+    .unwrap();
+    assert_eq!(query(root, &["io", "list"], 1)["error"], "invalid_config");
+}
+
+#[test]
+fn relay_configuration_is_required_only_for_bus_operations() {
+    let tmp = fixture();
+    let root = tmp.path();
+    for field in ["", "relay_root: '   ',"] {
+        fs::write(root.join("workspace.config.yaml"), format!(
+            "io:\n  providers:\n    kakao: {{enabled: true, {field} capabilities: [message.scan, export.import, message.send, attachment.send]}}"
+        )).unwrap();
+        let report = query(root, &["io", "describe", "kakao"], 0);
+        for op in ["message.scan", "message.send"] {
+            assert_eq!(operation(&report, op)["state"], "missing_config");
+        }
+        assert_eq!(
+            operation(&report, "export.import")["state"],
+            "readiness_unknown"
+        );
+        assert_eq!(
+            operation(&report, "attachment.send")["state"],
+            "unsupported"
+        );
+    }
+}
+
+#[test]
+fn sharepoint_download_recognizes_either_scope_without_authorizing_it() {
+    let tmp = fixture();
+    let root = tmp.path();
+    for (scope, state) in [
+        ("AllSites.Read", "readiness_unknown"),
+        ("Sites.Read.All", "readiness_unknown"),
+        ("Chat.Read", "missing_scope"),
+    ] {
+        fs::write(root.join("workspace.config.yaml"), format!(
+            "io:\n  providers:\n    mso: {{enabled: true, capabilities: [sharepoint.download], granted_scopes: [{scope}]}}"
+        )).unwrap();
+        let report = query(root, &["doctor", "--provider", "mso"], 1);
+        assert_eq!(report["state"], state);
+        let op = operation(&report, "sharepoint.download");
+        assert_eq!(op["state"], state);
+        assert_eq!(op["authorized"], false);
+    }
+}

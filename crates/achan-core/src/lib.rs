@@ -1,6 +1,7 @@
 //! Local intake only. Errors intentionally carry no paths, payloads or parser text.
 mod codec;
 mod import;
+pub mod io;
 mod request;
 mod workspace;
 

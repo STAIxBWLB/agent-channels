@@ -1,9 +1,12 @@
 mod mcp;
 mod meeting;
 mod ocr;
+#[path = "io.rs"]
+mod provider_io;
 mod sanitize;
 use achan_core::{Drop, Error, Outcome, RequestError, RequestStatus, Workspace};
 use clap::{Parser, Subcommand};
+use provider_io::Query;
 use serde_json::json;
 use staix_cli_output::{
     Counts, ErrorOptions, MarkerName, Report, ascii_markers, error_spans, paint, resolve_color,
@@ -41,6 +44,10 @@ struct Args {
 enum Command {
     Manifest,
     Mcp,
+    Io {
+        #[command(subcommand)]
+        action: Option<IoAction>,
+    },
     Request {
         #[command(subcommand)]
         action: Option<RequestAction>,
@@ -61,6 +68,8 @@ enum Command {
     Doctor {
         #[arg(long)]
         receipts: bool,
+        #[arg(long, conflicts_with = "receipts")]
+        provider: Option<String>,
     },
     Drop {
         #[command(subcommand)]
@@ -69,6 +78,12 @@ enum Command {
     Help {
         topic: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum IoAction {
+    List,
+    Describe { provider: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -146,6 +161,10 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         ("manifest", "Show the tool manifest for Agent Suite."),
         ("mcp", "Serve read-only workspace tools over stdio."),
         (
+            "io",
+            "List providers and describe their operations offline.",
+        ),
+        (
             "request",
             "Record a signed request or query inbox counts once.",
         ),
@@ -154,7 +173,10 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         ("ocr", "Extract local PDF or image lines on macOS."),
         ("sanitize", "Inspect metadata or verify a cleaned copy."),
         ("status", "Count pending items, receipts and cursors."),
-        ("doctor", "Check inbox records without writing."),
+        (
+            "doctor",
+            "Check inbox records or provider configuration offline.",
+        ),
     ];
     report.header("achan", "Help", None);
     let mut lines = Vec::new();
@@ -175,6 +197,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         };
         let topic = match topic {
             "drop" => "drop import",
+            "io list" | "io describe" => "io",
             "request intake" | "request status" => "request",
             _ => topic,
         };
@@ -186,7 +209,9 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         } else if topic == "status" {
             ("", " --channels --json")
         } else if topic == "doctor" {
-            ("", " --receipts --json")
+            ("", " --provider kakao --json")
+        } else if topic == "io" {
+            (" <list|describe> [provider]", " describe kakao --json")
         } else if topic == "request" {
             (" <intake|status> <file.json>", " status sample.json --json")
         } else if topic == "drop import" {
@@ -251,6 +276,13 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             flags.push(
                 "  --receipts --json           Count events, historical rows and holds by reason",
             );
+            flags.push("  --provider <provider>       Check one provider instead of the inbox");
+            flags.push("  Use either --receipts or --provider. No provider is contacted.");
+        }
+        if topic == "io" {
+            flags.push("  list                       Show all four providers");
+            flags.push("  describe <provider>        Show each operation and its readiness");
+            flags.push("  Choose gws, mso, telegram or kakao. No provider is contacted.");
         }
         if topic == "request" {
             flags.push("  request intake <file.json>  Record a signed non-query request once");
@@ -493,6 +525,7 @@ fn main() -> ExitCode {
             match cmd {
                 Some(Command::Manifest) => "manifest",
                 Some(Command::Mcp) => "mcp",
+                Some(Command::Io { .. }) => "io",
                 Some(Command::Request { .. }) => "request",
                 Some(Command::Meeting { .. }) => "meeting",
                 Some(Command::Ocr(_)) => "ocr",
@@ -663,7 +696,26 @@ fn main() -> ExitCode {
                 false,
             )
         }
-        Some(Command::Doctor { receipts: true }) => {
+        Some(Command::Io {
+            action: Some(action),
+        }) => {
+            let query = match action {
+                IoAction::List => Query::List,
+                IoAction::Describe {
+                    provider: Some(name),
+                } => Query::Describe(name),
+                IoAction::Describe { provider: None } => return usage(),
+            };
+            provider_io::run(&args.workspace, query, &mut report)
+        }
+        Some(Command::Doctor {
+            provider: Some(name),
+            receipts: false,
+        }) => provider_io::run(&args.workspace, Query::Doctor(name), &mut report),
+        Some(Command::Doctor {
+            receipts: true,
+            provider: None,
+        }) => {
             if !args.json {
                 diagnostic(
                     Some(&args),
@@ -673,7 +725,13 @@ fn main() -> ExitCode {
             }
             receipt_report(&args.workspace)
         }
-        Some(Command::Status { channels: false } | Command::Doctor { receipts: false }) => {
+        Some(
+            Command::Status { channels: false }
+            | Command::Doctor {
+                receipts: false,
+                provider: None,
+            },
+        ) => {
             let doctor = matches!(cmd, Some(Command::Doctor { .. }));
             report.header("achan", if doctor { "Doctor" } else { "Status" }, None);
             let snapshot = workspace().and_then(|ws| ws.inspect());

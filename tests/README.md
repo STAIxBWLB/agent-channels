@@ -4,6 +4,23 @@ Use synthetic data only in this repository and CI. Run the offline tests with
 `cargo test --locked --offline --workspace -- --test-threads=2` after dependencies
 are available.
 
+## Provider discovery
+
+Run `cargo test --locked --offline -p achan-core -p achan-cli io:: -- --test-threads=2`.
+The [inventory](fixtures/io/inventory.json) pins the 47 literal operation
+names from the four IO skills, their workspace examples and additional
+configured capability names. The inventory test separately enumerates
+operations described in prose or specified for subsequent phases. It checks
+both sets against the catalog, including delegated and unsupported entries.
+
+The CLI tests build temporary primary and split configuration files. They
+compare the tree before and after discovery, set a private home and search
+path, and use a Unix executable that leaves a marker if launched. Inputs
+contain synthetic account, path, payload and unknown-operation markers.
+Tests check both output streams for disclosure, reject symlinks on Unix,
+and distinguish an absent grant from unknown readiness. Scope hints are
+synthetic. The tests need no external software, credentials or relay.
+
 ## Agent Suite manifest
 
 `manifest_matches_suite_schema` checks the CLI output against the

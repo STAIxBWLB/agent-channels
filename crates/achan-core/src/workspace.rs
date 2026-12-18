@@ -112,6 +112,11 @@ fn log(path: &Path, kind: Log) -> Result<Ledger> {
 }
 
 impl Workspace {
+    /// Load just the discovery sections without opening the inbox or provider state.
+    pub fn io_registry(root: &Path) -> Result<crate::io::Registry> {
+        crate::io::Registry::load(root)
+    }
+
     pub fn load(root: &Path) -> Result<Self> {
         let root = root.canonicalize().map_err(Error::workspace_access)?;
         let bytes =
