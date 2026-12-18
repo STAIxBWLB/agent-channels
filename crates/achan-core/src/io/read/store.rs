@@ -49,6 +49,27 @@ enum ReceiptHistory {
     Branch(Entries),
 }
 
+impl ReceiptHistory {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Leaf(rows) => {
+                rows.len() <= LEAF_LIMIT
+                    && rows.iter().all(|(key, value)| {
+                        valid_digest(key.strip_suffix(":latest").unwrap_or(key))
+                            && valid_digest(value)
+                    })
+            }
+            Self::Branch(links) => {
+                (1..=16).contains(&links.len())
+                    && links.iter().all(|(digit, child)| {
+                        matches!(digit.as_bytes(), [b'0'..=b'9' | b'a'..=b'f'])
+                            && valid_digest(child)
+                    })
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pages {
     dir: PathBuf,
@@ -64,15 +85,25 @@ impl Pages {
             return Err(Error::Conflict);
         }
         let file = self.dir.join(hash);
-        let bytes = compare::read(&file)?;
+        let bytes = compare::read(&file).map_err(|failure| {
+            // Only confirmed absence is a broken reference. Preserve link
+            // refusals and permission or storage errors from the reader.
+            if matches!(failure, compare::Failure::Storage)
+                && file
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                Error::Digest
+            } else {
+                failure.into()
+            }
+        })?;
         if bytes.len() > 80 * 1024 || sha(&bytes) != hash {
             return Err(Error::Digest);
         }
         let page: ReceiptHistory = serde_json::from_slice(&bytes).map_err(|_| Error::Conflict)?;
-        match &page {
-            ReceiptHistory::Leaf(rows) if rows.len() <= LEAF_LIMIT => (),
-            ReceiptHistory::Branch(links) if links.len() <= 16 => (),
-            _ => return Err(Error::Conflict),
+        if !page.valid() {
+            return Err(Error::Conflict);
         }
         let page = Rc::new(page);
         let mut cache = self.cache.borrow_mut();
@@ -98,6 +129,79 @@ impl Pages {
             }
         }
         Err(Error::Conflict)
+    }
+
+    // Read every retained branch before considering a single deletion.
+    // Paths shared between generations are checked once at the same prefix.
+    fn reachable(&self, roots: &[&str]) -> Result<BTreeSet<String>> {
+        let mut seen = BTreeMap::new();
+        let mut stack: Vec<_> = roots
+            .iter()
+            .map(|s| (s.to_string(), String::new()))
+            .collect();
+        while let Some((hash, prefix)) = stack.pop() {
+            if let Some(first) = seen.get(&hash) {
+                if first != &prefix {
+                    return Err(Error::Conflict);
+                }
+                continue;
+            }
+            let page = self.read(&hash)?;
+            match page.as_ref() {
+                ReceiptHistory::Leaf(rows) => {
+                    if rows.keys().any(|k| !k.starts_with(&prefix)) {
+                        return Err(Error::Conflict);
+                    }
+                }
+                ReceiptHistory::Branch(links) => {
+                    if prefix.len() >= 64 {
+                        return Err(Error::Conflict);
+                    }
+                    for (digit, child) in links {
+                        stack.push((child.clone(), format!("{prefix}{digit}")));
+                    }
+                }
+            }
+            seen.insert(hash, prefix);
+        }
+        Ok(seen.into_keys().collect())
+    }
+
+    fn prune(&self, previous: Option<&str>, committed: &str) -> Result<()> {
+        use std::fs;
+        // The cache was populated before publication and cannot attest to
+        // files on disk after an interruption or an external restore.
+        self.cache.borrow_mut().clear();
+        let roots = [committed, previous.unwrap_or(committed)];
+        let live = self.reachable(&roots)?;
+        let mut obsolete = Vec::new();
+        for entry in fs::read_dir(&self.dir).map_err(|_| Error::Storage)? {
+            let entry = entry.map_err(|_| Error::Storage)?;
+            let hash = entry.file_name().into_string().map_err(|_| Error::Unsafe)?;
+            if !entry.file_type().map_err(|_| Error::Storage)?.is_file() || !valid_digest(&hash) {
+                return Err(Error::Unsafe);
+            }
+            if live.contains(&hash) {
+                continue;
+            }
+            // A digest-shaped filename alone never proves ownership.
+            let page = self.read(&hash)?;
+            if sha(&encoded(page.as_ref())?) != hash {
+                return Err(Error::Conflict);
+            }
+            obsolete.push(hash);
+        }
+        for hash in &obsolete {
+            let path = self.dir.join(hash);
+            if sha(&compare::read(&path)?) != *hash {
+                return Err(Error::Digest);
+            }
+            fs::remove_file(path).map_err(|_| Error::Storage)?;
+        }
+        if !obsolete.is_empty() {
+            crate::import::sync_dir(&self.dir).map_err(|_| Error::Storage)?;
+        }
+        Ok(())
     }
 
     fn write(&self, page: ReceiptHistory) -> Result<String> {
@@ -678,6 +782,7 @@ impl Batch {
                 state.snapshot_digest = Some(digest);
             }
         }
+        let previous = state.history.clone();
         state.publish_history(step)?;
         state.checksum = compare::digest(&state);
         let bytes = encoded(&state)?;
@@ -697,6 +802,14 @@ impl Batch {
         directory(checkpoint.parent().ok_or(Error::Unsafe)?)?;
         compare::publish_bytes(&checkpoint, &bytes, || Ok(()))?;
         step("checkpoint")?;
+        if let Some(root) = state.history.as_deref()
+            && previous.as_deref() != Some(root)
+            && compare::read(&checkpoint).is_ok_and(|saved| saved == bytes)
+        {
+            // The checkpoint is already committed. Cleanup is best effort
+            // within this scope and must never make the caller retry intake.
+            let _ = state.pages.prune(previous.as_deref(), root);
+        }
         Ok(report)
     }
 }
@@ -820,6 +933,51 @@ mod history_tests {
     use super::super::tests::{Replay, change_task_status, fixture_for, tasks};
     use super::*;
     use std::fs;
+
+    #[test]
+    fn read_cleanup_rechecks_cached_descendants_and_rejects_invalid_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pages = Pages {
+            dir: tmp.path().canonicalize().unwrap(),
+            ..Pages::default()
+        };
+        let leaf = |digit: &str| {
+            pages
+                .write(ReceiptHistory::Leaf(BTreeMap::from([(
+                    digit.repeat(64),
+                    "b".repeat(64),
+                )])))
+                .unwrap()
+        };
+        let previous = leaf("a");
+        let other = leaf("c");
+        let orphan = leaf("f");
+        let root = pages
+            .write(ReceiptHistory::Branch(BTreeMap::from([
+                ("a".into(), previous.clone()),
+                ("c".into(), other.clone()),
+            ])))
+            .unwrap();
+        pages.read(&other).unwrap();
+        let missing = pages.dir.join(&other);
+        let backup = fs::read(&missing).unwrap();
+        fs::remove_file(&missing).unwrap();
+        assert_eq!(pages.prune(None, &root), Err(Error::Digest));
+        assert!(pages.dir.join(&orphan).exists());
+        fs::write(missing, backup).unwrap();
+        let invalid = pages
+            .write(ReceiptHistory::Branch(BTreeMap::from([(
+                "../escape".into(),
+                other,
+            )])))
+            .unwrap();
+        assert_eq!(pages.prune(None, &root), Err(Error::Conflict));
+        assert!(pages.dir.join(&orphan).exists());
+        fs::remove_file(pages.dir.join(invalid)).unwrap();
+        pages.prune(None, &root).unwrap();
+        assert!(!pages.dir.join(&orphan).exists());
+        assert!(pages.dir.join(previous).is_file());
+    }
 
     fn seed_history(root: &Path, managed: bool) -> (Session, String) {
         let session = Session::open(root).unwrap();

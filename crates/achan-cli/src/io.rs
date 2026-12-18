@@ -183,7 +183,10 @@ fn recorded(result: read::Result<read::Report>, report: &mut Report) -> (Value, 
             Some(Timeout | OutputLimit | Runner) => {
                 "Check the recorded page size and helper limits."
             }
-            Some(Conflict | Digest | Mismatch | Stale) => {
+            Some(Digest) => {
+                "Check integrity. Restore the verified checkpoint, history and artifacts together."
+            }
+            Some(Conflict | Mismatch | Stale) => {
                 "Reconcile the recording, reference and prior evidence."
             }
             Some(Storage) => "Check the copy's local storage and permissions.",
@@ -240,8 +243,9 @@ fn refusal(reason: kakao::Error, report: &mut Report, mut value: Value) -> (Valu
         }
         Unavailable => "Incomplete selection. Check rooms and verified local files.",
         ExportScanIncomplete => concat!(
-            "Some exports were held. Run 'achan io kakao exports' again. ",
-            "Keep files over 8 MiB on hold. For the 32 MiB scan limit, use a smaller isolated copy."
+            "Some exports were held. Run 'achan io kakao exports' and select a listed handle. ",
+            "For either the 8 MiB file or 32 MiB scan limit, use a smaller isolated copy ",
+            "with eligible files only. Keep the originals intact."
         ),
         CollectionRequired => {
             "Missing collection evidence. Run 'achan io kakao collect' and check the handle before staging."
@@ -305,8 +309,8 @@ fn offline(root: &Path, action: &crate::KakaoAction, report: &mut Report) -> (Va
             if held {
                 report.note(
                     concat!(
-                        "Keep files over 8 MiB on hold. For the 32 MiB scan limit, ",
-                        "rescan a smaller isolated copy without overwriting evidence."
+                        "Keep the originals intact. For the 8 MiB file or 32 MiB scan limit, ",
+                        "rescan a smaller isolated copy containing only eligible files."
                     ),
                     None,
                 );

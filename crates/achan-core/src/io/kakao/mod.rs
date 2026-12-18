@@ -773,7 +773,11 @@ fn stage_checked(root: &Path, selection: &str, on_locked: impl FnOnce()) -> Resu
         match selected(&current, &fresh, selection) {
             Ok(value) if value == original => Ok(()),
             Ok(_) => Err(SourceChanged),
-            Err(Unavailable) if selection.starts_with("export-") => Err(SourceChanged),
+            // Preflight proved this digest was available. A separate hold
+            // cannot explain away the loss of a previously verified selection.
+            Err(Unavailable | ExportScanIncomplete) if selection.starts_with("export-") => {
+                Err(SourceChanged)
+            }
             Err(reason) => Err(reason),
         }
     };

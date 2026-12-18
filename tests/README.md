@@ -188,9 +188,17 @@ successful write moves those entries into immutable pages under a sibling
 `<scope>.history/` directory. Each leaf holds at most 512 entries. A
 lookup follows the handle's hex digits and checks each page against its
 SHA-256. Later updates write just the changed paths. The checkpoint
-commits the root hash last. The active checkpoint stays small while the
-on-disk history grows with verified changes. Manual and managed reads
-keep separate roots.
+commits the root hash last. A changed root triggers cleanup under the
+same writer lock after the checkpoint is durable. Each scope retains
+all pages reachable from the previous and new roots, including shared
+pages and older receipts. A replay with the same root keeps both
+generations. Manual and managed reads keep separate directories.
+
+An incomplete traversal, unknown file, invalid page or unsafe link skips
+cleanup. A cleanup failure leaves the committed intake valid. A later
+root change can reclaim leftover pages. A missing or damaged referenced
+page reports `digest`. Restore the verified checkpoint, history and
+artifacts together. Check storage access separately for `storage`.
 
 After interruption, retry the recording. A file or history page alone
 cannot authorize staging. If a first observation changed before retry,
@@ -954,10 +962,13 @@ skipped exports in `exports_held`. Text output shows nonzero hold counts.
 
 If staging cannot find an export digest and any export was held, it returns
 `export_scan_incomplete`. The scan cannot tell whether a held file matches.
-A miss with no holds returns `unavailable`. Run `io kakao exports` again.
-Leave files over 8 MiB on hold for review. For the 32 MiB limit, wait for
-fewer candidates or rescan a smaller isolated copy. Preserve the original
-bytes, digests and checkpoint.
+A miss with no holds returns `unavailable`. Run `io kakao exports` and
+select a handle shown in the listing. For either limit, make a smaller
+isolated copy containing only eligible files and repeat the listing.
+Keep the original files, digests and checkpoint intact. If the digest
+was present before locking and disappears at recheck, staging reports
+`source_changed` even if another file was held. Verify the source again
+before retrying.
 
 Run `io kakao collect` after `collection_required` to record the message
 and its verified link. This also applies when a room previously identified
