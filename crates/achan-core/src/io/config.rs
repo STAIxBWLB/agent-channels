@@ -120,6 +120,15 @@ fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T> {
     T::deserialize(value).map_err(|_| Error::Config)
 }
 
+impl Provider {
+    pub(super) fn managed_key(self, operation: &str) -> &'static str {
+        match self {
+            Self::Mso if operation.starts_with("teams.") => "teams",
+            _ => self.as_str(),
+        }
+    }
+}
+
 impl Config {
     pub fn load(root: &Path) -> Result<Self> {
         let root = root.canonicalize().map_err(Error::workspace_access)?;
@@ -176,17 +185,24 @@ impl Config {
                 invalid_alias = true;
             }
         }
-        let group = match provider {
-            Provider::Mso => "teams",
-            Provider::Gws => "gchat",
-            _ => key,
-        };
+        // Discovery counts each group once, regardless of how many operations
+        // use it. Google Chat remains visible without selecting it for Drive.
+        let mut groups: BTreeSet<_> = provider
+            .operations()
+            .iter()
+            .map(|op| provider.managed_key(op.name))
+            .collect();
+        if provider == Provider::Gws {
+            groups.insert("gchat");
+        }
         let mut managed_surfaces = 0;
-        if let Some(managed) = self.managed_group::<Managed>(group)?
-            && managed.enabled != Some(false)
-            && managed.mode.as_deref() != Some("disabled")
-        {
-            managed_surfaces = managed.surfaces.iter().filter(|s| s.enabled).count();
+        for group in groups {
+            if let Some(managed) = self.managed_group::<Managed>(group)?
+                && managed.enabled != Some(false)
+                && managed.mode.as_deref() != Some("disabled")
+            {
+                managed_surfaces += managed.surfaces.iter().filter(|s| s.enabled).count();
+            }
         }
         Ok(Inputs {
             settings,

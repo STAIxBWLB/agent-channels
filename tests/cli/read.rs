@@ -42,7 +42,7 @@ fn cases() -> Vec<Value> {
     cases
 }
 
-fn case(operation: &str) -> Value {
+pub(super) fn case(operation: &str) -> Value {
     cases()
         .into_iter()
         .find(|c| c["source"]["operation"] == operation)
@@ -55,7 +55,7 @@ fn page(root: &Path, source: &Value, token: &str) -> PathBuf {
         .join(format!("{token}.json"))
 }
 
-fn isolated(cases: &[Value]) -> TempDir {
+pub(super) fn isolated(cases: &[Value]) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(root.join(".achan-read"), "achan-read/v1\n").unwrap();
@@ -159,7 +159,7 @@ fn report(out: Output, code: i32) -> Value {
     response
 }
 
-fn run(root: &Path, args: &[&str], code: i32) -> Value {
+pub(super) fn run(root: &Path, args: &[&str], code: i32) -> Value {
     report(command(root, args).output().unwrap(), code)
 }
 

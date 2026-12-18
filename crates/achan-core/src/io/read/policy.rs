@@ -101,13 +101,9 @@ struct Group {
 }
 
 fn selected(config: &Config, source: &Source) -> Result<()> {
-    let group = if source.operation.starts_with("teams.") {
-        "teams"
-    } else {
-        &source.provider
-    };
+    let provider = Provider::parse(&source.provider).ok_or(Error::Unsupported)?;
     let group = config
-        .managed_group::<Group>(group)
+        .managed_group::<Group>(provider.managed_key(&source.operation))
         .map_err(|_| Error::Invalid)?
         .ok_or(Error::Excluded)?;
     let mut matches = group.surfaces.iter().filter(|surface| {

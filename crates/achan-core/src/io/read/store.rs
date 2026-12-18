@@ -3,6 +3,7 @@
 use super::*;
 use crate::{Drop, Outcome, import::create_dir};
 use sha2::{Digest, Sha256};
+use std::{cell::RefCell, rc::Rc};
 
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -33,6 +34,125 @@ fn immutable(file: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// The checkpoint owns a single root hash. Immutable pages written before
+// its atomic replacement are unreachable until that checkpoint commits.
+// Split by successive hex digits, so lookups never scan previous runs.
+const INLINE_LIMIT: usize = 2048;
+const LEAF_LIMIT: usize = 512;
+
+type Entries = BTreeMap<String, String>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReceiptHistory {
+    Leaf(Entries),
+    Branch(Entries),
+}
+
+#[derive(Default)]
+struct Pages {
+    dir: PathBuf,
+    cache: RefCell<BTreeMap<String, Rc<ReceiptHistory>>>,
+}
+
+impl Pages {
+    fn read(&self, hash: &str) -> Result<Rc<ReceiptHistory>> {
+        if let Some(page) = self.cache.borrow().get(hash) {
+            return Ok(Rc::clone(page));
+        }
+        if !valid_digest(hash) {
+            return Err(Error::Conflict);
+        }
+        let file = self.dir.join(hash);
+        let bytes = compare::read(&file)?;
+        if bytes.len() > 80 * 1024 || sha(&bytes) != hash {
+            return Err(Error::Digest);
+        }
+        let page: ReceiptHistory = serde_json::from_slice(&bytes).map_err(|_| Error::Conflict)?;
+        match &page {
+            ReceiptHistory::Leaf(rows) if rows.len() <= LEAF_LIMIT => (),
+            ReceiptHistory::Branch(links) if links.len() <= 16 => (),
+            _ => return Err(Error::Conflict),
+        }
+        let page = Rc::new(page);
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(hash.into(), Rc::clone(&page));
+        Ok(page)
+    }
+
+    fn lookup(&self, root: &str, key: &str) -> Result<Option<String>> {
+        let mut hash = root.to_owned();
+        for depth in 0..=64 {
+            match self.read(&hash)?.as_ref() {
+                ReceiptHistory::Leaf(rows) => return Ok(rows.get(key).cloned()),
+                ReceiptHistory::Branch(links) => {
+                    let digit = key.get(depth..=depth).ok_or(Error::Conflict)?;
+                    let Some(child) = links.get(digit) else {
+                        return Ok(None);
+                    };
+                    hash.clone_from(child);
+                }
+            }
+        }
+        Err(Error::Conflict)
+    }
+
+    fn write(&self, page: ReceiptHistory) -> Result<String> {
+        let bytes = encoded(&page)?;
+        let hash = sha(&bytes);
+        immutable(&self.dir.join(&hash), &bytes)?;
+        Ok(hash)
+    }
+
+    // Only rewrite touched paths. Empty values clear a latest-version
+    // override when a provider returns to the original content. A receipt
+    // always has a digest and is never removed.
+    fn update(&self, root: Option<&str>, mut changes: Entries, depth: usize) -> Result<String> {
+        let old = root.map(|hash| self.read(hash)).transpose()?;
+        let mut links = match old.as_deref() {
+            Some(ReceiptHistory::Branch(links)) => links.clone(),
+            page => {
+                if let Some(ReceiptHistory::Leaf(rows)) = page {
+                    for (k, v) in rows {
+                        changes.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                changes.retain(|_, value| !value.is_empty());
+                if changes.len() <= LEAF_LIMIT {
+                    return self.write(ReceiptHistory::Leaf(changes));
+                }
+                BTreeMap::new()
+            }
+        };
+        if depth >= 64 {
+            return Err(Error::Conflict);
+        }
+        let mut parts = BTreeMap::<String, Entries>::new();
+        for (key, value) in changes {
+            let digit = key.get(depth..=depth).ok_or(Error::Conflict)?;
+            parts
+                .entry(digit.to_owned())
+                .or_default()
+                .insert(key, value);
+        }
+        for (digit, changes) in parts {
+            let next = self.update(links.get(&digit).map(String::as_str), changes, depth + 1)?;
+            links.insert(digit, next);
+        }
+        self.write(ReceiptHistory::Branch(links))
+    }
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Progress {
@@ -45,6 +165,10 @@ struct Progress {
     // Only changed rows need an override. Old checkpoints hash exactly as before.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     latest: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<String>,
+    #[serde(skip)]
+    pages: Pages,
     checksum: String,
 }
 
@@ -57,9 +181,14 @@ impl Progress {
 
     fn load(session: &Session, scope: &str, managed: bool) -> Result<Self> {
         let file = Self::path(session, scope, managed);
+        let pages = Pages {
+            dir: file.with_extension("history"),
+            ..Pages::default()
+        };
         if !exists(&file)? {
             return Ok(Self {
                 scope: scope.into(),
+                pages,
                 ..Self::default()
             });
         }
@@ -69,6 +198,20 @@ impl Progress {
             || state.cursor.is_some() != managed
             || state.snapshot_digest.is_some() != managed
             || compare::digest(&state) != checksum
+        {
+            return Err(Error::Conflict);
+        }
+        state.pages = pages;
+        if let Some(root) = &state.history {
+            if !state.receipts.is_empty() || !state.latest.is_empty() {
+                return Err(Error::Conflict);
+            }
+            state.pages.read(root)?;
+        } else if state
+            .receipts
+            .iter()
+            .chain(&state.latest)
+            .any(|(key, value)| !valid_digest(key) || !valid_digest(value))
         {
             return Err(Error::Conflict);
         }
@@ -83,6 +226,58 @@ impl Progress {
             }
         }
         Ok(state)
+    }
+
+    fn receipt(&self, handle: &str) -> Result<Option<String>> {
+        if let Some(value) = self.receipts.get(handle) {
+            return Ok(Some(value.clone()));
+        }
+        match &self.history {
+            Some(root) => self.pages.lookup(root, handle),
+            None => Ok(None),
+        }
+    }
+
+    fn latest(&self, base: &str) -> Result<Option<String>> {
+        if let Some(value) = self.latest.get(base) {
+            return Ok((!value.is_empty()).then(|| value.clone()));
+        }
+        match &self.history {
+            Some(root) => self.pages.lookup(root, &format!("{base}:latest")),
+            None => Ok(None),
+        }
+    }
+
+    fn record(&mut self, base: &str, handle: &str, receipt: &str) -> Result<bool> {
+        let added = self.receipt(handle)?.is_none();
+        if added {
+            self.receipts.insert(handle.into(), receipt.into());
+        }
+        let next = (handle != base).then_some(receipt);
+        if self.latest(base)?.as_deref() != next {
+            if let Some(value) = next {
+                self.latest.insert(base.into(), value.into());
+            } else if self.history.is_some() {
+                self.latest.insert(base.into(), String::new());
+            } else {
+                self.latest.remove(base);
+            }
+        }
+        Ok(added)
+    }
+
+    fn publish_history(&mut self, step: &impl Fn(&str) -> Result<()>) -> Result<()> {
+        let entries = self.receipts.len() + self.latest.len();
+        if entries == 0 || (self.history.is_none() && entries <= INLINE_LIMIT) {
+            return Ok(());
+        }
+        let mut changes = std::mem::take(&mut self.receipts);
+        for (base, value) in std::mem::take(&mut self.latest) {
+            changes.insert(format!("{base}:latest"), value);
+        }
+        directory(&self.pages.dir)?;
+        self.history = Some(self.pages.update(self.history.as_deref(), changes, 0)?);
+        step("history")
     }
 }
 
@@ -168,25 +363,34 @@ impl Artifact {
     ) -> Result<String> {
         let mut prior = BTreeMap::new();
         for state in history {
-            if let Some(first) = state.receipts.get(base)
+            if let Some(first) = state.receipt(base)?
                 && prior
-                    .insert(base.to_owned(), first)
+                    .insert(base.to_owned(), first.clone())
                     .is_some_and(|other| other != first)
             {
                 return Err(Error::Conflict);
             }
-            if let Some(latest) = state.latest.get(base) {
-                let handle = version(base, latest);
-                if state.receipts.get(&handle) != Some(latest) {
+            if let Some(latest) = state.latest(base)? {
+                let handle = version(base, &latest);
+                if state.receipt(&handle)?.as_ref() != Some(&latest) {
                     return Err(Error::Conflict);
                 }
                 prior.insert(handle, latest);
             }
         }
-        let handle = if prior
-            .get(base)
-            .is_some_and(|original| original.as_str() != receipt)
-        {
+        // A crash can leave a partial base without a receipt in either
+        // ledger. Resume identical bytes or give a revision its own handle.
+        // Never replace the leftover or use it as authority to stage.
+        let revised = match prior.get(base) {
+            Some(first) => first != receipt,
+            None if !prior.is_empty() => true,
+            None => match self.verify_existing(false) {
+                Ok(()) => return Ok(base.into()),
+                Err(Error::Digest | Error::Conflict | Error::Invalid) => true,
+                Err(error) => return Err(error),
+            },
+        };
+        let handle = if revised {
             version(base, receipt)
         } else {
             base.to_owned()
@@ -197,7 +401,7 @@ impl Artifact {
             }
             let dir = Self::dir(session, &old);
             let binding: Binding = load_json(&dir.join("binding.json"))?;
-            if binding.scope != self.binding.scope || compare::digest(&binding) != *expected {
+            if binding.scope != self.binding.scope || compare::digest(&binding) != expected {
                 return Err(Error::Conflict);
             }
             binding.verified(&dir)?;
@@ -205,7 +409,7 @@ impl Artifact {
         self.dir = Self::dir(session, &handle);
         let mut committed = false;
         for state in history {
-            if let Some(saved) = state.receipts.get(&handle) {
+            if let Some(saved) = state.receipt(&handle)? {
                 if saved != receipt {
                     return Err(Error::Conflict);
                 }
@@ -272,6 +476,14 @@ impl Batch {
         let mut seen = BTreeMap::new();
         let mut budget = compare::LIMIT as usize;
         let roots = chat::channel_roots(source, &rows, &session.start, now)?;
+        let telegram = if reuse && source.provider == "telegram" && source.chat() {
+            Some([
+                Progress::load(session, &scope, true)?,
+                Progress::load(session, &scope, false)?,
+            ])
+        } else {
+            None
+        };
         for row in rows {
             let mut env = if source.chat() {
                 let Some(item) = chat::normalize(source, &row, &session.start, now, &roots)? else {
@@ -285,9 +497,19 @@ impl Batch {
             let handle = compare::digest((&scope, id));
             // Capture time belongs to the first observation, not a later
             // overlapping collection. Never erase a conflicting payload.
-            if reuse && env["schema"] == "telegram-msg/v1" {
-                let original = Artifact::dir(session, &handle).join("message.json");
-                if exists(&original)? {
+            if let Some(states) = &telegram {
+                let mut committed = None;
+                for state in states {
+                    if state.receipt(&handle)?.is_some() {
+                        committed = Some(handle.clone());
+                        break;
+                    }
+                    if let Some(hash) = state.latest(&handle)? {
+                        committed = Some(version(&handle, &hash));
+                    }
+                }
+                if let Some(previous) = committed {
+                    let original = Artifact::dir(session, &previous).join("message.json");
                     let first: Value = load_json(&original)?;
                     env["message"]["captured_at"] = first["message"]["captured_at"].clone();
                 }
@@ -411,19 +633,13 @@ impl Batch {
         let mut state = Progress::load(session, &self.scope, managed)?;
         let other = Progress::load(session, &self.scope, !managed)?;
         let mut report = self.report(0);
-        let previous = state.receipts.len();
         let mut artifacts = Vec::new();
         // The whole source must validate before even its first artifact is installed.
         for (base, envelope) in report.handles.iter_mut().zip(&self.envelopes) {
             let mut item = Artifact::prepare(session, &self.scope, base, envelope)?;
             let digest = compare::digest(&item.binding);
             let handle = item.resolve(session, base, &digest, [&state, &other])?;
-            if handle == *base {
-                state.latest.remove(base);
-            } else {
-                state.latest.insert(base.clone(), digest.clone());
-            }
-            state.receipts.insert(handle.clone(), digest);
+            report.added += usize::from(state.record(base, &handle, &digest)?);
             *base = handle;
             artifacts.push(item);
         }
@@ -455,13 +671,14 @@ impl Batch {
             // An exact replay reports zero additions without rewriting the
             // frozen cursor's original items_new count.
             let digest = compare::digest((current, &self.cursor));
-            if state.snapshot_digest.as_ref() != Some(&digest) || state.receipts.len() != previous {
+            if state.snapshot_digest.as_ref() != Some(&digest) || report.added != 0 {
                 let mut cursor = self.cursor.clone();
-                cursor["items_new"] = json!(state.receipts.len() - previous);
+                cursor["items_new"] = json!(report.added);
                 state.cursor = Some(cursor);
                 state.snapshot_digest = Some(digest);
             }
         }
+        state.publish_history(step)?;
         state.checksum = compare::digest(&state);
         let bytes = encoded(&state)?;
         for item in artifacts {
@@ -480,7 +697,6 @@ impl Batch {
         directory(checkpoint.parent().ok_or(Error::Unsafe)?)?;
         compare::publish_bytes(&checkpoint, &bytes, || Ok(()))?;
         step("checkpoint")?;
-        report.added = state.receipts.len() - previous;
         Ok(report)
     }
 }
@@ -507,7 +723,7 @@ fn selected(session: &Session, handle: &str) -> Result<Selection> {
     let mut committed = false;
     for managed in [false, true] {
         let state = Progress::load(session, &binding.scope, managed)?;
-        if state.receipts.get(handle) == Some(&receipt) {
+        if state.receipt(handle)?.as_ref() == Some(&receipt) {
             committed = true;
             break;
         }
@@ -542,11 +758,7 @@ fn selected(session: &Session, handle: &str) -> Result<Selection> {
 }
 
 pub fn stage(root: &Path, handle: &str) -> Result<Report> {
-    if handle.len() != 64
-        || !handle
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
+    if !valid_digest(handle) {
         return Err(Error::Unsafe);
     }
     let session = Session::open(root)?;
@@ -605,7 +817,7 @@ pub fn stage(root: &Path, handle: &str) -> Result<Report> {
 
 #[cfg(test)]
 mod history_tests {
-    use super::super::tests::{change_task_status, fixture_for, tasks};
+    use super::super::tests::{Replay, change_task_status, fixture_for, tasks};
     use super::*;
     use std::fs;
 
@@ -637,5 +849,146 @@ mod history_tests {
         assert_eq!(stage(root, old).unwrap().outcome, Some("staged"));
         let updated = &result.sources[0].handles[0];
         assert_eq!(stage(root, updated).unwrap().outcome, Some("replayed"));
+        let migrated = Progress::load(&session, &source.source, true).unwrap();
+        for i in [0, 101, available / 134 - 1] {
+            let key = sha(&i.to_be_bytes());
+            assert_eq!(
+                migrated.receipt(&key).unwrap().as_ref(),
+                state.receipts.get(&key)
+            );
+        }
+    }
+
+    #[test]
+    fn rollover_keeps_pending_and_terminal_versions_verifiable_after_a_crash() {
+        let tmp = fixture_for("tasks.list");
+        let root = tmp.path();
+        let first = tasks(root, true);
+        let source = &first.sources[0];
+        let original = &source.handles[0];
+        change_task_status(root, "completed");
+        let second = tasks(root, true);
+        let edited = &second.sources[0].handles[0];
+        assert_eq!(stage(root, edited).unwrap().outcome, Some("staged"));
+        let session = Session::open(root).unwrap();
+        let file = Progress::path(&session, &source.source, true);
+        let mut legacy = Progress::load(&session, &source.source, true).unwrap();
+        for i in 0..INLINE_LIMIT {
+            legacy
+                .receipts
+                .insert(sha(&i.to_be_bytes()), "a".repeat(64));
+        }
+        legacy.checksum = compare::digest(&legacy);
+        let prior = encoded(&legacy).unwrap();
+        fs::write(&file, &prior).unwrap();
+        change_task_status(root, "archived");
+        for stop in ["history", "index"] {
+            let report = execute_checked(root, Mode::Managed("all"), &Replay(root), |step| {
+                if step == stop {
+                    Err(Error::Storage)
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+            assert_eq!(report.error, Some(Error::Storage));
+            assert_eq!(fs::read(&file).unwrap(), prior);
+            assert_eq!(stage(root, original).unwrap().outcome, Some("replayed"));
+            assert_eq!(stage(root, edited).unwrap().outcome, Some("replayed"));
+        }
+        let index = root
+            .join("inbox/auto/gws")
+            .join(&source.source)
+            .join("_index.json");
+        let view: Value = load_json(&index).unwrap();
+        let uncommitted = view["handles"][0].as_str().unwrap();
+        assert_eq!(stage(root, uncommitted).unwrap_err(), Error::Incomplete);
+        let resumed = tasks(root, true);
+        assert_eq!(resumed.sources[0].added, 1);
+        assert_eq!(resumed.sources[0].handles[0], uncommitted);
+        assert_eq!(stage(root, edited).unwrap().outcome, Some("replayed"));
+        let item = fs::read_dir(root.join("inbox/items/pending"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let done = root.join("inbox/items/done");
+        fs::create_dir_all(&done).unwrap();
+        fs::rename(item.path(), done.join(item.file_name())).unwrap();
+        for status in ["open", "completed", "archived"] {
+            change_task_status(root, status);
+            let replay = tasks(root, true);
+            assert_eq!(replay.error, None);
+            assert_eq!(replay.sources[0].added, 0);
+            let handle = &replay.sources[0].handles[0];
+            assert_eq!(stage(root, handle).unwrap().outcome, Some("replayed"));
+        }
+        assert_eq!(
+            fs::read_dir(root.join("inbox/items/pending"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("inbox/_state/index.jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        // Damage a child page containing the original receipt. No cursor
+        // advances and no selection is authorized by the broken path.
+        let bytes = fs::read(&file).unwrap();
+        let progress = Progress::load(&session, &source.source, true).unwrap();
+        let root_hash = progress.history.as_ref().unwrap();
+        let root_page = progress.pages.read(root_hash).unwrap();
+        let ReceiptHistory::Branch(children) = root_page.as_ref() else {
+            panic!("missing shard")
+        };
+        let leaf = progress.pages.dir.join(&children[&original[..1]]);
+        fs::write(&leaf, b"{}").unwrap();
+        assert_eq!(stage(root, original).unwrap_err(), Error::Digest);
+        assert_eq!(tasks(root, true).error, Some(Error::Digest));
+        assert_eq!(fs::read(file).unwrap(), bytes);
+    }
+
+    #[test]
+    fn manual_history_is_independent_and_checked_by_managed_revisions() {
+        let tmp = fixture_for("tasks.list");
+        let root = tmp.path();
+        let original = tasks(root, false);
+        let source = &original.sources[0];
+        let session = Session::open(root).unwrap();
+        let checkpoint = Progress::path(&session, &source.source, false);
+        let mut state = Progress::load(&session, &source.source, false).unwrap();
+        for i in 0..INLINE_LIMIT {
+            state.receipts.insert(sha(&i.to_be_bytes()), "a".repeat(64));
+        }
+        state.checksum = compare::digest(&state);
+        fs::write(&checkpoint, encoded(&state).unwrap()).unwrap();
+        assert_eq!(tasks(root, false).sources[0].added, 0);
+        assert!(!Progress::path(&session, &source.source, true).exists());
+        let manual = Progress::load(&session, &source.source, false).unwrap();
+        let page = manual.pages.dir.join(manual.history.as_ref().unwrap());
+        assert_eq!(
+            stage(root, &source.handles[0]).unwrap().outcome,
+            Some("staged")
+        );
+        change_task_status(root, "completed");
+        let managed = tasks(root, true);
+        assert_ne!(managed.sources[0].handles, source.handles);
+        assert_eq!(managed.sources[0].added, 1);
+        assert_eq!(
+            tasks(root, false).sources[0].handles,
+            managed.sources[0].handles
+        );
+        let current = Progress::load(&session, &source.source, false).unwrap();
+        assert_ne!(manual.history, current.history);
+        assert!(page.exists());
+        let selected = current.pages.dir.join(current.history.as_ref().unwrap());
+        fs::write(selected, b"corrupt").unwrap();
+        assert_eq!(stage(root, &source.handles[0]).unwrap_err(), Error::Digest);
+        assert_eq!(tasks(root, true).error, Some(Error::Digest));
     }
 }
