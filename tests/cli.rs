@@ -8,6 +8,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[path = "cli/compare.rs"]
+mod compare;
 #[path = "cli/io.rs"]
 mod io;
 #[path = "cli/mcp.rs"]

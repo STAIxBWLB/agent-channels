@@ -1,3 +1,4 @@
+mod compare;
 mod mcp;
 mod meeting;
 mod ocr;
@@ -42,6 +43,12 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    Compare {
+        #[arg(long)]
+        page: Option<String>,
+        #[arg(long)]
+        reference: Option<String>,
+    },
     Manifest,
     Mcp,
     Io {
@@ -158,6 +165,7 @@ fn print_report(args: &Args, report: Report) -> ExitCode {
 
 fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
     let commands = [
+        ("compare", "Compare an isolated Kakao recording offline."),
         ("manifest", "Show the tool manifest for Agent Suite."),
         ("mcp", "Serve read-only workspace tools over stdio."),
         (
@@ -204,7 +212,12 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         let Some((cmd, text)) = commands.iter().find(|(cmd, _)| *cmd == topic) else {
             return usage();
         };
-        let (form, example) = if topic == "manifest" {
+        let (form, example) = if topic == "compare" {
+            (
+                " --page <file> --reference <file>",
+                " --page first.page.json --reference first.reference.json --json",
+            )
+        } else if topic == "manifest" {
             ("", " --json")
         } else if topic == "status" {
             ("", " --channels --json")
@@ -235,6 +248,14 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             "  --color=auto|always|never   Select color output",
             "  -h, --help                  Show help",
         ];
+        if topic == "compare" {
+            flags.extend([
+                "  --page <file>               Recorded synthetic input in the copy",
+                "  --reference <file>          Independent index and cursor JSON",
+                "  Use an isolated directory with the .achan-compare marker.",
+                "  A match commits .achan-compare-state.json inside that directory.",
+            ]);
+        }
         if topic == "drop import" {
             flags.push("  --channel <name>            Configured inbox channel");
             flags.push("  --provider-id <id>          Native ID for deduplication");
@@ -523,6 +544,7 @@ fn main() -> ExitCode {
             &args,
             report,
             match cmd {
+                Some(Command::Compare { .. }) => "compare",
                 Some(Command::Manifest) => "manifest",
                 Some(Command::Mcp) => "mcp",
                 Some(Command::Io { .. }) => "io",
@@ -539,6 +561,10 @@ fn main() -> ExitCode {
     }
     let workspace = || Workspace::load(&args.workspace);
     let (result, failed) = match cmd {
+        Some(Command::Compare {
+            page: Some(page),
+            reference: Some(reference),
+        }) => compare::run(&args.workspace, page, reference, &mut report),
         Some(Command::Manifest) => {
             let version = env!("CARGO_PKG_VERSION");
             report.header("achan", "Manifest", None);

@@ -4,6 +4,64 @@ Use synthetic data only in this repository and CI. Run the offline tests with
 `cargo test --locked --offline --workspace -- --test-threads=2` after dependencies
 are available.
 
+## Recorded Kakao comparison
+
+Run `cargo test --locked --offline --workspace compare -- --test-threads=2`.
+For a manual run with a built CLI, use a private directory you control. Keep
+its paths and input files stable during the run.
+
+```sh
+copy=$(mktemp -d)
+cp -R tests/fixtures/io/compare/. "$copy/"
+printf 'achan-compare/v1\n' > "$copy/.achan-compare"
+for page in first overlap first
+do
+  achan --workspace "$copy" compare --page "$page.page.json" --reference "$page.reference.json" --json
+done
+```
+
+The first run adds three receipts. The overlapping page adds one. Replaying
+the first page adds zero and preserves the later cursor. The existing
+`.achan-compare` marker doubles as an exclusive lock. Inputs are regular,
+relative files inside the copy. Each matching page commits the index,
+verified asset bytes keyed by SHA-256, cumulative receipts and
+`sync-cursor/v1` in one atomic replacement of `.achan-compare-state.json`.
+Receipt keys hash the JSON tuple of provider, scope, room ID and full
+native message ID. Changed rows for an existing identity, unknown older
+pages and damaged checkpoints fail closed. A mismatch exits 1 and reports
+opaque item hashes and field names without exposing input values. The
+checkpoint contains synthetic content and its checksum detects corruption.
+Keep it private. The command accepts only the Kakao fixture scope, limits
+each file and checkpoint to 8 MiB and stages at most 1 MiB of assets per page.
+It never loads workspace settings or contacts a provider.
+
+### Reference provenance
+
+The [two pages](fixtures/io/compare/) contain synthetic managed, disabled,
+missing, ambiguous and unregistered room controls plus a message outside
+the seven-day window. Two messages share a timestamp and body with distinct
+native IDs. The second page adds one reply. The expected outputs were
+captured independently with CPython 3.11.15 and PyYAML 6.0.3. Both captures
+were repeated with identical outputs. The incumbent sources were
+`_meta/scripts/kakao_fetch.py` (SHA-256
+`0e7cc96433a77d1269835842461f1ca03f1dc42bb2f01e34043508c1fb4bb902`)
+and `_meta/scripts/_chatindex.py` (SHA-256
+`98db8659410d31aba05c5320667062bbeb1c5ab079288b4743de1e85570daff6`).
+Tests consume the pinned JSON directly.
+
+To reproduce the capture with those sources, use a fresh temporary root
+per page. Set `io.providers.kakao.relay_root` to a synthetic `bus` inside
+that root and `channels.managed.kakao.surfaces` to the page registry.
+Write `{"rooms": page.rooms}` to `bus/rooms/rooms.json`. Put each envelope
+in `bus/messages/<room_slug>/<YYYY-MM-DD>/<HHMMSS>-<hash8>.json`, using
+the local sent time and the first eight hex digits of SHA-256 of the
+UTF-8 message ID. Freeze both modules' `datetime.now` to the page's KST
+`now` and call `kakao_fetch.run(root, cfg, Namespace(window_days=page.window_days, dry_run=False))`.
+Record `inbox/auto/kakao/_index.json` as `index` and the sole row of
+`inbox/_state/sync-cursors.jsonl` as `cursor`. The separate
+`assets/sample.txt` contains the 13 ASCII bytes `fixture bytes` without a
+newline. The compare command checks it against the captured metadata.
+
 ## Provider discovery
 
 Run `cargo test --locked --offline -p achan-core -p achan-cli io:: -- --test-threads=2`.

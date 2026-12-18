@@ -1,0 +1,156 @@
+{
+  "schema": "achan-compare-page/v1",
+  "provider": "kakao",
+  "scope": "fixture",
+  "now": "2026-01-10T12:00:00+09:00",
+  "window_days": 7,
+  "rooms": [
+    {
+      "slug": "beta",
+      "name": "Fixture B",
+      "managed": true
+    },
+    {
+      "slug": "alpha",
+      "name": "Fixture A",
+      "chat_id": "fixture-alpha",
+      "managed": true,
+      "priority": "low"
+    },
+    {
+      "slug": "paused",
+      "name": "Fixture Paused",
+      "managed": true
+    },
+    {
+      "slug": "ambiguous",
+      "name": "Fixture Ambiguous",
+      "managed": true,
+      "ambiguous": true
+    },
+    {
+      "slug": "extra",
+      "name": "Fixture Extra",
+      "managed": true
+    }
+  ],
+  "registry": [
+    {
+      "name": "Fixture B",
+      "enabled": true
+    },
+    {
+      "name": "Fixture A",
+      "enabled": true,
+      "priority": "high",
+      "contexts": [
+        "fixture"
+      ]
+    },
+    {
+      "name": "Fixture Paused",
+      "enabled": false
+    },
+    {
+      "name": "Fixture Missing",
+      "enabled": true
+    },
+    {
+      "name": "Fixture Ambiguous",
+      "enabled": true
+    }
+  ],
+  "envelopes": [
+    {
+      "schema": "kakao-msg/v1",
+      "message": {
+        "room_slug": "alpha",
+        "id": "sha256:11ccf532264709804ca16abf1f68d2c240cddf4b7ffe997f1a6cc1fc2db646c3",
+        "sent_at": "2026-01-10T11:40:00+09:00",
+        "captured_at": "2026-01-10T11:41:01+09:00",
+        "sender": "fixture-source",
+        "is_me": false,
+        "text": "SYNTHETIC_BODY",
+        "attachments": [
+          {
+            "type": "file",
+            "name": "sample.txt",
+            "size": 13,
+            "sha256": "06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0"
+          }
+        ]
+      }
+    },
+    {
+      "schema": "kakao-msg/v1",
+      "message": {
+        "room_slug": "alpha",
+        "id": "sha256:9a7062f36e6a123f1d1412fd7cee5379f8e3b5555015379e4a7a955ea08f6b08",
+        "sent_at": "2026-01-10T11:40:00+09:00",
+        "captured_at": "2026-01-10T11:41:02+09:00",
+        "sender": "fixture-source",
+        "is_me": false,
+        "text": "SYNTHETIC_BODY"
+      }
+    },
+    {
+      "schema": "kakao-msg/v1",
+      "message": {
+        "room_slug": "beta",
+        "id": "sha256:4f19d6421cea457d95332c6949b945770291e4e2d37f8f6451cf6e3460b337a4",
+        "sent_at": "2026-01-10T11:42:00+09:00",
+        "captured_at": "2026-01-10T11:43:00+09:00",
+        "text": "fixture note",
+        "is_me": true
+      }
+    },
+    {
+      "schema": "kakao-msg/v1",
+      "message": {
+        "room_slug": "paused",
+        "id": "sha256:ddb70799e53c56ca3a22e91a669b1f704a10a05b5f83815b058272f1ee0dee7d",
+        "sent_at": "2026-01-10T11:43:00+09:00",
+        "captured_at": "2026-01-10T11:44:00+09:00",
+        "sender": "fixture-source",
+        "is_me": false,
+        "text": "SYNTHETIC_BODY"
+      }
+    },
+    {
+      "schema": "kakao-msg/v1",
+      "message": {
+        "room_slug": "ambiguous",
+        "id": "sha256:ef1d53be581f974365af06067e21dc7ba151b0aaf2f0ec544e94679e320eefd4",
+        "sent_at": "2026-01-10T11:43:00+09:00",
+        "captured_at": "2026-01-10T11:44:00+09:00",
+        "sender": "fixture-source",
+        "is_me": false,
+        "text": "SYNTHETIC_BODY"
+      }
+    },
+    {
+      "schema": "kakao-msg/v1",
+      "message": {
+        "room_slug": "extra",
+        "id": "sha256:fc7170ddae33d254acee2104e431eef43a0b73e055acd92ce8b62168d6c72701",
+        "sent_at": "2026-01-10T11:43:00+09:00",
+        "captured_at": "2026-01-10T11:44:00+09:00",
+        "sender": "fixture-source",
+        "is_me": false,
+        "text": "SYNTHETIC_BODY"
+      }
+    },
+    {
+      "schema": "kakao-msg/v1",
+      "message": {
+        "room_slug": "alpha",
+        "id": "sha256:895458eb1f29e5f4ca86454c22c22632b5d22c852188b1b7e9f3867ddfdfd78c",
+        "sent_at": "2026-01-03T11:59:59+09:00",
+        "captured_at": "2026-01-03T12:10:00+09:00",
+        "sender": "fixture-source",
+        "is_me": false,
+        "text": "SYNTHETIC_BODY"
+      }
+    }
+  ]
+}

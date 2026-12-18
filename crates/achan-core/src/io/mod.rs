@@ -1,5 +1,6 @@
-//! Read-only discovery. The catalog contains no runner or credential resolver.
+//! Read-only discovery and isolated recorded comparisons. The catalog contains no runner or credential resolver.
 mod catalog;
+pub mod compare;
 mod config;
 
 use crate::Result;
