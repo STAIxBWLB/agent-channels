@@ -763,6 +763,47 @@ Only the private plan contains recipient and file names. CLI diagnostics
 omit paths, names, message text and signer data. MCP exposes no approval
 or delivery action. The simulated receipt proves no external delivery.
 
+## Synthetic Kakao relay producer
+
+Run `cargo test --locked --offline -p achan-relay-kakao -- --test-threads=2`
+on Unix. The relay library is gated by tests or the opt-in `fixture`
+feature. Only its tests depend on the portable reader. The Windows core
+job builds and tests that reader independently.
+
+The [relay fixtures](fixtures/relay/) describe a single observation.
+`driver.json` simulates a Swift Accessibility helper at protocol v1 with
+a SHA-256 pin over the ASCII string `synthetic-swift-ax-helper-v1`.
+Its signature and permission flags are synthetic. An observation expires
+after five seconds and is consumed even on refusal. Tests reject mismatched
+targets, lost focus, protected dialogs and attempts to enable sends.
+No helper, scheduler, device or service runs.
+
+The test creates an empty private directory containing `local/`, `bus/`
+and a file named `.achan-relay` with the line `achan-relay-fixture/v1`.
+It locks both directories and binds their identities to the root in
+`local/binding.json`. A second session is busy. Replacing the bus breaks
+the binding. The presence of `local/incumbent.running` simulates an active
+old relay. This check needs separate device validation before cutover.
+Before writing to an empty bus the publisher pins the record digest
+in `local/snapshot.sha256`. It can complete missing records of the same
+snapshot on restart and refuses conflicting bytes. Only rooms, messages, file records
+and heartbeat go on the bus. A separate local mirror provides `sample.txt`.
+
+To reproduce `reference.json`, use the pinned Python sources above.
+In a fresh temporary bus put the room from `snapshot.json` in the
+`rooms` array of `rooms/rooms.json`. Copy only the independent envelope
+`messages/alpha/2026-01-10/114000-2a53a97b.json` from the reader fixture.
+Select the first registry entry in `io/kakao/kakao.json` at its frozen
+clock and seven-day window. Use `load_rooms`, `select_surfaces`,
+`iter_envelopes`, `build_index` and `append_cursor` as in the incumbent
+collector. Two CPython 3.9.6 runs produced the same index and cursor
+(UTF-8, two-space indent, final LF, SHA-256
+`57f790af70802ea576b7b8d1d1bd459c7cd10d70adb63349377388799c892c46`).
+The independent `dedupe.json` records the SHA-256 of the UTF-8 fields
+room name, local HH:MM, sender and text joined by `|`, the original
+sent time and no retries. Multi-cycle scheduling, file recovery and
+operator controls are separate steps.
+
 ## Offline Kakao relay copy
 
 The [Kakao bus fixture](fixtures/io/kakao/) is entirely synthetic. Run

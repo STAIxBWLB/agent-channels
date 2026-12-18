@@ -1,0 +1,11 @@
+{
+  "rings": {
+    "Fixture A": [
+      "2a53a97b614805e724423302f04f8f8b57ddd50a37601456aac6bbc4d0750d97"
+    ]
+  },
+  "high_water": {
+    "Fixture A": "2026-01-10T11:40:00+09:00"
+  },
+  "retry": {}
+}

@@ -1,0 +1,21 @@
+{
+  "schema": "achan-relay-snapshot/v1",
+  "room": {
+    "name": "Fixture A",
+    "chat_id": "fixture-alpha",
+    "slug": "alpha",
+    "managed": true,
+    "send_allowed": false,
+    "priority": "high"
+  },
+  "sender": "fixture-source",
+  "text": "SYNTHETIC_BODY",
+  "sent_at": "2026-01-10T11:40:00+09:00",
+  "captured_at": "2026-01-10T11:45:01+09:00",
+  "heartbeat_at": "2026-01-10T11:59:40+09:00",
+  "file": {
+    "name": "sample.txt",
+    "size_bytes": 13,
+    "sha256": "06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0"
+  }
+}

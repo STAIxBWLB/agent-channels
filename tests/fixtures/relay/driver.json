@@ -1,0 +1,26 @@
+{
+  "schema": "achan-kakao-swift-observation/v1",
+  "operation": "observe",
+  "helper": {
+    "identity": "synthetic-swift-ax",
+    "version": "1.0.0",
+    "sha256": "b75415d0f1a9d18eb043a97771a5c219a27d1671a36b714172328428926c9a20",
+    "signature_valid": true
+  },
+  "accessibility": true,
+  "automation": true,
+  "scan_ok": true,
+  "scan_id": 1,
+  "observed_ms": 9900,
+  "matches": 1,
+  "title": "Fixture A",
+  "id": "fixture-alpha",
+  "window_id": 7,
+  "foreground": true,
+  "focused": true,
+  "protected_dialog": false,
+  "send_enabled": false,
+  "test_send_enabled": false,
+  "mutations_enabled": false,
+  "result": "observed"
+}

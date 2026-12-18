@@ -58,6 +58,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "achan-relay-kakao"
+version = "0.1.2"
+dependencies = [
+ "achan-core",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "achan-sanitize"
 version = "0.1.2"
 dependencies = [
