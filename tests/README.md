@@ -666,3 +666,51 @@ relative to that workspace.
 Only the private plan contains recipient and file names. CLI diagnostics
 omit paths, names, message text and signer data. MCP exposes no approval
 or delivery action. The simulated receipt proves no external delivery.
+
+## Offline Kakao relay copy
+
+The [Kakao bus fixture](fixtures/io/kakao/) is entirely synthetic. Run
+`cargo test --locked --offline --workspace kakao -- --test-threads=2`.
+For a manual replay use a fresh copy with private, stable directories.
+
+```sh
+copy=$(mktemp -d)
+cp -R tests/fixtures/io/kakao/. "$copy/"
+cp tests/fixtures/workspace.config.yaml "$copy/"
+printf 'achan-kakao/v1\n' > "$copy/.achan-kakao"
+achan --workspace "$copy" doctor --provider kakao --json
+achan --workspace "$copy" io kakao compare --json
+achan --workspace "$copy" io kakao collect --json
+```
+
+The marker opts in only this copy. The fixed roots and frozen clock in
+`kakao.json` keep provider settings and remote paths out of the replay.
+The doctor retains the offline provider verdict (exit 1 for this fixture).
+Its `relay` field reports heartbeat age, collection age, schedule, pause,
+driver readiness, failed rooms, truncation and registry counts separately.
+A heartbeat older than three one-minute intervals is stale.
+
+The comparison reads the bus and independent `kakao.reference.json`
+without writing. Collection takes the workspace lock, checks for conflicting
+IDs and publishes `inbox/auto/kakao/_index.json` before the private
+`inbox/_state/kakao.json` checkpoint. The latter holds the collection
+cursor, full evidence, room bindings and incomplete count. Each pass
+rescans the configured window including partial files. Repeated rows
+are idempotent. Conflicting records require explicit reconciliation.
+Collection leaves the bus, intake receipts and downstream cursors alone.
+Keep the copy private. Each file, the message batch and the checkpoint
+are bounded at 8 MiB each.
+
+### Independent recording
+
+The reference uses the same pinned Python sources and runtime as the
+recorded-page comparison above. Two fresh temporary roots reproduced
+SHA-256 `3d77755f5f8308ad20798aea13d3c4162f731ce6aa60c19bfe4c8fe0357681e5`.
+Use the included bus directly, supply the registry from `kakao.json`,
+freeze both modules at `2026-01-10T12:00:00+09:00` and collect seven days.
+The two selected rooms yield four distinct messages, including two at the
+same minute with the same text. The legacy row omits attachments and
+estimated time. The preview retains the full opaque ID and both flags
+in the private evidence. The public index keeps the legacy schema.
+The status and envelope shapes follow relay source revision
+`eb290d2b8dfe93c7199a95bb03b02b22c5124bb6`.

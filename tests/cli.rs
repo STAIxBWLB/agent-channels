@@ -12,6 +12,8 @@ use tempfile::TempDir;
 mod compare;
 #[path = "cli/io.rs"]
 mod io;
+#[path = "cli/kakao.rs"]
+mod kakao;
 #[path = "cli/mcp.rs"]
 mod mcp;
 #[path = "cli/request.rs"]

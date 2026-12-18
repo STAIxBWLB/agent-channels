@@ -1,0 +1,44 @@
+{
+  "updated_at": "2026-01-10T11:39:00+09:00",
+  "rooms": [
+    {
+      "slug": "alpha",
+      "name": "Fixture A",
+      "managed": true,
+      "send_allowed": false,
+      "priority": "medium",
+      "chat_id": "fixture-alpha"
+    },
+    {
+      "slug": "beta",
+      "name": "Fixture B",
+      "managed": true,
+      "send_allowed": false,
+      "priority": "medium"
+    },
+    {
+      "slug": "ambiguous",
+      "name": "Fixture Ambiguous",
+      "managed": true,
+      "send_allowed": false,
+      "priority": "medium",
+      "ambiguous": true
+    },
+    {
+      "slug": "extra",
+      "name": "Fixture Extra",
+      "managed": true,
+      "send_allowed": false,
+      "priority": "medium"
+    },
+    {
+      "slug": "disabled",
+      "name": "Fixture Disabled",
+      "managed": true,
+      "send_allowed": false,
+      "priority": "medium"
+    }
+  ],
+  "unnamed_rows": 0,
+  "scan_passes": 1
+}

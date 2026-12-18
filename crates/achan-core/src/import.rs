@@ -65,7 +65,7 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn create_dir(dir: &Path) -> Result<()> {
+pub(crate) fn create_dir(dir: &Path) -> Result<()> {
     if !dir.try_exists()? {
         let parent = dir.parent().ok_or(Error::Config)?;
         create_dir(parent)?;

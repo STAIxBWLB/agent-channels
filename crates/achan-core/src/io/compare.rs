@@ -77,8 +77,8 @@ struct Message {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reference {
-    index: Value,
-    cursor: Value,
+    pub(super) index: Value,
+    pub(super) cursor: Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,13 +109,13 @@ impl From<std::io::Error> for Failure {
     }
 }
 
-fn digest(data: impl Serialize) -> String {
+pub(super) fn digest(data: impl Serialize) -> String {
     // All callers supply JSON values or structs with string keys.
     let bytes = serde_json::to_vec(&data).expect("JSON data");
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn identity(scope: &str, room: &str, id: &str) -> String {
+pub(super) fn identity(scope: &str, room: &str, id: &str) -> String {
     // Structured keys avoid delimiter collisions and retain the entire native ID.
     digest(("kakao", scope, room, id))
 }
@@ -364,6 +364,14 @@ fn checked(page: &RecordedPage, expected: &Reference) -> Result<Collector> {
     Ok(collected)
 }
 
+pub(super) fn normalize(page: &RecordedPage, expected: Option<&Reference>) -> Result<Reference> {
+    Ok(match expected {
+        Some(reference) => checked(page, reference)?,
+        None => Collector::collect(page)?,
+    }
+    .result)
+}
+
 /// Compare in memory. Mismatches expose opaque item handles and safe fields.
 pub fn compare(page: &RecordedPage, expected: &Reference) -> Result<Comparison> {
     let messages = checked(page, expected)?.receipts.len();
@@ -411,7 +419,7 @@ fn open(file: &Path) -> Result<File> {
     Ok(opened)
 }
 
-fn read(file: &Path) -> Result<Vec<u8>> {
+pub(super) fn read(file: &Path) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     open(file)?.take(LIMIT + 1).read_to_end(&mut data)?;
     if data.len() as u64 > LIMIT {
@@ -581,24 +589,35 @@ fn transaction(
         checksum: digest(&state),
         state,
     };
-    let bytes = serde_json::to_vec(&snapshot).map_err(|_| Failure::Storage)?;
-    if bytes.len() as u64 > LIMIT {
-        return Err(Failure::Storage);
-    }
-
-    // A single atomic replacement publishes the cursor only after every
-    // receipt and the index are durable. No partial generation is readable.
-    let mut tmp = NamedTempFile::new_in(&root)?;
-    tmp.write_all(&bytes)?;
-    tmp.as_file().sync_all()?;
-    before_commit()?;
-    tmp.persist(file).map_err(|_| Failure::Storage)?;
-    crate::import::sync_dir(&root).map_err(|_| Failure::Storage)?;
+    publish(&file, &snapshot, before_commit)?;
     Ok(Comparison {
         messages,
         added,
         replay: false,
     })
+}
+
+// A bounded atomic replacement shared by the isolated collectors. The
+// caller holds the writer lock and publishes progress after the data.
+pub(super) fn publish(
+    file: &Path,
+    value: &impl Serialize,
+    before_commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let root = file.parent().ok_or(Failure::Isolation)?;
+    check_path(file).map_err(|_| Failure::Isolation)?;
+    let bytes = serde_json::to_vec(value).map_err(|_| Failure::Storage)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(Failure::Storage);
+    }
+
+    let mut tmp = NamedTempFile::new_in(root)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    before_commit()?;
+    tmp.persist(file).map_err(|_| Failure::Storage)?;
+    crate::import::sync_dir(root).map_err(|_| Failure::Storage)?;
+    Ok(())
 }
 
 #[cfg(test)]

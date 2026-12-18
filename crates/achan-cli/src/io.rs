@@ -1,6 +1,6 @@
 use achan_core::{
     Workspace,
-    io::{Provider, State},
+    io::{Provider, State, kakao},
 };
 use serde_json::{Value, json};
 use staix_cli_output::{MarkerName, Report};
@@ -8,6 +8,7 @@ use std::path::Path;
 
 pub enum Query<'a> {
     List,
+    Kakao(&'a crate::KakaoAction),
     Describe(&'a str),
     Doctor(&'a str),
 }
@@ -20,6 +21,7 @@ fn failure(report: &mut Report, code: &str, guidance: &str) -> (Value, bool) {
 pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) {
     report.header("achan", "IO", Some("offline"));
     let selected = match query {
+        Query::Kakao(action) => return offline(root, action, report),
         Query::List => None,
         Query::Describe(name) | Query::Doctor(name) => {
             let Some(provider) = Provider::parse(name) else {
@@ -89,6 +91,24 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
     }
     let mut value = json!(detail);
     if matches!(query, Query::Doctor(_)) {
+        if provider == Provider::Kakao && root.join(".achan-kakao").symlink_metadata().is_ok() {
+            match kakao::health(root) {
+                Ok(health) => {
+                    value["relay"] = json!(health);
+                    report.section("Relay", Some(health.heartbeat));
+                    for (k, v) in value["relay"].as_object().unwrap() {
+                        let _ = report.line(&format!(
+                            "{}  {}",
+                            k,
+                            v.as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| v.to_string())
+                        ));
+                    }
+                }
+                Err(e) => return refusal(e, report),
+            }
+        }
         let ok = detail.state == State::Ready;
         value["ok"] = ok.into();
         if !ok {
@@ -100,4 +120,39 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
         return (value, !ok);
     }
     (value, false)
+}
+
+fn refusal(reason: kakao::Error, report: &mut Report) -> (Value, bool) {
+    use kakao::Error::*;
+    let advice = match reason {
+        Isolation => "Unsafe input. Check the copy marker, directories and links.",
+        Invalid => "Invalid recording. Check the synthetic schema and size limits.",
+        Unavailable => "Incomplete selection. Check rooms and verified local files.",
+        Mismatch => "Comparison failed. Check the reference index and cursor.",
+        Conflict => "Conflicting evidence. Reconcile the saved records before continuing.",
+        Stale => "Older recording. Check the collection clock.",
+        Storage => "Cannot access the recording. Check local files and permissions.",
+    };
+    report.bullet(MarkerName::Fail, advice, false);
+    (json!({"ok":false,"reason":reason,"error":advice}), true)
+}
+
+fn offline(root: &Path, action: &crate::KakaoAction, report: &mut Report) -> (Value, bool) {
+    use crate::KakaoAction::*;
+    let outcome = match action {
+        Collect | Compare => kakao::collect(root, matches!(action, Compare)),
+    };
+    match outcome {
+        Ok(summary) => {
+            let mut value = json!(summary);
+            value["ok"] = true.into();
+            report.section("Kakao", None);
+            let _ = report.line(&format!(
+                "Messages {}  Added {}  Incomplete {}",
+                value["messages"], value["added"], value["incomplete"]
+            ));
+            (value, false)
+        }
+        Err(e) => refusal(e, report),
+    }
 }

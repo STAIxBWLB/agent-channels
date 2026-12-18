@@ -1,0 +1,62 @@
+{
+  "state": "running",
+  "heartbeat_at": "2026-01-10T11:59:40+09:00",
+  "poll_interval_seconds": 60,
+  "started_at": "2026-01-10T10:00:00+09:00",
+  "last_cycle_started": "2026-01-10T11:45:00+09:00",
+  "last_cycle_finished": "2026-01-10T11:45:11+09:00",
+  "next_poll_at": "2026-01-11T11:45:00+09:00",
+  "next_run_at": "2026-01-11T11:45:00+09:00",
+  "schedule_time": "11:45",
+  "schedule_timezone": "Asia/Seoul",
+  "last_claimed_kst_date": "2026-01-10",
+  "schedule_due": false,
+  "heartbeat_interval_seconds": 60,
+  "interval_seconds": 60,
+  "schedule": {
+    "mode": "daily",
+    "time": "11:45",
+    "timezone": "Asia/Seoul",
+    "next_run_at": "2026-01-11T11:45:00+09:00",
+    "last_claimed_kst_date": "2026-01-10",
+    "due": false,
+    "heartbeat_interval_seconds": 60,
+    "interval_seconds": null,
+    "running": false
+  },
+  "rooms": [
+    {
+      "chat": "Fixture A",
+      "slug": "alpha",
+      "read": 3,
+      "new": 3,
+      "files": 1,
+      "files_failed": 0,
+      "engine": "maru-kakao-driver",
+      "truncated": false
+    },
+    {
+      "chat": "Fixture B",
+      "slug": "beta",
+      "read": 1,
+      "new": 1,
+      "files": 0,
+      "files_failed": 0,
+      "engine": "maru-kakao-driver",
+      "truncated": false
+    }
+  ],
+  "rooms_failing": [],
+  "files_captured_last_cycle": 1,
+  "truncated_last_cycle": 0,
+  "kakao": {
+    "ready": true,
+    "detail": null,
+    "driver": "maru-kakao-driver"
+  },
+  "send_enabled": false,
+  "sync_root": "/SYNTHETIC_SECRET",
+  "sync_root_writable": true,
+  "last_error": null,
+  "error_tail": []
+}

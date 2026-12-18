@@ -2,6 +2,7 @@
 mod catalog;
 pub mod compare;
 mod config;
+pub mod kakao;
 
 use crate::Result;
 pub use catalog::{Effect, Operation, Origin, Provider, Route};
