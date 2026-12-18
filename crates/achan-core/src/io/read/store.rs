@@ -602,3 +602,40 @@ pub fn stage(root: &Path, handle: &str) -> Result<Report> {
         ..Report::default()
     })
 }
+
+#[cfg(test)]
+mod history_tests {
+    use super::super::tests::{change_task_status, fixture_for, tasks};
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_full_legacy_checkpoint_can_accept_a_new_version_without_erasing_evidence() {
+        let tmp = fixture_for("tasks.list");
+        let root = tmp.path();
+        let first = tasks(root, true);
+        let source = &first.sources[0];
+        let old = &source.handles[0];
+        let session = Session::open(root).unwrap();
+        let file = Progress::path(&session, &source.source, true);
+        let mut state = Progress::load(&session, &source.source, true).unwrap();
+        // A receipt in the existing nonempty JSON map uses 134 bytes.
+        let available = compare::LIMIT as usize - fs::metadata(&file).unwrap().len() as usize;
+        for i in 0..available / 134 {
+            state.receipts.insert(sha(&i.to_be_bytes()), "a".repeat(64));
+        }
+        state.checksum = compare::digest(&state);
+        let bytes = encoded(&state).unwrap();
+        assert!(bytes.len() + 134 > compare::LIMIT as usize);
+        fs::write(&file, bytes).unwrap();
+        change_task_status(root, "completed");
+        let result = tasks(root, true);
+        assert_eq!(result.error, None);
+        assert_eq!(result.sources[0].added, 1);
+        assert!(fs::metadata(&file).unwrap().len() < 4096);
+        assert_eq!(tasks(root, true).sources[0].added, 0);
+        assert_eq!(stage(root, old).unwrap().outcome, Some("staged"));
+        let updated = &result.sources[0].handles[0];
+        assert_eq!(stage(root, updated).unwrap().outcome, Some("replayed"));
+    }
+}

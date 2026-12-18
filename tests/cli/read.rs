@@ -155,6 +155,7 @@ fn report(out: Output, code: i32) -> Value {
     }
     let response: Value = serde_json::from_str(&check(out, code)).unwrap();
     assert_eq!(response["ok"], code == 0);
+    assert!(response["pairs"].is_array());
     response
 }
 
@@ -204,6 +205,18 @@ fn denied(root: &Path, args: &[&str], reason: &str, launches: usize) {
     let result = run(root, args, 1);
     assert_eq!(result["error"], reason);
     assert_eq!(result["launches"], launches);
+}
+
+#[test]
+fn whole_command_refusals_report_empty_pairs_without_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [COLLECT, &["stage", "PRIVATE_HANDLE"]] {
+        let response = run(dir.path(), args, 1);
+        assert_eq!(
+            response,
+            json!({"ok":false, "error":"unsafe", "launches":0, "sources":[], "pairs":[]})
+        );
+    }
 }
 
 #[test]

@@ -121,6 +121,29 @@ fn primary_sections_replace_split_sections_and_management_only_scopes_collection
 }
 
 #[test]
+fn managed_group_counts_include_provider_and_chat_surfaces_once() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::write(
+        root.join("workspace.config.yaml"),
+        r#"channels:
+  managed:
+    gws: {surfaces: [{id: drive, enabled: true}, {id: ignored, enabled: false}]}
+    gchat: {surfaces: [{id: SYNTHETIC_SECRET, enabled: true}]}
+    mso: {surfaces: [{id: mailbox, enabled: true}]}
+    teams: {surfaces: [{id: chat, enabled: true}, {id: channel, enabled: true}]}
+    telegram: {enabled: false, surfaces: [{id: -42, enabled: true}]}
+    kakao: {mode: disabled, surfaces: [{name: SYNTHETIC_BODY, enabled: true}]}
+"#,
+    )
+    .unwrap();
+    for (provider, count) in [("gws", 2), ("mso", 3), ("telegram", 0), ("kakao", 0)] {
+        let report = query(root, &["io", "describe", provider], 0);
+        assert_eq!(report["managed_surfaces"], count, "{provider}");
+    }
+}
+
+#[test]
 fn mismatched_skill_and_missing_scope_cannot_launch_a_command() {
     let tmp = fixture();
     let root = tmp.path();

@@ -243,6 +243,51 @@ mod tests {
     }
 
     #[test]
+    fn managed_group_selection_agrees_with_discovery_without_cross_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("workspace.config.yaml");
+        for (provider, operation, group, other) in [
+            ("gws", "drive.download", "gws", "gchat"),
+            ("mso", "mail.read", "mso", "teams"),
+            ("mso", "teams.chat.read", "teams", "mso"),
+        ] {
+            let source: Source = serde_json::from_value(json!({
+                "key":"sample","channel":provider,"provider":provider,"operation":operation,
+                "account":"sample","resource":"shared"
+            }))
+            .unwrap();
+            let active = json!({"surfaces":[{"id":"shared","enabled":true}]});
+            for (managed, count, permitted) in [
+                (json!({(group):active}), 1, true),
+                (json!({}), 0, false),
+                (
+                    json!({(group):{"enabled":false, "surfaces":active["surfaces"]}}),
+                    0,
+                    false,
+                ),
+                (
+                    json!({(group):{"mode":"disabled","surfaces":active["surfaces"]}}),
+                    0,
+                    false,
+                ),
+                (json!({(other):active}), 1, false),
+            ] {
+                fs::write(&file, json!({"channels":{"managed":managed}}).to_string()).unwrap();
+                let config = Config::load(root).unwrap();
+                let input = config.inputs(Provider::parse(provider).unwrap()).unwrap();
+                assert_eq!(input.managed_surfaces, count, "{operation}");
+                let verdict = if permitted {
+                    Ok(())
+                } else {
+                    Err(Error::Excluded)
+                };
+                assert_eq!(selected(&config, &source), verdict, "{operation}");
+            }
+        }
+    }
+
+    #[test]
     fn managed_selection_keeps_signed_ids_and_honors_primary_section_precedence() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
