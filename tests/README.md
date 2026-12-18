@@ -713,6 +713,16 @@ cursor, full evidence, day directories, room bindings and incomplete count.
 Conflict evidence survives partial reads until its source day leaves the
 scan window, even for messages with no sent time. Legacy entries without
 directory dates use the last scan day until refreshed or expired.
+
+The next `io kakao collect` resumes from `inbox/_state/kakao.json` and
+rejects a replay time earlier than the private `cursor.last_run_at`.
+`kakao.reference.json` captures the incumbent's `sync-cursor/v1` row for
+comparison. Replay leaves `inbox/_state/sync-cursors.jsonl` unchanged, so
+`achan status` counts no new cursor and downstream digest readers see no
+new ledger row. The [#48 rehearsal](https://github.com/STAIxBWLB/agent-channels/issues/48)
+allows at most one writer per source during the synthetic handover. This
+build does not transfer ownership.
+
 Collection rejects output paths that overlap a configured queue, drop or
 cursor before acquiring the lock. The bus and downstream cursors stay
 unchanged. Keep the copy private. Each file, the message batch and the

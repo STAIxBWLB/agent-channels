@@ -46,7 +46,7 @@ struct Room {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Entry {
+pub(super) struct Entry {
     name: String,
     enabled: Option<bool>,
     priority: Option<String>,
@@ -421,7 +421,7 @@ struct Snapshot {
 fn open(file: &Path) -> Result<File> {
     check_path(file).map_err(|_| Failure::Isolation)?;
     let meta = file.symlink_metadata()?;
-    if !meta.is_file() || meta.len() > LIMIT {
+    if !meta.is_file() {
         return Err(Failure::Isolation);
     }
     let opened = File::open(file)?;
@@ -436,13 +436,22 @@ fn open(file: &Path) -> Result<File> {
     Ok(opened)
 }
 
-pub(super) fn read(file: &Path) -> Result<Vec<u8>> {
+fn read_bounded(file: &Path, oversized: Failure) -> Result<Vec<u8>> {
+    // First establish isolation, including for oversized hard links.
+    let input = open(file)?;
+    if input.metadata()?.len() > LIMIT {
+        return Err(oversized);
+    }
     let mut data = Vec::new();
-    open(file)?.take(LIMIT + 1).read_to_end(&mut data)?;
+    input.take(LIMIT + 1).read_to_end(&mut data)?;
     if data.len() as u64 > LIMIT {
-        return Err(Failure::Isolation);
+        return Err(oversized);
     }
     Ok(data)
+}
+
+pub(super) fn read(file: &Path) -> Result<Vec<u8>> {
+    read_bounded(file, Failure::InvalidPage)
 }
 
 fn input(root: &Path, relative: &str) -> Result<Vec<u8>> {
@@ -457,7 +466,7 @@ fn input(root: &Path, relative: &str) -> Result<Vec<u8>> {
     {
         return Err(Failure::Isolation);
     }
-    read(&root.join(relative))
+    read_bounded(&root.join(relative), Failure::Isolation)
 }
 
 // Attachment names may select one regular file below assets/. Revalidate
@@ -505,8 +514,8 @@ fn checkpoint(file: &Path, scope: &str) -> Result<Option<Checkpoint>> {
         Err(e) => return Err(e.into()),
         Ok(_) => {}
     }
-    let snapshot: Snapshot =
-        serde_json::from_slice(&read(file)?).map_err(|_| Failure::InvalidState)?;
+    let snapshot: Snapshot = serde_json::from_slice(&read_bounded(file, Failure::Isolation)?)
+        .map_err(|_| Failure::InvalidState)?;
     let state = snapshot.state;
     if state.schema != VERSION
         || state.scope != scope

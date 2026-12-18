@@ -102,6 +102,9 @@ pub(super) fn inspect(bus: &KakaoBus) -> Result<(Health, Vec<Value>)> {
     let mut registered = BTreeSet::new();
     let mut enabled = Vec::new();
     for entry in &bus.registry {
+        // Use the page decoder's exact schema before reporting readiness
+        // or creating the first writer lock. Relay-only room fields remain separate.
+        super::compare::Entry::deserialize(entry).map_err(|_| Error::Invalid)?;
         let name = entry["name"].as_str().ok_or(Error::Invalid)?.trim();
         if name.is_empty() || !registered.insert(name) {
             return Err(Error::Invalid);

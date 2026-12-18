@@ -130,6 +130,79 @@ fn replay_requires_a_registry_decision_before_any_write_and_grants_no_live_autho
 }
 
 #[test]
+fn malformed_replay_registry_never_grants_readiness_or_creates_a_lock() {
+    let dir = isolated();
+    let root = dir.path();
+    let original = read(root, "kakao.json");
+    for (field, value) in [
+        ("PRIVATE_UNKNOWN", json!(true)),
+        ("priority", json!(42)),
+        ("contexts", json!("PRIVATE_CONTEXT")),
+        ("contexts", json!(["fixture", 42])),
+        ("name", json!("  ")),
+        ("name", json!(false)),
+        ("name", json!("Fixture B")),
+        ("enabled", json!("true")),
+    ] {
+        let mut config = original.clone();
+        config["registry"][0][field] = value;
+        write(root, "kakao.json", &config);
+        let before = snapshot(root);
+        let desc = run(root, &["io", "describe", "kakao"], 0);
+        assert_eq!(desc["replay"]["runnable"], false, "{field}");
+        let diag = refusal(root, &["doctor", "--provider", "kakao"], "invalid");
+        assert_eq!(diag["replay"], desc["replay"]);
+        refusal(root, &["collect"], "invalid");
+        assert_eq!(snapshot(root), before);
+        assert!(!root.join("inbox").exists());
+    }
+}
+
+#[test]
+fn stale_clock_and_selected_room_rebinding_preserve_committed_evidence() {
+    let dir = isolated();
+    let root = dir.path();
+    assert_eq!(collect(root)["added"], 4);
+    let original = read(root, "kakao.json");
+    let mut earlier = original.clone();
+    earlier["now"] = json!("2026-01-10T11:59:59+09:00");
+    write(root, "kakao.json", &earlier);
+    refusal(root, &["collect"], "stale");
+
+    write(root, "kakao.json", &original);
+    let file = "bus/rooms/rooms.json";
+    let mut rooms = read(root, file);
+    assert_eq!(rooms["rooms"][0]["slug"], "alpha");
+    rooms["rooms"][0]["chat_id"] = json!("PRIVATE_REPLACEMENT");
+    write(root, file, &rooms);
+    refusal(root, &["collect"], "conflict");
+}
+
+#[test]
+fn oversized_regular_inputs_report_the_limit_without_publishing() {
+    for (file, action) in [
+        ("kakao.json", "collect"),
+        (FIRST, "collect"),
+        (REFERENCE, "compare"),
+    ] {
+        let dir = isolated();
+        let root = dir.path();
+        let path = root.join(file);
+        // Trailing whitespace keeps the original JSON valid at the first
+        // byte beyond the single-file limit.
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.resize(8 * 1024 * 1024 + 1, b' ');
+        fs::write(path, bytes).unwrap();
+        let before = snapshot(root);
+        let reply = run(root, &[action], 1);
+        assert_eq!(reply["error"], "invalid", "{file}");
+        assert!(reply["advice"].as_str().unwrap().contains("8 MiB"));
+        assert!(snapshot(root) == before, "workspace changed for {file}");
+        assert!(!root.join("inbox").exists());
+    }
+}
+
+#[test]
 fn malformed_provider_config_refuses_before_lock_creation() {
     let dir = isolated();
     let root = dir.path();
