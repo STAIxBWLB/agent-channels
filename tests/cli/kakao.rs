@@ -576,6 +576,28 @@ fn ambiguous_or_conflicting_claims_cannot_select_an_attachment() {
     }
 }
 
+fn kakao_text(root: &Path, args: &[&str], code: i32) -> String {
+    let out = achan(root)
+        .env("HOME", root)
+        .env("PATH", root)
+        .args(["io", "kakao"])
+        .args(args)
+        .output()
+        .unwrap();
+    let diagnostics = String::from_utf8_lossy(&out.stderr).into_owned();
+    let rendered = check(out, code) + &diagnostics;
+    for private in [
+        "PRIVATE_",
+        "manual.txt",
+        "Fixture A",
+        "sample.txt",
+        root.to_str().unwrap(),
+    ] {
+        assert!(!rendered.contains(private), "private export output");
+    }
+    rendered.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[test]
 fn oversized_captures_hold_only_the_file_and_preserve_verified_evidence() {
     let dir = isolated();
@@ -585,6 +607,7 @@ fn oversized_captures_hold_only_the_file_and_preserve_verified_evidence() {
     assert_eq!(collect(root)["captures"]["linked"], 1);
     let mut capture = read(root, CAPTURES);
     let file = root.join("intake/sample.txt");
+    let original = fs::read(&file).unwrap();
     let large = 8 * 1024 * 1024 + 1;
     for (declared, actual) in [(large, 13), (large, large), (13, large)] {
         capture["size_bytes"] = json!(declared);
@@ -606,6 +629,112 @@ fn oversized_captures_hold_only_the_file_and_preserve_verified_evidence() {
         assert_eq!(read(root, STATE)["links"][&id], capture["sha256"]);
     }
     assert_eq!(run(root, &["stage", &other], 0)["outcome"], "staged");
+    assert!(kakao_text(root, &["collect"], 0).contains("Oversized captures 1"));
+    fs::write(file, &original).unwrap();
+    let restored = collect(root);
+    assert_eq!(restored["captures"]["oversized"], 0);
+    assert_eq!(restored["captures"]["linked"], 1);
+    assert!(
+        restored["selections"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(id))
+    );
+    assert_eq!(run(root, &["stage", &id], 0)["outcome"], "staged");
+    let attachments: Vec<_> = fs::read_dir(root.join(PENDING))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("raw/attachment.bin"))
+        .filter(|file| file.is_file())
+        .map(|file| fs::read(file).unwrap())
+        .collect();
+    assert_eq!(attachments, [original]);
+}
+
+#[test]
+fn export_stage_distinguishes_an_incomplete_scan_from_a_missing_export() {
+    let dir = isolated();
+    let root = dir.path();
+    let listing = run(root, &["exports"], 0);
+    let id = listing["selections"][0].as_str().unwrap();
+    let stage = ["stage", id];
+    fs::remove_file(root.join("exports/manual.txt")).unwrap();
+    refusal(root, &stage, "unavailable");
+    let held = root.join("exports/PRIVATE_HELD.txt");
+    fs::File::create(&held)
+        .unwrap()
+        .set_len(8 * 1024 * 1024 + 1)
+        .unwrap();
+    let reply = run(root, &stage, 1);
+    assert_eq!(reply["error"], "export_scan_incomplete");
+    assert_eq!(reply["reason"], reply["error"]);
+    let advice = reply["advice"].as_str().unwrap();
+    assert!(
+        advice.contains("held")
+            && advice.contains("io kakao exports")
+            && advice.contains("smaller")
+            && advice.contains("copy")
+    );
+
+    let listing = kakao_text(root, &["exports"], 0);
+    assert!(listing.contains("Exports held 1"));
+    assert!(listing.contains("8 MiB") && listing.contains("32 MiB"));
+    let guidance = kakao_text(root, &stage, 1);
+    assert!(!guidance.contains(id));
+    assert!(
+        guidance.contains("io kakao exports")
+            && guidance.contains("smaller")
+            && guidance.contains("copy")
+    );
+    assert!(!root.join("inbox").exists());
+    fs::remove_file(held).unwrap();
+    refusal(root, &stage, "unavailable");
+}
+
+#[test]
+fn export_scan_skips_a_budget_overflow_and_keeps_a_later_exact_fit() {
+    let dir = isolated();
+    let root = dir.path();
+    let exports = root.join("exports");
+    let bytes = fs::read(exports.join("manual.txt")).unwrap();
+    let id = format!("export-{:x}", Sha256::digest(&bytes));
+    let skipped = vec![b'x'; bytes.len() + 1];
+    let miss = format!("export-{:x}", Sha256::digest(&skipped));
+    fs::write(exports.join("4-PRIVATE_SKIP.txt"), skipped).unwrap();
+    assert!(
+        run(root, &["exports"], 0)["selections"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(miss))
+    );
+    // Sorted earlier files leave exactly enough of 32 MiB for manual.txt.
+    let max = 8 * 1024 * 1024;
+    for (i, size) in [max, max, max, max - bytes.len() as u64]
+        .into_iter()
+        .enumerate()
+    {
+        fs::File::create(exports.join(format!("{i}-PRIVATE_FILL.txt")))
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+    }
+    let result = run(root, &["exports"], 0);
+    assert_eq!(result["exports_held"], 1);
+    let selected = result["selections"].as_array().unwrap();
+    assert!(!selected.contains(&json!(miss)));
+    assert_eq!(
+        run(root, &["stage", &miss], 1)["error"],
+        "export_scan_incomplete"
+    );
+    assert!(selected.contains(&json!(id)));
+    assert!(!root.join("inbox").exists());
+    assert_eq!(run(root, &["stage", &id], 0)["outcome"], "staged");
+    assert_eq!(
+        fs::read_to_string(root.join(RECEIPTS))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -1022,6 +1151,48 @@ fn a_replacement_slug_can_retain_the_unselected_rooms_chat_id() {
         row["message"]["id"]
     );
     assert_eq!(collect(root)["added"], 0);
+}
+
+#[test]
+fn staging_a_newly_identified_room_needs_collection_but_cannot_hide_a_conflict() {
+    let dir = isolated();
+    let root = dir.path();
+    let record = "bus/messages/beta/2026-01-10/114200-dee7e2e5.json";
+    let id = handle(root, record);
+    let stage = ["stage", &id];
+    collect(root);
+    assert_eq!(read(root, STATE)["rooms"]["beta"], "beta");
+
+    let file = "bus/rooms/rooms.json";
+    let mut rooms = read(root, file);
+    rooms["rooms"][1]["chat_id"] = json!("fixture-beta");
+    write(root, file, &rooms);
+    let original = read(root, record);
+    let mut changed = original.clone();
+    changed["message"]["text"] = json!("PRIVATE_CHANGE");
+    write(root, record, &changed);
+    refusal(root, &stage, "conflict");
+    write(root, record, &original);
+    let reply = refusal(root, &stage, "collection_required");
+    assert!(
+        reply["advice"]
+            .as_str()
+            .unwrap()
+            .contains("io kakao collect")
+    );
+    assert!(!root.join(RECEIPTS).exists());
+    assert_eq!(collect(root)["added"], 0);
+    assert_eq!(read(root, STATE)["rooms"]["beta"], "fixture-beta");
+
+    for replacement in [json!("PRIVATE_REPLACEMENT"), Value::Null] {
+        rooms["rooms"][1]["chat_id"] = replacement;
+        write(root, file, &rooms);
+        refusal(root, &stage, "conflict");
+        refusal(root, &["collect"], "conflict");
+    }
+    rooms["rooms"][1]["chat_id"] = json!("fixture-beta");
+    write(root, file, &rooms);
+    assert_eq!(run(root, &stage, 0)["outcome"], "staged");
 }
 
 #[test]

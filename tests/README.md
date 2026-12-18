@@ -952,23 +952,30 @@ Other eligible files can still yield handles.
 `captures.unmatched`. Do not add them again. `io kakao exports` counts
 skipped exports in `exports_held`. Text output shows nonzero hold counts.
 
-Keep the original bytes, digest and checkpoint intact. Leave a file over
-8 MiB on hold for separate review. For a scan over 32 MiB, wait for fewer
-candidates or use a smaller isolated copy with the same identity evidence.
-Run `io kakao collect` again for messages or `io kakao exports` for exports.
-Verify that the selected handle appears before explicitly running
-`io kakao stage`. Staging never retries automatically.
+If staging cannot find an export digest and any export was held, it returns
+`export_scan_incomplete`. The scan cannot tell whether a held file matches.
+A miss with no holds returns `unavailable`. Run `io kakao exports` again.
+Leave files over 8 MiB on hold for review. For the 32 MiB limit, wait for
+fewer candidates or rescan a smaller isolated copy. Preserve the original
+bytes, digests and checkpoint.
 
-For a `collection_required` refusal, run `io kakao collect` to record the
-message and its verified link. If the source changed, wait for stable
-bytes and check the selection again. For ambiguous identity or missing
-or invalid intake evidence, reconcile the original manifests, receipts
-and cursor before staging. Never overwrite evidence to clear a refusal.
+Run `io kakao collect` after `collection_required` to record the message
+and its verified link. This also applies when a room previously identified
+by slug gains a native `chat_id`. A changed message row or a replacement
+of an existing native room ID remains a `conflict`. Reconcile the original
+evidence before staging. Never overwrite a manifest, receipt or cursor
+to clear a refusal.
+
+If the source changed, wait for stable bytes. After restoring a verified
+file, check that its handle is available again and retry `io kakao stage`
+explicitly. Staging never retries automatically.
 
 The [CLI controls](cli/kakao.rs) vary the declared and actual capture
 sizes independently, with one or both one byte over 8 MiB. The affected
 link stays on hold, its previous digest survives and another message can
-still be staged. An oversized export beside a valid file leaves the valid
-handle available. A late attachment requires another collection before
-staging. The tests also check that an oversized recording, envelope or
-reference still stops the scan before publication.
+still be staged. Restoring the original file and collecting again makes
+its verified bytes available for staging. A skipped export leaves the
+remaining scan budget available for a later file that fits exactly. The
+lock tests change a message or export between selection and import and
+check that no item or receipt appears. An oversized recording, envelope
+or reference still stops the scan before publication.
