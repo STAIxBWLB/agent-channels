@@ -1,0 +1,21 @@
+{
+  "scope": "9aeb0f0b186b905668229e1615e06d6868b315efe7a72d8e86673a98f1049973",
+  "handles": [
+    "7989cc653b4d54c45959448a75db37fd15713dc6a5bed1f2be22236adda4d3bf"
+  ],
+  "cursor": {
+    "schema": "sync-cursor/v1",
+    "channel": "gws",
+    "provider": "gws",
+    "source_kind": "drive.download",
+    "scope": "9aeb0f0b186b905668229e1615e06d6868b315efe7a72d8e86673a98f1049973",
+    "last_run_at": "2026-01-10T12:00:00+09:00",
+    "window_start": "2026-01-03T12:00:00+09:00",
+    "window_end": "2026-01-10T12:00:00+09:00",
+    "items_new": 1,
+    "messages_seen": 1
+  },
+  "files": [
+    "06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0"
+  ]
+}

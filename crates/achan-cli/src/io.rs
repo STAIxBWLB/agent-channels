@@ -1,6 +1,9 @@
+#[path = "io/runner.rs"]
+pub(crate) mod runner;
+
 use achan_core::{
     Workspace,
-    io::{Provider, State, kakao},
+    io::{Provider, State, kakao, read},
 };
 use serde_json::{Value, json};
 use staix_cli_output::{MarkerName, Report};
@@ -8,6 +11,10 @@ use std::path::Path;
 
 pub enum Query<'a> {
     List,
+    Read(&'a str, &'a str, &'a str),
+    Collect(&'a str),
+    Stage(&'a str),
+    Compare(&'a str),
     Kakao(&'a crate::KakaoAction),
     Describe(&'a str),
     Doctor(&'a str),
@@ -21,6 +28,19 @@ fn failure(report: &mut Report, code: &str, guidance: &str) -> (Value, bool) {
 pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) {
     report.header("achan", "IO", Some("offline"));
     let selected = match query {
+        Query::Read(provider, operation, source) => {
+            return recorded(
+                read::read(root, provider, operation, source, &runner::Fake),
+                report,
+            );
+        }
+        Query::Collect(channel) => {
+            return recorded(read::collect(root, channel, &runner::Fake), report);
+        }
+        Query::Stage(handle) => return recorded(read::stage(root, handle), report),
+        Query::Compare(key) => {
+            return recorded(read::compare_source(root, key, &runner::Fake), report);
+        }
         Query::Kakao(action) => return offline(root, action, report),
         Query::List => None,
         Query::Describe(name) | Query::Doctor(name) => {
@@ -113,6 +133,70 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
         return (value, !ok);
     }
     (value, false)
+}
+
+fn recorded(result: read::Result<read::Report>, report: &mut Report) -> (Value, bool) {
+    use read::Error::*;
+    let (value, failed, reason) = match result {
+        Ok(summary) => (json!(summary), !summary.ok, summary.error),
+        Err(error) => (
+            json!({"ok":false, "error":error, "launches":0, "sources":[]}),
+            true,
+            Some(error),
+        ),
+    };
+    report.section("Recording", value["outcome"].as_str());
+    let _ = report.line(&format!("  Helper calls  {}", value["launches"]));
+    for (i, source) in value["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let _ = report.line(&format!(
+            "  Source {}  Records {}  Added {}  {}",
+            i + 1,
+            source["count"],
+            source["added"],
+            source["error"].as_str().unwrap_or("ok"),
+        ));
+        for handle in source["handles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let _ = report.line(handle);
+        }
+    }
+    if failed {
+        let advice = match reason {
+            Some(Unsafe) => "Check the isolated copy marker, paths and links.",
+            Some(MissingGrant | MissingScope | Unverified) => {
+                "Check recorded grants for the account and operation."
+            }
+            Some(ResourceDenied) => "Check access to the selected resource.",
+            Some(SessionExpired) => "Check the recorded session status.",
+            Some(Disabled | NotDeclared | MissingConfig | Excluded | Delegated | Unsupported) => {
+                "Check the provider capabilities and managed sources."
+            }
+            Some(Timeout | OutputLimit | Runner) => {
+                "Check the recorded page size and helper limits."
+            }
+            Some(Conflict | Digest | Mismatch | Stale) => {
+                "Reconcile the recording, reference and prior evidence."
+            }
+            Some(Storage) => "Check the copy's local storage and permissions.",
+            _ => "Check the source, page sequence and artifact handle.",
+        };
+        report.bullet(
+            MarkerName::Fail,
+            value["error"].as_str().unwrap_or("failed"),
+            false,
+        );
+        report.note(advice, None);
+    }
+    (value, failed)
 }
 
 fn replay(

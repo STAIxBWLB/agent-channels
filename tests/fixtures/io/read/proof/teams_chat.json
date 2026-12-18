@@ -1,0 +1,23 @@
+{
+  "scope": "1a27a1fb71977441516a2431e876f90725a46c8ce8cd8616461366161d3110de",
+  "handles": [
+    "25cc1c09fddf7296f9ac1272b00db484f4a4ee87a591c4f8d0e6c3a71513e12c",
+    "58ec6fa7399911fcad874c6e029f66360e294edb7089070c7f2e930f4ab1b7d4"
+  ],
+  "cursor": {
+    "schema": "sync-cursor/v1",
+    "channel": "mso",
+    "provider": "mso",
+    "source_kind": "teams",
+    "scope": "1a27a1fb71977441516a2431e876f90725a46c8ce8cd8616461366161d3110de",
+    "last_run_at": "2026-01-10T12:00:00+09:00",
+    "window_start": "2026-01-03T12:00:00+09:00",
+    "window_end": "2026-01-10T12:00:00+09:00",
+    "items_new": 2,
+    "messages_seen": 2
+  },
+  "files": [
+    null,
+    null
+  ]
+}

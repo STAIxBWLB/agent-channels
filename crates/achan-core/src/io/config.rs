@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 
-const LIMIT: u64 = 2 * 1024 * 1024;
+pub(super) const LIMIT: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -139,6 +139,17 @@ impl Config {
         })
     }
 
+    pub(super) fn managed_group<T: serde::de::DeserializeOwned>(
+        &self,
+        group: &str,
+    ) -> Result<Option<T>> {
+        self.managed
+            .get(group)
+            .filter(|v| !v.is_null())
+            .map(decode)
+            .transpose()
+    }
+
     pub fn inputs(&self, provider: Provider) -> Result<Inputs> {
         let key = provider.as_str();
         let settings: Option<Settings> = self
@@ -171,11 +182,11 @@ impl Config {
             _ => key,
         };
         let mut managed_surfaces = 0;
-        if let Some(value) = self.managed.get(group).filter(|v| !v.is_null()) {
-            let managed: Managed = decode(value)?;
-            if managed.enabled != Some(false) && managed.mode.as_deref() != Some("disabled") {
-                managed_surfaces = managed.surfaces.iter().filter(|s| s.enabled).count();
-            }
+        if let Some(managed) = self.managed_group::<Managed>(group)?
+            && managed.enabled != Some(false)
+            && managed.mode.as_deref() != Some("disabled")
+        {
+            managed_surfaces = managed.surfaces.iter().filter(|s| s.enabled).count();
         }
         Ok(Inputs {
             settings,

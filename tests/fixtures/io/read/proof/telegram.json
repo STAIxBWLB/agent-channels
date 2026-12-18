@@ -1,0 +1,25 @@
+{
+  "scope": "e451602c49b9498362e918c61ffde93837be4140fff0f940eb848166ea2f411e",
+  "handles": [
+    "a1273489ef00fde4829d1986d89c72c3f02d43d4c4e9202e7dd1ffa8060d4f55",
+    "3bf1bdde4072218bc35c82143589955a1350201322555b48bd24aafb98989a77",
+    "ecccd2966b0019fe0e381347d1ff5a8d8a72556b11d2646f3dcae8c3d4cee060"
+  ],
+  "cursor": {
+    "schema": "sync-cursor/v1",
+    "channel": "telegram",
+    "provider": "telegram",
+    "source_kind": "messages",
+    "scope": "e451602c49b9498362e918c61ffde93837be4140fff0f940eb848166ea2f411e",
+    "last_run_at": "2026-01-10T12:00:00+09:00",
+    "window_start": "2026-01-03T12:00:00+09:00",
+    "window_end": "2026-01-10T12:00:00+09:00",
+    "items_new": 3,
+    "messages_seen": 3
+  },
+  "files": [
+    null,
+    null,
+    null
+  ]
+}

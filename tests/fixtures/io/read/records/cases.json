@@ -1,0 +1,157 @@
+[
+  {
+    "source": {"key":"gws-gmail-read","provider":"gws","operation":"gmail.read","account":"sample","resource":"mailbox","channel":"gws","name":"Fixture","slug":"gws-gmail-read","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"gmail-1","thread_id":"thread-1","internet_message_id":"<sample@fixture.invalid>","sender":"sample@fixture.invalid","subject":"SYNTHETIC_SECRET","sent_at":"2026-01-10T12:00:00+09:00","text":"SYNTHETIC_BODY"}],
+    "envelopes": [{"schema":"mail-msg/v1","message":{"provider":"gws","account":"sample","resource":"mailbox","id":"gmail-1","thread_id":"thread-1","internet_message_id":"<sample@fixture.invalid>","sender":"sample@fixture.invalid","subject":"SYNTHETIC_SECRET","sent_at":"2026-01-10T12:00:00+09:00","text":"SYNTHETIC_BODY"}}]
+  },
+  {
+    "source": {"key":"mso-mail-read","provider":"mso","operation":"mail.read","account":"sample","resource":"mailbox","channel":"mso","name":"Fixture","slug":"mso-mail-read","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"outlook-1","thread_id":"thread-1","internet_message_id":"<sample@fixture.invalid>","sender":"sample@fixture.invalid","subject":"SYNTHETIC_SECRET","sent_at":"2026-01-10T12:00:00+09:00","text":"SYNTHETIC_BODY"}],
+    "envelopes": [{"schema":"mail-msg/v1","message":{"provider":"mso","account":"sample","resource":"mailbox","id":"outlook-1","thread_id":"thread-1","internet_message_id":"<sample@fixture.invalid>","sender":"sample@fixture.invalid","subject":"SYNTHETIC_SECRET","sent_at":"2026-01-10T12:00:00+09:00","text":"SYNTHETIC_BODY"}}]
+  },
+  {
+    "source": {"key":"gws-gmail-search","provider":"gws","operation":"gmail.search","account":"sample","resource":"mailbox","channel":"gws","name":"Fixture","slug":"gws-gmail-search","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"gmail-2","thread_id":"thread-1","internet_message_id":"<search-a@fixture.invalid>","sender":"sample@fixture.invalid","subject":"SYNTHETIC_SECRET","sent_at":"2026-01-10T12:00:00+09:00","text":"SYNTHETIC_BODY"}],
+    "envelopes": [{"schema":"mail-msg/v1","message":{"provider":"gws","account":"sample","resource":"mailbox","id":"gmail-2","thread_id":"thread-1","internet_message_id":"<search-a@fixture.invalid>","sender":"sample@fixture.invalid","subject":"SYNTHETIC_SECRET","sent_at":"2026-01-10T12:00:00+09:00","text":"SYNTHETIC_BODY"}}]
+  },
+  {
+    "source": {"key":"mso-mail-search","provider":"mso","operation":"mail.search","account":"sample","resource":"mailbox","channel":"mso","name":"Fixture","slug":"mso-mail-search","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"outlook-2","thread_id":"thread-1","internet_message_id":"<search-b@fixture.invalid>","sender":"sample@fixture.invalid","subject":"SYNTHETIC_SECRET","sent_at":"2026-01-10T12:00:00+09:00"}],
+    "envelopes": [{"schema":"mail-msg/v1","message":{"provider":"mso","account":"sample","resource":"mailbox","id":"outlook-2","thread_id":"thread-1","internet_message_id":"<search-b@fixture.invalid>","sender":"sample@fixture.invalid","subject":"SYNTHETIC_SECRET","sent_at":"2026-01-10T12:00:00+09:00"}}]
+  },
+  {
+    "source": {"key":"gws-gmail-thread-read","provider":"gws","operation":"gmail.thread.read","account":"sample","resource":"mailbox","channel":"gws","name":"Fixture","slug":"gws-gmail-thread-read","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"gmail-3","thread_id":"thread-1","internet_message_id":"<thread@fixture.invalid>","sender":"sample@fixture.invalid","subject":"SYNTHETIC_SECRET","sent_at":"2026-01-10T12:00:00+09:00","text":"SYNTHETIC_BODY"}],
+    "envelopes": [{"schema":"mail-msg/v1","message":{"provider":"gws","account":"sample","resource":"mailbox","id":"gmail-3","thread_id":"thread-1","internet_message_id":"<thread@fixture.invalid>","sender":"sample@fixture.invalid","subject":"SYNTHETIC_SECRET","sent_at":"2026-01-10T12:00:00+09:00","text":"SYNTHETIC_BODY"}}]
+  },
+  {
+    "source": {"key":"gws-drive-search","provider":"gws","operation":"drive.search","account":"sample","resource":"drive-1","channel":"gws","name":"Fixture","slug":"gws-drive-search","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"item-1","drive_id":"drive-1","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0"}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"gws","account":"sample","resource":"drive-1","id":"sha256:56ba1d44b7b5ce4aaca40de0655be55634d5d68975521c1d0035250940c59d16","drive_id":"drive-1","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"item-1"}}]
+  },
+  {
+    "source": {"key":"gws-drive-list","provider":"gws","operation":"drive.list","account":"sample","resource":"drive-1","channel":"gws","name":"Fixture","slug":"gws-drive-list","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"item-1","drive_id":"drive-1","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0"}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"gws","account":"sample","resource":"drive-1","id":"sha256:56ba1d44b7b5ce4aaca40de0655be55634d5d68975521c1d0035250940c59d16","drive_id":"drive-1","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"item-1"}}]
+  },
+  {
+    "source": {"key":"gws-drive-metadata","provider":"gws","operation":"drive.metadata","account":"sample","resource":"drive-1","channel":"gws","name":"Fixture","slug":"gws-drive-metadata","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"item-1","drive_id":"drive-1","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0"}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"gws","account":"sample","resource":"drive-1","id":"sha256:56ba1d44b7b5ce4aaca40de0655be55634d5d68975521c1d0035250940c59d16","drive_id":"drive-1","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"item-1"}}]
+  },
+  {
+    "source": {"key":"gws-drive-download","provider":"gws","operation":"drive.download","account":"sample","resource":"drive-1","channel":"gws","name":"Fixture","slug":"gws-drive-download","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"item-1","drive_id":"drive-1","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","bytes":[102,105,120,116,117,114,101,32,98,121,116,101,115]}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"gws","account":"sample","resource":"drive-1","id":"sha256:56ba1d44b7b5ce4aaca40de0655be55634d5d68975521c1d0035250940c59d16","drive_id":"drive-1","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"item-1"},"bytes":[102,105,120,116,117,114,101,32,98,121,116,101,115]}]
+  },
+  {
+    "source": {"key":"mso-onedrive-search","provider":"mso","operation":"onedrive.search","account":"sample","resource":"drive-2","channel":"mso","name":"Fixture","slug":"mso-onedrive-search","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"item-1","drive_id":"drive-2","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0"}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"mso","account":"sample","resource":"drive-2","id":"sha256:9ee8d7c644a64263894887553f0c88ca1ad89b321837cba099a610e67282e66c","drive_id":"drive-2","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"item-1"}}]
+  },
+  {
+    "source": {"key":"mso-onedrive-list","provider":"mso","operation":"onedrive.list","account":"sample","resource":"drive-2","channel":"mso","name":"Fixture","slug":"mso-onedrive-list","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"item-1","drive_id":"drive-2","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0"}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"mso","account":"sample","resource":"drive-2","id":"sha256:9ee8d7c644a64263894887553f0c88ca1ad89b321837cba099a610e67282e66c","drive_id":"drive-2","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"item-1"}}]
+  },
+  {
+    "source": {"key":"mso-onedrive-metadata","provider":"mso","operation":"onedrive.metadata","account":"sample","resource":"drive-2","channel":"mso","name":"Fixture","slug":"mso-onedrive-metadata","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"item-1","drive_id":"drive-2","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0"}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"mso","account":"sample","resource":"drive-2","id":"sha256:9ee8d7c644a64263894887553f0c88ca1ad89b321837cba099a610e67282e66c","drive_id":"drive-2","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"item-1"}}]
+  },
+  {
+    "source": {"key":"mso-onedrive-download","provider":"mso","operation":"onedrive.download","account":"sample","resource":"drive-2","channel":"mso","name":"Fixture","slug":"mso-onedrive-download","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"item-1","drive_id":"drive-2","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","bytes":[102,105,120,116,117,114,101,32,98,121,116,101,115]}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"mso","account":"sample","resource":"drive-2","id":"sha256:9ee8d7c644a64263894887553f0c88ca1ad89b321837cba099a610e67282e66c","drive_id":"drive-2","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"item-1"},"bytes":[102,105,120,116,117,114,101,32,98,121,116,101,115]}]
+  },
+  {
+    "source": {"key":"mso-sharepoint-search","provider":"mso","operation":"sharepoint.search","account":"sample","resource":"drive-3","channel":"mso","name":"Fixture","slug":"mso-sharepoint-search","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"item-1","drive_id":"drive-3","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0"}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"mso","account":"sample","resource":"drive-3","id":"sha256:0a296cb13672233c15c9a885c630a41ce41cd0df930280d2ecb0716a756018a6","drive_id":"drive-3","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"item-1"}}]
+  },
+  {
+    "source": {"key":"mso-sharepoint-list","provider":"mso","operation":"sharepoint.list","account":"sample","resource":"drive-3","channel":"mso","name":"Fixture","slug":"mso-sharepoint-list","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"item-1","drive_id":"drive-3","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0"}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"mso","account":"sample","resource":"drive-3","id":"sha256:0a296cb13672233c15c9a885c630a41ce41cd0df930280d2ecb0716a756018a6","drive_id":"drive-3","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"item-1"}}]
+  },
+  {
+    "source": {"key":"mso-sharepoint-metadata","provider":"mso","operation":"sharepoint.metadata","account":"sample","resource":"drive-3","channel":"mso","name":"Fixture","slug":"mso-sharepoint-metadata","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"item-1","drive_id":"drive-3","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0"}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"mso","account":"sample","resource":"drive-3","id":"sha256:0a296cb13672233c15c9a885c630a41ce41cd0df930280d2ecb0716a756018a6","drive_id":"drive-3","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"item-1"}}]
+  },
+  {
+    "source": {"key":"mso-sharepoint-download","provider":"mso","operation":"sharepoint.download","account":"sample","resource":"drive-3","channel":"mso","name":"Fixture","slug":"mso-sharepoint-download","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"item-1","drive_id":"drive-3","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","bytes":[102,105,120,116,117,114,101,32,98,121,116,101,115]}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"mso","account":"sample","resource":"drive-3","id":"sha256:0a296cb13672233c15c9a885c630a41ce41cd0df930280d2ecb0716a756018a6","drive_id":"drive-3","revision":"r1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"item-1"},"bytes":[102,105,120,116,117,114,101,32,98,121,116,101,115]}]
+  },
+  {
+    "source": {"key":"gws-gmail-attachment-download","provider":"gws","operation":"gmail.attachment_download","account":"sample","resource":"mailbox","channel":"gws","name":"Fixture","slug":"gws-gmail-attachment-download","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"part-1","message_id":"gmail-1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","bytes":[102,105,120,116,117,114,101,32,98,121,116,101,115]}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"gws","account":"sample","resource":"mailbox","id":"sha256:17ef0d13cdfd66367b40b79cceb55054151f0d3fc44810190c2d03974172b8ea","message_id":"gmail-1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"part-1"},"bytes":[102,105,120,116,117,114,101,32,98,121,116,101,115]}]
+  },
+  {
+    "source": {"key":"mso-mail-attachment-download","provider":"mso","operation":"mail.attachment_download","account":"sample","resource":"mailbox","channel":"mso","name":"Fixture","slug":"mso-mail-attachment-download","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"part-1","message_id":"outlook-1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","bytes":[102,105,120,116,117,114,101,32,98,121,116,101,115]}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"mso","account":"sample","resource":"mailbox","id":"sha256:0e00cdd2b0815bce02cbc063601a5615a8d7027a612355af06beebfd512c0512","message_id":"outlook-1","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"part-1"},"bytes":[102,105,120,116,117,114,101,32,98,121,116,101,115]}]
+  },
+  {
+    "source": {"key":"telegram-attachment-download","provider":"telegram","operation":"attachment.download","account":"sample","resource":"-101","channel":"telegram","name":"Fixture","slug":"telegram-attachment-download","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"part-1","message_id":"92","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","bytes":[102,105,120,116,117,114,101,32,98,121,116,101,115]}],
+    "envelopes": [{"schema":"file/v1","message":{"provider":"telegram","account":"sample","resource":"-101","id":"sha256:16aa0259ad088c205bc718d501669923c461a07322d3419efd7fd25de7191957","message_id":"92","filename":"sample.txt","size":13,"sha256":"06ef5892a96037b4eaac8d9b3dd5ee8765933a1f199b36cea53d2a163e091ae0","native_id":"part-1"},"bytes":[102,105,120,116,117,114,101,32,98,121,116,101,115]}]
+  },
+  {
+    "source": {"key":"gws-calendar-event-search","provider":"gws","operation":"calendar.event.search","account":"sample","resource":"calendar","channel":"gws","name":"Fixture","slug":"gws-calendar-event-search","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"record-1","data":{"title":"Fixture","start":"2026-01-10T12:00:00+09:00","end":"2026-01-10T12:30:00+09:00"}}],
+    "envelopes": [{"schema":"provider-record/v1","message":{"provider":"gws","account":"sample","resource":"calendar","id":"record-1","data":{"title":"Fixture","start":"2026-01-10T12:00:00+09:00","end":"2026-01-10T12:30:00+09:00"},"operation":"calendar.event.search"}}]
+  },
+  {
+    "source": {"key":"mso-calendar-read","provider":"mso","operation":"calendar.read","account":"sample","resource":"calendar","channel":"mso","name":"Fixture","slug":"mso-calendar-read","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"record-1","data":{"title":"Fixture","start":"2026-01-10T12:00:00+09:00","end":"2026-01-10T12:30:00+09:00"}}],
+    "envelopes": [{"schema":"provider-record/v1","message":{"provider":"mso","account":"sample","resource":"calendar","id":"record-1","data":{"title":"Fixture","start":"2026-01-10T12:00:00+09:00","end":"2026-01-10T12:30:00+09:00"},"operation":"calendar.read"}}]
+  },
+  {
+    "source": {"key":"gws-tasks-list","provider":"gws","operation":"tasks.list","account":"sample","resource":"tasks","channel":"gws","name":"Fixture","slug":"gws-tasks-list","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"record-1","data":{"title":"Fixture","status":"open"}}],
+    "envelopes": [{"schema":"provider-record/v1","message":{"provider":"gws","account":"sample","resource":"tasks","id":"record-1","data":{"title":"Fixture","status":"open"},"operation":"tasks.list"}}]
+  },
+  {
+    "source": {"key":"mso-tasks-planner-read","provider":"mso","operation":"tasks.planner.read","account":"sample","resource":"planner","channel":"mso","name":"Fixture","slug":"mso-tasks-planner-read","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"record-1","data":{"title":"Fixture","status":"open"}}],
+    "envelopes": [{"schema":"provider-record/v1","message":{"provider":"mso","account":"sample","resource":"planner","id":"record-1","data":{"title":"Fixture","status":"open"},"operation":"tasks.planner.read"}}]
+  },
+  {
+    "source": {"key":"mso-tasks-todo-read","provider":"mso","operation":"tasks.todo.read","account":"sample","resource":"todo","channel":"mso","name":"Fixture","slug":"mso-tasks-todo-read","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"record-1","data":{"title":"Fixture","status":"open"}}],
+    "envelopes": [{"schema":"provider-record/v1","message":{"provider":"mso","account":"sample","resource":"todo","id":"record-1","data":{"title":"Fixture","status":"open"},"operation":"tasks.todo.read"}}]
+  },
+  {
+    "source": {"key":"gws-people-contacts-read","provider":"gws","operation":"people.contacts.read","account":"sample","resource":"contacts","channel":"gws","name":"Fixture","slug":"gws-people-contacts-read","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"record-1","data":{"name":"Fixture","email":"sample@fixture.invalid"}}],
+    "envelopes": [{"schema":"provider-record/v1","message":{"provider":"gws","account":"sample","resource":"contacts","id":"record-1","data":{"name":"Fixture","email":"sample@fixture.invalid"},"operation":"people.contacts.read"}}]
+  },
+  {
+    "source": {"key":"mso-mailbox-settings-read","provider":"mso","operation":"mailbox.settings.read","account":"sample","resource":"mailbox","channel":"mso","name":"Fixture","slug":"mso-mailbox-settings-read","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"record-1","data":{"timezone":"UTC","locale":"en"}}],
+    "envelopes": [{"schema":"provider-record/v1","message":{"provider":"mso","account":"sample","resource":"mailbox","id":"record-1","data":{"timezone":"UTC","locale":"en"},"operation":"mailbox.settings.read"}}]
+  },
+  {
+    "source": {"key":"mso-teams-chat-list","provider":"mso","operation":"teams.chat.list","account":"sample","resource":"chats","channel":"mso","name":"Fixture","slug":"mso-teams-chat-list","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"record-1","data":{"name":"Fixture"}}],
+    "envelopes": [{"schema":"provider-record/v1","message":{"provider":"mso","account":"sample","resource":"chats","id":"record-1","data":{"name":"Fixture"},"operation":"teams.chat.list"}}]
+  },
+  {
+    "source": {"key":"mso-teams-channel-list","provider":"mso","operation":"teams.channel.list","account":"sample","resource":"team-1","channel":"mso","name":"Fixture","slug":"mso-teams-channel-list","team":"team-1","members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"record-1","data":{"name":"Fixture","team_id":"team-1"}}],
+    "envelopes": [{"schema":"provider-record/v1","message":{"provider":"mso","account":"sample","resource":"team-1","id":"record-1","data":{"name":"Fixture","team_id":"team-1"},"operation":"teams.channel.list"}}]
+  },
+  {
+    "source": {"key":"mso-teams-directory-read","provider":"mso","operation":"teams.directory.read","account":"sample","resource":"directory","channel":"mso","name":"Fixture","slug":"mso-teams-directory-read","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"record-1","data":{"name":"Fixture"}}],
+    "envelopes": [{"schema":"provider-record/v1","message":{"provider":"mso","account":"sample","resource":"directory","id":"record-1","data":{"name":"Fixture"},"operation":"teams.directory.read"}}]
+  },
+  {
+    "source": {"key":"mso-onenote-read","provider":"mso","operation":"onenote.read","account":"sample","resource":"notebook","channel":"mso","name":"Fixture","slug":"mso-onenote-read","team":null,"members":{},"priority":null,"contexts":[]},
+    "rows": [{"id":"record-1","data":{"title":"Fixture","text":"SYNTHETIC_BODY"}}],
+    "envelopes": [{"schema":"provider-record/v1","message":{"provider":"mso","account":"sample","resource":"notebook","id":"record-1","data":{"title":"Fixture","text":"SYNTHETIC_BODY"},"operation":"onenote.read"}}]
+  }
+]
