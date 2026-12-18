@@ -239,6 +239,20 @@ fn refusal(reason: kakao::Error, report: &mut Report, mut value: Value) -> (Valu
             "Invalid recording. Check the schema and the 8 MiB limit per input file and message batch."
         }
         Unavailable => "Incomplete selection. Check rooms and verified local files.",
+        CollectionRequired => {
+            "Missing collection evidence. Run 'achan io kakao collect' and check the handle before staging."
+        }
+        SourceChanged => {
+            "The source changed. Wait for stable bytes and verify the selection again."
+        }
+        AmbiguousIdentity => "Ambiguous identity. Check the earlier intake with matching bytes.",
+        InvalidInput => "Invalid staging input. Check the selected message or export.",
+        InvalidChannel => "Invalid intake channel. Check the configured inbox channels.",
+        InvalidManifest => "Invalid manifest. Check its schema and item ID.",
+        InvalidReceipt => "Invalid receipt history. Check each receipt record.",
+        InvalidCursor => "Invalid cursor history. Check each sync cursor record.",
+        MissingReceipt => "Missing receipt. Check the original intake history before staging.",
+        MissingManifest => "Missing manifest. Locate the original item before staging.",
         Mismatch => "Comparison failed. Check the reference index and cursor.",
         Conflict => "Conflicting evidence. Reconcile the saved records before continuing.",
         Stale => "Older recording. Check the collection clock.",
@@ -272,6 +286,26 @@ fn offline(root: &Path, action: &crate::KakaoAction, report: &mut Report) -> (Va
                     "Messages {}  Added {}  Incomplete {}",
                     value["messages"], value["added"], value["incomplete"]
                 ));
+            }
+            let mut held = false;
+            for (label, count) in [
+                ("Oversized captures", &value["captures"]["oversized"]),
+                ("Captures over budget", &value["captures"]["over_budget"]),
+                ("Exports held", &value["exports_held"]),
+            ] {
+                if count.as_u64().is_some_and(|n| n > 0) {
+                    let _ = report.line(&format!("{label} {count}"));
+                    held = true;
+                }
+            }
+            if held {
+                report.note(
+                    concat!(
+                        "Keep files over 8 MiB on hold. For the 32 MiB scan limit, ",
+                        "rescan a smaller isolated copy without overwriting evidence."
+                    ),
+                    None,
+                );
             }
             for item in value["selections"].as_array().unwrap() {
                 let _ = report.line(item.as_str().unwrap());

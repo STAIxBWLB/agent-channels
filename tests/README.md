@@ -866,4 +866,33 @@ scope, room slug, directory date (YYYY-MM-DD) and full message ID.
 A capture has no directory date. If two days share the same room and
 ID, even a single matching filename cannot disambiguate the capture.
 In-window evidence keeps the hold through temporary sync gaps.
-The total file budget per capture or export scan is 32 MiB.
+
+### File limits and staging recovery
+
+Each capture or export scan allows 8 MiB per file and 32 MiB in total.
+If a file exceeds either limit, the scan holds only that candidate.
+Other eligible files can still yield handles.
+`captures.oversized` and `captures.over_budget` are already included in
+`captures.unmatched`. Do not add them again. `io kakao exports` counts
+skipped exports in `exports_held`. Text output shows nonzero hold counts.
+
+Keep the original bytes, digest and checkpoint intact. Leave a file over
+8 MiB on hold for separate review. For a scan over 32 MiB, wait for fewer
+candidates or use a smaller isolated copy with the same identity evidence.
+Run `io kakao collect` again for messages or `io kakao exports` for exports.
+Verify that the selected handle appears before explicitly running
+`io kakao stage`. Staging never retries automatically.
+
+For a `collection_required` refusal, run `io kakao collect` to record the
+message and its verified link. If the source changed, wait for stable
+bytes and check the selection again. For ambiguous identity or missing
+or invalid intake evidence, reconcile the original manifests, receipts
+and cursor before staging. Never overwrite evidence to clear a refusal.
+
+The [CLI controls](cli/kakao.rs) vary the declared and actual capture
+sizes independently, with one or both one byte over 8 MiB. The affected
+link stays on hold, its previous digest survives and another message can
+still be staged. An oversized export beside a valid file leaves the valid
+handle available. A late attachment requires another collection before
+staging. The tests also check that an oversized recording, envelope or
+reference still stops the scan before publication.

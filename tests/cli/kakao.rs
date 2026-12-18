@@ -438,6 +438,194 @@ fn retry_manifest_tail_rewrites_and_delayed_file_without_unsafe_association() {
 }
 
 #[test]
+fn message_stage_requires_collection_of_both_the_message_and_its_file() {
+    let dir = isolated();
+    let root = dir.path();
+    let needs_collect = |file| {
+        let reply = refusal(root, &["stage", &handle(root, file)], "collection_required");
+        assert!(reply["advice"].as_str().unwrap().contains("collect"));
+        assert!(!root.join(RECEIPTS).exists());
+    };
+    needs_collect(REPEAT);
+    needs_collect(FIRST);
+    assert!(!root.join("inbox").exists());
+
+    let file = root.join("intake/sample.txt");
+    let bytes = fs::read(&file).unwrap();
+    fs::remove_file(&file).unwrap();
+    assert_eq!(collect(root)["captures"]["unmatched"], 1);
+    fs::write(file, bytes).unwrap();
+    needs_collect(FIRST);
+    assert_eq!(collect(root)["captures"]["linked"], 1);
+    assert_eq!(
+        run(root, &["stage", &handle(root, FIRST)], 0)["outcome"],
+        "staged"
+    );
+}
+
+#[test]
+fn selected_intake_preserves_storage_identity_and_ledger_refusals() {
+    let dir = isolated();
+    let root = dir.path();
+    collect(root);
+    let id = handle(root, REPEAT);
+    let reject = |reason| {
+        let reply = refusal(root, &["stage", &id], reason);
+        assert_eq!(reply["reason"], reason);
+        reply["advice"].as_str().unwrap().to_owned()
+    };
+    let mut advice = std::collections::BTreeSet::new();
+    let invalid_manifest = "inbox/items/pending/broken/manifest.yaml";
+    for (file, reason) in [
+        (RECEIPTS, "invalid_receipt"),
+        (DIGEST, "invalid_cursor"),
+        (invalid_manifest, "invalid_manifest"),
+    ] {
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"PRIVATE_INVALID").unwrap();
+        assert!(advice.insert(reject(reason)));
+        fs::remove_file(file).unwrap();
+    }
+    fs::create_dir(root.join(RECEIPTS)).unwrap();
+    assert!(advice.insert(reject("storage")));
+    fs::remove_dir(root.join(RECEIPTS)).unwrap();
+    let bytes = serde_json::to_vec(&read(root, REPEAT)).unwrap();
+    write(
+        root,
+        RECEIPTS,
+        &json!({"schema":"inbox-receipt/v1","event":"intake",
+        "dedupe_key":format!("sha256:{:x}", Sha256::digest(bytes))}),
+    );
+    assert!(advice.insert(reject("ambiguous_identity")));
+    let mut config = read(root, "kakao.json");
+    config["channel"] = json!("PRIVATE_UNKNOWN");
+    write(root, "kakao.json", &config);
+    assert!(advice.insert(reject("invalid_channel")));
+}
+
+#[test]
+fn a_nonportable_flat_name_does_not_interrupt_unrelated_collection() {
+    for name in [".private", "trailing.", "padded ", "time:stamp"] {
+        let dir = isolated();
+        let root = dir.path();
+        let mut claim = read(root, CAPTURES);
+        claim["name"] = json!(name);
+        write(root, CAPTURES, &claim);
+        let report = collect(root);
+        assert_eq!(report["captures"]["unmatched"], 1);
+        assert_eq!(report["captures"]["linked"], 0);
+        assert_eq!(report["messages"], 4);
+        assert_eq!(report["selections"].as_array().unwrap().len(), 3);
+        refusal(root, &["stage", &handle(root, FIRST)], "unavailable");
+    }
+}
+
+#[test]
+fn ambiguous_or_conflicting_claims_cannot_select_an_attachment() {
+    for case in ["shared", "chat", "multiple", "hash"] {
+        let dir = isolated();
+        let root = dir.path();
+        let mut capture = read(root, CAPTURES);
+        let mut first = read(root, FIRST);
+        let mut held = vec![handle(root, FIRST)];
+        match case {
+            "shared" => {
+                let mut other = read(root, REPEAT);
+                other["message"]["attachments"] = first["message"]["attachments"].clone();
+                write(root, REPEAT, &other);
+                let mut second = capture.clone();
+                second["message_id"] = other["message"]["id"].clone();
+                fs::write(root.join(CAPTURES), format!("{capture}\n{second}\n")).unwrap();
+                held.push(handle(root, REPEAT));
+            }
+            "chat" => {
+                capture["chat"] = json!("Fixture B");
+                write(root, CAPTURES, &capture);
+            }
+            "multiple" => {
+                first["message"]["attachments"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"file","name":"PRIVATE_OTHER.txt","path":null}));
+                write(root, FIRST, &first);
+            }
+            "hash" => write(
+                root,
+                "intake/verified.json",
+                &json!({(held[0].clone()):"0".repeat(64)}),
+            ),
+            _ => unreachable!(),
+        }
+        let report = collect(root);
+        let reason = if case == "hash" {
+            "unmatched"
+        } else {
+            "ambiguous"
+        };
+        assert_eq!(report["captures"][reason], held.len(), "{case}");
+        assert_eq!(report["captures"]["linked"], 0);
+        assert_eq!(report["messages"], 4);
+        let selections = report["selections"].as_array().unwrap();
+        assert_eq!(selections.len(), 4 - held.len());
+        for id in held {
+            assert!(!selections.contains(&json!(id)));
+            assert!(read(root, STATE)["links"].get(&id).is_none());
+            refusal(root, &["stage", &id], "unavailable");
+        }
+    }
+}
+
+#[test]
+fn oversized_captures_hold_only_the_file_and_preserve_verified_evidence() {
+    let dir = isolated();
+    let root = dir.path();
+    let id = handle(root, FIRST);
+    let other = handle(root, REPEAT);
+    assert_eq!(collect(root)["captures"]["linked"], 1);
+    let mut capture = read(root, CAPTURES);
+    let file = root.join("intake/sample.txt");
+    let large = 8 * 1024 * 1024 + 1;
+    for (declared, actual) in [(large, 13), (large, large), (13, large)] {
+        capture["size_bytes"] = json!(declared);
+        write(root, CAPTURES, &capture);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(actual)
+            .unwrap();
+        let report = collect(root);
+        assert_eq!(report["messages"], 4);
+        assert_eq!(report["captures"]["linked"], 0);
+        assert_eq!(report["captures"]["unmatched"], 1);
+        assert_eq!(report["captures"]["oversized"], 1);
+        let selections = report["selections"].as_array().unwrap();
+        assert!(!selections.contains(&json!(id)));
+        assert!(selections.contains(&json!(other)));
+        assert_eq!(read(root, STATE)["links"][&id], capture["sha256"]);
+    }
+    assert_eq!(run(root, &["stage", &other], 0)["outcome"], "staged");
+}
+
+#[test]
+fn oversized_export_does_not_block_an_independent_manual_selection() {
+    let dir = isolated();
+    let root = dir.path();
+    let bytes = fs::read(root.join("exports/manual.txt")).unwrap();
+    let id = format!("export-{:x}", Sha256::digest(bytes));
+    fs::File::create(root.join("exports/PRIVATE_LARGE.txt"))
+        .unwrap()
+        .set_len(8 * 1024 * 1024 + 1)
+        .unwrap();
+    let listing = run(root, &["exports"], 0);
+    assert_eq!(listing["exports_held"], 1);
+    assert_eq!(listing["selections"], json!([id]));
+    assert!(!root.join("inbox").exists());
+    assert_eq!(run(root, &["stage", &id], 0)["outcome"], "staged");
+}
+
+#[test]
 fn export_stage_rechecks_the_provider_before_creating_state_or_taking_a_lock() {
     let dir = isolated();
     let root = dir.path();

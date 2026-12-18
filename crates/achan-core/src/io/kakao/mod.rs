@@ -33,12 +33,42 @@ pub enum Error {
     Stale,
     CheckpointLimit,
     Storage,
+    CollectionRequired,
+    SourceChanged,
+    AmbiguousIdentity,
+    InvalidInput,
+    InvalidChannel,
+    InvalidManifest,
+    InvalidReceipt,
+    InvalidCursor,
+    MissingReceipt,
+    MissingManifest,
     InvalidConfig,
     #[serde(untagged)]
     Provider(State),
 }
 type Result<T> = std::result::Result<T, Error>;
 use Error::*;
+
+impl From<crate::Error> for Error {
+    fn from(error: crate::Error) -> Self {
+        use crate::Error as Intake;
+        match error {
+            Intake::Config | Intake::NonAsciiPath(_) | Intake::DropPath { .. } => InvalidConfig,
+            Intake::Io | Intake::DropPathIo { .. } => Storage,
+            Intake::Input => InvalidInput,
+            Intake::Channel => InvalidChannel,
+            Intake::Manifest => InvalidManifest,
+            Intake::Receipt => InvalidReceipt,
+            Intake::Cursor => InvalidCursor,
+            Intake::MissingReceipt => MissingReceipt,
+            Intake::MissingManifest => MissingManifest,
+            Intake::AmbiguousIdentity => AmbiguousIdentity,
+            Intake::SourceChanged => SourceChanged,
+            Intake::Conflict => Conflict,
+        }
+    }
+}
 
 impl From<compare::Failure> for Error {
     fn from(failure: compare::Failure) -> Self {
@@ -59,6 +89,52 @@ fn optional(file: &Path) -> Result<Option<Vec<u8>>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(_) => Err(Storage),
     }
+}
+
+const SCAN_LIMIT: usize = 32 * 1024 * 1024;
+
+enum Asset {
+    Bytes(Vec<u8>),
+    Missing,
+    Oversized,
+    OverBudget,
+}
+
+// Only attachments and exports can be held independently. A bad manifest,
+// checkpoint or message must still stop collection. Reserve no budget for a
+// skipped file so that later, smaller candidates can still be verified.
+fn asset(file: &Path, declared: Option<u64>, remaining: &mut usize) -> Result<Asset> {
+    check_path(file).map_err(|_| Isolation)?;
+    let meta = match file.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Asset::Missing),
+        Err(_) => return Err(Storage),
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Err(Isolation),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(Isolation);
+        }
+    }
+    if meta.len() > compare::LIMIT || declared.is_some_and(|size| size > compare::LIMIT) {
+        return Ok(Asset::Oversized);
+    }
+    if meta.len() > *remaining as u64 {
+        return Ok(Asset::OverBudget);
+    }
+    // The local copy may have changed since the metadata check. Keep the
+    // bounded reader's link and inode checks and charge the actual length.
+    let bytes = match compare::read(file) {
+        Err(compare::Failure::InvalidPage) => return Ok(Asset::Oversized),
+        result => result?,
+    };
+    let Some(left) = remaining.checked_sub(bytes.len()) else {
+        return Ok(Asset::OverBudget);
+    };
+    *remaining = left;
+    Ok(Asset::Bytes(bytes))
 }
 
 fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -131,17 +207,19 @@ impl KakaoBus {
     }
 
     fn workspace(&self) -> Result<Workspace> {
-        let ws = Workspace::load(&self.root).map_err(|_| Invalid)?;
+        let ws = Workspace::load(&self.root).map_err(Error::from)?;
         if ws.root != self.root.join("inbox")
             || ws.state != ws.root.join("_state")
             || ws.receipts != ws.state.join("index.jsonl")
-            || !ws.channels.contains_key(&self.channel)
             || !ws.collection_paths_available(
                 &ws.state.join("kakao.json"),
                 &ws.root.join("auto/kakao"),
             )
         {
             return Err(Isolation);
+        }
+        if !ws.channels.contains_key(&self.channel) {
+            return Err(InvalidChannel);
         }
         Ok(ws)
     }
@@ -399,6 +477,7 @@ pub struct Summary {
     added: usize,
     incomplete: usize,
     captures: Captures,
+    exports_held: usize,
     selections: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     outcome: Option<&'static str>,
@@ -538,6 +617,7 @@ fn transaction(
         added,
         incomplete: scan.incomplete,
         captures,
+        exports_held: 0,
         selections,
         outcome: None,
     })
@@ -562,16 +642,19 @@ fn eligible(
     Ok((captures, selections))
 }
 
-fn manual(bus: &KakaoBus, wanted: Option<&str>) -> Result<(Vec<String>, Option<Vec<u8>>)> {
+fn manual(bus: &KakaoBus, wanted: Option<&str>) -> Result<(Summary, Option<Vec<u8>>)> {
     let mut handles = BTreeSet::new();
     let mut found = None;
-    let mut budget = 32 * 1024 * 1024usize;
+    let mut budget = SCAN_LIMIT;
+    let mut summary = Summary::default();
     for file in entries(&bus.root.join("exports"))? {
         if file.extension().is_none_or(|s| s != "txt") {
             continue;
         }
-        let bytes = compare::read(&file)?;
-        budget = budget.checked_sub(bytes.len()).ok_or(Invalid)?;
+        let Asset::Bytes(bytes) = asset(&file, None, &mut budget)? else {
+            summary.exports_held += 1;
+            continue;
+        };
         if bytes.is_empty() {
             continue;
         }
@@ -581,13 +664,58 @@ fn manual(bus: &KakaoBus, wanted: Option<&str>) -> Result<(Vec<String>, Option<V
         }
         handles.insert(id);
     }
-    Ok((handles.into_iter().collect(), found))
+    summary.selections = handles.into_iter().collect();
+    Ok((summary, found))
 }
 
 pub fn exports(root: &Path) -> Result<Summary> {
-    Ok(Summary {
-        selections: manual(&KakaoBus::open(root)?, None)?.0,
-        ..Summary::default()
+    Ok(manual(&KakaoBus::open(root)?, None)?.0)
+}
+
+#[derive(PartialEq)]
+struct Selection {
+    name: &'static str,
+    bytes: Vec<u8>,
+    attachment: Option<Vec<u8>>,
+}
+
+// Run once before creating the lock and again inside the import transaction.
+// A current candidate is not evidence that a prior collection committed it.
+fn selected(bus: &KakaoBus, ws: &Workspace, handle: &str) -> Result<Selection> {
+    if handle.starts_with("export-") {
+        return Ok(Selection {
+            name: "export.txt",
+            bytes: manual(bus, Some(handle))?.1.ok_or(Unavailable)?,
+            attachment: None,
+        });
+    }
+    let scan = bus.scan()?;
+    let mut state = Progress::load(&ws.state.join("kakao.json"))?;
+    state.retain_window(&scan)?;
+    let (mut captures, handles) = eligible(bus, &scan, &state.evidence)?;
+    if !handles.iter().any(|h| h == handle) {
+        return Err(Unavailable);
+    }
+    let msg = &scan.messages[handle];
+    let slug = msg["room_slug"].as_str().ok_or(Invalid)?;
+    let saved = state.evidence.get(handle).ok_or(CollectionRequired)?;
+    let room = state.rooms.get(slug).ok_or(CollectionRequired)?;
+    if saved != msg || Some(room) != scan.ids.get(slug) {
+        return Err(Conflict);
+    }
+    let attachment = captures.files.remove(handle);
+    if let Some(file) = &attachment {
+        let digest = state.links.get(handle).ok_or(CollectionRequired)?;
+        if digest != &format!("{:x}", Sha256::digest(file)) {
+            return Err(Conflict);
+        }
+    }
+    let envelope =
+        json!({"schema":"kakao-msg/v1","provider":"kakao","kind":"message","message":msg});
+    Ok(Selection {
+        name: "message.json",
+        bytes: serde_json::to_vec(&envelope).map_err(|_| Invalid)?,
+        attachment,
     })
 }
 
@@ -599,86 +727,52 @@ fn stage_checked(root: &Path, selection: &str, on_locked: impl FnOnce()) -> Resu
     let bus = KakaoBus::open(root)?;
     require_replay(root)?;
     let ws = bus.workspace()?;
-    let (name, bytes, attachment, provider_id) = if selection.starts_with("export-") {
-        (
-            "export.txt",
-            manual(&bus, Some(selection))?.1.ok_or(Unavailable)?,
-            None,
-            None,
-        )
-    } else {
-        let scan = bus.scan()?;
-        let mut prior = Progress::load(&ws.state.join("kakao.json"))?;
-        prior.retain_window(&scan)?;
-        let (mut captures, handles) = eligible(&bus, &scan, &prior.evidence)?;
-        if !handles.iter().any(|h| h == selection) {
-            return Err(Unavailable);
-        }
-        let msg = &scan.messages[selection];
-        let attachment = captures.files.remove(selection);
-        let data =
-            json!({"schema":"kakao-msg/v1","provider":"kakao","kind":"message","message":msg});
-        (
-            "message.json",
-            serde_json::to_vec(&data).map_err(|_| Invalid)?,
-            attachment,
-            Some(selection),
-        )
-    };
+    let original = selected(&bus, &ws, selection)?;
     let input = Bundle {
         primary: Primary::Recorded {
-            name,
-            bytes: &bytes,
+            name: original.name,
+            bytes: &original.bytes,
         },
         channel: &bus.channel,
-        provider_id,
+        provider_id: (!selection.starts_with("export-")).then_some(selection),
     };
+    let recheck = || -> Result<()> {
+        on_locked();
+        require_replay(root)?;
+        let current = KakaoBus::open(root)?;
+        if current.channel != bus.channel || current.root != bus.root {
+            return Err(SourceChanged);
+        }
+        let fresh = current.workspace()?;
+        let config = &ws.channels[&bus.channel];
+        let updated = &fresh.channels[&current.channel];
+        if fresh.pending != ws.pending
+            || fresh.raw != ws.raw
+            || fresh.manifest != ws.manifest
+            || fresh.template != ws.template
+            || updated.provider != config.provider
+            || updated.kind != config.kind
+        {
+            return Err(SourceChanged);
+        }
+        match selected(&current, &fresh, selection) {
+            Ok(value) if value == original => Ok(()),
+            Ok(_) => Err(SourceChanged),
+            Err(Unavailable) if selection.starts_with("export-") => Err(SourceChanged),
+            Err(reason) => Err(reason),
+        }
+    };
+    // Preserve the domain error across the shared intake callback, including
+    // a permission revocation while waiting for the lock.
     let mut refusal = None;
     let outcome = ws
-        .import_bundle(input, attachment.as_deref(), || {
-            on_locked();
-            require_replay(root).map_err(|e| {
-                refusal = Some(e);
-                crate::Error::Conflict
-            })?;
-            let current = KakaoBus::open(root).map_err(|_| crate::Error::Conflict)?;
-            if current.channel != bus.channel || current.root != bus.root {
-                return Err(crate::Error::Conflict);
-            }
-            if provider_id.is_some() {
-                let mut state = Progress::load(&ws.state.join("kakao.json"))
-                    .map_err(|_| crate::Error::Conflict)?;
-                let msg: Value = serde_json::from_slice(&bytes).map_err(|_| crate::Error::Input)?;
-                let fresh = current.scan().map_err(|_| crate::Error::Conflict)?;
-                state
-                    .retain_window(&fresh)
-                    .map_err(|_| crate::Error::Conflict)?;
-                let (checked, handles) = eligible(&current, &fresh, &state.evidence)
-                    .map_err(|_| crate::Error::Conflict)?;
-                let slug = msg["message"]["room_slug"]
-                    .as_str()
-                    .ok_or(crate::Error::Input)?;
-                if !handles.iter().any(|h| h == selection)
-                    || fresh.messages.get(selection) != Some(&msg["message"])
-                    || state.rooms.get(slug) != fresh.ids.get(slug)
-                    || checked.files.get(selection) != attachment.as_ref()
-                    || state.evidence.get(selection) != Some(&msg["message"])
-                    || attachment.as_ref().is_some_and(|a| {
-                        state.links.get(selection) != Some(&format!("{:x}", Sha256::digest(a)))
-                    })
-                {
-                    return Err(crate::Error::Conflict);
-                }
-            } else {
-                let (_, found) =
-                    manual(&current, Some(selection)).map_err(|_| crate::Error::Conflict)?;
-                if found.as_ref() != Some(&bytes) {
-                    return Err(crate::Error::SourceChanged);
-                }
-            }
-            Ok(())
+        .import_bundle(input, original.attachment.as_deref(), || {
+            recheck().map_err(|reason| {
+                refusal = Some(reason);
+                crate::Error::SourceChanged
+            })
         })
-        .map_err(|_| refusal.unwrap_or(Conflict))?;
+        .map_err(|err| refusal.unwrap_or_else(|| err.into()))?;
     Ok(Summary {
         outcome: Some(if outcome == Outcome::Duplicate {
             "replayed"
@@ -769,7 +863,7 @@ mod tests {
         let result = stage_checked(root, &export, || {
             fs::write(root.join("exports/manual.txt"), "changed").unwrap();
         });
-        assert!(matches!(result, Err(Conflict)));
+        assert!(matches!(result, Err(SourceChanged)));
         assert_eq!(tree(), before);
         assert!(!root.join("inbox/items").exists());
         assert!(!state.join("index.jsonl").exists());
