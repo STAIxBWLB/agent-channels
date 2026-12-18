@@ -42,7 +42,7 @@ fn cases() -> Vec<Value> {
     cases
 }
 
-fn case(operation: &str) -> Value {
+pub(super) fn case(operation: &str) -> Value {
     cases()
         .into_iter()
         .find(|c| c["source"]["operation"] == operation)
@@ -55,7 +55,7 @@ fn page(root: &Path, source: &Value, token: &str) -> PathBuf {
         .join(format!("{token}.json"))
 }
 
-fn isolated(cases: &[Value]) -> TempDir {
+pub(super) fn isolated(cases: &[Value]) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(root.join(".achan-read"), "achan-read/v1\n").unwrap();
@@ -155,10 +155,11 @@ fn report(out: Output, code: i32) -> Value {
     }
     let response: Value = serde_json::from_str(&check(out, code)).unwrap();
     assert_eq!(response["ok"], code == 0);
+    assert!(response["pairs"].is_array());
     response
 }
 
-fn run(root: &Path, args: &[&str], code: i32) -> Value {
+pub(super) fn run(root: &Path, args: &[&str], code: i32) -> Value {
     report(command(root, args).output().unwrap(), code)
 }
 
@@ -204,6 +205,18 @@ fn denied(root: &Path, args: &[&str], reason: &str, launches: usize) {
     let result = run(root, args, 1);
     assert_eq!(result["error"], reason);
     assert_eq!(result["launches"], launches);
+}
+
+#[test]
+fn whole_command_refusals_report_empty_pairs_without_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [COLLECT, &["stage", "PRIVATE_HANDLE"]] {
+        let response = run(dir.path(), args, 1);
+        assert_eq!(
+            response,
+            json!({"ok":false, "error":"unsafe", "launches":0, "sources":[], "pairs":[]})
+        );
+    }
 }
 
 #[test]

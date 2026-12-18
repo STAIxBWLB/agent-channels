@@ -140,7 +140,7 @@ fn recorded(result: read::Result<read::Report>, report: &mut Report) -> (Value, 
     let (value, failed, reason) = match result {
         Ok(summary) => (json!(summary), !summary.ok, summary.error),
         Err(error) => (
-            json!({"ok":false, "error":error, "launches":0, "sources":[]}),
+            json!({"ok":false, "error":error, "launches":0, "sources":[], "pairs":[]}),
             true,
             Some(error),
         ),

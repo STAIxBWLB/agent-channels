@@ -121,6 +121,74 @@ fn primary_sections_replace_split_sections_and_management_only_scopes_collection
 }
 
 #[test]
+fn managed_group_counts_include_provider_and_chat_surfaces_once() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::write(
+        root.join("workspace.config.yaml"),
+        r#"channels:
+  managed:
+    gws: {surfaces: [{id: drive, enabled: true}, {id: ignored, enabled: false}]}
+    gchat: {surfaces: [{id: SYNTHETIC_SECRET, enabled: true}]}
+    mso: {surfaces: [{id: mailbox, enabled: true}]}
+    teams: {surfaces: [{id: chat, enabled: true}, {id: channel, enabled: true}]}
+    telegram: {enabled: false, surfaces: [{id: -42, enabled: true}]}
+    kakao: {mode: disabled, surfaces: [{name: SYNTHETIC_BODY, enabled: true}]}
+"#,
+    )
+    .unwrap();
+    for (provider, count) in [("gws", 2), ("mso", 3), ("telegram", 0), ("kakao", 0)] {
+        let report = query(root, &["io", "describe", provider], 0);
+        assert_eq!(report["managed_surfaces"], count, "{provider}");
+    }
+}
+
+#[test]
+fn managed_group_diagnostics_and_collection_use_the_same_recording() {
+    use super::read::{case, isolated, run};
+    use serde_json::json;
+
+    for (operation, group, other) in [
+        ("drive.download", "gws", "gchat"),
+        ("mail.read", "mso", "teams"),
+        ("teams.chat.list", "teams", "mso"),
+    ] {
+        let recording = case(operation);
+        let provider = recording["source"]["provider"].as_str().unwrap();
+        let tmp = isolated(std::slice::from_ref(&recording));
+        let root = tmp.path();
+        let file = root.join("workspace.config.yaml");
+        let mut config: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let active = config["channels"]["managed"][group].clone();
+        let mut disabled = active.clone();
+        disabled["enabled"] = json!(false);
+        // An enabled sibling contributes to the provider total, but cannot
+        // authorize this source even when its resource ID is identical.
+        for (managed, count) in [
+            (json!({}), 0),
+            (json!({(group):disabled}), 0),
+            (json!({(other):active}), 1),
+        ] {
+            config["channels"]["managed"] = managed;
+            fs::write(&file, config.to_string()).unwrap();
+            let report = query(root, &["io", "describe", provider], 0);
+            assert_eq!(report["managed_surfaces"], count, "{operation}");
+            let denied = run(root, &["collect", "all"], 1);
+            assert_eq!(denied["error"], "excluded", "{operation}");
+            assert_eq!(denied["launches"], 0);
+            assert!(!root.join("inbox").exists());
+        }
+        config["channels"]["managed"] = json!({(group):active});
+        fs::write(&file, config.to_string()).unwrap();
+        let report = query(root, &["io", "describe", provider], 0);
+        assert_eq!(report["managed_surfaces"], 1, "{operation}");
+        let collected = run(root, &["collect", "all"], 0);
+        assert_eq!(collected["launches"], 1);
+        assert_eq!(collected["sources"][0]["added"], 1);
+    }
+}
+
+#[test]
 fn mismatched_skill_and_missing_scope_cannot_launch_a_command() {
     let tmp = fixture();
     let root = tmp.path();

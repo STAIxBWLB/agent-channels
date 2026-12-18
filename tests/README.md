@@ -149,6 +149,16 @@ requires complete history and media from `telegram-helper/v1`. Each
 source allows up to 16 pages, 4,096 rows and 8 MiB of responses, with
 1 MiB and two seconds per helper call. Downloads are limited to 128 KiB.
 
+`io describe` counts enabled surfaces once per configured group under
+`channels.managed`. Google Workspace reads use `gws`, Microsoft 365 reads
+use `mso` except for `teams.*`, which uses `teams`, and Telegram uses
+`telegram`. The separate `gchat` group contributes to Google discovery.
+It cannot authorize a Drive or mail read. Likewise a Teams grant cannot
+select a mailbox with the same resource ID. Provider reports include the
+combined count. The selected operation still needs its own group, resource
+and grant. Every read, compare, collect and stage JSON report includes a
+`pairs` array, empty when no pair can be established.
+
 Collection validates a whole source before publishing its artifacts,
 then its index under `inbox/auto/` and finally its checkpoint under
 `inbox/_state/reads/`. Under `inbox/auto/mso/teams/`, each source has
@@ -169,6 +179,31 @@ check the first and current versions before accepting a change. Conflicting
 rows in a single pass or damaged committed bytes block publication.
 An explicit stage still deduplicates by native identity, so staging a
 different version neither replaces the first intake nor creates a second.
+
+### Receipt history and recovery
+
+Small checkpoints retain the original format. When a scope exceeds
+2,048 entries across receipts and latest-version references, the next
+successful write moves those entries into immutable pages under a sibling
+`<scope>.history/` directory. Each leaf holds at most 512 entries. A
+lookup follows the handle's hex digits and checks each page against its
+SHA-256. Later updates write just the changed paths. The checkpoint
+commits the root hash last. The active checkpoint stays small while the
+on-disk history grows with verified changes. Manual and managed reads
+keep separate roots.
+
+After interruption, retry the recording. A file or history page alone
+cannot authorize staging. If a first observation changed before retry,
+the revised row gets a separate handle and the incomplete bytes stay
+unselected. Damage to committed artifacts or a referenced history page
+still blocks the affected lookup. Preserve the checkpoint, its history
+directory and the artifacts together when moving or restoring a copy.
+
+The recovery tests fill a legacy checkpoint to within one entry of its
+8 MiB limit, interrupt rollover, damage a page and verify old, revised,
+pending and terminal selections. Separate interruptions after each
+Teams message or roster file and the Teams and Telegram indexes verify
+the published reader view, refusal before checkpoint and replay after retry.
 
 On a partial pass, inspect each source's error. Successful sources keep
 their checkpoints. Retry the same recording after an interruption.

@@ -101,13 +101,9 @@ struct Group {
 }
 
 fn selected(config: &Config, source: &Source) -> Result<()> {
-    let group = if source.operation.starts_with("teams.") {
-        "teams"
-    } else {
-        &source.provider
-    };
+    let provider = Provider::parse(&source.provider).ok_or(Error::Unsupported)?;
     let group = config
-        .managed_group::<Group>(group)
+        .managed_group::<Group>(provider.managed_key(&source.operation))
         .map_err(|_| Error::Invalid)?
         .ok_or(Error::Excluded)?;
     let mut matches = group.surfaces.iter().filter(|surface| {
@@ -239,6 +235,51 @@ mod tests {
             let mut grant = valid.clone();
             grant[key] = value;
             assert_eq!(check(json!([grant])), Err(reason), "{key}");
+        }
+    }
+
+    #[test]
+    fn managed_group_selection_agrees_with_discovery_without_cross_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("workspace.config.yaml");
+        for (provider, operation, group, other) in [
+            ("gws", "drive.download", "gws", "gchat"),
+            ("mso", "mail.read", "mso", "teams"),
+            ("mso", "teams.chat.read", "teams", "mso"),
+        ] {
+            let source: Source = serde_json::from_value(json!({
+                "key":"sample","channel":provider,"provider":provider,"operation":operation,
+                "account":"sample","resource":"shared"
+            }))
+            .unwrap();
+            let active = json!({"surfaces":[{"id":"shared","enabled":true}]});
+            for (managed, count, permitted) in [
+                (json!({(group):active}), 1, true),
+                (json!({}), 0, false),
+                (
+                    json!({(group):{"enabled":false, "surfaces":active["surfaces"]}}),
+                    0,
+                    false,
+                ),
+                (
+                    json!({(group):{"mode":"disabled","surfaces":active["surfaces"]}}),
+                    0,
+                    false,
+                ),
+                (json!({(other):active}), 1, false),
+            ] {
+                fs::write(&file, json!({"channels":{"managed":managed}}).to_string()).unwrap();
+                let config = Config::load(root).unwrap();
+                let input = config.inputs(Provider::parse(provider).unwrap()).unwrap();
+                assert_eq!(input.managed_surfaces, count, "{operation}");
+                let verdict = if permitted {
+                    Ok(())
+                } else {
+                    Err(Error::Excluded)
+                };
+                assert_eq!(selected(&config, &source), verdict, "{operation}");
+            }
         }
     }
 

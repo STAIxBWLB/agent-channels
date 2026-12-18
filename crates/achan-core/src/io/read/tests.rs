@@ -1,17 +1,20 @@
 use super::*;
 use std::{cell::Cell, fs};
 
-struct Replay<'a>(&'a Path);
+pub(super) struct Replay<'a>(pub(super) &'a Path);
 impl Runner for Replay<'_> {
     fn run(&self, plan: &ReadPlan<'_>) -> Result<Vec<u8>> {
         let lock = fs::File::open(self.0.join("inbox/_state/achan.lock")).unwrap();
         assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
-        let operation = match plan.source() {
-            "gws-drive-download" => "drive.download",
-            "gws-tasks-list" => "tasks.list",
+        let expected = match plan.source() {
+            "gws-drive-download" => ("gws", "drive.download"),
+            "gws-tasks-list" => ("gws", "tasks.list"),
+            "teams-chat" => ("mso", "teams.chat.read"),
+            "teams-channel" => ("mso", "teams.channel.read"),
+            "telegram" => ("telegram", "session.read"),
             _ => panic!("unexpected replay source"),
         };
-        assert_eq!((plan.provider(), plan.operation()), ("gws", operation));
+        assert_eq!((plan.provider(), plan.operation()), expected);
         Ok(plan.input().to_vec())
     }
 }
@@ -20,13 +23,11 @@ fn save(p: &Path, data: &Value) {
     fs::write(p, serde_json::to_vec(data).unwrap()).unwrap();
 }
 
-fn fixture() -> tempfile::TempDir {
+pub(super) fn fixture() -> tempfile::TempDir {
     fixture_for("drive.download")
 }
 
-fn fixture_for(operation: &str) -> tempfile::TempDir {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+pub(super) fn fixture_for(operation: &str) -> tempfile::TempDir {
     let cases: Vec<Value> = serde_json::from_str(include_str!(
         "../../../../../tests/fixtures/io/read/records/cases.json"
     ))
@@ -35,14 +36,30 @@ fn fixture_for(operation: &str) -> tempfile::TempDir {
         .iter()
         .find(|c| c["source"]["operation"] == operation)
         .unwrap();
-    let resource = &case["source"]["resource"];
+    recorded_case(case)
+}
+
+fn recorded_case(case: &Value) -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = &case["source"];
+    let resource = &source["resource"];
+    let operation = source["operation"].as_str().unwrap();
+    let provider = source["provider"].as_str().unwrap();
+    let group = if provider == "mso" { "teams" } else { provider };
+    let scopes = match operation {
+        "teams.chat.read" => json!(["ChatMessage.Read"]),
+        "teams.channel.read" => json!(["ChannelMessage.Read.All"]),
+        _ => json!([]),
+    };
+    let kind = if provider == "gws" { "file" } else { "message" };
     fs::write(root.join(".achan-read"), "achan-read/v1\n").unwrap();
     save(
         &root.join("workspace.config.yaml"),
         &json!({
-            "inbox":{"root":"inbox","channels":{"gws":{"provider":"gws","kind":"file"}}},
-            "io":{"providers":{"gws":{"enabled":true,"capabilities":[operation]}}},
-            "channels":{"managed":{"gws":{"surfaces":[{"id":resource,"enabled":true}]}}}
+            "inbox":{"root":"inbox","channels":{(provider):{"provider":provider,"kind":kind}}},
+            "io":{"providers":{(provider):{"enabled":true,"capabilities":[operation]}}},
+            "channels":{"managed":{(group):{"surfaces":[{"id":resource,"enabled":true}]}}}
         }),
     );
     save(
@@ -53,20 +70,23 @@ fn fixture_for(operation: &str) -> tempfile::TempDir {
     save(
         &root.join("grants.json"),
         &json!({"schema":"achan-grants/v1","grants":[{
-            "provider":"gws","account":"sample","operation":operation,"resource":resource,
-            "scopes":[],"verified":true
+            "provider":provider,"account":"sample","operation":operation,"resource":resource,
+            "team":source["team"],"scopes":scopes,"verified":true
         }]}),
     );
     let pages = root
         .join("pages")
         .join(case["source"]["key"].as_str().unwrap());
     fs::create_dir_all(&pages).unwrap();
-    save(
-        &pages.join("0.json"),
-        &json!({"schema":"achan-read-page/v1","provider":"gws",
+    let mut page = json!({"schema":"achan-read-page/v1","provider":provider,
         "account":"sample","operation":operation,"resource":resource,
-        "token":"0","next":null,"complete":true,"rows":case["rows"]}),
-    );
+        "token":"0","next":null,"complete":true,"rows":case["rows"]});
+    if provider == "telegram" {
+        page["helper"] = json!("telegram-helper/v1");
+        page["history"] = json!(true);
+        page["media"] = json!(true);
+    }
+    save(&pages.join("0.json"), &page);
     tmp
 }
 
@@ -156,6 +176,107 @@ fn read_validates_whole_page_and_preserves_evidence_after_revocation_or_tamperin
     assert!(!root.join("inbox/_state/index.jsonl").exists());
 }
 
+fn interrupted_scope(root: &Path, mode: Mode<'_>, stop: &str, occurrence: usize) -> String {
+    let count = Cell::new(0);
+    let report = execute_checked(root, mode, &Replay(root), |step| {
+        if step == stop {
+            count.set(count.get() + 1);
+            if count.get() == occurrence {
+                return Err(Error::Storage);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(count.get(), occurrence, "{stop}");
+    assert_eq!(report.error, Some(Error::Storage));
+    assert!(report.sources[0].handles.is_empty());
+    report.sources[0].source.clone()
+}
+
+#[test]
+fn interrupted_chat_files_and_indexes_recover_before_selection_is_authorized() {
+    let recordings = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/io/read");
+    for (name, stop, occurrence) in [
+        ("teams_chat", "teams_file", 1),
+        ("teams_chat", "teams_file", 2),
+        ("teams_channel", "teams_file", 1),
+        ("teams_chat", "index", 1),
+        ("teams_channel", "index", 1),
+        ("telegram", "index", 1),
+    ] {
+        let case: Value = load_json(&recordings.join(format!("chat/{name}.json"))).unwrap();
+        let proof: Value = load_json(&recordings.join(format!("proof/{name}.json"))).unwrap();
+        let dir = recorded_case(&case);
+        let root = dir.path();
+        let scope = interrupted_scope(root, Mode::Managed("all"), stop, occurrence);
+        assert_eq!(proof["scope"], scope);
+        let state = root.join("inbox/_state/reads");
+        let checkpoint = state.join(format!("{scope}.json"));
+        let folder = if name == "telegram" {
+            "telegram"
+        } else {
+            "mso/teams"
+        };
+        let base = root.join("inbox/auto").join(folder).join(&scope);
+        let index = base.join("_index.json");
+        let check_files = |complete: bool| {
+            let indexed = complete || stop == "index";
+            assert_eq!(index.exists(), indexed);
+            if indexed {
+                assert_eq!(load_json::<Value>(&index).unwrap(), case["index"]);
+            }
+            let files = &case["index"]["surfaces"][0]["files"];
+            for (i, name) in files.as_array().into_iter().flatten().enumerate() {
+                let name = name.as_str().unwrap();
+                let path = base.join(name);
+                assert_eq!(path.exists(), indexed || i < occurrence);
+                if path.exists() {
+                    let rows: Value = load_json(&path).unwrap();
+                    if name.ends_with(".members.json") {
+                        assert_eq!(
+                            rows,
+                            json!([
+                                {"userId":"u1","displayName":"Fixture Member"},
+                                {"userId":"u2","displayName":"Fixture Peer"}
+                            ])
+                        );
+                    } else {
+                        assert_eq!(rows, case["rows"]);
+                    }
+                }
+            }
+        };
+        check_files(false);
+        assert!(!checkpoint.exists());
+        let handles = proof["handles"].as_array().unwrap();
+        for handle in handles {
+            assert_eq!(
+                stage(root, handle.as_str().unwrap()).unwrap_err(),
+                Error::Incomplete
+            );
+        }
+        let ledger = root.join("inbox/_state/index.jsonl");
+        assert!(!ledger.exists());
+
+        for added in [handles.len(), 0] {
+            let recovered = collect(root, "all", &Replay(root)).unwrap();
+            assert!(recovered.ok);
+            assert_eq!(recovered.sources[0].added, added);
+            assert_eq!(json!(recovered.sources[0].handles), proof["handles"]);
+            check_files(true);
+            assert_eq!(
+                load_json::<Value>(&checkpoint).unwrap()["cursor"],
+                proof["cursor"]
+            );
+            let handle = handles[0].as_str().unwrap();
+            let expected = if added == 0 { "replayed" } else { "staged" };
+            assert_eq!(stage(root, handle).unwrap().outcome, Some(expected));
+        }
+        assert_eq!(fs::read_to_string(ledger).unwrap().lines().count(), 1);
+    }
+}
+
 #[test]
 fn revocation_between_pages_stops_the_next_call_and_holds_progress() {
     struct Revoke<'a>(&'a Path);
@@ -201,7 +322,7 @@ fn unsafe_target_and_undeclared_access_launch_nothing() {
     }
 }
 
-fn tasks(root: &Path, managed: bool) -> Report {
+pub(super) fn tasks(root: &Path, managed: bool) -> Report {
     let runner = Replay(root);
     if managed {
         collect(root, "all", &runner)
@@ -211,11 +332,62 @@ fn tasks(root: &Path, managed: bool) -> Report {
     .unwrap()
 }
 
-fn change_task_status(root: &Path, status: &str) {
+pub(super) fn change_task_status(root: &Path, status: &str) {
     let input = root.join("pages/gws-tasks-list/0.json");
     let mut page: Value = load_json(&input).unwrap();
     page["rows"][0]["data"]["status"] = json!(status);
     save(&input, &page);
+}
+
+#[test]
+fn interrupted_first_artifact_cannot_pin_obsolete_task_bytes_across_read_modes() {
+    for managed in [true, false] {
+        let mode = if managed {
+            Mode::Managed("all")
+        } else {
+            Mode::Manual("gws", "tasks.list", "gws-tasks-list")
+        };
+        for stop in ["message", "binding"] {
+            for retry_managed in [managed, !managed] {
+                let dir = fixture_for("tasks.list");
+                let root = dir.path();
+                let scope = interrupted_scope(root, mode, stop, 1);
+                let state = root.join("inbox/_state/reads");
+                let old = compare::digest((&scope, "record-1"));
+                let file = state.join("artifacts").join(&old).join("message.json");
+                let original: Value = load_json(&file).unwrap();
+                assert_eq!(original["message"]["data"]["status"], "open");
+                assert!(stage(root, &old).is_err());
+                assert!(!root.join("inbox/_state/index.jsonl").exists());
+
+                change_task_status(root, "completed");
+                let resumed = tasks(root, retry_managed);
+                assert_eq!(resumed.error, None, "{managed} {stop} {retry_managed}");
+                assert_eq!(resumed.sources[0].added, 1);
+                let handle = &resumed.sources[0].handles[0];
+                if handle != &old {
+                    assert!(stage(root, &old).is_err());
+                }
+                assert_eq!(stage(root, handle).unwrap().outcome, Some("staged"));
+                let mut items = fs::read_dir(root.join("inbox/items/pending")).unwrap();
+                let raw = items
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path()
+                    .join("raw/message.json");
+                let selected: Value = load_json(&raw).unwrap();
+                assert_eq!(selected["message"]["id"], "record-1");
+                assert_eq!(selected["message"]["data"]["status"], "completed");
+                assert!(items.next().is_none());
+                let replay = tasks(root, retry_managed);
+                assert!(replay.ok);
+                assert_eq!(replay.sources[0].added, 0);
+                assert_eq!(replay.sources[0].handles, resumed.sources[0].handles);
+                assert_eq!(stage(root, handle).unwrap().outcome, Some("replayed"));
+            }
+        }
+    }
 }
 
 #[test]
