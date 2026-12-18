@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 
 const KAKAO_CONFIG: &str = include_str!("../fixtures/io/kakao/workspace.config.yaml");
 const STATUS: &str = "bus/status/relay.json";
+const CAPTURES: &str = "bus/media/captured.jsonl";
 const FIRST: &str = "bus/messages/alpha/2026-01-10/114000-2a53a97b.json";
 const REPEAT: &str = "bus/messages/alpha/2026-01-10/114000-7e9b4bcb.json";
 const LONG: &str = "bus/messages/alpha/2026-01-10/114100-6ec51013.json";
@@ -12,6 +13,7 @@ const INDEX: &str = "inbox/auto/kakao/_index.json";
 const STATE: &str = "inbox/_state/kakao.json";
 const DIGEST: &str = "inbox/_state/sync-cursors.jsonl";
 const RECEIPTS: &str = "inbox/_state/index.jsonl";
+const PENDING: &str = "inbox/items/pending";
 
 fn isolated() -> TempDir {
     let dir = fixture();
@@ -271,6 +273,8 @@ fn reference_parity_keeps_the_bus_and_digest_cursor_read_only() {
     let original = snapshot(&bus);
     let report = collect(root);
     assert_eq!(report["added"], 4);
+    assert_eq!(report["selections"].as_array().unwrap().len(), 4);
+    assert_eq!(report["captures"]["linked"], 1);
     assert_eq!(read(root, INDEX), expected["index"]);
     let state = read(root, STATE);
     assert_eq!(state["cursor"], expected["cursor"]);
@@ -306,7 +310,187 @@ fn retry_a_late_same_minute_message_and_hold_conflicting_identity() {
 }
 
 #[test]
-fn refuses_unsafe_slugs_before_publication() {
+fn a_dateless_capture_cannot_choose_between_days_even_during_a_sync_gap() {
+    let dir = isolated();
+    let root = dir.path();
+    let today = handle(root, FIRST);
+    let earlier = "bus/messages/alpha/2026-01-03/124000-2a53a97b.json";
+    let mut message = read(root, FIRST);
+    message["message"]["sent_at"] = json!("2026-01-03T12:40:00+09:00");
+    // Only today's envelope advertises the filename. That cannot resolve
+    // a manifest claim which supplies the same ID but no directory day.
+    message["message"]["attachments"] = json!([]);
+    fs::create_dir_all(root.join(earlier).parent().unwrap()).unwrap();
+    write(root, earlier, &message);
+    let old = handle(root, earlier);
+    assert_ne!(today, old);
+    let held = |expected| {
+        let report = collect(root);
+        assert_eq!(report["messages"], expected);
+        assert_eq!(report["captures"]["ambiguous"], 1);
+        assert_eq!(report["captures"]["linked"], 0);
+        assert!(
+            !report["selections"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(today))
+        );
+        assert!(read(root, STATE)["links"].get(&today).is_none());
+        refusal(root, &["stage", &today], "unavailable");
+        assert!(!root.join(RECEIPTS).exists());
+    };
+    held(5);
+    fs::remove_file(root.join(earlier)).unwrap();
+    held(4);
+    let mut config = read(root, "kakao.json");
+    config["now"] = json!("2026-01-11T12:00:00+09:00");
+    write(root, "kakao.json", &config);
+    assert_eq!(collect(root)["captures"]["linked"], 1);
+    assert!(read(root, STATE)["evidence"].get(&old).is_none());
+    assert_eq!(run(root, &["stage", &today], 0)["outcome"], "staged");
+    assert_eq!(run(root, &["stage", &today], 0)["outcome"], "replayed");
+}
+
+#[test]
+fn a_previous_selection_does_not_bypass_the_current_provider_setting() {
+    let dir = isolated();
+    let root = dir.path();
+    let id = handle(root, FIRST);
+    assert_eq!(collect(root)["captures"]["linked"], 1);
+    fs::write(
+        root.join("workspace.config.yaml"),
+        KAKAO_CONFIG.replace("enabled: true", "enabled: false"),
+    )
+    .unwrap();
+    refusal(root, &["stage", &id], "disabled");
+    assert!(!root.join(RECEIPTS).exists());
+}
+
+#[test]
+fn retry_manifest_tail_rewrites_and_delayed_file_without_unsafe_association() {
+    let dir = isolated();
+    let root = dir.path();
+    let manifest = root.join(CAPTURES);
+    let mut capture = read(root, CAPTURES);
+    let id = handle(root, FIRST);
+    let held = |key: &str, count: usize| {
+        let report = collect(root);
+        assert_eq!(report["captures"][key], count, "{key}");
+        assert_eq!(report["captures"]["linked"], 0);
+        let selections = report["selections"].as_array().unwrap();
+        assert!(!selections.contains(&json!(id)));
+    };
+    fs::write(&manifest, format!("{{malformed}}\n{capture}")).unwrap();
+    let partial = collect(root);
+    assert_eq!(partial["captures"]["pending"], true);
+    assert_eq!(partial["captures"]["linked"], 0);
+    fs::write(&manifest, format!("{{malformed}}\n{capture}\n")).unwrap();
+    let report = collect(root);
+    assert_eq!(report["captures"]["malformed"], 1);
+    assert_eq!(report["captures"]["linked"], 1);
+    fs::write(&manifest, format!("{capture}\n{capture}\n")).unwrap();
+    held("ambiguous", 2);
+    for (field, value, key) in [
+        ("adopted", json!(true), "inferred"),
+        ("message_id", json!("missing"), "unmatched"),
+        ("room_slug", json!("beta"), "unmatched"),
+    ] {
+        let mut changed = capture.clone();
+        changed[field] = value;
+        write(root, CAPTURES, &changed);
+        held(key, 1);
+    }
+    let hash = capture.as_object_mut().unwrap().remove("sha256").unwrap();
+    write(root, CAPTURES, &capture);
+    held("unmatched", 1);
+    write(root, "intake/verified.json", &json!({(id.clone()):hash}));
+    let file = root.join("intake/sample.txt");
+    let bytes = fs::read(&file).unwrap();
+    fs::remove_file(&file).unwrap();
+    held("unmatched", 1);
+    fs::write(&file, vec![b'x'; bytes.len()]).unwrap();
+    held("unmatched", 1);
+    fs::write(&file, &bytes).unwrap();
+    let report = collect(root);
+    assert_eq!(report["captures"]["linked"], 1);
+    let stage = || run(root, &["stage", &id], 0)["outcome"].clone();
+    assert_eq!(stage(), "staged");
+    assert_eq!(stage(), "replayed");
+    let pending = root.join(PENDING);
+    let item = fs::read_dir(&pending).unwrap().next().unwrap().unwrap();
+    assert_eq!(
+        fs::read(item.path().join("raw/attachment.bin")).unwrap(),
+        bytes
+    );
+    let done = root.join("inbox/items/done");
+    fs::create_dir_all(&done).unwrap();
+    fs::rename(item.path(), done.join(item.file_name())).unwrap();
+    assert_eq!(collect(root)["added"], 0);
+    assert_eq!(stage(), "replayed");
+    assert!(snapshot(&pending).is_empty());
+    let receipts = fs::read_to_string(root.join(RECEIPTS)).unwrap();
+    assert_eq!(receipts.lines().count(), 1);
+    // Terminal evidence alone must still prevent a new pending item.
+    fs::remove_file(root.join(RECEIPTS)).unwrap();
+    assert_eq!(stage(), "replayed");
+    assert!(!root.join(RECEIPTS).exists());
+    assert!(snapshot(&pending).is_empty());
+}
+
+#[test]
+fn export_stage_rechecks_the_provider_before_creating_state_or_taking_a_lock() {
+    let dir = isolated();
+    let root = dir.path();
+    let config = root.join("workspace.config.yaml");
+    let listing = run(root, &["exports"], 0);
+    let id = listing["selections"][0].as_str().unwrap();
+    assert!(id.starts_with("export-"));
+    for (yaml, expected) in [
+        (CONFIG.to_owned(), "missing_config"),
+        (
+            KAKAO_CONFIG.replace("enabled: true", "enabled: false"),
+            "disabled",
+        ),
+        (
+            KAKAO_CONFIG.replace("message.scan", "message.send"),
+            "not_declared",
+        ),
+    ] {
+        fs::write(&config, yaml).unwrap();
+        refusal(root, &["stage", id], expected);
+        assert!(!root.join("inbox/_state/achan.lock").exists());
+        assert!(!root.join("inbox/_state").exists());
+    }
+    fs::write(config, KAKAO_CONFIG).unwrap();
+    assert_eq!(run(root, &["stage", id], 0)["outcome"], "staged");
+}
+
+#[test]
+fn export_handles_follow_file_bytes_and_preserve_every_row() {
+    let dir = isolated();
+    let root = dir.path();
+    let export = root.join("exports/manual.txt");
+    let bytes = fs::read(&export).unwrap();
+    let id = format!("export-{:x}", Sha256::digest(&bytes));
+    fs::copy(&export, root.join("exports/PRIVATE_COPY.txt")).unwrap();
+    let before = snapshot(root);
+    assert_eq!(run(root, &["exports"], 0)["selections"], json!([id]));
+    assert_eq!(snapshot(root), before);
+    let stage = || run(root, &["stage", &id], 0)["outcome"].clone();
+    assert_eq!(stage(), "staged");
+    fs::remove_file(export).unwrap();
+    assert_eq!(stage(), "replayed");
+    let mut items = fs::read_dir(root.join(PENDING)).unwrap();
+    let item = items.next().unwrap().unwrap();
+    assert!(items.next().is_none());
+    assert_eq!(fs::read(item.path().join("raw/export.txt")).unwrap(), bytes);
+    let receipts = fs::read_to_string(root.join(RECEIPTS)).unwrap();
+    assert_eq!(receipts.lines().count(), 1);
+    assert!(!root.join(STATE).exists());
+}
+
+#[test]
+fn refuses_unsafe_slugs_and_capture_names_before_publication() {
     let dir = isolated();
     let root = dir.path();
     let reject = || refusal(root, &["collect"], "isolation");
@@ -320,6 +504,28 @@ fn refuses_unsafe_slugs_before_publication() {
     write(root, FIRST, &msg);
     reject();
     write(root, FIRST, &original);
+    let mut capture = read(root, CAPTURES);
+    capture["name"] = json!("../PRIVATE_ESCAPE");
+    write(root, CAPTURES, &capture);
+    reject();
+}
+
+#[cfg(unix)]
+#[test]
+fn staging_rechecks_intake_links_even_after_a_verified_collection() {
+    let dir = isolated();
+    let root = dir.path();
+    let id = handle(root, FIRST);
+    assert_eq!(collect(root)["captures"]["linked"], 1);
+    let outside = tempfile::tempdir().unwrap();
+    let file = root.join("intake/sample.txt");
+    let external = outside.path().join("PRIVATE_FILE");
+    fs::rename(&file, &external).unwrap();
+    std::os::unix::fs::symlink(&external, &file).unwrap();
+    let before = snapshot(outside.path());
+    assert_eq!(run(root, &["stage", &id], 1)["reason"], "isolation");
+    assert_eq!(snapshot(outside.path()), before);
+    assert!(!root.join(RECEIPTS).exists());
 }
 
 #[test]
@@ -338,6 +544,44 @@ fn repeated_and_wrong_room_envelopes_cannot_create_an_extra_identity() {
     write(root, rooms, &table);
     let report = collect(root);
     assert_eq!(report["messages"], 1);
+    assert_eq!(report["captures"]["linked"], 0);
+    let selected = handle(root, FIRST);
+    assert_eq!(run(root, &["stage", &selected], 1)["reason"], "unavailable");
+    assert!(!root.join(RECEIPTS).exists());
+}
+
+#[test]
+fn a_rewritten_capture_cannot_replace_a_previously_verified_file() {
+    let dir = isolated();
+    let root = dir.path();
+    let id = handle(root, FIRST);
+    assert_eq!(collect(root)["captures"]["linked"], 1);
+    let before = snapshot(&root.join("inbox"));
+    let replacement = b"changed bytes";
+    fs::write(root.join("intake/sample.txt"), replacement).unwrap();
+    let mut capture = read(root, CAPTURES);
+    capture["sha256"] = json!(format!("{:x}", Sha256::digest(replacement)));
+    write(root, CAPTURES, &capture);
+    assert_eq!(run(root, &["stage", &id], 1)["reason"], "conflict");
+    assert_eq!(run(root, &["collect"], 1)["reason"], "conflict");
+    assert_eq!(snapshot(&root.join("inbox")), before);
+}
+
+#[test]
+fn matching_remote_metadata_without_local_bytes_cannot_be_staged() {
+    let dir = isolated();
+    let root = dir.path();
+    let remote = root.join("PRIVATE_REMOTE");
+    fs::rename(root.join("intake/sample.txt"), &remote).unwrap();
+    let mut capture = read(root, CAPTURES);
+    capture["saved_path"] = json!(remote);
+    write(root, CAPTURES, &capture);
+    let report = collect(root);
+    assert_eq!(report["captures"]["unmatched"], 1);
+    assert_eq!(
+        run(root, &["stage", &handle(root, FIRST)], 1)["reason"],
+        "unavailable"
+    );
     assert!(!root.join(RECEIPTS).exists());
 }
 

@@ -111,6 +111,8 @@ enum IoAction {
 enum KakaoAction {
     Compare,
     Collect,
+    Exports,
+    Stage { selection: String },
 }
 
 #[derive(Subcommand)]
@@ -279,6 +281,8 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             flags.extend([
                 "  kakao compare               Check a marked synthetic bus against its reference",
                 "  kakao collect               Write the index and collection checkpoint",
+                "  kakao exports               List manual export handles",
+                "  kakao stage <handle>        Stage a selected message or export once",
             ]);
         }
         if topic == "compare" {

@@ -19,6 +19,27 @@ pub struct Drop<'a> {
     pub provider_id: Option<&'a str>,
 }
 
+pub(crate) enum Primary<'a> {
+    File(&'a Path),
+    Recorded { name: &'a str, bytes: &'a [u8] },
+}
+
+pub(crate) struct Bundle<'a> {
+    pub primary: Primary<'a>,
+    pub channel: &'a str,
+    pub provider_id: Option<&'a str>,
+}
+
+impl<'a> From<Drop<'a>> for Bundle<'a> {
+    fn from(input: Drop<'a>) -> Self {
+        Self {
+            primary: Primary::File(input.file),
+            channel: input.channel,
+            provider_id: input.provider_id,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -114,12 +135,25 @@ struct Candidate<'a> {
 }
 
 impl<'a> Candidate<'a> {
-    fn read(input: &Drop<'a>, provider: &'a str, template: &str) -> Result<(Self, File)> {
-        let mut file = File::open(input.file)?;
-        if !file.metadata()?.is_file() {
-            return Err(Error::Input);
-        }
-        let digest = stream_digest(&mut file, std::io::sink(), || Ok(()))?;
+    fn read(
+        input: &Bundle<'a>,
+        provider: &'a str,
+        template: &str,
+    ) -> Result<(Self, Box<dyn Read + 'a>)> {
+        // Reuse the opened file for ordinary drops. A bounded recording
+        // goes straight to the locked writer without a plaintext input file.
+        let (digest, reader): (_, Box<dyn Read>) = match input.primary {
+            Primary::File(path) => {
+                let mut file = File::open(path)?;
+                if !file.metadata()?.is_file() {
+                    return Err(Error::Input);
+                }
+                let digest = stream_digest(&mut file, std::io::sink(), || Ok(()))?;
+                file.rewind()?;
+                (digest, Box::new(file))
+            }
+            Primary::Recorded { bytes, .. } => (hash(bytes), Box::new(bytes)),
+        };
         let digest_key = format!("sha256:{digest}");
         let key = match input.provider_id {
             Some(id) => format!("{provider}:{id}"),
@@ -141,7 +175,7 @@ impl<'a> Candidate<'a> {
                 id,
                 received_at: now.to_rfc3339(),
             },
-            file,
+            reader,
         ))
     }
 
@@ -231,28 +265,51 @@ impl Workspace {
         input: Drop<'_>,
         step: impl Fn(&str) -> Result<()>,
     ) -> Result<Outcome> {
+        self.import_transaction(input.into(), None, || Ok(()), step)
+    }
+
+    // A collected attachment is already a private, verified byte snapshot.
+    // Publish it in the same raw directory and under the same receipt as
+    // its message. Existing drop callers keep their single-file contract.
+    pub(crate) fn import_bundle<'a>(
+        &self,
+        input: impl Into<Bundle<'a>>,
+        attachment: Option<&[u8]>,
+        recheck: impl FnOnce() -> Result<()>,
+    ) -> Result<Outcome> {
+        self.import_transaction(input.into(), attachment, recheck, |_| Ok(()))
+    }
+
+    fn import_transaction(
+        &self,
+        input: Bundle<'_>,
+        attachment: Option<&[u8]>,
+        recheck: impl FnOnce() -> Result<()>,
+        step: impl Fn(&str) -> Result<()>,
+    ) -> Result<Outcome> {
         let channel = self.channels.get(input.channel).ok_or(Error::Channel)?;
-        if !single(input.channel)
+        let name = match input.primary {
+            Primary::File(path) => {
+                if !path.symlink_metadata().map_err(|_| Error::Input)?.is_file() {
+                    return Err(Error::Input);
+                }
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or(Error::Input)?
+            }
+            Primary::Recorded { name, .. } => name,
+        };
+        if !single(name)
+            || !single(input.channel)
             || channel.provider.trim().is_empty()
             || channel.kind.trim().is_empty()
             || input.provider_id.is_some_and(|s| s.trim().is_empty())
-            || !input
-                .file
-                .symlink_metadata()
-                .map_err(|_| Error::Input)?
-                .is_file()
         {
             return Err(Error::Input);
         }
-        let name = input
-            .file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| single(n))
-            .ok_or(Error::Input)?;
         let read = || -> Result<_> {
             let (receipts, _, items) = self.read(false)?;
-            let (candidate, file) = Candidate::read(&input, &channel.provider, &self.template)?;
+            let (candidate, reader) = Candidate::read(&input, &channel.provider, &self.template)?;
             let pending = items.iter().find(|item| candidate.matches_item(item));
             if receipts
                 .rows()
@@ -261,7 +318,7 @@ impl Workspace {
             {
                 return Err(Error::Conflict);
             }
-            Ok((receipts, items, candidate, file))
+            Ok((receipts, items, candidate, reader))
         };
         // A historical ledger may predate even the writer lock. Reject a
         // conflict without creating it. This preflight never authorizes a
@@ -271,7 +328,8 @@ impl Workspace {
         }
         let _lock = self.lock_checked(|| step("state"))?;
         step("lock")?;
-        let (receipts, items, candidate, mut file) = read()?;
+        recheck()?;
+        let (receipts, items, candidate, reader) = read()?;
         let id = candidate.id.as_str();
         if receipts.rows().iter().any(|r| {
             r.get("event").is_some()
@@ -347,12 +405,16 @@ impl Workspace {
             {
                 return Err(Error::Conflict);
             }
-            let source = input.file.canonicalize()?;
+            let source = match input.primary {
+                Primary::File(path) => Some(path.canonicalize()?),
+                Primary::Recorded { .. } => None,
+            };
             let source_kind = channel
                 .drop_paths
                 .iter()
                 .find_map(|p| {
                     source
+                        .as_ref()?
                         .strip_prefix(self.root.join(p))
                         .ok()?
                         .parent()?
@@ -365,19 +427,27 @@ impl Workspace {
                 .source_kinds
                 .get(source_kind)
                 .unwrap_or(&channel.kind);
+            let mut files = vec![
+                json!({"path":format!("{}/{name}", self.raw), "role":"primary",
+                "mime":"application/octet-stream", "sha256":candidate.digest}),
+            ];
+            if let Some(bytes) = attachment {
+                files.push(
+                    json!({"path":format!("{}/attachment.bin",self.raw), "role":"attachment",
+                    "mime":"application/octet-stream","sha256":hash(bytes)}),
+                );
+            }
             let data = json!({
                 "schema": "inbox-item/v1", "id": id, "status": "pending",
                 "channel": input.channel, "provider": channel.provider, "kind": kind,
                 "received_at": candidate.received_at, "dedupe_key": candidate.key,
                 "source": {"uri": "", "original_name": name, "message_id": input.provider_id.unwrap_or_default(), "thread_id": ""},
-                "files": [{"path": format!("{}/{name}", self.raw), "role": "primary",
-                    "mime": "application/octet-stream", "sha256": candidate.digest}],
+                "files": files,
                 "metadata": {"source_kind": source_kind, "processing_hints": {}}
             });
             let yaml = serde_norway::to_string(&data).map_err(|_| Error::Manifest)?;
             staged = Manifest::parse(yaml.as_bytes())?;
-            file.rewind()?;
-            self.stage(&staged, name, file, &step)?;
+            self.stage(&staged, name, reader, attachment, &step)?;
             (&staged, Outcome::Imported)
         };
         self.record(&receipts, item, &step)?;
@@ -414,7 +484,8 @@ impl Workspace {
         &self,
         item: &Manifest,
         name: &str,
-        input: File,
+        input: impl Read,
+        attachment: Option<&[u8]>,
         step: &impl Fn(&str) -> Result<()>,
     ) -> Result<()> {
         create_dir(&self.pending)?;
@@ -432,6 +503,9 @@ impl Workspace {
         }
         copy.sync_all()?;
         drop(copy);
+        if let Some(bytes) = attachment {
+            save(&raw.join("attachment.bin"), bytes)?;
+        }
         step("raw file")?;
         sync_dir(&raw)?;
         save(&stage.path().join(&self.manifest), item.as_bytes())?;
@@ -493,3 +567,46 @@ impl Workspace {
 #[cfg(test)]
 #[path = "../../../tests/interrupt.rs"]
 mod interrupt;
+
+#[test]
+fn kakao_recorded_bytes_stay_under_the_lock_and_are_removed_on_refusal() {
+    for name in ["export.txt", "message.json"] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("workspace.config.yaml"),
+            include_bytes!("../../../tests/fixtures/workspace.config.yaml"),
+        )
+        .unwrap();
+        let ws = Workspace::load(dir.path()).unwrap();
+        let bytes = b"SYNTHETIC_BODY";
+        let input = Bundle {
+            primary: Primary::Recorded { name, bytes },
+            channel: "incoming",
+            provider_id: (name == "message.json").then_some("fixture"),
+        };
+        let result = ws.import_transaction(
+            input,
+            None,
+            || Ok(()),
+            |step| {
+                if step == "raw file" {
+                    let lock = File::open(ws.state.join("achan.lock")).unwrap();
+                    assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                    let staged = fs::read_dir(&ws.state)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| path.is_dir())
+                        .unwrap();
+                    assert_eq!(fs::read(staged.join(&ws.raw).join(name)).unwrap(), bytes);
+                    return Err(Error::SourceChanged);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(Error::SourceChanged));
+        assert_eq!(fs::read_dir(&ws.state).unwrap().count(), 1);
+        assert!(ws.state.join("achan.lock").is_file());
+        assert!(fs::read_dir(&ws.pending).unwrap().next().is_none());
+        assert!(!ws.receipts.exists());
+    }
+}

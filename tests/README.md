@@ -742,3 +742,32 @@ estimated time. The preview retains the full opaque ID and both flags
 in the private evidence. The public index keeps the legacy schema.
 The status and envelope shapes follow relay source revision
 `eb290d2b8dfe93c7199a95bb03b02b22c5124bb6`.
+
+### Captures and explicit intake
+
+`io kakao collect` reports eligible message handles. `io kakao exports`
+lists manual text files by content digest. Pass one handle to
+`io kakao stage` to publish a pending item and receipt. Manual exports
+preserve all bytes and rows. A message bundle contains the envelope
+and at most one verified file. Staging either type requires the same
+offline replay permission as collection (enabled Kakao with a relay
+root and declared `message.scan`). Listing export handles is read-only.
+Staging checks permission before creating a lock, then rechecks it and
+the selected bytes under the import lock. The writer keeps the primary
+payload in memory until it stages files under `inbox/_state` and honors
+terminal manifests.
+
+The capture reader rescans complete manifest lines, counts malformed
+rows and waits for a newline on the tail. Inferred, ambiguous and
+unmatched captures stay unlinked. The reader ignores `saved_path`.
+Only a matching room, message ID, unique filename, size and SHA-256
+can select bytes under `intake/`. The fixture adds a synthetic
+`sha256` field. For a legacy capture without it, the operator can
+supply `intake/verified.json`, a map from the message handle to a
+lowercase hex SHA-256. A conflicting or missing digest keeps the file
+on hold. The handle hashes the compact JSON array of provider, fixture
+scope, room slug, directory date (YYYY-MM-DD) and full message ID.
+A capture has no directory date. If two days share the same room and
+ID, even a single matching filename cannot disambiguate the capture.
+In-window evidence keeps the hold through temporary sync gaps.
+The total file budget per capture or export scan is 32 MiB.
