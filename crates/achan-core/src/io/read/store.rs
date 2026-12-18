@@ -42,6 +42,9 @@ struct Progress {
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot_digest: Option<String>,
     receipts: BTreeMap<String, String>,
+    // Only changed rows need an override. Old checkpoints hash exactly as before.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    latest: BTreeMap<String, String>,
     checksum: String,
 }
 
@@ -91,6 +94,35 @@ struct Binding {
     file: Option<String>,
 }
 
+fn version(base: &str, receipt: &str) -> String {
+    compare::digest(("achan-read-version/v1", base, receipt))
+}
+
+impl Binding {
+    fn verified(&self, dir: &Path) -> Result<(Value, Option<Vec<u8>>)> {
+        let data = compare::read(&dir.join("message.json"))?;
+        if sha(&data) != self.message {
+            return Err(Error::Digest);
+        }
+        let file = dir.join("attachment.bin");
+        let attachment = match &self.file {
+            Some(hash) => {
+                let bytes = compare::read(&file)?;
+                if sha(&bytes) != *hash {
+                    return Err(Error::Digest);
+                }
+                Some(bytes)
+            }
+            None if exists(&file)? => return Err(Error::Digest),
+            None => None,
+        };
+        Ok((
+            serde_json::from_slice(&data).map_err(|_| Error::Invalid)?,
+            attachment,
+        ))
+    }
+}
+
 struct Artifact {
     dir: PathBuf,
     binding: Binding,
@@ -125,18 +157,80 @@ impl Artifact {
             file,
         })
     }
-    fn verify_existing(&self) -> Result<()> {
+    // Manual and managed receipts share immutable files. Verify the first
+    // version and both current selections before accepting any edit.
+    fn resolve(
+        &mut self,
+        session: &Session,
+        base: &str,
+        receipt: &str,
+        history: [&Progress; 2],
+    ) -> Result<String> {
+        let mut prior = BTreeMap::new();
+        for state in history {
+            if let Some(first) = state.receipts.get(base)
+                && prior
+                    .insert(base.to_owned(), first)
+                    .is_some_and(|other| other != first)
+            {
+                return Err(Error::Conflict);
+            }
+            if let Some(latest) = state.latest.get(base) {
+                let handle = version(base, latest);
+                if state.receipts.get(&handle) != Some(latest) {
+                    return Err(Error::Conflict);
+                }
+                prior.insert(handle, latest);
+            }
+        }
+        let handle = if prior
+            .get(base)
+            .is_some_and(|original| original.as_str() != receipt)
+        {
+            version(base, receipt)
+        } else {
+            base.to_owned()
+        };
+        for (old, expected) in prior {
+            if old == handle {
+                continue;
+            }
+            let dir = Self::dir(session, &old);
+            let binding: Binding = load_json(&dir.join("binding.json"))?;
+            if binding.scope != self.binding.scope || compare::digest(&binding) != *expected {
+                return Err(Error::Conflict);
+            }
+            binding.verified(&dir)?;
+        }
+        self.dir = Self::dir(session, &handle);
+        let mut committed = false;
+        for state in history {
+            if let Some(saved) = state.receipts.get(&handle) {
+                if saved != receipt {
+                    return Err(Error::Conflict);
+                }
+                committed = true;
+            }
+        }
+        self.verify_existing(committed)?;
+        Ok(handle)
+    }
+    fn verify_existing(&self, committed: bool) -> Result<()> {
         for (name, bytes) in [
             ("message.json", Some(self.message.as_slice())),
             ("attachment.bin", self.file.as_deref()),
         ] {
             let path = self.dir.join(name);
-            if exists(&path)? && Some(compare::read(&path)?.as_slice()) != bytes {
+            if exists(&path)? {
+                if Some(compare::read(&path)?.as_slice()) != bytes {
+                    return Err(Error::Digest);
+                }
+            } else if committed && bytes.is_some() {
                 return Err(Error::Digest);
             }
         }
         let path = self.dir.join("binding.json");
-        if exists(&path)? && load_json::<Binding>(&path)? != self.binding {
+        if (committed || exists(&path)?) && load_json::<Binding>(&path)? != self.binding {
             return Err(Error::Conflict);
         }
         Ok(())
@@ -177,9 +271,10 @@ impl Batch {
         let mut handles = Vec::new();
         let mut seen = BTreeMap::new();
         let mut budget = compare::LIMIT as usize;
+        let roots = chat::channel_roots(source, &rows, &session.start, now)?;
         for row in rows {
             let mut env = if source.chat() {
-                let Some(item) = chat::normalize(source, &row, &session.start, now)? else {
+                let Some(item) = chat::normalize(source, &row, &session.start, now, &roots)? else {
                     continue;
                 };
                 item
@@ -213,7 +308,7 @@ impl Batch {
             handles.push(handle);
         }
         let index = if source.chat() {
-            chat::index(source, &envelopes, &session.start, now)?
+            chat::index(source, &envelopes, &session.start, now, &roots)?
         } else {
             json!({"schema":"achan-record-index/v1","scope":scope,"handles":handles,"generated_at":now})
         };
@@ -274,7 +369,7 @@ impl Batch {
     }
 
     // Teams readers resolve the file list relative to their private
-    // index. Preserve only messages from the validated active window.
+    // index. Preserve the active window and its required channel roots.
     fn teams_files(&self, source: &Source, base: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
         let mut files = Vec::new();
         if self.graph.is_empty() {
@@ -314,20 +409,22 @@ impl Batch {
         step: &impl Fn(&str) -> Result<()>,
     ) -> Result<SourceResult> {
         let mut state = Progress::load(session, &self.scope, managed)?;
+        let other = Progress::load(session, &self.scope, !managed)?;
+        let mut report = self.report(0);
         let previous = state.receipts.len();
         let mut artifacts = Vec::new();
         // The whole source must validate before even its first artifact is installed.
-        for (handle, envelope) in self.handles.iter().zip(&self.envelopes) {
-            let item = Artifact::prepare(session, &self.scope, handle, envelope)?;
+        for (base, envelope) in report.handles.iter_mut().zip(&self.envelopes) {
+            let mut item = Artifact::prepare(session, &self.scope, base, envelope)?;
             let digest = compare::digest(&item.binding);
-            if state
-                .receipts
-                .insert(handle.clone(), digest.clone())
-                .is_some_and(|old| old != digest)
-            {
-                return Err(Error::Conflict);
+            let handle = item.resolve(session, base, &digest, [&state, &other])?;
+            if handle == *base {
+                state.latest.remove(base);
+            } else {
+                state.latest.insert(base.clone(), digest.clone());
             }
-            item.verify_existing()?;
+            state.receipts.insert(handle.clone(), digest);
+            *base = handle;
             artifacts.push(item);
         }
         let base = session
@@ -342,14 +439,22 @@ impl Batch {
         let folder = base.join(&self.scope);
         let index = folder.join("_index.json");
         let checkpoint = Progress::path(session, &self.scope, managed);
-        let index_bytes = encoded(&self.index)?;
+        let mut updated;
+        let current = if !s.chat() && report.handles != self.handles {
+            updated = self.index.clone();
+            updated["handles"] = json!(report.handles);
+            &updated
+        } else {
+            &self.index
+        };
+        let index_bytes = encoded(current)?;
         let mut files = Vec::new();
         if managed {
             check_path(&index).map_err(|_| Error::Unsafe)?;
             files = self.teams_files(s, &folder)?;
             // An exact replay reports zero additions without rewriting the
             // frozen cursor's original items_new count.
-            let digest = compare::digest((&self.index, &self.cursor));
+            let digest = compare::digest((current, &self.cursor));
             if state.snapshot_digest.as_ref() != Some(&digest) || state.receipts.len() != previous {
                 let mut cursor = self.cursor.clone();
                 cursor["items_new"] = json!(state.receipts.len() - previous);
@@ -375,7 +480,8 @@ impl Batch {
         directory(checkpoint.parent().ok_or(Error::Unsafe)?)?;
         compare::publish_bytes(&checkpoint, &bytes, || Ok(()))?;
         step("checkpoint")?;
-        Ok(self.report(state.receipts.len() - previous))
+        report.added = state.receipts.len() - previous;
+        Ok(report)
     }
 }
 
@@ -410,24 +516,12 @@ fn selected(session: &Session, handle: &str) -> Result<Selection> {
         return Err(Error::Incomplete);
     }
     let message = dir.join("message.json");
-    let data = compare::read(&message)?;
-    if sha(&data) != binding.message {
-        return Err(Error::Digest);
-    }
-    let envelope: Value = serde_json::from_slice(&data).map_err(|_| Error::Invalid)?;
+    let (envelope, attachment) = binding.verified(&dir)?;
     let id = envelope["message"]["id"].as_str().ok_or(Error::Invalid)?;
-    if compare::digest((&binding.scope, id)) != handle {
+    let base = compare::digest((&binding.scope, id));
+    if base != handle && version(&base, &receipt) != handle {
         return Err(Error::Conflict);
     }
-    let attachment = if let Some(hash) = &binding.file {
-        let bytes = compare::read(&dir.join("attachment.bin"))?;
-        if sha(&bytes) != *hash {
-            return Err(Error::Digest);
-        }
-        Some(bytes)
-    } else {
-        None
-    };
     // Share intake identity across search, explicit read and automatic
     // collection. An account or resource change cannot collide with it.
     let identity = compare::digest((

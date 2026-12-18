@@ -153,6 +153,23 @@ Collection validates a whole source before publishing its artifacts,
 then its index under `inbox/auto/` and finally its checkpoint under
 `inbox/_state/reads/`. Under `inbox/auto/mso/teams/`, each source has
 its own legacy Teams index and the message and roster files it references.
+An in-window channel reply retains its same-channel root even when the
+root predates the window or arrives on a later page. The
+[two-page recording](fixtures/io/read/chat/teams_channel_window.json)
+keeps reply 704 and root 701, excluding unrelated root 702 and old reply
+703. A missing or future root holds the source. A saved copy from a
+previous pass cannot supply the missing row.
+
+The first observation keeps the original scope and ID handle. If a later
+validated observation changes the content, its handle hashes the compact
+JSON array of `achan-read-version/v1`, the first handle and the new
+binding digest. Both receipts remain selectable. Repeating a version
+reuses its handle. Manual and managed reads share immutable bytes and
+check the first and current versions before accepting a change. Conflicting
+rows in a single pass or damaged committed bytes block publication.
+An explicit stage still deduplicates by native identity, so staging a
+different version neither replaces the first intake nor creates a second.
+
 On a partial pass, inspect each source's error. Successful sources keep
 their checkpoints. Retry the same recording after an interruption.
 Staging requires a committed receipt and matching bytes. The shared

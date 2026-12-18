@@ -71,29 +71,68 @@ fn time(value: &str) -> Result<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(value).map_err(|_| Error::Invalid)
 }
 
-pub(super) fn normalize(s: &Source, row: &Value, start: &str, now: &str) -> Result<Option<Value>> {
+fn message_date<'a>(s: &Source, kind: Kind, row: &'a Value) -> Result<Option<&'a str>> {
+    let channel = &row["channelIdentity"];
+    match kind {
+        Kind::Telegram => return Ok(Some(required(&row["date"])?)),
+        Kind::Chat if row["chatId"] == s.resource && channel.is_null() => {}
+        Kind::Channel
+            if row["chatId"].is_null()
+                && channel["channelId"] == s.resource
+                && required(&channel["teamId"])? == s.team.as_deref().ok_or(Error::Invalid)? => {}
+        _ => return Err(Error::Invalid),
+    }
+    if required(&row["messageType"])? != "message" || !row["eventDetail"].is_null() {
+        return Ok(None);
+    }
+    Ok(Some(required(&row["createdDateTime"])?))
+}
+
+// Only an eligible reply can admit its root from an earlier day. Scan the
+// whole source first because a page boundary can separate the two rows.
+pub(super) fn channel_roots(
+    s: &Source,
+    rows: &[Value],
+    start: &str,
+    now: &str,
+) -> Result<BTreeSet<String>> {
+    let mut roots = BTreeSet::new();
+    if s.operation != "teams.channel.read" {
+        return Ok(roots);
+    }
     let kind = kind(s)?;
-    let date = if kind == Kind::Telegram {
-        required(&row["date"])?
-    } else {
-        let channel = &row["channelIdentity"];
-        match kind {
-            Kind::Chat if row["chatId"] == s.resource && channel.is_null() => {}
-            Kind::Channel
-                if row["chatId"].is_null()
-                    && channel["channelId"] == s.resource
-                    && required(&channel["teamId"])?
-                        == s.team.as_deref().ok_or(Error::Invalid)? => {}
-            _ => return Err(Error::Invalid),
+    let window = time(start)?..=time(now)?;
+    for row in rows {
+        if !row["replyToId"].is_null()
+            && let Some(date) = message_date(s, kind, row)?
+            && window.contains(&time(date)?)
+        {
+            roots.insert(required(&row["replyToId"])?.to_owned());
         }
-        if required(&row["messageType"])? != "message" || !row["eventDetail"].is_null() {
-            return Ok(None);
-        }
-        required(&row["createdDateTime"])?
+    }
+    Ok(roots)
+}
+
+fn required_root(kind: Kind, row: &Value, reply_key: &str, roots: &BTreeSet<String>) -> bool {
+    kind == Kind::Channel
+        && row[reply_key].is_null()
+        && row["id"].as_str().is_some_and(|id| roots.contains(id))
+}
+
+pub(super) fn normalize(
+    s: &Source,
+    row: &Value,
+    start: &str,
+    now: &str,
+    roots: &BTreeSet<String>,
+) -> Result<Option<Value>> {
+    let kind = kind(s)?;
+    let Some(date) = message_date(s, kind, row)? else {
+        return Ok(None);
     };
     let sent = time(date)?;
     let end = time(now)?;
-    if sent < time(start)? || sent > end {
+    if sent > end || (sent < time(start)? && !required_root(kind, row, "replyToId", roots)) {
         return Ok(None);
     }
     if kind == Kind::Telegram {
@@ -255,7 +294,13 @@ fn sanitize(id: &str) -> String {
         .collect()
 }
 
-pub(super) fn index(s: &Source, envelopes: &[Value], start: &str, now: &str) -> Result<Value> {
+pub(super) fn index(
+    s: &Source,
+    envelopes: &[Value],
+    start: &str,
+    now: &str,
+    roots: &BTreeSet<String>,
+) -> Result<Value> {
     let kind = kind(s)?;
     let telegram = kind == Kind::Telegram;
     let (schema, source_kind, wrapper) = if telegram {
@@ -272,7 +317,7 @@ pub(super) fn index(s: &Source, envelopes: &[Value], start: &str, now: &str) -> 
             return Err(Error::Invalid);
         }
         let sent = time(required(&m["sent_at"])?)?;
-        if sent < begin || sent > end {
+        if sent > end || (sent < begin && !required_root(kind, m, "reply_to", roots)) {
             continue;
         }
         if !ids.insert(required(&m["id"])?) {
@@ -396,14 +441,17 @@ mod tests {
     fn chat_matches_independent_recordings_and_active_windows() {
         for data in [TELEGRAM, CHAT, CHANNEL] {
             let (s, f) = fixture(data);
-            let envelopes: Vec<_> = f["rows"]
-                .as_array()
-                .unwrap()
+            let rows = f["rows"].as_array().unwrap();
+            let roots = channel_roots(&s, rows, START, NOW).unwrap();
+            let envelopes: Vec<_> = rows
                 .iter()
-                .map(|r| normalize(&s, r, START, NOW).unwrap().unwrap())
+                .map(|r| normalize(&s, r, START, NOW, &roots).unwrap().unwrap())
                 .collect();
             assert_eq!(envelopes, *f["envelopes"].as_array().unwrap());
-            assert_eq!(index(&s, &envelopes, START, NOW).unwrap(), f["index"]);
+            assert_eq!(
+                index(&s, &envelopes, START, NOW, &roots).unwrap(),
+                f["index"]
+            );
             let date = if s.provider == "telegram" {
                 "date"
             } else {
@@ -412,55 +460,118 @@ mod tests {
             let mut row = f["rows"][0].clone();
             for when in ["2026-01-03T02:59:59Z", "2026-01-10T03:00:01Z"] {
                 row[date] = json!(when);
-                assert!(normalize(&s, &row, START, NOW).unwrap().is_none());
+                assert!(
+                    normalize(&s, &row, START, NOW, &BTreeSet::new())
+                        .unwrap()
+                        .is_none()
+                );
             }
             row[date] = json!("unknown");
-            assert!(normalize(&s, &row, START, NOW).is_err());
+            assert!(normalize(&s, &row, START, NOW, &roots).is_err());
         }
     }
 
     #[test]
     fn telegram_operations_share_the_same_signed_identity_and_never_trust_claims() {
         let (mut s, f) = fixture(TELEGRAM);
+        let roots = BTreeSet::new();
         let mut row = f["rows"][0].clone();
         row["is_me"] = json!(true);
         row["owner"] = json!(true);
         for op in ["message.scan", "session.read", "export.import"] {
             s.operation = op.to_owned();
             assert_eq!(
-                normalize(&s, &row, START, NOW).unwrap().unwrap(),
+                normalize(&s, &row, START, NOW, &roots).unwrap().unwrap(),
                 f["envelopes"][0]
             );
         }
         for id in ["4242:13", "-04242:13", "-4242:13:0", "-4242:0", "-4242:-13"] {
             row["id"] = json!(id);
-            assert!(normalize(&s, &row, START, NOW).is_err());
+            assert!(normalize(&s, &row, START, NOW, &roots).is_err());
         }
         let mut row = f["rows"][1].clone();
         row["media"]["name"] = json!("../escape");
-        assert!(normalize(&s, &row, START, NOW).is_err());
+        assert!(normalize(&s, &row, START, NOW, &roots).is_err());
     }
 
     #[test]
     fn teams_rejects_cross_surface_rows_and_incomplete_threads() {
         let (chat, c) = fixture(CHAT);
         let (channel, t) = fixture(CHANNEL);
-        assert!(normalize(&chat, &t["rows"][0], START, NOW).is_err());
-        assert!(normalize(&channel, &c["rows"][0], START, NOW).is_err());
+        let roots = BTreeSet::new();
+        assert!(normalize(&chat, &t["rows"][0], START, NOW, &roots).is_err());
+        assert!(normalize(&channel, &c["rows"][0], START, NOW, &roots).is_err());
         let mut event = c["rows"][0].clone();
         event["messageType"] = json!("systemEventMessage");
-        assert!(normalize(&chat, &event, START, NOW).unwrap().is_none());
+        assert!(
+            normalize(&chat, &event, START, NOW, &roots)
+                .unwrap()
+                .is_none()
+        );
         let mut messages = t["envelopes"].as_array().unwrap().clone();
         assert!(matches!(
-            index(&channel, &messages[1..], START, NOW),
+            index(&channel, &messages[1..], START, NOW, &roots),
             Err(Error::Incomplete)
         ));
         messages.reverse();
-        assert_eq!(index(&channel, &messages, START, NOW).unwrap(), t["index"]);
+        assert_eq!(
+            index(&channel, &messages, START, NOW, &roots).unwrap(),
+            t["index"]
+        );
         messages.push(messages[0].clone());
         assert!(matches!(
-            index(&channel, &messages, START, NOW),
+            index(&channel, &messages, START, NOW, &roots),
             Err(Error::Conflict)
         ));
+    }
+
+    #[test]
+    fn only_active_channel_replies_can_retain_an_older_root() {
+        let (s, f) = fixture(CHANNEL);
+        let mut root = f["rows"][0].clone();
+        root["createdDateTime"] = json!("2026-01-03T02:59:59Z");
+        let reply = f["rows"][1].clone();
+        let mut unrelated = root.clone();
+        unrelated["id"] = json!("unrelated");
+        let project = |rows: &[Value]| -> Result<Value> {
+            let roots = channel_roots(&s, rows, START, NOW)?;
+            let envelopes = rows
+                .iter()
+                .filter_map(|r| normalize(&s, r, START, NOW, &roots).transpose())
+                .collect::<Result<Vec<_>>>()?;
+            index(&s, &envelopes, START, NOW, &roots)
+        };
+        let result = project(&[reply.clone(), unrelated, root.clone()]).unwrap();
+        assert_eq!(result["message_count"], 2);
+        let first = &result["surfaces"][0]["messages"][0];
+        assert_eq!(first["id"], reply["replyToId"]);
+        assert_eq!(first["sent_at"], root["createdDateTime"]);
+
+        for (field, value) in [
+            ("messageType", json!("systemEventMessage")),
+            ("eventDetail", json!({})),
+            ("createdDateTime", json!("2026-01-10T03:00:01Z")),
+        ] {
+            let mut excluded = reply.clone();
+            excluded[field] = value.clone();
+            assert_eq!(
+                project(&[excluded, root.clone()]).unwrap()["message_count"],
+                0
+            );
+            let mut excluded = root.clone();
+            excluded[field] = value;
+            assert_eq!(project(&[reply.clone(), excluded]), Err(Error::Incomplete));
+        }
+        let mut old_reply = reply.clone();
+        old_reply["createdDateTime"] = root["createdDateTime"].clone();
+        assert_eq!(
+            project(&[old_reply, root.clone()]).unwrap()["message_count"],
+            0
+        );
+        let mut nested = root.clone();
+        nested["replyToId"] = json!("another");
+        assert_eq!(project(&[reply.clone(), nested]), Err(Error::Incomplete));
+        root["channelIdentity"]["channelId"] = json!("other");
+        assert_eq!(project(&[reply, root]), Err(Error::Invalid));
     }
 }

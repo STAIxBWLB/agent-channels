@@ -378,6 +378,123 @@ fn chat_indexes_match_the_independent_fixtures_and_replay_once() {
 }
 
 #[test]
+fn edited_chat_rows_keep_their_native_ids_and_replay_the_new_selection() {
+    for (operation, field) in [
+        ("session.read", "/rows/0/text"),
+        ("teams.channel.read", "/rows/0/body/content"),
+    ] {
+        let case = case(operation);
+        let dir = isolated(std::slice::from_ref(&case));
+        let root = dir.path();
+        let file = page(root, &case["source"], "0");
+        let original = run(root, COLLECT, 0);
+        let handles = &original["sources"][0]["handles"];
+        let stored = |handle: &Value| {
+            load(
+                root.join(STATE)
+                    .join("artifacts")
+                    .join(handle.as_str().unwrap())
+                    .join("message.json"),
+            )
+        };
+        let before = stored(&handles[0]);
+        let mut input = load(&file);
+        *input.pointer_mut(field).unwrap() = json!("SYNTHETIC_BODY edited");
+        save(&file, &input);
+        let edited = run(root, COLLECT, 0);
+        let result = &edited["sources"][0];
+        assert_eq!(result["added"], 1);
+        assert_ne!(result["handles"][0], handles[0]);
+        assert_eq!(result["handles"][1], handles[1]);
+        let after = stored(&result["handles"][0]);
+        assert_eq!(after["message"]["id"], before["message"]["id"]);
+        assert_eq!(after["message"]["text"], "SYNTHETIC_BODY edited");
+        assert_eq!(stored(&handles[0]), before);
+        assert_eq!(run(root, COLLECT, 0)["sources"][0]["added"], 0);
+        let committed = snapshot(&root.join("inbox"));
+        input["rows"]
+            .as_array_mut()
+            .unwrap()
+            .push(case["rows"][0].clone());
+        save(file, &input);
+        denied(root, COLLECT, "conflict", 1);
+        assert_eq!(snapshot(&root.join("inbox")), committed);
+    }
+}
+
+#[test]
+fn teams_channel_window_keeps_only_the_old_root_needed_by_a_current_reply() {
+    let case = load(recordings().join("chat/teams_channel_window.json"));
+    let dir = isolated(std::slice::from_ref(&case));
+    let root = dir.path();
+    let first = page(root, &case["source"], "0");
+    let second = page(root, &case["source"], "1");
+    let mut reply = load(&first);
+    let mut parents = reply.clone();
+    reply["next"] = json!("1");
+    parents["token"] = json!("1");
+    parents["rows"] = case["next_rows"].clone();
+    save(first, &reply);
+    save(&second, &parents);
+
+    let response = run(root, COLLECT, 0);
+    assert_eq!(response["launches"], 2);
+    let result = &response["sources"][0];
+    assert_eq!(result["added"], 2);
+    check_envelopes(root, result, &case);
+    let cursor = load(checkpoint(root, result));
+    assert_eq!(cursor["cursor"]["messages_seen"], 2);
+    assert_eq!(cursor["cursor"]["items_new"], 2);
+    let folder = root
+        .join("inbox/auto/mso/teams")
+        .join(result["source"].as_str().unwrap());
+    assert_eq!(load(folder.join("_index.json")), case["index"]);
+    let name = case["index"]["surfaces"][0]["files"][0].as_str().unwrap();
+    let graph = load(folder.join(name));
+    let rows = graph.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&case["rows"][0]));
+    assert!(rows.contains(&case["next_rows"][0]));
+
+    let inbox = root.join("inbox");
+    let committed = snapshot(&inbox);
+    let replay = run(root, COLLECT, 0);
+    assert_eq!(replay["launches"], 2);
+    assert_eq!(replay["sources"][0]["added"], 0);
+    assert_eq!(snapshot(&inbox), committed);
+
+    // A previously saved parent cannot complete an invalid new recording.
+    for (pointer, value, reason) in [
+        ("/rows", json!([case["next_rows"][1]]), "incomplete"),
+        (
+            "/rows/0/channelIdentity/channelId",
+            json!("PRIVATE_OTHER"),
+            "invalid",
+        ),
+        (
+            "/rows/0/createdDateTime",
+            json!("2026-01-10T03:00:01Z"),
+            "incomplete",
+        ),
+    ] {
+        let mut changed = parents.clone();
+        *changed.pointer_mut(pointer).unwrap() = value;
+        save(&second, &changed);
+        denied(root, COLLECT, reason, 2);
+        assert_eq!(snapshot(&inbox), committed);
+    }
+    save(second, &parents);
+    let plan = root.join("read.json");
+    let mut earlier = load(&plan);
+    earlier["now"] = json!("2026-01-10T11:59:59+09:00");
+    save(plan, &earlier);
+    let stale = run(root, COLLECT, 1);
+    assert_eq!(stale["error"], "stale");
+    assert!(stale["launches"].as_u64().unwrap() <= 2);
+    assert_eq!(snapshot(&inbox), committed);
+}
+
+#[test]
 fn malformed_chat_targets_and_oversized_config_are_rejected_before_the_lock() {
     for (operation, field, value, reason) in [
         ("teams.channel.read", "team", "team:bad", "invalid"),
