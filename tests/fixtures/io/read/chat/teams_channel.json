@@ -1,0 +1,191 @@
+{
+  "source": {
+    "key": "teams-channel",
+    "provider": "mso",
+    "operation": "teams.channel.read",
+    "account": "sample",
+    "channel": "mso",
+    "resource": "channel:sample",
+    "team": "team-sample",
+    "name": "Fixture Team / General",
+    "slug": "fixture-team-general",
+    "members": {},
+    "priority": null,
+    "contexts": [
+      "sample"
+    ]
+  },
+  "rows": [
+    {
+      "channelIdentity": {
+        "teamId": "team-sample",
+        "channelId": "channel:sample"
+      },
+      "id": "701",
+      "messageType": "message",
+      "createdDateTime": "2026-01-10T01:20:00Z",
+      "body": {
+        "content": "<p>SYNTHETIC_BODY &amp; &lt;note&gt;</p>\\<div><img src=\"dummy\"></div>"
+      },
+      "attachments": [
+        {
+          "id": "a",
+          "name": "fixture.txt",
+          "contentType": "reference",
+          "contentUrl": "https://fixture.invalid/attachment"
+        },
+        {
+          "id": "b",
+          "name": "fixture.txt",
+          "contentType": "reference",
+          "contentUrl": "https://fixture.invalid/attachment"
+        },
+        {
+          "id": "c",
+          "name": "other.txt"
+        },
+        {
+          "id": "c"
+        }
+      ],
+      "from": null
+    },
+    {
+      "channelIdentity": {
+        "teamId": "team-sample",
+        "channelId": "channel:sample"
+      },
+      "id": "702",
+      "messageType": "message",
+      "createdDateTime": "2026-01-10T10:25:00+09:00",
+      "replyToId": "701",
+      "body": {
+        "content": "Reply&nbsp;body"
+      },
+      "from": {
+        "application": {
+          "displayName": "Fixture App"
+        }
+      }
+    }
+  ],
+  "envelopes": [
+    {
+      "schema": "teams-msg/v1",
+      "message": {
+        "id": "701",
+        "reply_to": null,
+        "created_at": "2026-01-10T01:20:00Z",
+        "sent_at": "2026-01-10T01:20:00Z",
+        "captured_at": null,
+        "sender": "(시스템)",
+        "is_me": false,
+        "text": "SYNTHETIC_BODY & <note>\n[이미지]",
+        "attachments": [
+          {
+            "name": "fixture.txt",
+            "contentType": "reference",
+            "contentUrl": "https://fixture.invalid/attachment"
+          },
+          {
+            "name": "other.txt",
+            "contentType": null,
+            "contentUrl": null
+          }
+        ]
+      }
+    },
+    {
+      "schema": "teams-msg/v1",
+      "message": {
+        "id": "702",
+        "reply_to": "701",
+        "created_at": "2026-01-10T10:25:00+09:00",
+        "sent_at": "2026-01-10T10:25:00+09:00",
+        "captured_at": null,
+        "sender": "Fixture App",
+        "is_me": false,
+        "text": "Reply body",
+        "attachments": []
+      }
+    }
+  ],
+  "index": {
+    "schema": "teams-index/v1",
+    "channel": "mso",
+    "source_kind": "teams",
+    "generated_at": "2026-01-10T12:00:00+09:00",
+    "window": {
+      "start": "2026-01-03T12:00:00+09:00",
+      "end": "2026-01-10T12:00:00+09:00"
+    },
+    "chat_stats": {
+      "total": 0,
+      "in_window": 0,
+      "stale_skipped": 0,
+      "excluded": 0
+    },
+    "channel_stats": {
+      "teams_joined": 1,
+      "channels_total": 1,
+      "channels_in_window": 1
+    },
+    "surface_count": 1,
+    "message_count": 2,
+    "surfaces": [
+      {
+        "type": "channel",
+        "id": "channel:sample",
+        "name": "Fixture Team / General",
+        "slug": "fixture-team-general",
+        "dedupe_key": "channel:sample:702",
+        "message_count": 2,
+        "messages": [
+          {
+            "id": "701",
+            "reply_to": null,
+            "created_at": "2026-01-10T01:20:00Z",
+            "sent_at": "2026-01-10T01:20:00Z",
+            "captured_at": null,
+            "sender": "(시스템)",
+            "is_me": false,
+            "text": "SYNTHETIC_BODY & <note>\n[이미지]",
+            "attachments": [
+              {
+                "name": "fixture.txt",
+                "contentType": "reference",
+                "contentUrl": "https://fixture.invalid/attachment"
+              },
+              {
+                "name": "other.txt",
+                "contentType": null,
+                "contentUrl": null
+              }
+            ]
+          },
+          {
+            "id": "702",
+            "reply_to": "701",
+            "created_at": "2026-01-10T10:25:00+09:00",
+            "sent_at": "2026-01-10T10:25:00+09:00",
+            "captured_at": null,
+            "sender": "Fixture App",
+            "is_me": false,
+            "text": "Reply body",
+            "attachments": []
+          }
+        ],
+        "team": "Fixture Team",
+        "channel": "General",
+        "team_id": "team-sample",
+        "files": [
+          "channels/team-sample__channel_sample.msgs.json"
+        ],
+        "priority": "medium",
+        "contexts": [
+          "sample"
+        ]
+      }
+    ]
+  }
+}

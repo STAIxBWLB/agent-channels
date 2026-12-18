@@ -79,6 +79,102 @@ Tests check both output streams for disclosure, reject symlinks on Unix,
 and distinguish an absent grant from unknown readiness. Scope hints are
 synthetic. The tests need no external software, credentials or relay.
 
+## Recorded provider reads
+
+Run `cargo test --locked --offline --workspace read:: -- --test-threads=2`.
+The [CLI tests](cli/read.rs) use synthetic pages and grants only. The
+[reference guide](fixtures/io/read/proof/README.md) documents the frozen
+seven-day window ending at `2026-01-10T12:00:00+09:00`, the independent
+proofs and the Telegram and legacy Teams index expectations.
+
+Run this example from the repository root with a current source build
+of `achan` on `PATH` and Python 3. It uses the expected handle from the
+Drive proof. Keep the temporary directory private and its files stable.
+Use no real logs, credentials or services.
+
+```sh
+copy=$(mktemp -d) &&
+handle=$(python3 - "$copy" <<'PY'
+import json, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+fixtures = Path("tests/fixtures/io/read")
+cases = json.loads((fixtures / "records/cases.json").read_text())
+case = next(c for c in cases if c["source"]["operation"] == "drive.download")
+proof = json.loads((fixtures / "proof/drive.json").read_text())
+s = case["source"]
+scope = {k: s[k] for k in ("provider", "operation", "account", "resource")}
+
+def save(name, data):
+    file = root / name
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(json.dumps(data))
+
+(root / ".achan-read").write_bytes(b"achan-read/v1\n")
+save("workspace.config.yaml", {
+    "inbox": {"root": "inbox", "channels": {"gws": {"provider": "gws", "kind": "file"}}},
+    "io": {"providers": {"gws": {"enabled": True, "capabilities": ["drive.download"]}}},
+    "channels": {"managed": {"gws": {"surfaces": [{"id": s["resource"], "enabled": True}]}}}
+})
+save("read.json", {"schema": "achan-read/v1", "now": proof["cursor"]["last_run_at"],
+                   "window_days": 7, "sources": [s]})
+save("grants.json", {"schema": "achan-grants/v1", "grants": [
+    dict(scope, verified=True, scopes=[])]})
+save("pages/gws-drive-download/0.json", dict(scope, schema="achan-read-page/v1",
+     token="0", next=None, complete=True, rows=case["rows"]))
+save("references/gws-drive-download.json", {"proof": proof, "envelopes": case["envelopes"]})
+print(proof["handles"][0])
+PY
+) &&
+achan --workspace "$copy" compare --source gws-drive-download --json &&
+achan --workspace "$copy" io read gws drive.download --source gws-drive-download --json &&
+achan --workspace "$copy" collect gws --json &&
+achan --workspace "$copy" collect gws --json &&
+achan --workspace "$copy" stage "$handle" --json &&
+achan --workspace "$copy" stage "$handle" --json
+```
+
+Compare checks envelopes, handles, file digests, the cursor and any chat
+index without writing. Expect one handle in `sources[0].handles` and zero
+additions. Manual receipts stay under `inbox/_state/reads/manual/`. The
+first managed pass reports one addition, the second zero. The two stage
+outcomes are `staged` and `replayed`, with one intake receipt.
+
+Each source needs a declared operation and a verified grant matching the
+provider, account, operation and resource, including the team ID for
+Teams channels. Managed collection also checks enabled surfaces and
+exclusions. A denial or expired session never triggers login. Telegram
+requires complete history and media from `telegram-helper/v1`. Each
+source allows up to 16 pages, 4,096 rows and 8 MiB of responses, with
+1 MiB and two seconds per helper call. Downloads are limited to 128 KiB.
+
+Collection validates a whole source before publishing its artifacts,
+then its index under `inbox/auto/` and finally its checkpoint under
+`inbox/_state/reads/`. Under `inbox/auto/mso/teams/`, each source has
+its own legacy Teams index and the message and roster files it references.
+An in-window channel reply retains its same-channel root even when the
+root predates the window or arrives on a later page. The
+[two-page recording](fixtures/io/read/chat/teams_channel_window.json)
+keeps reply 704 and root 701, excluding unrelated root 702 and old reply
+703. A missing or future root holds the source. A saved copy from a
+previous pass cannot supply the missing row.
+
+The first observation keeps the original scope and ID handle. If a later
+validated observation changes the content, its handle hashes the compact
+JSON array of `achan-read-version/v1`, the first handle and the new
+binding digest. Both receipts remain selectable. Repeating a version
+reuses its handle. Manual and managed reads share immutable bytes and
+check the first and current versions before accepting a change. Conflicting
+rows in a single pass or damaged committed bytes block publication.
+An explicit stage still deduplicates by native identity, so staging a
+different version neither replaces the first intake nor creates a second.
+
+On a partial pass, inspect each source's error. Successful sources keep
+their checkpoints. Retry the same recording after an interruption.
+Staging requires a committed receipt and matching bytes. The shared
+`sync-cursors.jsonl` and downstream digests stay unchanged.
+
 ## Agent Suite manifest
 
 `manifest_matches_suite_schema` checks the CLI output against the

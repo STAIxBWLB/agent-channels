@@ -167,6 +167,25 @@ then [Kakao reads](https://github.com/STAIxBWLB/agent-channels/issues/44),
 [verified writes](https://github.com/STAIxBWLB/agent-channels/issues/47) and
 [rollback rehearsal](https://github.com/STAIxBWLB/agent-channels/issues/48).
 
+## Replay recorded provider reads
+
+Use a current source build and a private copy of the
+[synthetic fixtures](tests/README.md#recorded-provider-reads) for Google
+Workspace, Microsoft 365 and Telegram. Only a marked `.achan-read` copy
+can run these commands. The CLI replays pages through a bounded child
+process of the same executable. It never launches `gws_binary`, the
+configured Microsoft `command` or the Telegram skill environment. The
+helper reads only the supplied page and cannot log in or contact a provider.
+
+- `compare --source gws-drive-download` checks a recording against its
+  independent reference without writing.
+- `io read gws drive.download --source gws-drive-download` saves a private
+  artifact and returns a handle without moving the collection cursor.
+- `collect gws` replays the managed sources for that channel. Use
+  `collect all` for every configured channel in the copy.
+- `stage <handle>` rechecks the grant and saved bytes, then imports just
+  that selection into the local inbox. A replay keeps the original receipt.
+
 ## Channel status
 
 Run `achan --workspace samples status --channels --json` to see pending

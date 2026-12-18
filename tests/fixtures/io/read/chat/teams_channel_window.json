@@ -1,0 +1,98 @@
+{
+  "source": {
+    "key": "teams-channel-window",
+    "provider": "mso",
+    "operation": "teams.channel.read",
+    "channel": "mso",
+    "account": "sample",
+    "resource": "channel:sample",
+    "team": "team-sample",
+    "name": "Fixture Team / General",
+    "slug": "fixture-team-general",
+    "contexts": ["sample"]
+  },
+  "rows": [
+    {
+      "channelIdentity": {"teamId": "team-sample", "channelId": "channel:sample"},
+      "id": "704", "messageType": "message", "replyToId": "701",
+      "createdDateTime": "2026-01-10T01:25:00Z",
+      "body": {"content": "SYNTHETIC_BODY reply"},
+      "from": {"user": {"displayName": "Fixture Member"}}
+    },
+    {
+      "channelIdentity": {"teamId": "team-sample", "channelId": "channel:sample"},
+      "id": "703", "messageType": "message", "replyToId": "701",
+      "createdDateTime": "2026-01-03T02:59:58Z",
+      "body": {"content": "PRIVATE_OLD_REPLY"}
+    }
+  ],
+  "next_rows": [
+    {
+      "channelIdentity": {"teamId": "team-sample", "channelId": "channel:sample"},
+      "id": "701", "messageType": "message",
+      "createdDateTime": "2025-12-28T08:00:00Z",
+      "body": {"content": "SYNTHETIC_BODY root"},
+      "from": {"user": {"displayName": "Fixture Member"}}
+    },
+    {
+      "channelIdentity": {"teamId": "team-sample", "channelId": "channel:sample"},
+      "id": "702", "messageType": "message",
+      "createdDateTime": "2026-01-02T21:00:00Z",
+      "body": {"content": "PRIVATE_UNRELATED_ROOT"}
+    }
+  ],
+  "envelopes": [
+    {
+      "schema": "teams-msg/v1",
+      "message": {
+        "id": "704", "reply_to": "701", "sender": "Fixture Member",
+        "created_at": "2026-01-10T01:25:00Z", "sent_at": "2026-01-10T01:25:00Z",
+        "captured_at": null, "is_me": false, "text": "SYNTHETIC_BODY reply", "attachments": []
+      }
+    },
+    {
+      "schema": "teams-msg/v1",
+      "message": {
+        "id": "701", "reply_to": null, "sender": "Fixture Member",
+        "created_at": "2025-12-28T08:00:00Z", "sent_at": "2025-12-28T08:00:00Z",
+        "captured_at": null, "is_me": false, "text": "SYNTHETIC_BODY root", "attachments": []
+      }
+    }
+  ],
+  "index": {
+    "schema": "teams-index/v1",
+    "channel": "mso",
+    "source_kind": "teams",
+    "generated_at": "2026-01-10T12:00:00+09:00",
+    "window": {"start": "2026-01-03T12:00:00+09:00", "end": "2026-01-10T12:00:00+09:00"},
+    "chat_stats": {"total": 0, "in_window": 0, "stale_skipped": 0, "excluded": 0},
+    "channel_stats": {"teams_joined": 1, "channels_total": 1, "channels_in_window": 1},
+    "surface_count": 1,
+    "message_count": 2,
+    "surfaces": [
+      {
+        "type": "channel",
+        "id": "channel:sample",
+        "name": "Fixture Team / General",
+        "slug": "fixture-team-general",
+        "dedupe_key": "channel:sample:704",
+        "message_count": 2,
+        "messages": [
+          {
+            "id": "701", "reply_to": null, "sender": "Fixture Member",
+            "created_at": "2025-12-28T08:00:00Z", "sent_at": "2025-12-28T08:00:00Z",
+            "captured_at": null, "is_me": false, "text": "SYNTHETIC_BODY root", "attachments": []
+          },
+          {
+            "id": "704", "reply_to": "701", "sender": "Fixture Member",
+            "created_at": "2026-01-10T01:25:00Z", "sent_at": "2026-01-10T01:25:00Z",
+            "captured_at": null, "is_me": false, "text": "SYNTHETIC_BODY reply", "attachments": []
+          }
+        ],
+        "team": "Fixture Team", "channel": "General", "team_id": "team-sample",
+        "files": ["channels/team-sample__channel_sample.msgs.json"],
+        "priority": "medium", "contexts": ["sample"]
+      }
+    ]
+  }
+}

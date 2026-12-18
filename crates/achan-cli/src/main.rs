@@ -50,6 +50,14 @@ enum Command {
         page: Option<String>,
         #[arg(long)]
         reference: Option<String>,
+        #[arg(long, conflicts_with_all = ["page", "reference"])]
+        source: Option<String>,
+    },
+    Collect {
+        channel: Option<String>,
+    },
+    Stage {
+        handle: Option<String>,
     },
     Manifest,
     Mcp,
@@ -98,6 +106,12 @@ enum Command {
 #[derive(Subcommand)]
 enum IoAction {
     List,
+    Read {
+        provider: Option<String>,
+        operation: Option<String>,
+        #[arg(long)]
+        source: Option<String>,
+    },
     Describe {
         provider: Option<String>,
     },
@@ -187,12 +201,17 @@ fn print_report(args: &Args, report: Report) -> ExitCode {
 
 fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
     let commands = [
-        ("compare", "Compare an isolated Kakao recording offline."),
+        (
+            "compare",
+            "Compare a recording with its independent reference.",
+        ),
+        ("collect", "Replay managed sources in an isolated copy."),
+        ("stage", "Import a selected local artifact by handle."),
         ("manifest", "Show the tool manifest for Agent Suite."),
         ("mcp", "Serve read-only workspace tools over stdio."),
         (
             "io",
-            "List providers and describe their operations offline.",
+            "List providers, describe operations or read a recording.",
         ),
         (
             "request",
@@ -229,7 +248,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         };
         let topic = match topic {
             "drop" => "drop import",
-            "io list" | "io describe" | "io kakao" => "io",
+            "io list" | "io describe" | "io kakao" | "io read" => "io",
             "request intake" | "request status" => "request",
             _ => topic,
         };
@@ -238,9 +257,13 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         };
         let (form, example) = if topic == "compare" {
             (
-                " --page <file> --reference <file>",
+                " (--page <file> --reference <file> | --source <key>)",
                 " --page first.page.json --reference first.reference.json --json",
             )
+        } else if topic == "collect" {
+            (" <channel|all>", " all --json")
+        } else if topic == "stage" {
+            (" <handle>", " <handle> --json")
         } else if topic == "manifest" {
             ("", " --json")
         } else if topic == "status" {
@@ -249,7 +272,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             ("", " --provider kakao --json")
         } else if topic == "io" {
             (
-                " <list|describe|kakao> [arguments]",
+                " <list|describe|read|kakao> [arguments]",
                 " describe kakao --json",
             )
         } else if topic == "request" {
@@ -279,6 +302,9 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         ];
         if topic == "io" {
             flags.extend([
+                "  read <provider> <operation> --source <key>",
+                "  Replay one recorded source without moving a collection cursor.",
+                "  Use gws, mso or telegram in an isolated .achan-read copy.",
                 "  kakao compare               Check a marked synthetic bus against its reference",
                 "  kakao collect               Write the index and collection checkpoint",
                 "  kakao exports               List manual export handles",
@@ -289,9 +315,18 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             flags.extend([
                 "  --page <file>               Recorded synthetic input in the copy",
                 "  --reference <file>          Independent index and cursor JSON",
-                "  Use an isolated directory with the .achan-compare marker.",
+                "  For a page pair, use a copy with the .achan-compare marker.",
                 "  A match commits .achan-compare-state.json inside that directory.",
+                "  --source <key>              Compare one recorded source in a .achan-read copy",
+                "  Supply either --source or both --page and --reference.",
             ]);
+        }
+        if topic == "collect" {
+            flags.push("  Replay one managed channel or all channels in a .achan-read copy.");
+            flags.push("  A failed source does not advance its collection cursor.");
+        }
+        if topic == "stage" {
+            flags.push("  Use a handle from io read or collect in the same .achan-read copy.");
         }
         if topic == "drop import" {
             flags.push("  --channel <name>            Configured inbox channel");
@@ -566,6 +601,9 @@ fn request_status_report(report: &mut Report, status: RequestStatus) -> serde_js
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = provider_io::runner::helper() {
+        return code;
+    }
     if env::args_os().skip(1).eq(["--version"]) {
         println!("achan {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
@@ -589,6 +627,8 @@ fn main() -> ExitCode {
             report,
             match cmd {
                 Some(Command::Compare { .. }) => "compare",
+                Some(Command::Collect { .. }) => "collect",
+                Some(Command::Stage { .. }) => "stage",
                 Some(Command::Manifest) => "manifest",
                 Some(Command::Mcp) => "mcp",
                 Some(Command::Io { .. }) => "io",
@@ -610,7 +650,19 @@ fn main() -> ExitCode {
         Some(Command::Compare {
             page: Some(page),
             reference: Some(reference),
+            source: None,
         }) => compare::run(&args.workspace, page, reference, &mut report),
+        Some(Command::Compare {
+            source: Some(key),
+            page: None,
+            reference: None,
+        }) => provider_io::run(&args.workspace, Query::Compare(key), &mut report),
+        Some(Command::Collect {
+            channel: Some(channel),
+        }) => provider_io::run(&args.workspace, Query::Collect(channel), &mut report),
+        Some(Command::Stage {
+            handle: Some(handle),
+        }) => provider_io::run(&args.workspace, Query::Stage(handle), &mut report),
         Some(Command::Manifest) => {
             let version = env!("CARGO_PKG_VERSION");
             report.header("achan", "Manifest", None);
@@ -780,6 +832,12 @@ fn main() -> ExitCode {
             let query = match action {
                 IoAction::Kakao { action } => Query::Kakao(action),
                 IoAction::List => Query::List,
+                IoAction::Read {
+                    provider: Some(provider),
+                    operation: Some(operation),
+                    source: Some(source),
+                } => Query::Read(provider, operation, source),
+                IoAction::Read { .. } => return usage(),
                 IoAction::Describe {
                     provider: Some(name),
                 } => Query::Describe(name),

@@ -1,0 +1,181 @@
+{
+  "source": {
+    "key": "telegram",
+    "provider": "telegram",
+    "operation": "session.read",
+    "account": "sample",
+    "channel": "telegram",
+    "resource": "-4242",
+    "name": "Fixture Room",
+    "slug": "fixture-room",
+    "team": null,
+    "members": {},
+    "priority": "high",
+    "contexts": [
+      "sample"
+    ]
+  },
+  "rows": [
+    {
+      "id": "-4242:13",
+      "chatId": "-4242",
+      "chatTitle": "Fixture Room",
+      "sender": "",
+      "text": "reply",
+      "date": "2026-01-10T02:59:00+00:00",
+      "permalink": null,
+      "replyToId": 11,
+      "forwarded": true,
+      "edited": true
+    },
+    {
+      "id": "-4242:12",
+      "chatId": "-4242",
+      "chatTitle": "Fixture Room",
+      "sender": "Fixture Source",
+      "text": "",
+      "date": "2026-01-10T02:58:00+00:00",
+      "permalink": null,
+      "media": {
+        "type": "MessageMediaDocument",
+        "name": "fixture.txt"
+      }
+    },
+    {
+      "id": "-4242:11",
+      "chatId": "-4242",
+      "chatTitle": "Fixture Room",
+      "sender": "Fixture Source",
+      "text": "SYNTHETIC_BODY",
+      "date": "2026-01-03T03:00:00+00:00",
+      "permalink": null
+    }
+  ],
+  "envelopes": [
+    {
+      "schema": "telegram-msg/v1",
+      "provider": "telegram",
+      "kind": "message",
+      "message": {
+        "id": "-4242:13",
+        "chat": "Fixture Room",
+        "room_slug": "fixture-room",
+        "chat_id": -4242,
+        "sender": "",
+        "is_me": false,
+        "text": "reply",
+        "sent_at": "2026-01-10T11:59:00+09:00",
+        "captured_at": "2026-01-10T12:00:00+09:00",
+        "engine": "telethon",
+        "attachments": [],
+        "reply_to": "-4242:11"
+      }
+    },
+    {
+      "schema": "telegram-msg/v1",
+      "provider": "telegram",
+      "kind": "message",
+      "message": {
+        "id": "-4242:12",
+        "chat": "Fixture Room",
+        "room_slug": "fixture-room",
+        "chat_id": -4242,
+        "sender": "Fixture Source",
+        "is_me": false,
+        "text": "[미디어]",
+        "sent_at": "2026-01-10T11:58:00+09:00",
+        "captured_at": "2026-01-10T12:00:00+09:00",
+        "engine": "telethon",
+        "attachments": [
+          {
+            "type": "MessageMediaDocument",
+            "name": "fixture.txt",
+            "path": null
+          }
+        ]
+      }
+    },
+    {
+      "schema": "telegram-msg/v1",
+      "provider": "telegram",
+      "kind": "message",
+      "message": {
+        "id": "-4242:11",
+        "chat": "Fixture Room",
+        "room_slug": "fixture-room",
+        "chat_id": -4242,
+        "sender": "Fixture Source",
+        "is_me": false,
+        "text": "SYNTHETIC_BODY",
+        "sent_at": "2026-01-03T12:00:00+09:00",
+        "captured_at": "2026-01-10T12:00:00+09:00",
+        "engine": "telethon",
+        "attachments": []
+      }
+    }
+  ],
+  "index": {
+    "schema": "chat-index/v1",
+    "channel": "telegram",
+    "source_kind": "messages",
+    "generated_at": "2026-01-10T12:00:00+09:00",
+    "window": {
+      "start": "2026-01-03T12:00:00+09:00",
+      "end": "2026-01-10T12:00:00+09:00"
+    },
+    "surface_count": 1,
+    "message_count": 3,
+    "surfaces": [
+      {
+        "type": "chat",
+        "id": "-4242",
+        "name": "Fixture Room",
+        "slug": "fixture-room",
+        "priority": "high",
+        "contexts": [
+          "sample"
+        ],
+        "dedupe_key": "telegram:-4242:-4242:13",
+        "message_count": 3,
+        "messages": [
+          {
+            "id": "-4242:11",
+            "reply_to": null,
+            "sender": "Fixture Source",
+            "is_me": false,
+            "text": "SYNTHETIC_BODY",
+            "sent_at": "2026-01-03T12:00:00+09:00",
+            "captured_at": "2026-01-10T12:00:00+09:00",
+            "attachments": []
+          },
+          {
+            "id": "-4242:12",
+            "reply_to": null,
+            "sender": "Fixture Source",
+            "is_me": false,
+            "text": "[미디어]",
+            "sent_at": "2026-01-10T11:58:00+09:00",
+            "captured_at": "2026-01-10T12:00:00+09:00",
+            "attachments": [
+              {
+                "type": "MessageMediaDocument",
+                "name": "fixture.txt",
+                "path": null
+              }
+            ]
+          },
+          {
+            "id": "-4242:13",
+            "reply_to": "-4242:11",
+            "sender": "",
+            "is_me": false,
+            "text": "reply",
+            "sent_at": "2026-01-10T11:59:00+09:00",
+            "captured_at": "2026-01-10T12:00:00+09:00",
+            "attachments": []
+          }
+        ]
+      }
+    ]
+  }
+}
