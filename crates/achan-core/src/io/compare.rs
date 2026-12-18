@@ -16,7 +16,7 @@ use tempfile::NamedTempFile;
 const MARKER: &str = ".achan-compare";
 const STATE: &str = ".achan-compare-state.json";
 const VERSION: &str = "achan-compare/v1";
-const LIMIT: u64 = 8 * 1024 * 1024;
+pub(super) const LIMIT: u64 = 8 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +58,10 @@ struct Entry {
 struct Envelope {
     schema: String,
     message: Message,
+    // Only the directory reader can supply a day-scoped identity. JSON
+    // pages have no trusted directory and keep the original receipt key.
+    #[serde(skip)]
+    source_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -77,8 +81,8 @@ struct Message {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reference {
-    index: Value,
-    cursor: Value,
+    pub(super) index: Value,
+    pub(super) cursor: Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,13 +113,13 @@ impl From<std::io::Error> for Failure {
     }
 }
 
-fn digest(data: impl Serialize) -> String {
+pub(super) fn digest(data: impl Serialize) -> String {
     // All callers supply JSON values or structs with string keys.
     let bytes = serde_json::to_vec(&data).expect("JSON data");
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn identity(scope: &str, room: &str, id: &str) -> String {
+pub(super) fn identity(scope: &str, room: &str, id: &str) -> String {
     // Structured keys avoid delimiter collisions and retain the entire native ID.
     digest(("kakao", scope, room, id))
 }
@@ -189,7 +193,10 @@ impl Collector {
                 "sent_at":m.sent_at, "captured_at":m.captured_at,
                 "attachments":m.attachments.as_deref().unwrap_or_default()
             });
-            let item = identity(&page.scope, room.id(&m.room_slug), &m.id);
+            let item = envelope
+                .source_key
+                .clone()
+                .unwrap_or_else(|| identity(&page.scope, room.id(&m.room_slug), &m.id));
             let fingerprint = digest(&row);
             if let Some(existing) = receipts.get(&item) {
                 if existing != &fingerprint {
@@ -364,6 +371,24 @@ fn checked(page: &RecordedPage, expected: &Reference) -> Result<Collector> {
     Ok(collected)
 }
 
+pub(super) fn normalize(
+    mut page: RecordedPage,
+    keys: impl ExactSizeIterator<Item = String>,
+    expected: Option<&Reference>,
+) -> Result<Reference> {
+    if keys.len() != page.envelopes.len() {
+        return Err(Failure::InvalidPage);
+    }
+    for (envelope, key) in page.envelopes.iter_mut().zip(keys) {
+        envelope.source_key = Some(key);
+    }
+    Ok(match expected {
+        Some(reference) => checked(&page, reference)?,
+        None => Collector::collect(&page)?,
+    }
+    .result)
+}
+
 /// Compare in memory. Mismatches expose opaque item handles and safe fields.
 pub fn compare(page: &RecordedPage, expected: &Reference) -> Result<Comparison> {
     let messages = checked(page, expected)?.receipts.len();
@@ -411,7 +436,7 @@ fn open(file: &Path) -> Result<File> {
     Ok(opened)
 }
 
-fn read(file: &Path) -> Result<Vec<u8>> {
+pub(super) fn read(file: &Path) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     open(file)?.take(LIMIT + 1).read_to_end(&mut data)?;
     if data.len() as u64 > LIMIT {
@@ -581,24 +606,43 @@ fn transaction(
         checksum: digest(&state),
         state,
     };
-    let bytes = serde_json::to_vec(&snapshot).map_err(|_| Failure::Storage)?;
-    if bytes.len() as u64 > LIMIT {
-        return Err(Failure::Storage);
-    }
-
-    // A single atomic replacement publishes the cursor only after every
-    // receipt and the index are durable. No partial generation is readable.
-    let mut tmp = NamedTempFile::new_in(&root)?;
-    tmp.write_all(&bytes)?;
-    tmp.as_file().sync_all()?;
-    before_commit()?;
-    tmp.persist(file).map_err(|_| Failure::Storage)?;
-    crate::import::sync_dir(&root).map_err(|_| Failure::Storage)?;
+    publish(&file, &snapshot, before_commit)?;
     Ok(Comparison {
         messages,
         added,
         replay: false,
     })
+}
+
+// A bounded atomic replacement shared by the isolated collectors. The
+// caller holds the writer lock and publishes progress after the data.
+pub(super) fn publish(
+    file: &Path,
+    value: &impl Serialize,
+    before_commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(|_| Failure::Storage)?;
+    publish_bytes(file, &bytes, before_commit)
+}
+
+pub(super) fn publish_bytes(
+    file: &Path,
+    bytes: &[u8],
+    before_commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let root = file.parent().ok_or(Failure::Isolation)?;
+    check_path(file).map_err(|_| Failure::Isolation)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(Failure::Storage);
+    }
+
+    let mut tmp = NamedTempFile::new_in(root)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    before_commit()?;
+    tmp.persist(file).map_err(|_| Failure::Storage)?;
+    crate::import::sync_dir(root).map_err(|_| Failure::Storage)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -657,6 +701,16 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(run(root, "c", "d").unwrap().added, 1);
         assert!(run(root, "a", "b").unwrap().replay);
+    }
+
+    #[test]
+    fn kakao_recording_cannot_supply_a_directory_receipt_key() {
+        let envelope = json!({
+            "schema":"kakao-msg/v1",
+            "message":{"id":"opaque","room_slug":"alpha"},
+            "source_key":"injected"
+        });
+        assert!(serde_json::from_value::<Envelope>(envelope).is_err());
     }
 
     #[test]

@@ -1,0 +1,1 @@
+{"schema":"kakao-msg/v1","provider":"kakao","kind":"message","message":{"id":"sha256:dee7e2e5774e44db437c62bf6d3867562ded9edbafb9c3c82095966f3bf0e116","chat":"Fixture B","room_slug":"beta","sender":"(me)","is_me":true,"text":"legacy","sent_at":"2026-01-10T11:42:00+09:00","captured_at":"2026-01-10T11:45:05+09:00","engine":"kmsg"}}

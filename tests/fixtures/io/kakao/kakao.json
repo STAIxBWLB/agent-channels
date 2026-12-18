@@ -1,0 +1,32 @@
+{
+  "schema": "achan-kakao/v1",
+  "now": "2026-01-10T12:00:00+09:00",
+  "window_days": 7,
+  "registry": [
+    {
+      "name": "Fixture A",
+      "enabled": true,
+      "priority": "high",
+      "contexts": [
+        "fixture"
+      ]
+    },
+    {
+      "name": "Fixture B",
+      "enabled": true
+    },
+    {
+      "name": "Fixture Ambiguous",
+      "enabled": true
+    },
+    {
+      "name": "Fixture Missing",
+      "enabled": true
+    },
+    {
+      "name": "Fixture Disabled",
+      "enabled": false
+    }
+  ],
+  "channel": "incoming"
+}

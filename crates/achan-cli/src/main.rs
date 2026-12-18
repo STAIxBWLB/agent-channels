@@ -98,7 +98,19 @@ enum Command {
 #[derive(Subcommand)]
 enum IoAction {
     List,
-    Describe { provider: Option<String> },
+    Describe {
+        provider: Option<String>,
+    },
+    Kakao {
+        #[command(subcommand)]
+        action: KakaoAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum KakaoAction {
+    Compare,
+    Collect,
 }
 
 #[derive(Subcommand)]
@@ -215,7 +227,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         };
         let topic = match topic {
             "drop" => "drop import",
-            "io list" | "io describe" => "io",
+            "io list" | "io describe" | "io kakao" => "io",
             "request intake" | "request status" => "request",
             _ => topic,
         };
@@ -234,7 +246,10 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         } else if topic == "doctor" {
             ("", " --provider kakao --json")
         } else if topic == "io" {
-            (" <list|describe> [provider]", " describe kakao --json")
+            (
+                " <list|describe|kakao> [arguments]",
+                " describe kakao --json",
+            )
         } else if topic == "request" {
             (" <intake|status> <file.json>", " status sample.json --json")
         } else if matches!(topic, "prepare" | "send") {
@@ -260,6 +275,12 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             "  --color=auto|always|never   Select color output",
             "  -h, --help                  Show help",
         ];
+        if topic == "io" {
+            flags.extend([
+                "  kakao compare               Check a marked synthetic bus against its reference",
+                "  kakao collect               Write the index and collection checkpoint",
+            ]);
+        }
         if topic == "compare" {
             flags.extend([
                 "  --page <file>               Recorded synthetic input in the copy",
@@ -753,6 +774,7 @@ fn main() -> ExitCode {
             action: Some(action),
         }) => {
             let query = match action {
+                IoAction::Kakao { action } => Query::Kakao(action),
                 IoAction::List => Query::List,
                 IoAction::Describe {
                     provider: Some(name),

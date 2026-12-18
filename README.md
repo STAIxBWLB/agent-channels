@@ -80,21 +80,35 @@ read-only MCP tools and console plugin declaration without a workspace.
 ## Discover IO providers
 
 Use a build from source for [provider discovery](https://github.com/STAIxBWLB/agent-channels/issues/42).
-These commands read local configuration only. They do not open an auth cache,
-run a configured command, start a relay, inspect a bus or update the inbox.
+Discovery reads local configuration. In a
+[marked synthetic Kakao copy](tests/README.md#offline-kakao-relay-copy),
+the Kakao describe and doctor commands also read the recorded relay
+status and room list.
+These commands never open an auth cache, run a configured command, start
+a relay or update the inbox.
 
 ```sh
 achan --workspace samples io list --json
 achan --workspace samples io describe mso --json
+achan --workspace samples io describe kakao --json
 achan --workspace samples doctor --provider kakao --json
 ```
 
 Use `gws`, `mso`, `telegram` or `kakao` exactly. Omit `--json` for a table.
 `list` and `describe` succeed when discovery succeeds, including for disabled
-providers. Provider diagnostics return 1 until readiness can be verified.
+providers. Outside a marked copy, provider diagnostics return 1 until
+readiness can be verified.
 The inbox-only `doctor` and `doctor --receipts --json` modes remain separate.
 
-A minimal synthetic `workspace.config.yaml` for these commands is
+In a marked copy, `io describe kakao` and `doctor --provider kakao` use
+`replay.state` and `replay.runnable` to show whether local collection can run.
+The doctor exits 0 for the supplied fixture. Heartbeat age describes the
+recording and does not block local replay. Live operations still have
+`authorized: false` and `runnable: false`. Use `io kakao compare` for a
+read-only check against the reference. Use `io kakao collect` to write
+the local index and checkpoint.
+
+For example, use this synthetic `workspace.config.yaml` to inspect `mso`.
 
 ```yaml
 io:
@@ -111,9 +125,8 @@ Here `mail.send` is declared and reports `missing_scope`. `mail.read` reports
 negative evidence only. It cannot verify an account, consent or resource
 access. A scope hint is checked against every `required_scopes` entry
 and at least one alternative in a nonempty `any_of_scopes` list.
-An inferred scope is marked `inferred_scopes`. All provider
-operations have `implemented`, `authorized` and `runnable` set to false in
-this discovery build. No configuration can enable execution.
+An inferred scope is marked `inferred_scopes`. No configuration can
+enable live execution in this build.
 
 - Each missing top-level section falls back to the same key in
   `_meta/config/io.yaml`, `_meta/config/inbox.yaml` or
@@ -130,8 +143,10 @@ this discovery build. No configuration can enable execution.
   Unknown capability names contribute only to `unknown_capabilities`.
   The `origin` field separates skill operations from configured extensions.
   A broad `tasks.write` declaration cannot authorize individual task changes.
-- Kakao bus operations require a nonempty `relay_root`. Only its presence
-  is checked. Manual export intake is independent of the relay.
+- For local collection, enable `io.providers.kakao`, set a nonempty
+  `relay_root` and declare `message.scan` in `capabilities`. The fixture
+  uses `relay_root: bus`. Replay always reads the copy's fixed `bus/`
+  directory regardless of the configured path.
 - Names are case-sensitive. The only accepted alternative spellings are
   `gmail.attachment.download` for `gmail.attachment_download`,
   `drive.metadata.read` for `drive.metadata`, `calendar.search` for
@@ -144,7 +159,7 @@ Rust callers can use `Workspace::io_registry`, `Provider::parse` and
 resolve to `None`. See the [fixture guide](tests/README.md#provider-discovery)
 for the offline coverage.
 
-The next steps are [comparison](https://github.com/STAIxBWLB/agent-channels/issues/25)
+The implementation plan covers [comparison](https://github.com/STAIxBWLB/agent-channels/issues/25)
 and [simulated delivery](https://github.com/STAIxBWLB/agent-channels/issues/26),
 then [Kakao reads](https://github.com/STAIxBWLB/agent-channels/issues/44),
 [other provider reads](https://github.com/STAIxBWLB/agent-channels/issues/45),

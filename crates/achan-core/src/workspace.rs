@@ -300,6 +300,23 @@ impl Workspace {
         })
     }
 
+    /// Keep private collection output away from configured inbox consumers.
+    /// Compare whole path components, including on case-insensitive volumes.
+    pub(crate) fn collection_paths_available(&self, checkpoint: &Path, index_dir: &Path) -> bool {
+        let clashes = |path: &Path| overlaps(path, checkpoint) || overlaps(path, index_dir);
+        !clashes(&self.cursors)
+            && !clashes(&self.pending)
+            && !self.terminal.iter().any(|dir| clashes(dir))
+            && self
+                .channels
+                .values()
+                .flat_map(|channel| &channel.drop_paths)
+                .all(|dir| {
+                    !dir.components().any(|c| c == Component::ParentDir)
+                        && !clashes(&self.root.join(dir))
+                })
+    }
+
     pub(crate) fn receipt_dest(&self, id: &str) -> Result<String> {
         if !single(id) {
             return Err(Error::Manifest);
