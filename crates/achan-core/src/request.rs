@@ -2,6 +2,7 @@
 use crate::{
     Workspace,
     import::sync_dir,
+    signature::{read_once, regular, verify},
     workspace::{check_path, single},
 };
 use chrono::{DateTime, TimeDelta, Utc};
@@ -9,10 +10,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    fs::File,
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 use tempfile::NamedTempFile;
 
@@ -126,95 +125,6 @@ impl OwnerRequest {
     }
 }
 
-fn regular(path: &Path, error: RequestError) -> Result<File, RequestError> {
-    check_path(path).map_err(|_| error)?;
-    let metadata = path.symlink_metadata().map_err(|_| error)?;
-    if !metadata.is_file() {
-        return Err(error);
-    }
-    let file = File::open(path).map_err(|_| error)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let opened = file.metadata().map_err(|_| error)?;
-        if opened.nlink() != 1 || opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
-            return Err(error);
-        }
-    }
-    Ok(file)
-}
-
-fn read_once(path: &Path, limit: u64, error: RequestError) -> Result<Vec<u8>, RequestError> {
-    let mut bytes = Vec::new();
-    regular(path, error)?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| error)?;
-    if bytes.is_empty() || bytes.len() as u64 > limit {
-        return Err(error);
-    }
-    Ok(bytes)
-}
-
-fn keygen() -> Command {
-    let mut command = Command::new("ssh-keygen");
-    command
-        .env_remove("SSH_AUTH_SOCK")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command
-}
-
-fn verify(policy: &RequestPolicy, signature: &Path, bytes: &[u8]) -> Result<(), RequestError> {
-    // OpenSSH takes a filename for -s. Both checks use this private snapshot,
-    // never a second lookup of the user-supplied signature.
-    let sig = read_once(signature, 64 * 1024, Unattributed)?;
-    let mut copy = NamedTempFile::new().map_err(|_| Io)?;
-    copy.write_all(&sig).map_err(|_| Io)?;
-    let _ = regular(&policy.allowed_signers, Configuration)?;
-    let run = |mode: &str| -> Result<bool, RequestError> {
-        let mut command = keygen();
-        command
-            .args(["-Y", mode, "-n", NAMESPACE, "-s"])
-            .arg(copy.path());
-        if mode == "verify" {
-            command
-                .arg("-f")
-                .arg(&policy.allowed_signers)
-                .arg("-I")
-                .arg(&policy.identity);
-        }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(|_| VerifierUnavailable)?;
-        let written = child.stdin.take().unwrap().write_all(bytes);
-        let status = child.wait().map_err(|_| VerifierUnavailable)?;
-        Ok(status.success() && written.is_ok())
-    };
-    // Check support independently of the exit status for a particular file.
-    let usage = keygen()
-        .arg("-?")
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|_| VerifierUnavailable)?;
-    if !String::from_utf8_lossy(&usage.stderr).contains("-Y verify") {
-        return Err(VerifierUnavailable);
-    }
-    if run("verify")? {
-        return Ok(());
-    }
-    // A signature from a foreign key can be intact. This diagnostic
-    // distinguishes it from a byte mismatch and can never grant access.
-    if run("check-novalidate")? {
-        Err(Unauthorized)
-    } else {
-        Err(Edited)
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReplayEntry {
@@ -307,7 +217,13 @@ impl Workspace {
         let bytes = read_once(&dir.join(name), 1024 * 1024, Location)?;
         let request: OwnerRequest = object(&bytes).ok_or(Malformed)?;
         request.validate(policy)?;
-        verify(policy, &dir.join(format!("{name}.sig")), &bytes)?;
+        verify(
+            NAMESPACE,
+            &policy.identity,
+            &policy.allowed_signers,
+            &dir.join(format!("{name}.sig")),
+            &bytes,
+        )?;
         Ok(request)
     }
 

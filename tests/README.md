@@ -542,3 +542,69 @@ The smoke test expects [clean.pdf](fixtures/sanitize/clean.pdf) to report
 `achan sanitize strip tests/fixtures/sanitize/pypdf.pdf -o clean.pdf`
 from the repository root and compare the result with the committed fixture.
 The source is the synthetic one-page pypdf drawing.
+
+## Signed approval and simulated delivery
+
+Run `cargo test --locked --offline --workspace delivery -- --test-threads=2`.
+The [CLI fixtures](cli/delivery.rs) create ephemeral Ed25519 keys outside
+each temporary workspace using OpenSSH with `ssh-keygen -Y` support.
+The application only verifies signatures. No key, real account, network
+access, approval verb or provider transport is required by the CLI.
+The tests use the fixture workspace configuration and the following files
+relative to that workspace.
+
+- `operator/delivery.json` holds an `achan-delivery-policy/v1` object with
+  `revision`, the allowed `principal`, a `required_cc` array,
+  `utc_offset_minutes` and `quiet_hours`. Use null for no quiet period or
+  `{"start":"22:00","end":"06:00"}` to block from 22:00 through 05:59
+  at the configured fixed offset. Equal endpoints are invalid. The trusted
+  operator controls this file and `operator/allowed_signers`. Keep both,
+  the workspace configuration and the state directory inaccessible to
+  writers of incoming requests. Keep directory entries stable while running.
+- `delivery/requests/sample.json` contains the request. Set a fresh
+  operation ID and a future RFC 3339 expiry for each new example.
+
+```json
+{
+  "schema": "achan-delivery/v1",
+  "operation_id": "example-1",
+  "provider": "kakao",
+  "account": "fixture",
+  "action": "message.send",
+  "recipients": ["room"],
+  "cc": [],
+  "body": "Synthetic text",
+  "attachments": [],
+  "expires_at": "2030-01-01T00:00:00Z"
+}
+```
+
+1. `achan prepare sample.json --json` records one immutable plan. The
+   fingerprint is SHA-256 of the compact JSON delivery object with sorted
+   object keys and ordered arrays. It binds the operation, account, action,
+   provider, destination, CC, UTF-8 body hash, expiry, inspected files and
+   operator policy. Kakao accepts one room and text only. The synthetic
+   `fixture` provider with `mail.send` exercises CC and file checks. Only
+   basenames in `delivery/files` are accepted. The sanitizer examines a
+   private copy of each file on both prepare and send. Clean metadata
+   reports and content hashes are bound together. Limits are 16 files
+   and 64 MiB combined. No external document helper is invoked.
+2. A separate human surface verifies the plan against the request and
+   signs the exact bytes of `delivery/approvals/sample.json` in the
+   `achan-delivery-approval` namespace. Its detached signature goes in
+   `sample.json.sig` next to that file. The signed object has
+   `schema` set to `achan-approval/v1`, `surface` set to `human`, the
+   `operation_id`, `fingerprint`, `issued_at` and `expires_at`. The approval
+   lasts at most 15 minutes. The earlier expiry governs the attempt.
+3. `achan send sample.json --json` simulates once. Quiet hours defer the
+   attempt without renewing approval. Under the workspace lock, the ledger
+   in `delivery/state/<sha256 of operation ID>/` records the prepared
+   plan, in-flight intent, simulated result and receipt in that order.
+   Each file is published durably before the next step. A replay can
+   reconstruct a missing receipt from the matching simulated result.
+   Missing results after intent and inconsistent evidence put the
+   operation on hold. Do not retry an unknown attempt under a new ID.
+
+Only the private plan contains recipient and file names. CLI diagnostics
+omit paths, names, message text and signer data. MCP exposes no approval
+or delivery action. The simulated receipt proves no external delivery.

@@ -1,8 +1,10 @@
 //! Local intake only. Errors intentionally carry no paths, payloads or parser text.
 mod codec;
+pub mod delivery;
 mod import;
 pub mod io;
 mod request;
+mod signature;
 mod workspace;
 
 pub use codec::{Ledger, Log, Manifest};

@@ -1,0 +1,50 @@
+use achan_core::delivery::{self, DeliveryError::*, Outcome};
+use serde_json::{Value, json};
+use staix_cli_output::{MarkerName, Report};
+use std::path::Path;
+
+fn inspect(root: &Path, name: &Path) -> Option<Value> {
+    serde_json::to_value(achan_sanitize::inspect(root, name).ok()?).ok()
+}
+
+pub fn run(root: &Path, file: &str, send: bool, report: &mut Report) -> (Value, bool) {
+    report.header("achan", "Delivery", Some("simulation only"));
+    let action = if send {
+        delivery::send
+    } else {
+        delivery::prepare
+    };
+    match action(root, file, inspect) {
+        Ok((outcome, fingerprint)) => {
+            let message = match outcome {
+                Outcome::Prepared => "Prepared for separate human approval.",
+                Outcome::Simulated => "Simulated once. No external delivery.",
+                Outcome::Replayed => "Already simulated. No new attempt.",
+            };
+            report.bullet(MarkerName::Ok, message, false);
+            report.kv(&[("Fingerprint", &fingerprint)], 2, &Default::default());
+            (
+                json!({"ok":true, "outcome":outcome, "fingerprint":fingerprint}),
+                false,
+            )
+        }
+        Err(reason) => {
+            let guidance = match reason {
+                InvalidInput => "Check the workspace and local request file.",
+                InvalidPolicy => "Check the operator delivery policy.",
+                Unsupported => "Only simulated Kakao text and the mail fixture are supported.",
+                MissingCc => "A mandatory CC recipient is missing.",
+                UncleanAttachment => "Cannot verify a clean report for every attachment.",
+                NotPrepared => "Prepare this operation before requesting approval.",
+                Changed => "The prepared request or policy changed. Prepare a new operation.",
+                MissingApproval => "A separate signed human approval is required.",
+                InvalidApproval => "Cannot verify the signed human approval for this operation.",
+                Expired => "The request or approval expired.",
+                QuietHours => "Deferred during quiet hours. Approval expiry still applies.",
+                Held => "Operation on hold. Check local evidence before taking further action.",
+            };
+            report.bullet(MarkerName::Fail, guidance, false);
+            (json!({"ok":false,"reason":reason,"error":guidance}), true)
+        }
+    }
+}

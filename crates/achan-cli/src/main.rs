@@ -4,6 +4,8 @@ mod ocr;
 #[path = "io.rs"]
 mod provider_io;
 mod sanitize;
+
+mod delivery;
 use achan_core::{Drop, Error, Outcome, RequestError, RequestStatus, Workspace};
 use clap::{Parser, Subcommand};
 use provider_io::Query;
@@ -70,6 +72,12 @@ enum Command {
         receipts: bool,
         #[arg(long, conflicts_with = "receipts")]
         provider: Option<String>,
+    },
+    Prepare {
+        file: Option<String>,
+    },
+    Send {
+        file: Option<String>,
     },
     Drop {
         #[command(subcommand)]
@@ -168,6 +176,8 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             "request",
             "Record a signed request or query inbox counts once.",
         ),
+        ("prepare", "Fingerprint an offline delivery request."),
+        ("send", "Simulate a separately approved delivery."),
         ("drop import", "Copy a local file into the pending inbox."),
         ("meeting", "Import and inspect meeting source reviews."),
         ("ocr", "Extract local PDF or image lines on macOS."),
@@ -214,6 +224,8 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             (" <list|describe> [provider]", " describe kakao --json")
         } else if topic == "request" {
             (" <intake|status> <file.json>", " status sample.json --json")
+        } else if matches!(topic, "prepare" | "send") {
+            (" <file.json>", " sample.json --json")
         } else if topic == "drop import" {
             (
                 " <file> --channel <name> [--provider-id <id>]",
@@ -238,6 +250,13 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         if topic == "drop import" {
             flags.push("  --channel <name>            Configured inbox channel");
             flags.push("  --provider-id <id>          Native ID for deduplication");
+        }
+        if matches!(topic, "prepare" | "send") {
+            flags.extend([
+                "  <file.json>                 Basename in delivery/requests",
+                "  Only simulated delivery. No provider connection or approval command.",
+                "  A separate human surface signs the prepared fingerprint.",
+            ]);
         }
         if topic == "sanitize" {
             flags.extend([
@@ -532,6 +551,8 @@ fn main() -> ExitCode {
                 Some(Command::Sanitize { .. }) => "sanitize",
                 Some(Command::Status { .. }) => "status",
                 Some(Command::Doctor { .. }) => "doctor",
+                Some(Command::Prepare { .. }) => "prepare",
+                Some(Command::Send { .. }) => "send",
                 Some(Command::Drop { .. }) => "drop import",
                 _ => "",
             },
@@ -647,6 +668,12 @@ fn main() -> ExitCode {
                     (json!({"ok":false, "reason":e, "error":message}), true)
                 }
             }
+        }
+        Some(Command::Prepare { file: Some(file) }) => {
+            delivery::run(&args.workspace, file, false, &mut report)
+        }
+        Some(Command::Send { file: Some(file) }) => {
+            delivery::run(&args.workspace, file, true, &mut report)
         }
         Some(Command::Drop {
             action:
