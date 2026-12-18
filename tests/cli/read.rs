@@ -649,6 +649,18 @@ fn two_collectors_and_selection_retries_produce_one_file_receipt_even_after_sett
         .join("attachment.bin");
     fs::write(&attachment, b"altered bytes").unwrap();
     denied(root, &["stage", handle], "digest", 0);
+    let text = check(
+        achan(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("PATH", root)
+            .args(["stage", handle])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(text.contains("digest") && text.contains("history"));
+    assert!(!text.contains(handle) && !text.contains("attachment.bin"));
     assert!(!root.join("inbox/_state/index.jsonl").exists());
     fs::write(&attachment, b"fixture bytes").unwrap();
     let stage = || run(root, &["stage", handle], 0)["outcome"].clone();

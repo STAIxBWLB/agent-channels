@@ -821,6 +821,125 @@ mod history_tests {
     use super::*;
     use std::fs;
 
+    fn seed_history(root: &Path, managed: bool) -> (Session, String) {
+        let session = Session::open(root).unwrap();
+        let scope = tasks(root, managed).sources[0].source.clone();
+        let mut state = Progress::load(&session, &scope, managed).unwrap();
+        for i in 0..INLINE_LIMIT {
+            state.receipts.insert(sha(&i.to_be_bytes()), "b".repeat(64));
+        }
+        state.checksum = compare::digest(&state);
+        fs::write(
+            Progress::path(&session, &scope, managed),
+            encoded(&state).unwrap(),
+        )
+        .unwrap();
+        assert!(tasks(root, managed).ok);
+        (session, scope)
+    }
+
+    #[test]
+    fn read_prunes_only_unreachable_pages_after_committing_two_generations() {
+        let tmp = fixture_for("tasks.list");
+        let root = tmp.path();
+        let (session, scope) = seed_history(root, true);
+        let checkpoint = || Progress::load(&session, &scope, true).unwrap();
+        let first = checkpoint();
+        let pages = &first.pages;
+        let first_hash = first.history.as_ref().unwrap();
+        let first_page = pages.read(first_hash).unwrap();
+        let ReceiptHistory::Branch(children) = first_page.as_ref() else {
+            panic!("missing branch")
+        };
+        let file = |hash: &str| pages.dir.join(hash);
+        let (manual, _) = seed_history(root, false);
+        let separate = Progress::load(&manual, &scope, false).unwrap();
+        let other = separate.pages.dir.join(separate.history.unwrap());
+        let original = tasks(root, true).sources[0].handles[0].clone();
+        change_task_status(root, "completed");
+        let edited = tasks(root, true).sources[0].handles[0].clone();
+        let second = checkpoint();
+        let second_hash = second.history.as_ref().unwrap();
+        assert_ne!(first_hash, second_hash);
+        assert!(file(first_hash).exists());
+        assert_eq!(stage(root, &edited).unwrap().outcome, Some("staged"));
+
+        change_task_status(root, "archived");
+        let interrupted = execute_checked(root, Mode::Managed("all"), &Replay(root), |step| {
+            if step == "index" {
+                Err(Error::Storage)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(interrupted.error, Some(Error::Storage));
+        assert_eq!(checkpoint().history, second.history);
+        assert!(file(first_hash).exists());
+        assert!(tasks(root, true).ok);
+        let third = checkpoint();
+        assert_ne!(third.history, second.history);
+        assert!(!file(first_hash).exists());
+        assert!(file(second_hash).exists() && file(third.history.as_ref().unwrap()).exists());
+        assert!(other.is_file());
+        let previous = third.pages.read(second_hash).unwrap();
+        let ReceiptHistory::Branch(previous_children) = previous.as_ref() else {
+            panic!("missing prior branch")
+        };
+        assert!(
+            previous_children
+                .values()
+                .all(|child| file(child).is_file())
+        );
+        assert!(
+            children
+                .iter()
+                .any(|(digit, child)| previous_children.get(digit) == Some(child))
+        );
+        assert!(
+            children
+                .iter()
+                .any(|(digit, child)| previous_children.get(digit) != Some(child)
+                    && !file(child).exists())
+        );
+        assert_eq!(stage(root, &original).unwrap().outcome, Some("replayed"));
+        assert_eq!(stage(root, &edited).unwrap().outcome, Some("replayed"));
+        assert!(tasks(root, true).ok);
+        assert!(file(second_hash).exists());
+    }
+
+    #[test]
+    fn read_cleanup_stops_before_unlinking_when_a_page_cannot_be_verified() {
+        let tmp = fixture_for("tasks.list");
+        let root = tmp.path();
+        let (session, scope) = seed_history(root, true);
+        let state = Progress::load(&session, &scope, true).unwrap();
+        let dir = &state.pages.dir;
+        let file = dir.join(state.history.unwrap());
+        let bad = dir.join("f".repeat(64));
+        fs::write(&bad, b"foreign data").unwrap();
+        for name in ["completed", "archived"] {
+            change_task_status(root, name);
+            assert!(tasks(root, true).ok);
+        }
+        assert!(file.is_file());
+        assert_eq!(fs::read(&bad).unwrap(), b"foreign data");
+        fs::remove_file(&bad).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&file, &bad).unwrap();
+            change_task_status(root, "open");
+            assert!(tasks(root, true).ok);
+            assert!(file.is_file());
+            assert!(bad.is_symlink());
+            fs::remove_file(&bad).unwrap();
+        }
+        // A subsequent successful change reclaims skipped generations.
+        change_task_status(root, "pending");
+        assert!(tasks(root, true).ok);
+        assert!(!file.exists());
+    }
+
     #[test]
     fn a_full_legacy_checkpoint_can_accept_a_new_version_without_erasing_evidence() {
         let tmp = fixture_for("tasks.list");
@@ -947,6 +1066,10 @@ mod history_tests {
             panic!("missing shard")
         };
         let leaf = progress.pages.dir.join(&children[&original[..1]]);
+        fs::remove_file(&leaf).unwrap();
+        assert_eq!(stage(root, original).unwrap_err(), Error::Digest);
+        assert_eq!(tasks(root, true).error, Some(Error::Digest));
+        assert_eq!(fs::read(&file).unwrap(), bytes);
         fs::write(&leaf, b"{}").unwrap();
         assert_eq!(stage(root, original).unwrap_err(), Error::Digest);
         assert_eq!(tasks(root, true).error, Some(Error::Digest));
@@ -987,6 +1110,9 @@ mod history_tests {
         assert_ne!(manual.history, current.history);
         assert!(page.exists());
         let selected = current.pages.dir.join(current.history.as_ref().unwrap());
+        fs::remove_file(&selected).unwrap();
+        assert_eq!(stage(root, &source.handles[0]).unwrap_err(), Error::Digest);
+        assert_eq!(tasks(root, true).error, Some(Error::Digest));
         fs::write(selected, b"corrupt").unwrap();
         assert_eq!(stage(root, &source.handles[0]).unwrap_err(), Error::Digest);
         assert_eq!(tasks(root, true).error, Some(Error::Digest));

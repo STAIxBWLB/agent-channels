@@ -891,6 +891,24 @@ mod tests {
         });
         assert!(matches!(result, Err(SourceChanged)));
         let file = root.join("exports/manual.txt");
+        let unrelated = root.join("exports/unrelated.txt");
+        fs::File::create(&unrelated)
+            .unwrap()
+            .set_len(compare::LIMIT + 1)
+            .unwrap();
+        for remove in [false, true] {
+            fs::copy(fixtures.join("exports/manual.txt"), &file).unwrap();
+            let result = stage_checked(root, &export, || {
+                if remove {
+                    fs::remove_file(&file).unwrap();
+                } else {
+                    fs::write(&file, b"changed").unwrap();
+                }
+            });
+            assert!(matches!(result, Err(SourceChanged)));
+            assert_eq!(tree(), before);
+        }
+        fs::remove_file(unrelated).unwrap();
         fs::copy(fixtures.join("exports/manual.txt"), &file).unwrap();
         let result = stage_checked(root, &export, || {
             fs::File::create(file)
@@ -898,7 +916,7 @@ mod tests {
                 .set_len(compare::LIMIT + 1)
                 .unwrap();
         });
-        assert!(matches!(result, Err(ExportScanIncomplete)));
+        assert!(matches!(result, Err(SourceChanged)));
         assert_eq!(tree(), before);
         assert!(!root.join("inbox/items").exists());
         assert!(!state.join("index.jsonl").exists());
