@@ -90,26 +90,19 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
         );
     }
     let mut value = json!(detail);
-    if matches!(query, Query::Doctor(_)) {
-        if provider == Provider::Kakao && root.join(".achan-kakao").symlink_metadata().is_ok() {
-            match kakao::health(root) {
-                Ok(health) => {
-                    value["relay"] = json!(health);
-                    report.section("Relay", Some(health.heartbeat));
-                    for (k, v) in value["relay"].as_object().unwrap() {
-                        let _ = report.line(&format!(
-                            "{}  {}",
-                            k,
-                            v.as_str()
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| v.to_string())
-                        ));
-                    }
-                }
-                Err(e) => return refusal(e, report, value),
-            }
+    let doctor = matches!(query, Query::Doctor(_));
+    let mut ok = detail.state == State::Ready;
+    if provider == Provider::Kakao && root.join(".achan-kakao").symlink_metadata().is_ok() {
+        let decision = replay(root, registry.replay_state(), doctor, &mut value, report);
+        ok = decision.is_ok();
+        let state = decision.map_or_else(|e| json!(e), |()| json!(State::Ready));
+        report.section("Local replay", state.as_str());
+        value["replay"] = json!({"state": state, "runnable": ok});
+        if doctor && let Err(e) = decision {
+            return refusal(e, report, value);
         }
-        let ok = detail.state == State::Ready;
+    }
+    if doctor {
         value["ok"] = ok.into();
         if !ok {
             report.note(
@@ -122,9 +115,41 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
     (value, false)
 }
 
+fn replay(
+    root: &Path,
+    state: State,
+    doctor: bool,
+    value: &mut Value,
+    report: &mut Report,
+) -> Result<(), kakao::Error> {
+    if state != State::Ready {
+        return Err(kakao::Error::Provider(state));
+    }
+    let health = kakao::health(root)?;
+    if doctor {
+        value["relay"] = json!(health);
+        report.section("Relay", Some(health.heartbeat));
+        for (k, v) in value["relay"].as_object().unwrap() {
+            let display = v
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| v.to_string());
+            let _ = report.line(&format!("{k}  {display}"));
+        }
+    }
+    if health.rooms != "ok" {
+        return Err(kakao::Error::Unavailable);
+    }
+    Ok(())
+}
+
 fn refusal(reason: kakao::Error, report: &mut Report, mut value: Value) -> (Value, bool) {
     use kakao::Error::*;
     let advice = match reason {
+        Provider(_) => {
+            "Check the Kakao provider, its skill, relay root and message.scan capability."
+        }
+        InvalidConfig => "Check workspace access and the provider configuration.",
         Isolation => "Unsafe input. Check the copy marker, directories and links.",
         Invalid => "Invalid recording. Check the synthetic schema and size limits.",
         Unavailable => "Incomplete selection. Check rooms and verified local files.",

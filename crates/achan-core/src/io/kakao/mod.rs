@@ -2,7 +2,7 @@
 //! copy. The registry cannot supply a relay path, queue or executable.
 mod health;
 
-use super::compare;
+use super::{State, compare};
 use crate::{Workspace, import::create_dir, workspace::check_path};
 use chrono::{DateTime, Days, FixedOffset, NaiveDate, SecondsFormat};
 pub use health::Health;
@@ -26,6 +26,9 @@ pub enum Error {
     Stale,
     CheckpointLimit,
     Storage,
+    InvalidConfig,
+    #[serde(untagged)]
+    Provider(State),
 }
 type Result<T> = std::result::Result<T, Error>;
 use Error::*;
@@ -73,8 +76,10 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn key(slug: &str, id: &str) -> String {
-    compare::identity("fixture", slug, id)
+fn key(slug: &str, day: NaiveDate, id: &str) -> String {
+    // The relay's opaque ID can recur on a later day. Use the directory,
+    // never a display or estimated timestamp, to disambiguate occurrences.
+    compare::digest(("kakao", "fixture", slug, day.to_string(), id))
 }
 
 #[derive(Deserialize)]
@@ -187,13 +192,8 @@ impl KakaoBus {
                     {
                         continue;
                     }
-                    let handle = key(slug, msg["id"].as_str().ok_or(Invalid)?);
-                    // The same envelope can appear in two day directories.
-                    // Keep its newest directory independently of display time.
-                    scan.days
-                        .entry(handle.clone())
-                        .and_modify(|d| *d = (*d).max(date))
-                        .or_insert(date);
+                    let handle = key(slug, date, msg["id"].as_str().ok_or(Invalid)?);
+                    scan.days.insert(handle.clone(), date);
                     if let Some(old) = scan.messages.insert(handle, msg.clone())
                         && old != msg
                     {
@@ -302,34 +302,69 @@ impl Progress {
         Ok(state)
     }
 
-    fn reconcile(&mut self, scan: &Scan) -> Result<usize> {
-        // Retain in-window conflict evidence across temporary sync gaps. An
-        // old checkpoint has no day keys, so use its last scan as an upper
-        // bound for one window. Never infer a day from sent_at or captured_at.
-        if self.days.is_empty() && !self.evidence.is_empty() {
-            let last =
-                DateTime::parse_from_rfc3339(self.cursor["last_run_at"].as_str().ok_or(Conflict)?)
-                    .map_err(|_| Conflict)?
-                    .date_naive()
-                    .to_string();
-            self.days
-                .extend(self.evidence.keys().map(|id| (id.clone(), last.clone())));
+    fn retain_window(&mut self, scan: &Scan) -> Result<()> {
+        // Rekey earlier checkpoints only after verifying their checksum.
+        // For undated legacy rows prefer the exact envelope's directory.
+        // A partial bus leaves the last scan as a conservative upper bound.
+        let mut days = std::mem::take(&mut self.days);
+        let mut links = std::mem::take(&mut self.links);
+        if days.is_empty() && !self.evidence.is_empty() {
+            for (handle, msg) in &scan.messages {
+                let old = compare::identity(
+                    "fixture",
+                    msg["room_slug"].as_str().ok_or(Conflict)?,
+                    msg["id"].as_str().ok_or(Conflict)?,
+                );
+                if self.evidence.get(&old) == Some(msg) {
+                    days.insert(old, scan.days[handle].to_string());
+                }
+            }
         }
-        self.days
-            .retain(|_, day| day.parse().is_ok_and(|d| scan.in_window(d)));
-        self.evidence.retain(|id, _| self.days.contains_key(id));
-        self.links.retain(|id, _| self.days.contains_key(id));
+        for (old, msg) in std::mem::take(&mut self.evidence) {
+            let slug = msg["room_slug"].as_str().ok_or(Conflict)?;
+            let id = msg["id"].as_str().ok_or(Conflict)?;
+            let date = match days.remove(&old) {
+                Some(day) => day.parse().map_err(|_| Conflict)?,
+                None => DateTime::parse_from_rfc3339(
+                    self.cursor["last_run_at"].as_str().ok_or(Conflict)?,
+                )
+                .map_err(|_| Conflict)?
+                .date_naive(),
+            };
+            if !scan.in_window(date) {
+                continue;
+            }
+            let handle = key(slug, date, id);
+            if old != handle && old != compare::identity("fixture", slug, id) {
+                return Err(Conflict);
+            }
+            if let Some(link) = links.remove(&old) {
+                self.links.insert(handle.clone(), link);
+            }
+            self.days.insert(handle.clone(), date.to_string());
+            if self.evidence.insert(handle, msg).is_some() {
+                return Err(Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile(&mut self, scan: &Scan) -> Result<usize> {
+        self.retain_window(scan)?;
         let previous = self.evidence.len();
         self.days.extend(
             scan.days
                 .iter()
                 .map(|(key, day)| (key.clone(), day.to_string())),
         );
+        // Room selection expires independently of in-window conflict
+        // evidence. A slug fallback can graduate to a native chat ID.
+        self.rooms.retain(|slug, _| scan.ids.contains_key(slug));
         for (slug, id) in &scan.ids {
             if self
                 .rooms
                 .insert(slug.clone(), id.clone())
-                .is_some_and(|old| old != *id)
+                .is_some_and(|old| old != *id && old != *slug)
             {
                 return Err(Conflict);
             }
@@ -359,26 +394,58 @@ pub struct Summary {
 }
 
 pub fn health(root: &Path) -> Result<Health> {
-    Ok(health::inspect(&KakaoBus::open(root)?)?.0)
+    let bus = KakaoBus::open(root)?;
+    bus.workspace()?;
+    Ok(health::inspect(&bus)?.0)
+}
+
+fn require_replay(root: &Path) -> Result<()> {
+    let state = Workspace::io_registry(root)
+        .map_err(|_| InvalidConfig)?
+        .replay_state();
+    if state != State::Ready {
+        return Err(Provider(state));
+    }
+    Ok(())
 }
 
 pub fn collect(root: &Path, compare: bool) -> Result<Summary> {
-    transaction(root, compare, || Ok(()))
+    transaction(root, compare, KakaoBus::scan, || Ok(()))
 }
 
 fn transaction(
     root: &Path,
     compare_only: bool,
+    read: impl FnOnce(&KakaoBus) -> Result<Scan>,
     before_cursor: impl FnOnce() -> Result<()>,
 ) -> Result<Summary> {
-    let bus = KakaoBus::open(root)?;
-    let scan = bus.scan()?;
-    let ws = bus.workspace()?;
     let _lock = if compare_only {
         None
     } else {
+        require_replay(root)?;
+        let bus = KakaoBus::open(root)?;
+        let ws = bus.workspace()?;
+        // A first lock creates the inbox. Validate an uninitialized copy
+        // without side effects, discarding all preflight data.
+        if !ws
+            .state
+            .join("achan.lock")
+            .try_exists()
+            .map_err(|_| Storage)?
+        {
+            bus.scan()?;
+        }
         Some(ws.lock().map_err(|_| Storage)?)
     };
+    // Writer invariant: reload the decision, marker, clock and inputs after
+    // acquiring the pinned workspace lock. Only this scan can be published,
+    // and the guard lives through both renames. Compare is read-only.
+    if !compare_only {
+        require_replay(root)?;
+    }
+    let bus = KakaoBus::open(root)?;
+    let ws = bus.workspace()?;
+    let scan = read(&bus)?;
     let file = ws.state.join("kakao.json");
     let mut state = if compare_only {
         Progress::default()
@@ -428,7 +495,7 @@ fn transaction(
     } else {
         None
     };
-    let result = compare::normalize(&page, reference.as_ref())?;
+    let result = compare::normalize(page, scan.messages.keys().cloned(), reference.as_ref())?;
     if !compare_only {
         state.cursor = result.cursor;
         state.checksum = compare::digest(&state);
@@ -456,12 +523,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kakao_prior_checkpoint_upgrades_without_recounting_or_losing_a_conflict() {
+        let date = NaiveDate::from_ymd_opt(2026, 1, 9).unwrap();
+        let msg = json!({"room_slug":"alpha","id":"opaque","sent_at":null,"text":"before"});
+        let old = compare::identity("fixture", "alpha", "opaque");
+        let handle = key("alpha", date, "opaque");
+        let mut scan = Scan {
+            first_day: date,
+            last_day: date.succ_opt().unwrap(),
+            days: BTreeMap::from([(handle.clone(), date)]),
+            messages: BTreeMap::from([(handle.clone(), msg.clone())]),
+            ..Scan::default()
+        };
+        for dated in [false, true] {
+            let mut state = Progress {
+                cursor: json!({"schema":"sync-cursor/v1","provider":"kakao","last_run_at":"2026-01-10T12:00:00+09:00"}),
+                evidence: BTreeMap::from([(old.clone(), msg.clone())]),
+                links: BTreeMap::from([(old.clone(), "link".to_owned())]),
+                ..Progress::default()
+            };
+            if dated {
+                state.days.insert(old.clone(), date.to_string());
+            }
+            state.checksum = compare::digest(&state);
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("checkpoint");
+            fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+            let mut restored = Progress::load(&file).unwrap();
+            assert_eq!(restored.reconcile(&scan), Ok(0));
+            assert_eq!(restored.evidence, scan.messages);
+            assert_eq!(restored.links[&handle], "link");
+            scan.messages.get_mut(&handle).unwrap()["text"] = json!("changed");
+            assert_eq!(restored.reconcile(&scan), Err(Conflict));
+            scan.messages.insert(handle.clone(), msg.clone());
+        }
+    }
+
+    #[test]
     fn kakao_interruption_publishes_index_before_cursor_and_resumes() {
         let copy = tempfile::tempdir().unwrap();
         let root = copy.path();
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         fs::copy(
-            fixtures.join("workspace.config.yaml"),
+            fixtures.join("io/kakao/workspace.config.yaml"),
             root.join("workspace.config.yaml"),
         )
         .unwrap();
@@ -479,8 +583,13 @@ mod tests {
         assert_eq!(collect(root, false).unwrap().added, 1);
         let file = root.join("inbox/_state/kakao.json");
         let before = fs::read(&file).unwrap();
-        put(later);
-        let interrupted = transaction(root, false, || {
+        let scan_locked = |bus: &KakaoBus| {
+            let lock = fs::File::open(root.join("inbox/_state/achan.lock")).unwrap();
+            assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            put(later);
+            bus.scan()
+        };
+        let interrupted = transaction(root, false, scan_locked, || {
             let index: Value = serde_json::from_slice(
                 &fs::read(root.join("inbox/auto/kakao/_index.json")).unwrap(),
             )

@@ -2,6 +2,7 @@ use super::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+const KAKAO_CONFIG: &str = include_str!("../fixtures/io/kakao/workspace.config.yaml");
 const STATUS: &str = "bus/status/relay.json";
 const FIRST: &str = "bus/messages/alpha/2026-01-10/114000-2a53a97b.json";
 const REPEAT: &str = "bus/messages/alpha/2026-01-10/114000-7e9b4bcb.json";
@@ -37,13 +38,15 @@ fn write(root: &Path, file: &str, data: &Value) {
 
 fn handle(root: &Path, file: &str) -> String {
     let msg = &read(root, file)["message"];
-    let key = json!(["kakao", "fixture", msg["room_slug"], msg["id"]]);
+    let directory = Path::new(file).parent().unwrap();
+    let day = directory.file_name().unwrap().to_str().unwrap();
+    let key = json!(["kakao", "fixture", msg["room_slug"], day, msg["id"]]);
     format!("{:x}", Sha256::digest(key.to_string()))
 }
 
 fn run(root: &Path, args: &[&str], code: i32) -> Value {
     let mut cmd = achan(root);
-    if args[0] != "doctor" {
+    if !matches!(args[0], "doctor" | "io") {
         cmd.args(["io", "kakao"]);
     }
     cmd.env("HOME", root).env("PATH", root);
@@ -57,7 +60,9 @@ fn run(root: &Path, args: &[&str], code: i32) -> Value {
         }
     }
     let result: Value = serde_json::from_str(&check(out, code)).unwrap();
-    assert_eq!(result["ok"], code == 0);
+    if args[0] != "io" {
+        assert_eq!(result["ok"], code == 0);
+    }
     result
 }
 
@@ -76,10 +81,78 @@ fn refusal(root: &Path, args: &[&str], expected: &str) -> Value {
 }
 
 #[test]
+fn replay_requires_a_registry_decision_before_any_write_and_grants_no_live_authority() {
+    let dir = isolated();
+    let root = dir.path();
+    let config = root.join("workspace.config.yaml");
+    let describe = ["io", "describe", "kakao"];
+    let doctor = ["doctor", "--provider", "kakao"];
+    for (yaml, state) in [
+        (CONFIG.to_owned(), "missing_config"),
+        (
+            KAKAO_CONFIG.replace("enabled: true", "enabled: false"),
+            "disabled",
+        ),
+        (KAKAO_CONFIG.replace("io-kakao", "io-mso"), "invalid_alias"),
+        (
+            KAKAO_CONFIG.replace("relay_root: bus", ""),
+            "missing_config",
+        ),
+        (
+            KAKAO_CONFIG.replace("message.scan", "message.send"),
+            "not_declared",
+        ),
+        (KAKAO_CONFIG.to_owned(), "ready"),
+    ] {
+        fs::write(&config, yaml).unwrap();
+        let before = snapshot(root);
+        let ready = state == "ready";
+        let desc = run(root, &describe, 0);
+        let diag = run(root, &doctor, i32::from(!ready));
+        assert_eq!(desc["replay"]["state"], state);
+        assert_eq!(desc["replay"]["runnable"], ready);
+        assert_eq!(diag["replay"], desc["replay"]);
+        for view in [desc, diag] {
+            assert_ne!(view["state"], "ready");
+            for op in view["operations"].as_array().unwrap() {
+                assert_eq!(op["runnable"], false);
+                assert_eq!(op["authorized"], false);
+            }
+        }
+        assert_eq!(snapshot(root), before);
+        if ready {
+            assert_eq!(collect(root)["added"], 4);
+        } else {
+            refusal(root, &["collect"], state);
+            assert!(!root.join("inbox").exists());
+        }
+    }
+}
+
+#[test]
+fn malformed_provider_config_refuses_before_lock_creation() {
+    let dir = isolated();
+    let root = dir.path();
+    fs::write(
+        root.join("workspace.config.yaml"),
+        KAKAO_CONFIG.replace("enabled: true", "enabled: [yes]"),
+    )
+    .unwrap();
+    for args in [
+        &["doctor", "--provider", "kakao"][..],
+        &["io", "describe", "kakao"],
+    ] {
+        assert_eq!(run(root, args, 1)["error"], "invalid_config");
+    }
+    refusal(root, &["collect"], "invalid_config");
+    assert!(!root.join("inbox").exists());
+}
+
+#[test]
 fn relay_health_distinguishes_schedule_freshness_and_registry_drift() {
     let dir = isolated();
     let root = dir.path();
-    let health = || run(root, &["doctor", "--provider", "kakao"], 1)["relay"].clone();
+    let health = || run(root, &["doctor", "--provider", "kakao"], 0)["relay"].clone();
     let before = snapshot(root);
     let first = health();
     assert_eq!(snapshot(root), before);
@@ -200,7 +273,7 @@ fn rejects_index_and_checkpoint_aliases_before_creating_the_workspace_lock() {
     let dir = isolated();
     let root = dir.path();
     let check_config = |text: String| {
-        assert_ne!(text, CONFIG);
+        assert_ne!(text, KAKAO_CONFIG);
         fs::write(root.join("workspace.config.yaml"), text).unwrap();
         refusal(root, &["collect"], "isolation");
     };
@@ -214,7 +287,7 @@ fn rejects_index_and_checkpoint_aliases_before_creating_the_workspace_lock() {
         ("rejected", "auto/kakao"),
         ("done", "AUTO/Kakao/PRIVATE_CHILD"),
     ] {
-        check_config(CONFIG.replace("  paths:", &format!("  paths:\n    {key}: {value}")));
+        check_config(KAKAO_CONFIG.replace("  paths:", &format!("  paths:\n    {key}: {value}")));
     }
     for target in [
         "auto",
@@ -222,17 +295,17 @@ fn rejects_index_and_checkpoint_aliases_before_creating_the_workspace_lock() {
         "auto/kakao/PRIVATE_CHILD",
         "Auto/KAKAO",
     ] {
-        check_config(CONFIG.replace("items/pending", target));
+        check_config(KAKAO_CONFIG.replace("items/pending", target));
         for drop in ["drop/incoming", "drop/cloud"] {
-            check_config(CONFIG.replace(drop, target));
+            check_config(KAKAO_CONFIG.replace(drop, target));
         }
     }
-    check_config(CONFIG.replace("drop/cloud", "./auto/kakao"));
-    check_config(CONFIG.replace("drop/incoming", "drop/../auto/kakao"));
+    check_config(KAKAO_CONFIG.replace("drop/cloud", "./auto/kakao"));
+    check_config(KAKAO_CONFIG.replace("drop/incoming", "drop/../auto/kakao"));
     // Shared string prefixes alone do not imply path-component overlap.
     fs::write(
         root.join("workspace.config.yaml"),
-        CONFIG.replace("drop/cloud", "./auto/kakao-old"),
+        KAKAO_CONFIG.replace("drop/cloud", "./auto/kakao-old"),
     )
     .unwrap();
     assert_eq!(collect(root)["added"], 4);
@@ -247,6 +320,11 @@ fn invalid_room_registry_slugs_refuse_collection_without_writes() {
     for slug in ["../x", "ALPHA"] {
         rooms["rooms"][0]["slug"] = json!(slug);
         write(root, file, &rooms);
+        let diag = refusal(root, &["doctor", "--provider", "kakao"], "unavailable");
+        assert_eq!(diag["relay"]["rooms"], "invalid");
+        assert_eq!(diag["replay"]["runnable"], false);
+        let desc = run(root, &["io", "describe", "kakao"], 0);
+        assert_eq!(diag["replay"], desc["replay"]);
         refusal(root, &["collect"], "unavailable");
     }
 }
@@ -274,7 +352,7 @@ fn invalid_copy_marker_preserves_doctor_metadata_and_redacts_advice() {
     let dir = isolated();
     let root = dir.path();
     let args = ["doctor", "--provider", "kakao"];
-    let valid = run(root, &args, 1);
+    let valid = run(root, &args, 0);
     assert_eq!(valid["relay"]["heartbeat"], "fresh");
     assert!(valid.get("error").is_none() && valid.get("advice").is_none());
     fs::write(root.join(".achan-kakao"), "PRIVATE_INVALID").unwrap();
@@ -364,4 +442,102 @@ fn checkpoint_limit_preserves_last_good_index_and_cursor() {
     assert!(response["advice"].as_str().unwrap().contains("8 MiB"));
     assert_eq!(read(root, STATE), before);
     assert_eq!(read(root, INDEX), index);
+}
+
+#[test]
+fn native_ids_are_scoped_to_the_room_and_directory_day() {
+    let dir = isolated();
+    let root = dir.path();
+    let current = read(root, REPEAT);
+    assert_eq!(collect(root)["added"], 4);
+
+    let earlier = "bus/messages/alpha/2026-01-09/114000-7e9b4bcb.json";
+    fs::create_dir_all(root.join(earlier).parent().unwrap()).unwrap();
+    let mut previous = current.clone();
+    previous["message"]["sent_at"] = json!("2026-01-09T11:40:00+09:00");
+    write(root, earlier, &previous);
+    let summary = collect(root);
+    assert_eq!(summary["added"], 1);
+    assert_eq!(summary["messages"], 5);
+    let index = read(root, INDEX);
+    assert_eq!(index["schema"], "chat-index/v1");
+    let original = read(root, REFERENCE);
+    assert_eq!(
+        index["surfaces"][0]["dedupe_key"],
+        original["index"]["surfaces"][0]["dedupe_key"]
+    );
+    let repeated: Vec<_> = index["surfaces"][0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["id"] == current["message"]["id"])
+        .map(|m| &m["sent_at"])
+        .collect();
+    assert_eq!(
+        repeated,
+        [
+            &previous["message"]["sent_at"],
+            &current["message"]["sent_at"]
+        ]
+    );
+    let evidence = &read(root, STATE)["evidence"];
+    assert_eq!(evidence[handle(root, earlier)], previous["message"]);
+    assert_eq!(evidence[handle(root, REPEAT)], current["message"]);
+    assert_eq!(collect(root)["added"], 0);
+
+    // A second filename or display time on the same day cannot split an ID.
+    previous["message"]["sent_at"] = json!("2026-01-09T11:41:00+09:00");
+    previous["message"]["text"] = json!("PRIVATE_OTHER");
+    write(root, "bus/messages/alpha/2026-01-09/copy.json", &previous);
+    refusal(root, &["collect"], "conflict");
+}
+
+#[test]
+fn a_replacement_slug_can_retain_the_unselected_rooms_chat_id() {
+    let dir = isolated();
+    let root = dir.path();
+    assert_eq!(collect(root)["messages"], 4);
+    let file = "bus/rooms/rooms.json";
+    let mut table = read(root, file);
+    table["rooms"][0]["slug"] = json!("alpha-new");
+    write(root, file, &table);
+    let replacement = "bus/messages/alpha-new/2026-01-10/114000-7e9b4bcb.json";
+    fs::create_dir_all(root.join(replacement).parent().unwrap()).unwrap();
+    let mut row = read(root, REPEAT);
+    row["message"]["room_slug"] = json!("alpha-new");
+    write(root, replacement, &row);
+
+    // The old directory remains on the bus but is no longer selected.
+    assert_eq!(collect(root)["messages"], 2);
+    let index = read(root, INDEX);
+    assert_eq!(index["surfaces"][0]["slug"], "alpha-new");
+    assert_eq!(index["surfaces"][0]["id"], "fixture-alpha");
+    assert_eq!(
+        index["surfaces"][0]["messages"][0]["id"],
+        row["message"]["id"]
+    );
+    assert_eq!(collect(root)["added"], 0);
+}
+
+#[test]
+fn resolving_a_fallback_room_never_discards_other_rooms_conflict_evidence() {
+    let dir = isolated();
+    let root = dir.path();
+    assert_eq!(collect(root)["messages"], 4);
+    assert_eq!(read(root, INDEX)["surfaces"][1]["id"], "beta");
+    let file = "bus/rooms/rooms.json";
+    let mut table = read(root, file);
+    table["rooms"][1]["chat_id"] = json!("fixture-beta");
+    write(root, file, &table);
+    let original = read(root, REPEAT);
+    let mut changed = original.clone();
+    changed["message"]["text"] = json!("PRIVATE_CONFLICT");
+    write(root, REPEAT, &changed);
+    refusal(root, &["collect"], "conflict");
+
+    // Keep the binding edit in place and repair only the conflicting row.
+    write(root, REPEAT, &original);
+    assert_eq!(collect(root)["messages"], 4);
+    assert_eq!(read(root, INDEX)["surfaces"][1]["id"], "fixture-beta");
+    assert_eq!(collect(root)["added"], 0);
 }

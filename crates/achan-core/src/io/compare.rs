@@ -58,6 +58,10 @@ struct Entry {
 struct Envelope {
     schema: String,
     message: Message,
+    // Only the directory reader can supply a day-scoped identity. JSON
+    // pages have no trusted directory and keep the original receipt key.
+    #[serde(skip)]
+    source_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -189,7 +193,10 @@ impl Collector {
                 "sent_at":m.sent_at, "captured_at":m.captured_at,
                 "attachments":m.attachments.as_deref().unwrap_or_default()
             });
-            let item = identity(&page.scope, room.id(&m.room_slug), &m.id);
+            let item = envelope
+                .source_key
+                .clone()
+                .unwrap_or_else(|| identity(&page.scope, room.id(&m.room_slug), &m.id));
             let fingerprint = digest(&row);
             if let Some(existing) = receipts.get(&item) {
                 if existing != &fingerprint {
@@ -364,10 +371,20 @@ fn checked(page: &RecordedPage, expected: &Reference) -> Result<Collector> {
     Ok(collected)
 }
 
-pub(super) fn normalize(page: &RecordedPage, expected: Option<&Reference>) -> Result<Reference> {
+pub(super) fn normalize(
+    mut page: RecordedPage,
+    keys: impl ExactSizeIterator<Item = String>,
+    expected: Option<&Reference>,
+) -> Result<Reference> {
+    if keys.len() != page.envelopes.len() {
+        return Err(Failure::InvalidPage);
+    }
+    for (envelope, key) in page.envelopes.iter_mut().zip(keys) {
+        envelope.source_key = Some(key);
+    }
     Ok(match expected {
-        Some(reference) => checked(page, reference)?,
-        None => Collector::collect(page)?,
+        Some(reference) => checked(&page, reference)?,
+        None => Collector::collect(&page)?,
     }
     .result)
 }
@@ -684,6 +701,16 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(run(root, "c", "d").unwrap().added, 1);
         assert!(run(root, "a", "b").unwrap().replay);
+    }
+
+    #[test]
+    fn kakao_recording_cannot_supply_a_directory_receipt_key() {
+        let envelope = json!({
+            "schema":"kakao-msg/v1",
+            "message":{"id":"opaque","room_slug":"alpha"},
+            "source_key":"injected"
+        });
+        assert!(serde_json::from_value::<Envelope>(envelope).is_err());
     }
 
     #[test]

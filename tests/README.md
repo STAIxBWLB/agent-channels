@@ -671,32 +671,44 @@ or delivery action. The simulated receipt proves no external delivery.
 
 The [Kakao bus fixture](fixtures/io/kakao/) is entirely synthetic. Run
 `cargo test --locked --offline --workspace kakao -- --test-threads=2`.
-For a manual replay use a fresh copy with private, stable directories.
+For a manual replay, use a fresh copy with private, stable directories.
+Keep the fixture's own `workspace.config.yaml` with `relay_root: bus`.
 
 ```sh
 copy=$(mktemp -d)
 cp -R tests/fixtures/io/kakao/. "$copy/"
-cp tests/fixtures/workspace.config.yaml "$copy/"
 printf 'achan-kakao/v1\n' > "$copy/.achan-kakao"
+achan --workspace "$copy" io describe kakao --json
 achan --workspace "$copy" doctor --provider kakao --json
 achan --workspace "$copy" io kakao compare --json
 achan --workspace "$copy" io kakao collect --json
 ```
 
-The marker opts in only this copy. The fixed roots and frozen clock in
-`kakao.json` keep provider settings and remote paths out of the replay.
-The doctor retains the offline provider verdict (exit 1 for this fixture).
-Its `relay` field reports heartbeat age, collection age, schedule, pause,
-driver readiness, failed rooms, truncation and registry counts separately.
+The marker opts in only this copy. Replay uses the frozen clock and
+room registry in `kakao.json`. Collection requires an enabled Kakao
+provider, a nonempty `relay_root` and the `message.scan` capability.
+It always reads the local `bus/` directory. The configured path cannot
+redirect it to a live relay.
+
+Both `io describe kakao` and `doctor --provider kakao` report
+`replay.state` and `replay.runnable` for local collection. For this fixture
+`replay.runnable` is true and the doctor exits 0. Live operation fields
+`authorized` and `runnable` remain false.
+The doctor's `relay` field reports heartbeat age, collection age, schedule,
+pause, driver readiness, failed rooms, truncation and registry counts separately.
 A heartbeat older than three one-minute intervals is stale. If only the
 relay read fails, the doctor keeps the provider details. Kakao refusals put
 the machine code in `error` and guidance in `advice`.
 
-The comparison reads the bus and independent `kakao.reference.json`
-without writing and always reports zero additions. Both commands project
-the current scan alone. Collection takes the workspace lock, checks for conflicting
-IDs and publishes `inbox/auto/kakao/_index.json` before the private
-`inbox/_state/kakao.json` checkpoint. The latter holds the collection
+The read-only `io kakao compare` checks the bus against the independent
+`kakao.reference.json` and reports zero additions. Each scan selects
+enabled registry entries with a unique managed room match. The index
+contains only the current scan. Collection distinguishes messages by
+directory date, room slug and full message ID, preserving the original
+ID in the index. The first `io kakao collect` adds four messages and an
+unchanged replay adds zero. Collection takes the workspace lock, checks
+for conflicting evidence and publishes `inbox/auto/kakao/_index.json`
+before the private `inbox/_state/kakao.json` checkpoint. It stores the collection
 cursor, full evidence, day directories, room bindings and incomplete count.
 Conflict evidence survives partial reads until its source day leaves the
 scan window, even for messages with no sent time. Legacy entries without

@@ -177,6 +177,16 @@ impl Registry {
             .expect("registry covers every provider")
     }
 
+    /// Configuration gate for the marked Kakao copy only. Local replay
+    /// needs no live credentials and never authorizes a provider operation.
+    pub fn replay_state(&self) -> State {
+        match self.resolve(Provider::Kakao, "message.scan") {
+            Some(op) if op.declared && op.state == State::ReadinessUnknown => State::Ready,
+            Some(op) => op.state,
+            None => State::Unsupported,
+        }
+    }
+
     /// Unrecognized operations are refused before any provider can be selected.
     pub fn resolve(&self, provider: Provider, name: &str) -> Option<&OperationReport> {
         let canonical = provider.resolve(name)?.name;

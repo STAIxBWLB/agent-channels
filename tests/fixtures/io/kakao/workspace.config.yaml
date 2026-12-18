@@ -1,0 +1,29 @@
+inbox:
+  root: inbox
+  schema_version: 1
+  paths:
+    pending: items/pending
+    state: _state
+    receipts: _state/index.jsonl
+  naming:
+    manifest_file: manifest.yaml
+    raw_dir: raw
+    item_id_template: "{date}-{channel}-{slug}"
+  channels:
+    incoming:
+      provider: local
+      kind: file
+      drop_paths: [drop/incoming]
+    cloud:
+      provider: sandbox
+      kind: bundle
+      drop_paths: [drop/cloud]
+      source_kinds: {drive: document}
+io:
+  providers:
+    sandbox: {token: SYNTHETIC_SECRET}
+    kakao:
+      enabled: true
+      skill: io-kakao
+      relay_root: bus
+      capabilities: [message.scan]
