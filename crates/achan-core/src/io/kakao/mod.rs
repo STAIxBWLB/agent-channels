@@ -829,12 +829,13 @@ mod tests {
         let copy = tempfile::tempdir().unwrap();
         let root = copy.path();
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/io/kakao");
+        let record = "bus/messages/alpha/2026-01-10/114000-7e9b4bcb.json";
         fs::write(root.join(".achan-kakao"), "achan-kakao/v1\n").unwrap();
         for file in [
             "workspace.config.yaml",
             "kakao.json",
             "bus/rooms/rooms.json",
-            "bus/messages/alpha/2026-01-10/114000-7e9b4bcb.json",
+            record,
             "exports/manual.txt",
         ] {
             let dest = root.join(file);
@@ -860,6 +861,16 @@ mod tests {
             assert_eq!(tree(), before);
             fs::write(&config, &enabled).unwrap();
         }
+        let checkpoint = fs::read(state.join("kakao.json")).unwrap();
+        let result = stage_checked(root, &message, || {
+            let file = root.join(record);
+            let mut row: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            row["message"]["text"] = json!("changed while waiting");
+            fs::write(file, row.to_string()).unwrap();
+        });
+        assert!(matches!(result, Err(Conflict)));
+        assert_eq!(fs::read(state.join("kakao.json")).unwrap(), checkpoint);
+        assert_eq!(tree(), before);
         let result = stage_checked(root, &export, || {
             fs::write(root.join("exports/manual.txt"), "changed").unwrap();
         });
