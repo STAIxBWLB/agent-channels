@@ -32,9 +32,15 @@ pub(crate) struct Event {
     pub sent_at: String,
 }
 
-// Strip zero-width space, non-joiner, joiner and BOM only for the identity.
+// Legacy IDs ignore zero-width space, non-joiner, joiner and BOM, in that order.
+#[expect(
+    clippy::invisible_characters,
+    reason = "these four literal format characters are the legacy ID exclusion set"
+)]
+const ID_EXCLUSIONS: [char; 4] = ['​', '‌', '‍', '﻿'];
+
 fn canonical(s: &str) -> String {
-    s.replace(['​', '‌', '‍', '﻿'], "")
+    s.replace(ID_EXCLUSIONS, "")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -196,6 +202,17 @@ mod tests {
 
     fn read(rows: &[Row], state: &RelayState) -> (Vec<Event>, bool) {
         normalize(ROOM, "alpha", NOW, rows, state).unwrap()
+    }
+
+    #[test]
+    fn excluded_format_characters_survive_in_the_message_only() {
+        let state = RelayState::default();
+        let mut marked = row();
+        let expected = read(std::slice::from_ref(&marked), &state).0;
+        marked.text.extend(ID_EXCLUSIONS);
+        let events = read(std::slice::from_ref(&marked), &state).0;
+        assert_eq!(events[0].hash, expected[0].hash);
+        assert_eq!(events[0].envelope["message"]["text"], marked.text);
     }
 
     #[test]
