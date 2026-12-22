@@ -750,6 +750,17 @@ fn recording_marker_and_resource_bindings_prevent_untrusted_inputs() {
     tampered["rows"][0]["bytes"][0] = json!(0);
     save(&input, &tampered);
     denied(root, COLLECT, "digest", 1);
+    let text = check(
+        achan(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("PATH", root)
+            .args(COLLECT)
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(text.contains("download") && text.contains("retry") && !text.contains("history"));
     assert!(!root.join(STATE).join("artifacts").exists());
 }
 
