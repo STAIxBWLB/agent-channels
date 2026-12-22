@@ -671,6 +671,7 @@ fn export_stage_distinguishes_an_incomplete_scan_from_a_missing_export() {
     assert!(
         advice.contains("held")
             && advice.contains("io kakao exports")
+            && advice.contains("listed handle")
             && advice.contains("smaller")
             && advice.contains("copy")
     );
@@ -682,10 +683,21 @@ fn export_stage_distinguishes_an_incomplete_scan_from_a_missing_export() {
     assert!(!guidance.contains(id));
     assert!(
         guidance.contains("io kakao exports")
+            && guidance.contains("listed handle")
             && guidance.contains("smaller")
             && guidance.contains("copy")
     );
     assert!(!root.join("inbox").exists());
+    // A smaller isolated copy can confirm which handles are available
+    // without touching the oversized file in the original recording.
+    let smaller = isolated();
+    let copy = smaller.path();
+    fs::write(copy.join("exports/manual.txt"), "PRIVATE_REPLACEMENT").unwrap();
+    refusal(copy, &stage, "unavailable");
+    let current = run(copy, &["exports"], 0);
+    let listed = current["selections"][0].as_str().unwrap();
+    assert_eq!(run(copy, &["stage", listed], 0)["outcome"], "staged");
+    assert_eq!(fs::metadata(&held).unwrap().len(), 8 * 1024 * 1024 + 1);
     fs::remove_file(held).unwrap();
     refusal(root, &stage, "unavailable");
 }

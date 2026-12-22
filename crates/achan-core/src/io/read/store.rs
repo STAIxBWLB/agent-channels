@@ -49,6 +49,27 @@ enum ReceiptHistory {
     Branch(Entries),
 }
 
+impl ReceiptHistory {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Leaf(rows) => {
+                rows.len() <= LEAF_LIMIT
+                    && rows.iter().all(|(key, value)| {
+                        valid_digest(key.strip_suffix(":latest").unwrap_or(key))
+                            && valid_digest(value)
+                    })
+            }
+            Self::Branch(links) => {
+                (1..=16).contains(&links.len())
+                    && links.iter().all(|(digit, child)| {
+                        matches!(digit.as_bytes(), [b'0'..=b'9' | b'a'..=b'f'])
+                            && valid_digest(child)
+                    })
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pages {
     dir: PathBuf,
@@ -64,15 +85,25 @@ impl Pages {
             return Err(Error::Conflict);
         }
         let file = self.dir.join(hash);
-        let bytes = compare::read(&file)?;
+        let bytes = compare::read(&file).map_err(|failure| {
+            // Only confirmed absence is a broken reference. Preserve link
+            // refusals and permission or storage errors from the reader.
+            if matches!(failure, compare::Failure::Storage)
+                && file
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                Error::Digest
+            } else {
+                failure.into()
+            }
+        })?;
         if bytes.len() > 80 * 1024 || sha(&bytes) != hash {
             return Err(Error::Digest);
         }
         let page: ReceiptHistory = serde_json::from_slice(&bytes).map_err(|_| Error::Conflict)?;
-        match &page {
-            ReceiptHistory::Leaf(rows) if rows.len() <= LEAF_LIMIT => (),
-            ReceiptHistory::Branch(links) if links.len() <= 16 => (),
-            _ => return Err(Error::Conflict),
+        if !page.valid() {
+            return Err(Error::Conflict);
         }
         let page = Rc::new(page);
         let mut cache = self.cache.borrow_mut();
@@ -98,6 +129,79 @@ impl Pages {
             }
         }
         Err(Error::Conflict)
+    }
+
+    // Read every retained branch before considering a single deletion.
+    // Paths shared between generations are checked once at the same prefix.
+    fn reachable(&self, roots: &[&str]) -> Result<BTreeSet<String>> {
+        let mut seen = BTreeMap::new();
+        let mut stack: Vec<_> = roots
+            .iter()
+            .map(|s| (s.to_string(), String::new()))
+            .collect();
+        while let Some((hash, prefix)) = stack.pop() {
+            if let Some(first) = seen.get(&hash) {
+                if first != &prefix {
+                    return Err(Error::Conflict);
+                }
+                continue;
+            }
+            let page = self.read(&hash)?;
+            match page.as_ref() {
+                ReceiptHistory::Leaf(rows) => {
+                    if rows.keys().any(|k| !k.starts_with(&prefix)) {
+                        return Err(Error::Conflict);
+                    }
+                }
+                ReceiptHistory::Branch(links) => {
+                    if prefix.len() >= 64 {
+                        return Err(Error::Conflict);
+                    }
+                    for (digit, child) in links {
+                        stack.push((child.clone(), format!("{prefix}{digit}")));
+                    }
+                }
+            }
+            seen.insert(hash, prefix);
+        }
+        Ok(seen.into_keys().collect())
+    }
+
+    fn prune(&self, previous: Option<&str>, committed: &str) -> Result<()> {
+        use std::fs;
+        // The cache was populated before publication and cannot attest to
+        // files on disk after an interruption or an external restore.
+        self.cache.borrow_mut().clear();
+        let roots = [committed, previous.unwrap_or(committed)];
+        let live = self.reachable(&roots)?;
+        let mut obsolete = Vec::new();
+        for entry in fs::read_dir(&self.dir).map_err(|_| Error::Storage)? {
+            let entry = entry.map_err(|_| Error::Storage)?;
+            let hash = entry.file_name().into_string().map_err(|_| Error::Unsafe)?;
+            if !entry.file_type().map_err(|_| Error::Storage)?.is_file() || !valid_digest(&hash) {
+                return Err(Error::Unsafe);
+            }
+            if live.contains(&hash) {
+                continue;
+            }
+            // A digest-shaped filename alone never proves ownership.
+            let page = self.read(&hash)?;
+            if sha(&encoded(page.as_ref())?) != hash {
+                return Err(Error::Conflict);
+            }
+            obsolete.push(hash);
+        }
+        for hash in &obsolete {
+            let path = self.dir.join(hash);
+            if sha(&compare::read(&path)?) != *hash {
+                return Err(Error::Digest);
+            }
+            fs::remove_file(path).map_err(|_| Error::Storage)?;
+        }
+        if !obsolete.is_empty() {
+            crate::import::sync_dir(&self.dir).map_err(|_| Error::Storage)?;
+        }
+        Ok(())
     }
 
     fn write(&self, page: ReceiptHistory) -> Result<String> {
@@ -678,6 +782,7 @@ impl Batch {
                 state.snapshot_digest = Some(digest);
             }
         }
+        let previous = state.history.clone();
         state.publish_history(step)?;
         state.checksum = compare::digest(&state);
         let bytes = encoded(&state)?;
@@ -697,6 +802,14 @@ impl Batch {
         directory(checkpoint.parent().ok_or(Error::Unsafe)?)?;
         compare::publish_bytes(&checkpoint, &bytes, || Ok(()))?;
         step("checkpoint")?;
+        if let Some(root) = state.history.as_deref()
+            && previous.as_deref() != Some(root)
+            && compare::read(&checkpoint).is_ok_and(|saved| saved == bytes)
+        {
+            // The checkpoint is already committed. Cleanup is best effort
+            // within this scope and must never make the caller retry intake.
+            let _ = state.pages.prune(previous.as_deref(), root);
+        }
         Ok(report)
     }
 }
@@ -820,6 +933,170 @@ mod history_tests {
     use super::super::tests::{Replay, change_task_status, fixture_for, tasks};
     use super::*;
     use std::fs;
+
+    #[test]
+    fn read_cleanup_rechecks_cached_descendants_and_rejects_invalid_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pages = Pages {
+            dir: tmp.path().canonicalize().unwrap(),
+            ..Pages::default()
+        };
+        let leaf = |digit: &str| {
+            pages
+                .write(ReceiptHistory::Leaf(BTreeMap::from([(
+                    digit.repeat(64),
+                    "b".repeat(64),
+                )])))
+                .unwrap()
+        };
+        let previous = leaf("a");
+        let other = leaf("c");
+        let orphan = leaf("f");
+        let root = pages
+            .write(ReceiptHistory::Branch(BTreeMap::from([
+                ("a".into(), previous.clone()),
+                ("c".into(), other.clone()),
+            ])))
+            .unwrap();
+        pages.read(&other).unwrap();
+        let missing = pages.dir.join(&other);
+        let backup = fs::read(&missing).unwrap();
+        fs::remove_file(&missing).unwrap();
+        assert_eq!(pages.prune(None, &root), Err(Error::Digest));
+        assert!(pages.dir.join(&orphan).exists());
+        fs::write(missing, backup).unwrap();
+        let invalid = pages
+            .write(ReceiptHistory::Branch(BTreeMap::from([(
+                "../escape".into(),
+                other,
+            )])))
+            .unwrap();
+        assert_eq!(pages.prune(None, &root), Err(Error::Conflict));
+        assert!(pages.dir.join(&orphan).exists());
+        fs::remove_file(pages.dir.join(invalid)).unwrap();
+        pages.prune(None, &root).unwrap();
+        assert!(!pages.dir.join(&orphan).exists());
+        assert!(pages.dir.join(previous).is_file());
+    }
+
+    fn seed_history(root: &Path, managed: bool) -> (Session, String) {
+        let session = Session::open(root).unwrap();
+        let scope = tasks(root, managed).sources[0].source.clone();
+        let mut state = Progress::load(&session, &scope, managed).unwrap();
+        for i in 0..INLINE_LIMIT {
+            state.receipts.insert(sha(&i.to_be_bytes()), "b".repeat(64));
+        }
+        state.checksum = compare::digest(&state);
+        fs::write(
+            Progress::path(&session, &scope, managed),
+            encoded(&state).unwrap(),
+        )
+        .unwrap();
+        assert!(tasks(root, managed).ok);
+        (session, scope)
+    }
+
+    #[test]
+    fn read_prunes_only_unreachable_pages_after_committing_two_generations() {
+        let tmp = fixture_for("tasks.list");
+        let root = tmp.path();
+        let (session, scope) = seed_history(root, true);
+        let checkpoint = || Progress::load(&session, &scope, true).unwrap();
+        let first = checkpoint();
+        let pages = &first.pages;
+        let first_hash = first.history.as_ref().unwrap();
+        let first_page = pages.read(first_hash).unwrap();
+        let ReceiptHistory::Branch(children) = first_page.as_ref() else {
+            panic!("missing branch")
+        };
+        let file = |hash: &str| pages.dir.join(hash);
+        let (manual, _) = seed_history(root, false);
+        let separate = Progress::load(&manual, &scope, false).unwrap();
+        let other = separate.pages.dir.join(separate.history.unwrap());
+        let original = tasks(root, true).sources[0].handles[0].clone();
+        change_task_status(root, "completed");
+        let edited = tasks(root, true).sources[0].handles[0].clone();
+        let second = checkpoint();
+        let second_hash = second.history.as_ref().unwrap();
+        assert_ne!(first_hash, second_hash);
+        assert!(file(first_hash).exists());
+        assert_eq!(stage(root, &edited).unwrap().outcome, Some("staged"));
+
+        change_task_status(root, "archived");
+        let interrupted = execute_checked(root, Mode::Managed("all"), &Replay(root), |step| {
+            if step == "index" {
+                Err(Error::Storage)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(interrupted.error, Some(Error::Storage));
+        assert_eq!(checkpoint().history, second.history);
+        assert!(file(first_hash).exists());
+        assert!(tasks(root, true).ok);
+        let third = checkpoint();
+        assert_ne!(third.history, second.history);
+        assert!(!file(first_hash).exists());
+        assert!(file(second_hash).exists() && file(third.history.as_ref().unwrap()).exists());
+        assert!(other.is_file());
+        let previous = third.pages.read(second_hash).unwrap();
+        let ReceiptHistory::Branch(previous_children) = previous.as_ref() else {
+            panic!("missing prior branch")
+        };
+        assert!(
+            previous_children
+                .values()
+                .all(|child| file(child).is_file())
+        );
+        assert!(
+            children
+                .iter()
+                .any(|(digit, child)| previous_children.get(digit) == Some(child))
+        );
+        assert!(
+            children
+                .iter()
+                .any(|(digit, child)| previous_children.get(digit) != Some(child)
+                    && !file(child).exists())
+        );
+        assert_eq!(stage(root, &original).unwrap().outcome, Some("replayed"));
+        assert_eq!(stage(root, &edited).unwrap().outcome, Some("replayed"));
+        assert!(tasks(root, true).ok);
+        assert!(file(second_hash).exists());
+    }
+
+    #[test]
+    fn read_cleanup_stops_before_unlinking_when_a_page_cannot_be_verified() {
+        let tmp = fixture_for("tasks.list");
+        let root = tmp.path();
+        let (session, scope) = seed_history(root, true);
+        let state = Progress::load(&session, &scope, true).unwrap();
+        let dir = &state.pages.dir;
+        let file = dir.join(state.history.unwrap());
+        let bad = dir.join("f".repeat(64));
+        fs::write(&bad, b"foreign data").unwrap();
+        for name in ["completed", "archived"] {
+            change_task_status(root, name);
+            assert!(tasks(root, true).ok);
+        }
+        assert!(file.is_file());
+        assert_eq!(fs::read(&bad).unwrap(), b"foreign data");
+        fs::remove_file(&bad).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&file, &bad).unwrap();
+            change_task_status(root, "open");
+            assert!(tasks(root, true).ok);
+            assert!(file.is_file());
+            assert!(bad.is_symlink());
+            fs::remove_file(&bad).unwrap();
+        }
+        // A subsequent successful change reclaims skipped generations.
+        change_task_status(root, "pending");
+        assert!(tasks(root, true).ok);
+        assert!(!file.exists());
+    }
 
     #[test]
     fn a_full_legacy_checkpoint_can_accept_a_new_version_without_erasing_evidence() {
@@ -947,6 +1224,10 @@ mod history_tests {
             panic!("missing shard")
         };
         let leaf = progress.pages.dir.join(&children[&original[..1]]);
+        fs::remove_file(&leaf).unwrap();
+        assert_eq!(stage(root, original).unwrap_err(), Error::Digest);
+        assert_eq!(tasks(root, true).error, Some(Error::Digest));
+        assert_eq!(fs::read(&file).unwrap(), bytes);
         fs::write(&leaf, b"{}").unwrap();
         assert_eq!(stage(root, original).unwrap_err(), Error::Digest);
         assert_eq!(tasks(root, true).error, Some(Error::Digest));
@@ -987,6 +1268,9 @@ mod history_tests {
         assert_ne!(manual.history, current.history);
         assert!(page.exists());
         let selected = current.pages.dir.join(current.history.as_ref().unwrap());
+        fs::remove_file(&selected).unwrap();
+        assert_eq!(stage(root, &source.handles[0]).unwrap_err(), Error::Digest);
+        assert_eq!(tasks(root, true).error, Some(Error::Digest));
         fs::write(selected, b"corrupt").unwrap();
         assert_eq!(stage(root, &source.handles[0]).unwrap_err(), Error::Digest);
         assert_eq!(tasks(root, true).error, Some(Error::Digest));
