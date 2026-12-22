@@ -188,17 +188,31 @@ successful write moves those entries into immutable pages under a sibling
 `<scope>.history/` directory. Each leaf holds at most 512 entries. A
 lookup follows the handle's hex digits and checks each page against its
 SHA-256. Later updates write just the changed paths. The checkpoint
-commits the root hash last. A changed root triggers cleanup under the
-same writer lock after the checkpoint is durable. Each scope retains
+commits the root hash last. Only a changed root can trigger cleanup. The writer
+holds its lock until cleanup finishes and deletes files only after the
+checkpoint is durable. A full sweep verifies both trees and the entire
+directory. To spread that cost across updates, the next sweep skips one
+root change per 64 directory entries counted before cleanup. Skipped
+changes incur no sweep reads and can retain extra generations. A sweep
+itself still takes time proportional to history size. Old checkpoints
+remain readable. Older binaries reject checkpoints containing the optional
+checksummed `sweep_in` countdown. Each scope retains
 all pages reachable from the previous and new roots, including shared
 pages and older receipts. A replay with the same root keeps both
 generations. Manual and managed reads keep separate directories.
+
+A killed writer can leave a temporary page. In the history directory,
+reserve `.tmp` followed by exactly six ASCII letters or digits for the
+writer. A sweep can remove these regular files only when their modification
+time predates the lock attempt. Newer files block that sweep.
 
 An incomplete traversal, unknown file, invalid page or unsafe link skips
 cleanup. A cleanup failure leaves the committed intake valid. A later
 root change can reclaim leftover pages. A missing or damaged referenced
 page reports `digest`. Restore the verified checkpoint, history and
-artifacts together. Check storage access separately for `storage`.
+artifacts together. A provider download with mismatched bytes also reports
+`digest`. Verify the download against its SHA-256 and retry with a corrected
+recording. Check storage access separately for `storage`.
 
 After interruption, retry the recording. A file or history page alone
 cannot authorize staging. If a first observation changed before retry,

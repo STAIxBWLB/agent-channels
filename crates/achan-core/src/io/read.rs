@@ -44,6 +44,8 @@ pub enum Error {
     Stale,
     Conflict,
     Digest,
+    #[serde(rename = "digest")]
+    DownloadDigest,
     Mismatch,
 }
 
@@ -464,6 +466,8 @@ fn execute_checked(
     }
     let decisions: Vec<_> = selected.iter().map(|s| mode.check(&before, s)).collect();
     let any = decisions.iter().any(Result::is_ok);
+    // Conservative cutoff even when acquisition waits for another writer.
+    let locked_at = std::time::SystemTime::now();
     let _lock = if any && !matches!(mode, Mode::Compare(_)) {
         Some(before.ws.lock().map_err(|_| Error::Storage)?)
     } else {
@@ -489,7 +493,7 @@ fn execute_checked(
             mode.check(&session, source)?;
             let result = match mode {
                 Mode::Compare(_) => batch.check(&session, source)?,
-                _ => batch.publish(&session, source, matches!(mode, Mode::Managed(_)), &step)?,
+                _ => batch.publish(&session, source, managed, locked_at, &step)?,
             };
             for (item, handle) in batch.envelopes.iter().zip(&result.handles) {
                 if item["schema"] == "mail-msg/v1" {
