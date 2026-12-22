@@ -241,6 +241,86 @@ fn manual_once_while_paused_keeps_scheduled_ticks_paused() {
 }
 
 #[test]
+fn manual_failure_and_success_preserve_the_scheduled_retry_across_restarts() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    data["schedule"] = json!({"mode":"daily","at":"11:40"});
+    let template = data["ticks"][0].clone();
+    let start = template["at_ms"].as_u64().unwrap();
+    data["ticks"] = json!([]);
+    for (seconds, action, protected) in [
+        (0, Run, true),
+        (10, Once, true),
+        (20, Once, false),
+        (59, Run, false),
+        (60, Run, false),
+    ] {
+        let mut tick = template.clone();
+        let at = start + seconds * 1000;
+        tick["at_ms"] = json!(at);
+        let scan = &mut tick["scans"][0];
+        scan["observation"]["observed_ms"] = json!(at - 100);
+        scan["observation"]["protected_dialog"] = json!(protected);
+        scan["rows"][0]["text"] = json!(format!("SYNTHETIC_{seconds}"));
+        data["ticks"].as_array_mut().unwrap().push(tick);
+        recording(&root, &data);
+        let result = run(&root, action);
+        if action == Once {
+            let progress = read(&root, "local/progress.json");
+            assert_eq!(progress[2]["claims"]["last_ms"], start);
+            assert_eq!(progress[2]["claims"]["blocks"], 1);
+            assert_eq!(progress[2]["last_tick_ms"], at);
+        }
+        if protected {
+            assert_eq!(result.unwrap_err(), Error::Protected);
+        } else {
+            let health = result.unwrap();
+            let count = if seconds == 60 { 2 } else { 1 };
+            assert_eq!((health.cycles, health.messages), (count, count));
+            assert_eq!(health.schedule_due, seconds < 60);
+        }
+    }
+}
+
+#[test]
+fn priority_orders_preflight_and_publication_with_stable_ties() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    data["ticks"].as_array_mut().unwrap().truncate(1);
+    data["rooms"][0]["priority"] = json!("low");
+    for slug in ["zeta", "beta"] {
+        let mut room = data["rooms"][0].clone();
+        room["priority"] = json!("high");
+        room["name"] = json!(slug);
+        room["slug"] = json!(slug);
+        room["chat_id"] = json!(slug);
+        data["rooms"].as_array_mut().unwrap().push(room);
+        let mut scan = data["ticks"][0]["scans"][0].clone();
+        scan["slug"] = json!(slug);
+        scan["observation"]["title"] = json!(slug);
+        scan["observation"]["id"] = json!(slug);
+        data["ticks"][0]["scans"].as_array_mut().unwrap().push(scan);
+    }
+    let mut bad = data.clone();
+    let scans = &mut bad["ticks"][0]["scans"];
+    scans[0]["observation"]["focused"] = json!(false);
+    scans[1]["observation"]["protected_dialog"] = json!(true);
+    scans[2]["observation"]["accessibility"] = json!(false);
+    recording(&root, &bad);
+    assert_eq!(run(&root, Doctor).unwrap_err(), Error::Protected);
+    recording(&root, &data);
+    run(&root, Resume).unwrap();
+    fs::create_dir(root.join("bus/messages")).unwrap();
+    let link = root.join("bus/messages/beta");
+    symlink(root.join("local"), &link).unwrap();
+    assert_eq!(run(&root, Once).unwrap_err(), Error::Isolation);
+    assert!(root.join("bus/messages/zeta/2026-01-10").is_dir());
+    assert!(!root.join(MESSAGE).exists());
+    fs::remove_file(link).unwrap();
+    assert_eq!(run(&root, Once).unwrap().messages, 3);
+}
+
+#[test]
 fn a_block_does_not_consume_the_daily_slot_and_success_does() {
     let (_tmp, root) = setup();
     let mut data = read(&root, INPUT);
@@ -366,6 +446,7 @@ fn paused_once_recovers_only_a_manual_intent() {
             assert_eq!(run(&root, Once).unwrap_err(), Error::Paused);
             assert!(run(&root, Status).unwrap().pending);
             run(&root, Resume).unwrap();
+            assert_eq!(run(&root, Once).unwrap_err(), Error::RetryLater);
             assert!(!run(&root, Run).unwrap().pending);
         } else {
             let recovered = run(&root, Once).unwrap();

@@ -93,8 +93,11 @@ impl Claims {
     }
 
     pub fn due(&self, schedule: &Schedule, now_ms: u64, manual: bool) -> Result<bool> {
-        let scheduled = self.scheduled(schedule, now_ms)?;
-        Ok(self.available(now_ms) && (manual || (!self.paused && scheduled)))
+        if manual {
+            self.check(now_ms)?;
+            return Ok(true);
+        }
+        Ok(self.scheduled(schedule, now_ms)? && !self.paused && self.available(now_ms))
     }
 
     pub fn blocked(&mut self, now_ms: u64) -> Result<()> {
@@ -115,12 +118,14 @@ impl Claims {
         if !self.due(schedule, now_ms, manual)? {
             return Err(Error::Invalid);
         }
-        // A manual cycle shares retry limits but never moves either schedule.
-        if !manual {
-            match schedule {
-                Schedule::Daily { .. } => self.daily_ms = Some(now_ms),
-                Schedule::Interval { .. } => self.interval_ms = Some(now_ms),
-            }
+        // Progress.last_tick_ms tracks both modes. These timestamps and
+        // the retry counter belong exclusively to the scheduler.
+        if manual {
+            return Ok(());
+        }
+        match schedule {
+            Schedule::Daily { .. } => self.daily_ms = Some(now_ms),
+            Schedule::Interval { .. } => self.interval_ms = Some(now_ms),
         }
         self.last_ms = now_ms;
         self.blocks = 0;
@@ -166,8 +171,12 @@ mod tests {
             c = restart(&c);
             assert!(c.scheduled(&s, now).unwrap());
             now += wait * MINUTE;
-            assert!(!c.due(&s, now - 1, true).unwrap());
-            assert_eq!(c.claim(&s, now - 1, true), Err(Error::Invalid));
+            if c.last_ms > 0 {
+                assert_eq!(c.due(&s, c.last_ms - 1, true), Err(Error::Clock));
+            }
+            assert!(c.due(&s, now - 1, true).unwrap());
+            c.claim(&s, now - 1, true).unwrap();
+            assert!(!restart(&c).due(&s, now - 1, false).unwrap());
         }
         c.paused = true;
         assert!(c.scheduled(&s, now).unwrap());

@@ -890,8 +890,13 @@ Both leave the fixture unchanged. `once` requests one manual tick and
 and one message. Repeating `run` preserves the single published envelope.
 `pause` and `resume` persist the scheduling setting. While paused, `run`
 only publishes heartbeats. Explicit `once` still collects without resuming
-or claiming a daily or interval slot. Retry delays still apply. Recover
-a pending scheduled batch with `resume` and `run` before manual collection. The lock serializes controls and collection.
+or claiming a daily or interval slot. Scheduled retry delays neither block
+manual attempts nor change when they succeed or fail. A pending manual
+batch can be retried with `once`. Recover a pending scheduled batch with
+`run` (after `resume` if paused) before manual collection. The lock
+serializes controls and collection. Preflight and publication process
+managed rooms from high to medium to low priority, in configuration
+order within each priority.
 Append later synthetic ticks to exercise more cycles. Send permission in
 the room registry is preserved independently. Sending, file Save and
 operator HTTP access are unavailable.

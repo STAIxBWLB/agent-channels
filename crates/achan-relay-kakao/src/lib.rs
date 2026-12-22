@@ -148,7 +148,7 @@ impl Error {
             ),
             RetryLater => (
                 "retry_later",
-                "Retry delay active. Wait for the next eligible tick.",
+                "Scheduled batch pending. Run to recover it before a manual cycle.",
             ),
             Registry => (
                 "registry",

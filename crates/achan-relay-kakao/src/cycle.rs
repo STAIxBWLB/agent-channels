@@ -87,6 +87,21 @@ fn time(ms: u64) -> Result<String> {
 }
 
 impl Runtime {
+    fn managed_rooms(&self) -> Vec<(usize, &Room)> {
+        let mut rooms: Vec<_> = self
+            .rooms
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.managed)
+            .collect();
+        rooms.sort_by_key(|(_, room)| match room.priority.as_str() {
+            "high" => 0,
+            "medium" => 1,
+            _ => 2,
+        });
+        rooms
+    }
+
     fn load(root: &Path) -> Result<Self> {
         let bytes = read(&root.join("local/runtime.json"))?.ok_or(Error::Recording)?;
         let config: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Recording)?;
@@ -208,7 +223,7 @@ fn preflight(
     let mut selection = Selection(Vec::new());
     let mut first = None;
     let mut count = 0;
-    for room in config.rooms.iter().filter(|r| r.managed) {
+    for (_, room) in config.managed_rooms() {
         let mut observe = || {
             let scan = tick.scan(room)?;
             let target = Target {
@@ -348,9 +363,6 @@ impl Relay<'_> {
         let manual = state.pending.as_ref().map_or(self.manual, |p| p.manual);
         // A paused run only emits heartbeats, even with a manual intent on disk.
         if (!self.manual && state.claims.paused) || !state.claims.due(schedule, at, manual)? {
-            if self.manual {
-                return Err(Error::RetryLater);
-            }
             state.last_tick_ms = at;
             state.heartbeat(schedule, at)?;
             state.finish(session, &mut || Ok(()))?;
@@ -362,7 +374,9 @@ impl Relay<'_> {
             Err((reason, failed)) => {
                 if state.pending.is_none() {
                     let mut blocked = state.clone();
-                    blocked.claims.blocked(at)?;
+                    if !manual {
+                        blocked.claims.blocked(at)?;
+                    }
                     blocked.last_tick_ms = at;
                     blocked.health.failed_rooms = failed;
                     blocked.health.ready = false;
@@ -379,16 +393,24 @@ impl Relay<'_> {
         let mut next = state.clone();
         let mut batch = Vec::new();
         let mut truncated = 0;
-        for room in self.config.rooms.iter().filter(|r| r.managed) {
+        // Preserve the config-order fingerprint of existing pending batches.
+        let mut ranges = vec![0..0; self.config.rooms.len()];
+        for (index, room) in self.config.managed_rooms() {
             let rows = &tick.scan(room)?.rows;
             let (events, gap) =
                 messages::normalize(&room.name, &room.slug, &captured, rows, &mut next.dedupe)?;
             truncated += usize::from(gap);
-            for event in events {
-                batch.push((room, event));
-            }
+            let start = batch.len();
+            batch.extend(events.into_iter().map(|event| (room, event)));
+            ranges[index] = start..batch.len();
         }
-        let fingerprint = digest(&batch.iter().map(|(_, e)| &e.envelope).collect::<Vec<_>>())?;
+        let fingerprint = digest(
+            &ranges
+                .into_iter()
+                .flatten()
+                .map(|i| &batch[i].1.envelope)
+                .collect::<Vec<_>>(),
+        )?;
         let mut guard = || selection.check(clock);
         if let Some(pending) = &state.pending {
             if pending.at_ms != at || pending.digest != fingerprint {
@@ -507,8 +529,12 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
         return Ok(state.health);
     }
     // Never replace an unfinished scheduled batch with a manual one.
-    if state.claims.paused && action == Once && state.pending.as_ref().is_some_and(|p| !p.manual) {
-        return Err(Error::Paused);
+    if action == Once && state.pending.as_ref().is_some_and(|p| !p.manual) {
+        return Err(if state.claims.paused {
+            Error::Paused
+        } else {
+            Error::RetryLater
+        });
     }
     if pending.is_none() && upcoming.is_none() && action == Once {
         return Err(Error::Exhausted);
