@@ -377,12 +377,15 @@ impl Relay<'_> {
             }
         };
         let captured = time(at)?;
+        // Stage suppressed IDs with the completed cycle only. A pending
+        // replay must still normalize against the original ring.
+        let mut next = state.clone();
         let mut batch = Vec::new();
         let mut truncated = 0;
         for room in self.config.rooms.iter().filter(|r| r.managed) {
             let rows = &tick.scan(room)?.rows;
             let (events, gap) =
-                messages::normalize(&room.name, &room.slug, &captured, rows, &state.dedupe)?;
+                messages::normalize(&room.name, &room.slug, &captured, rows, &mut next.dedupe)?;
             truncated += usize::from(gap);
             for event in events {
                 batch.push((room, event));
@@ -415,7 +418,6 @@ impl Relay<'_> {
             false,
             &mut guard,
         )?;
-        let mut next = state.clone();
         for (room, event) in &batch {
             let path = session
                 .bus()

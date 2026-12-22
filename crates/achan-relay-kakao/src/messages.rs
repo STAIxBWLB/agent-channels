@@ -65,7 +65,7 @@ pub(crate) fn normalize(
     slug: &str,
     captured_at: &str,
     rows: &[Row],
-    state: &RelayState,
+    state: &mut RelayState,
 ) -> Result<(Vec<Event>, bool)> {
     let captured = timestamp(captured_at)?;
     let mark = state
@@ -77,6 +77,7 @@ pub(crate) fn normalize(
     let mut occurrences = BTreeMap::new();
     let mut ids = BTreeSet::new();
     let mut events = Vec::new();
+    let mut suppressed = Vec::new();
     let mut clipped = false;
     let mut overlap = false;
     for (i, row) in rows.iter().enumerate() {
@@ -121,7 +122,12 @@ pub(crate) fn normalize(
         if !ids.insert(hash.clone()) {
             return Err(Error::Conflict);
         }
-        if seen || old {
+        if seen {
+            continue;
+        }
+        if old {
+            // An undated row can later be estimated above the same mark.
+            suppressed.push(hash);
             continue;
         }
         let whole = row.expanded.as_deref().filter(|s| !s.trim().is_empty());
@@ -142,6 +148,10 @@ pub(crate) fn normalize(
             envelope,
             sent_at: row.sent_at.clone(),
         });
+    }
+    // Delay eviction until all rows have seen the same pre-scan ring.
+    for hash in suppressed {
+        remember(&mut state.rings, room, hash);
     }
     let gap = clipped || (rows.len() >= WINDOW && mark.is_some() && !overlap);
     Ok((events, gap))
@@ -178,12 +188,16 @@ pub(crate) fn record(
         }
         &mut state.retry
     };
+    remember(history, room, event.hash.clone());
+    Ok(())
+}
+
+fn remember(history: &mut BTreeMap<String, Vec<String>>, room: &str, hash: String) {
     let list = history.entry(room.to_owned()).or_default();
-    if !list.contains(&event.hash) {
-        list.insert(0, event.hash.clone());
+    if !list.contains(&hash) {
+        list.insert(0, hash);
         list.truncate(HISTORY);
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -201,7 +215,7 @@ mod tests {
     }
 
     fn read(rows: &[Row], state: &RelayState) -> (Vec<Event>, bool) {
-        normalize(ROOM, "alpha", NOW, rows, state).unwrap()
+        normalize(ROOM, "alpha", NOW, rows, &mut state.clone()).unwrap()
     }
 
     #[test]
@@ -326,8 +340,18 @@ mod tests {
         }
         assert_eq!(state.rings[ROOM].len(), 200);
         assert!(!state.rings[ROOM].contains(&initial[0].hash));
-        assert!(read(std::slice::from_ref(&old), &state).0.is_empty());
-        let (other, _) = normalize("Fixture B", "beta", NOW, &[old], &state).unwrap();
+        // Remembering the suppressed ID evicts the oldest hash only after
+        // the rest of this scan has checked it.
+        let oldest = Row {
+            text: "fixture-0-0".into(),
+            ..row()
+        };
+        let (events, _) =
+            normalize(ROOM, "alpha", NOW, &[old.clone(), oldest], &mut state).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(state.rings[ROOM].len(), HISTORY);
+        assert_eq!(state.rings[ROOM][0], initial[0].hash);
+        let (other, _) = normalize("Fixture B", "beta", NOW, &[old], &mut state).unwrap();
         assert_eq!(other.len(), 1);
         assert_ne!(other[0].hash, initial[0].hash);
     }
@@ -350,11 +374,11 @@ mod tests {
 
     #[test]
     fn refuse_future_dates_and_ambiguous_id_inputs() {
-        let state = RelayState::default();
+        let mut state = RelayState::default();
         let mut bad = row();
         bad.sent_at = "2026-01-10T11:45:03+09:00".into();
         assert!(matches!(
-            normalize(ROOM, "alpha", NOW, &[bad], &state),
+            normalize(ROOM, "alpha", NOW, &[bad], &mut state),
             Err(Error::Invalid)
         ));
         let mut a = row();
@@ -362,7 +386,7 @@ mod tests {
         a.sender.push_str("|detail");
         b.text = format!("detail|{}", b.text);
         assert!(matches!(
-            normalize(ROOM, "alpha", NOW, &[a, b], &state),
+            normalize(ROOM, "alpha", NOW, &[a, b], &mut state),
             Err(Error::Conflict)
         ));
     }

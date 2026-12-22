@@ -88,6 +88,47 @@ fn restart_replays_each_tick_once_and_the_reader_imports_one_message() {
 }
 
 #[test]
+fn a_mark_suppressed_undated_message_is_not_filed_once_above_the_mark() {
+    let (_tmp, root) = setup();
+    let mut input = read(&root, INPUT);
+    let mut later = input["ticks"][1].clone();
+    let row = &mut input["ticks"][1]["scans"][0]["rows"][0];
+    row["time_raw"] = json!("");
+    row["sent_at_estimated"] = json!(true);
+    row["sent_at"] = json!("2026-01-10T11:39:00+09:00");
+    let mut shifted = row.clone();
+    shifted["sent_at"] = json!("2026-01-10T11:42:00+09:00");
+    recording(&root, &input);
+    let first = run(&root, Run).unwrap();
+    assert_eq!((first.cycles, first.messages), (2, 1));
+    let saved = read(&root, "local/dedupe.json");
+    assert_eq!(
+        saved["high_water"]["Fixture A"],
+        "2026-01-10T11:40:00+09:00"
+    );
+
+    let at = later["at_ms"].as_i64().unwrap() + 60_000;
+    later["at_ms"] = json!(at);
+    let scan = &mut later["scans"][0];
+    scan["scan_id"] = json!(3);
+    scan["observation"]["scan_id"] = json!(3);
+    scan["observation"]["observed_ms"] = json!(at - 100);
+    scan["rows"][0] = shifted;
+    input["ticks"].as_array_mut().unwrap().push(later);
+    recording(&root, &input);
+    let after = run(&root, Run).unwrap();
+    assert_eq!((after.cycles, after.messages), (3, 1));
+    assert_eq!(saved["rings"]["Fixture A"].as_array().unwrap().len(), 2);
+    assert_eq!(read(&root, "local/dedupe.json"), saved);
+    assert_eq!(
+        fs::read_dir(root.join(MESSAGE).parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn pause_keeps_the_heartbeat_current_until_a_new_tick_after_resume() {
     let (_tmp, root) = setup();
     let mut input = read(&root, INPUT);

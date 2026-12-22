@@ -887,6 +887,8 @@ numbers within the window. Expansion uses the preview ID and a failed
 expansion retains the preview with `text_truncated`. A clipped window or
 missing overlap can raise `truncated_last_cycle`. The checkpoint keeps
 200 recent hashes per room, high-water timestamps and retry exceptions.
+A completed scan also remembers IDs suppressed below the high-water
+mark. A later estimate above the mark cannot republish a retained ID.
 `local/progress.json` records the pending batch before publication and
 commits progress last. `local/dedupe.json` is a derived copy. After an
 interrupted publication, restore the original recording, verify the
