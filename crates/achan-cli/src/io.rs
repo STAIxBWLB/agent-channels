@@ -183,6 +183,9 @@ fn recorded(result: read::Result<read::Report>, report: &mut Report) -> (Value, 
             Some(Timeout | OutputLimit | Runner) => {
                 "Check the recorded page size and helper limits."
             }
+            Some(DownloadDigest) => {
+                "Verify the provider download and its SHA-256, then retry with a corrected recording."
+            }
             Some(Digest) => {
                 "Check integrity. Restore the verified checkpoint, history and artifacts together."
             }

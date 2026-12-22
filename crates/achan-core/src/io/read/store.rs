@@ -3,7 +3,7 @@
 use super::*;
 use crate::{Drop, Outcome, import::create_dir};
 use sha2::{Digest, Sha256};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, time::SystemTime};
 
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -76,6 +76,18 @@ struct Pages {
     cache: RefCell<BTreeMap<String, Rc<ReceiptHistory>>>,
 }
 
+#[cfg(test)]
+thread_local! { static PAGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+// NamedTempFile::new_in in compare::publish_bytes uses tempfile's
+// default prefix and six random ASCII alphanumerics. Fail closed on drift.
+fn stale_temp(name: &str, metadata: &std::fs::Metadata, locked_at: SystemTime) -> bool {
+    name.strip_prefix(".tmp").is_some_and(|suffix| {
+        suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+    }) && metadata.is_file()
+        && metadata.modified().is_ok_and(|time| time < locked_at)
+}
+
 impl Pages {
     fn read(&self, hash: &str) -> Result<Rc<ReceiptHistory>> {
         if let Some(page) = self.cache.borrow().get(hash) {
@@ -84,6 +96,8 @@ impl Pages {
         if !valid_digest(hash) {
             return Err(Error::Conflict);
         }
+        #[cfg(test)]
+        PAGE_READS.set(PAGE_READS.get() + 1);
         let file = self.dir.join(hash);
         let bytes = compare::read(&file).map_err(|failure| {
             // Only confirmed absence is a broken reference. Preserve link
@@ -167,7 +181,7 @@ impl Pages {
         Ok(seen.into_keys().collect())
     }
 
-    fn prune(&self, previous: Option<&str>, committed: &str) -> Result<()> {
+    fn prune(&self, previous: Option<&str>, committed: &str, locked_at: SystemTime) -> Result<()> {
         use std::fs;
         // The cache was populated before publication and cannot attest to
         // files on disk after an interruption or an external restore.
@@ -175,10 +189,22 @@ impl Pages {
         let roots = [committed, previous.unwrap_or(committed)];
         let live = self.reachable(&roots)?;
         let mut obsolete = Vec::new();
+        let mut temps = Vec::new();
         for entry in fs::read_dir(&self.dir).map_err(|_| Error::Storage)? {
             let entry = entry.map_err(|_| Error::Storage)?;
             let hash = entry.file_name().into_string().map_err(|_| Error::Unsafe)?;
-            if !entry.file_type().map_err(|_| Error::Storage)?.is_file() || !valid_digest(&hash) {
+            if !entry.file_type().map_err(|_| Error::Storage)?.is_file() {
+                return Err(Error::Unsafe);
+            }
+            if !valid_digest(&hash) {
+                if stale_temp(
+                    &hash,
+                    &entry.metadata().map_err(|_| Error::Storage)?,
+                    locked_at,
+                ) {
+                    temps.push(hash);
+                    continue;
+                }
                 return Err(Error::Unsafe);
             }
             if live.contains(&hash) {
@@ -191,6 +217,15 @@ impl Pages {
             }
             obsolete.push(hash);
         }
+        for name in &temps {
+            let path = self.dir.join(name);
+            check_path(&path).map_err(|_| Error::Unsafe)?;
+            let meta = path.symlink_metadata().map_err(|_| Error::Storage)?;
+            if !stale_temp(name, &meta, locked_at) {
+                return Err(Error::Unsafe);
+            }
+            fs::remove_file(path).map_err(|_| Error::Storage)?;
+        }
         for hash in &obsolete {
             let path = self.dir.join(hash);
             if sha(&compare::read(&path)?) != *hash {
@@ -198,7 +233,7 @@ impl Pages {
             }
             fs::remove_file(path).map_err(|_| Error::Storage)?;
         }
-        if !obsolete.is_empty() {
+        if !obsolete.is_empty() || !temps.is_empty() {
             crate::import::sync_dir(&self.dir).map_err(|_| Error::Storage)?;
         }
         Ok(())
@@ -271,6 +306,8 @@ struct Progress {
     latest: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sweep_in: Option<u64>,
     #[serde(skip)]
     pages: Pages,
     checksum: String,
@@ -368,6 +405,24 @@ impl Progress {
             }
         }
         Ok(added)
+    }
+
+    // Amortize a complete verification across changes. A countdown is
+    // only a scheduling hint, never evidence that a page is safe to unlink.
+    fn sweep_due(&mut self) -> bool {
+        if let Some(left) = self.sweep_in {
+            self.sweep_in = left.checked_sub(1).filter(|n| *n > 0);
+            return false;
+        }
+        let Ok(mut entries) = std::fs::read_dir(&self.pages.dir) else {
+            return false;
+        };
+        let Ok(files) = entries.try_fold(0_u64, |n, entry| entry.map(|_| n + 1)) else {
+            return false;
+        };
+        let skip = files / 64;
+        self.sweep_in = (skip > 0).then_some(skip);
+        true
     }
 
     fn publish_history(&mut self, step: &impl Fn(&str) -> Result<()>) -> Result<()> {
@@ -595,7 +650,10 @@ impl Batch {
                 };
                 item
             } else {
-                records::normalize(source, &row)?
+                records::normalize(source, &row).map_err(|e| match e {
+                    Error::Digest => Error::DownloadDigest,
+                    other => other,
+                })?
             };
             let id = env["message"]["id"].as_str().ok_or(Error::Invalid)?;
             let handle = compare::digest((&scope, id));
@@ -732,6 +790,7 @@ impl Batch {
         session: &Session,
         s: &Source,
         managed: bool,
+        locked_at: SystemTime,
         step: &impl Fn(&str) -> Result<()>,
     ) -> Result<SourceResult> {
         let mut state = Progress::load(session, &self.scope, managed)?;
@@ -784,6 +843,7 @@ impl Batch {
         }
         let previous = state.history.clone();
         state.publish_history(step)?;
+        let sweep = state.history != previous && state.sweep_due();
         state.checksum = compare::digest(&state);
         let bytes = encoded(&state)?;
         for item in artifacts {
@@ -803,12 +863,12 @@ impl Batch {
         compare::publish_bytes(&checkpoint, &bytes, || Ok(()))?;
         step("checkpoint")?;
         if let Some(root) = state.history.as_deref()
-            && previous.as_deref() != Some(root)
+            && sweep
             && compare::read(&checkpoint).is_ok_and(|saved| saved == bytes)
         {
             // The checkpoint is already committed. Cleanup is best effort
             // within this scope and must never make the caller retry intake.
-            let _ = state.pages.prune(previous.as_deref(), root);
+            let _ = state.pages.prune(previous.as_deref(), root, locked_at);
         }
         Ok(report)
     }
@@ -962,7 +1022,10 @@ mod history_tests {
         let missing = pages.dir.join(&other);
         let backup = fs::read(&missing).unwrap();
         fs::remove_file(&missing).unwrap();
-        assert_eq!(pages.prune(None, &root), Err(Error::Digest));
+        assert_eq!(
+            pages.prune(None, &root, SystemTime::now()),
+            Err(Error::Digest)
+        );
         assert!(pages.dir.join(&orphan).exists());
         fs::write(missing, backup).unwrap();
         let invalid = pages
@@ -971,10 +1034,13 @@ mod history_tests {
                 other,
             )])))
             .unwrap();
-        assert_eq!(pages.prune(None, &root), Err(Error::Conflict));
+        assert_eq!(
+            pages.prune(None, &root, SystemTime::now()),
+            Err(Error::Conflict)
+        );
         assert!(pages.dir.join(&orphan).exists());
         fs::remove_file(pages.dir.join(invalid)).unwrap();
-        pages.prune(None, &root).unwrap();
+        pages.prune(None, &root, SystemTime::now()).unwrap();
         assert!(!pages.dir.join(&orphan).exists());
         assert!(pages.dir.join(previous).is_file());
     }
@@ -994,6 +1060,77 @@ mod history_tests {
         .unwrap();
         assert!(tasks(root, managed).ok);
         (session, scope)
+    }
+
+    #[test]
+    fn read_cleanup_recovers_writer_temp_only_after_a_complete_walk() {
+        let tmp = fixture_for("tasks.list");
+        let root = tmp.path();
+        let (session, scope) = seed_history(root, true);
+        let state = Progress::load(&session, &scope, true).unwrap();
+        let dir = state.pages.dir;
+        let old = dir.join(state.history.unwrap());
+        let (file, stale) = tempfile::NamedTempFile::new_in(&dir)
+            .unwrap()
+            .keep()
+            .unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        drop(file);
+        let unknown = dir.join(".tmpABC12!");
+        fs::write(&unknown, b"foreign").unwrap();
+        change_task_status(root, "completed");
+        assert!(tasks(root, true).ok);
+        assert!(stale.exists() && unknown.exists());
+        fs::remove_file(unknown).unwrap();
+        let recent = dir.join(".tmp123abc");
+        fs::File::create(&recent)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+            .unwrap();
+        change_task_status(root, "archived");
+        assert!(tasks(root, true).ok);
+        assert!(recent.exists() && stale.exists() && old.exists());
+        fs::remove_file(recent).unwrap();
+        change_task_status(root, "pending");
+        assert!(tasks(root, true).ok);
+        assert!(!stale.exists() && !old.exists());
+    }
+
+    #[test]
+    fn read_large_history_batches_full_sweeps() {
+        let tmp = fixture_for("tasks.list");
+        let root = tmp.path();
+        let (session, scope) = seed_history(root, true);
+        let mut state = Progress::load(&session, &scope, true).unwrap();
+        for i in INLINE_LIMIT..10000 {
+            state.receipts.insert(sha(&i.to_be_bytes()), "b".repeat(64));
+        }
+        state.publish_history(&|_| Ok(())).unwrap();
+        state.checksum = compare::digest(&state);
+        fs::write(
+            Progress::path(&session, &scope, true),
+            encoded(&state).unwrap(),
+        )
+        .unwrap();
+        let old = state.pages.dir.join(state.history.unwrap());
+        let pages = fs::read_dir(&state.pages.dir).unwrap().count();
+        assert!(pages > 256);
+        change_task_status(root, "completed");
+        assert!(tasks(root, true).ok);
+        PAGE_READS.set(0);
+        change_task_status(root, "archived");
+        assert!(tasks(root, true).ok);
+        let reads = PAGE_READS.get();
+        assert!(old.exists());
+        assert!(reads < 32, "{reads} page reads for {pages} files");
+        for i in 0..10 {
+            if !old.exists() {
+                break;
+            }
+            change_task_status(root, &format!("status{i}"));
+            assert!(tasks(root, true).ok);
+        }
+        assert!(!old.exists());
     }
 
     #[test]
