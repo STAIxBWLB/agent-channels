@@ -94,8 +94,10 @@ mod macos {
         assert!(!root.join("bus/messages").exists());
         assert_eq!(action(&root, "pause", 0)["paused"], true);
         assert_eq!(action(&root, "status", 0)["paused"], true);
+        let manual = action(&root, "once", 0);
+        assert_eq!(manual["messages"], 1);
+        assert_eq!(manual["paused"], true);
         assert_eq!(action(&root, "resume", 0)["paused"], false);
-        assert_eq!(action(&root, "once", 0)["messages"], 1);
         action(&root, "run", 0);
         assert!(root.join("bus/status/relay.json").is_file());
         let text = invoke(&root, &["relay", "kakao", "status"], 0);

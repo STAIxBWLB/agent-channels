@@ -874,8 +874,10 @@ target/debug/achan --workspace "$copy" relay kakao status --json
 Both leave the fixture unchanged. `once` requests one manual tick and
 `run` consumes the remaining recorded ticks, then exits. Expect two cycles
 and one message. Repeating `run` preserves the single published envelope.
-`pause` and `resume` persist the collection setting. While paused, ticks
-still publish heartbeats. The lock serializes controls and collection.
+`pause` and `resume` persist the scheduling setting. While paused, `run`
+only publishes heartbeats. Explicit `once` still collects without resuming
+or claiming a daily or interval slot. Retry delays still apply. Recover
+a pending scheduled batch with `resume` and `run` before manual collection. The lock serializes controls and collection.
 Append later synthetic ticks to exercise more cycles. Send permission in
 the room registry is preserved independently. Sending, file Save and
 operator HTTP access are unavailable.

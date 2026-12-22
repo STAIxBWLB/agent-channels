@@ -89,12 +89,12 @@ impl Claims {
 
     // check() must succeed before either subtraction or indexing.
     fn available(&self, now_ms: u64) -> bool {
-        !self.paused && now_ms - self.last_ms >= RETRY_MINUTES[self.blocks] * MINUTE
+        now_ms - self.last_ms >= RETRY_MINUTES[self.blocks] * MINUTE
     }
 
     pub fn due(&self, schedule: &Schedule, now_ms: u64, manual: bool) -> Result<bool> {
         let scheduled = self.scheduled(schedule, now_ms)?;
-        Ok(self.available(now_ms) && (scheduled || manual))
+        Ok(self.available(now_ms) && (manual || (!self.paused && scheduled)))
     }
 
     pub fn blocked(&mut self, now_ms: u64) -> Result<()> {
@@ -112,12 +112,11 @@ impl Claims {
     }
 
     pub fn claim(&mut self, schedule: &Schedule, now_ms: u64, manual: bool) -> Result<()> {
-        let scheduled = self.scheduled(schedule, now_ms)?;
-        if !(self.available(now_ms) && (scheduled || manual)) {
+        if !self.due(schedule, now_ms, manual)? {
             return Err(Error::Invalid);
         }
-        // A manual request can also serve the current scheduled slot.
-        if scheduled {
+        // A manual cycle shares retry limits but never moves either schedule.
+        if !manual {
             match schedule {
                 Schedule::Daily { .. } => self.daily_ms = Some(now_ms),
                 Schedule::Interval { .. } => self.interval_ms = Some(now_ms),
@@ -149,7 +148,8 @@ mod tests {
         assert!(c.due(&s, slot, false).unwrap());
         c.claim(&s, slot, true).unwrap();
         let mut c = restart(&c);
-        assert!(!c.due(&s, slot, false).unwrap());
+        assert!(c.due(&s, slot, false).unwrap());
+        c.claim(&s, slot, false).unwrap();
         c.claim(&s, slot + 1, true).unwrap();
         assert!(!c.due(&s, slot + 2, false).unwrap());
         assert!(c.due(&s, slot + 24 * 60 * MINUTE, false).unwrap());
@@ -171,7 +171,7 @@ mod tests {
         }
         c.paused = true;
         assert!(c.scheduled(&s, now).unwrap());
-        assert!(!restart(&c).due(&s, now, true).unwrap());
+        assert!(restart(&c).due(&s, now, true).unwrap());
         assert_eq!(c.claim(&s, now, false), Err(Error::Invalid));
         c.paused = false;
         c.claim(&s, now, false).unwrap();

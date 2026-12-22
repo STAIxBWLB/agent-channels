@@ -140,7 +140,7 @@ impl Error {
             ),
             Paused => (
                 "paused",
-                "Collection paused. Resume before requesting a manual cycle.",
+                "Scheduled batch pending. Resume and run to recover it before a manual cycle.",
             ),
             Exhausted => (
                 "exhausted",

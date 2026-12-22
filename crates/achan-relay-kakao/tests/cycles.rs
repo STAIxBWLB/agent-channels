@@ -209,6 +209,38 @@ fn recording(root: &Path, value: &Value) {
 }
 
 #[test]
+fn manual_once_leaves_due_schedule_for_new_messages() {
+    for schedule in [
+        json!({"mode":"daily","at":"11:40"}),
+        json!({"mode":"interval","seconds":600}),
+    ] {
+        let (_tmp, root) = setup();
+        let mut data = read(&root, INPUT);
+        data["schedule"] = schedule;
+        data["ticks"][1]["scans"][0]["rows"][0]["text"] = json!("SYNTHETIC_NEXT");
+        recording(&root, &data);
+        let manual = run(&root, Once).unwrap();
+        assert_eq!((manual.cycles, manual.messages), (1, 1));
+        let scheduled = run(&root, Run).unwrap();
+        assert_eq!((scheduled.cycles, scheduled.messages), (2, 2));
+        assert!(manual.schedule_due && !scheduled.schedule_due);
+    }
+}
+
+#[test]
+fn manual_once_while_paused_keeps_scheduled_ticks_paused() {
+    let (_tmp, root) = setup();
+    run(&root, Pause).unwrap();
+    let manual = run(&root, Once).unwrap();
+    assert_eq!((manual.cycles, manual.messages), (1, 1));
+    assert!(manual.paused && manual.schedule_due);
+    let paused = run(&root, Run).unwrap();
+    assert!(paused.paused && paused.schedule_due);
+    assert_eq!(paused.cycles, 1);
+    assert_eq!(read(&root, "bus/status/relay.json")["state"], "paused");
+}
+
+#[test]
 fn a_block_does_not_consume_the_daily_slot_and_success_does() {
     let (_tmp, root) = setup();
     let mut data = read(&root, INPUT);
@@ -266,10 +298,8 @@ fn no_daily_claim_or_pin_if_freshness_is_lost_before_install() {
     }
 }
 
-#[test]
-fn interrupted_publication_pins_the_batch_and_retries_without_a_second_message() {
-    let (_tmp, root) = setup();
-    let mut data = read(&root, INPUT);
+fn interrupt_publication(root: &Path, action: crate::RelayAction) -> Value {
+    let mut data = read(root, INPUT);
     let tick = &mut data["ticks"][0];
     let at = tick["at_ms"].as_u64().unwrap();
     // One post-observation sample, two samples at each of intent, registry
@@ -277,8 +307,16 @@ fn interrupted_publication_pins_the_batch_and_retries_without_a_second_message()
     let mut checks = vec![at; 7];
     checks.push(at + 5_000);
     tick["checks_ms"] = json!(checks);
-    recording(&root, &data);
-    assert_eq!(run(&root, Once).unwrap_err(), Error::Expired);
+    recording(root, &data);
+    assert_eq!(run(root, action).unwrap_err(), Error::Expired);
+    data["ticks"][0]["checks_ms"] = json!([]);
+    data
+}
+
+#[test]
+fn interrupted_publication_pins_the_batch_and_retries_without_a_second_message() {
+    let (_tmp, root) = setup();
+    let data = interrupt_publication(&root, Once);
     let original = fs::read(root.join(MESSAGE)).unwrap();
     let status = run(&root, Status).unwrap();
     assert!(status.pending && status.schedule_due);
@@ -291,7 +329,6 @@ fn interrupted_publication_pins_the_batch_and_retries_without_a_second_message()
             .len(),
         1
     );
-    data["ticks"][0]["checks_ms"] = json!([]);
     let mut changed = data.clone();
     changed["ticks"][0]["scans"][0]["rows"][0]["text"] = json!("PRIVATE_CHANGED");
     recording(&root, &changed);
@@ -315,6 +352,27 @@ fn interrupted_publication_pins_the_batch_and_retries_without_a_second_message()
         read(&root, "local/dedupe.json")["retry"]["Fixture A"],
         json!([])
     );
+}
+
+#[test]
+fn paused_once_recovers_only_a_manual_intent() {
+    for action in [Once, Run] {
+        let (_tmp, root) = setup();
+        let data = interrupt_publication(&root, action);
+        run(&root, Pause).unwrap();
+        recording(&root, &data);
+        assert!(run(&root, Run).unwrap().pending);
+        if action == Run {
+            assert_eq!(run(&root, Once).unwrap_err(), Error::Paused);
+            assert!(run(&root, Status).unwrap().pending);
+            run(&root, Resume).unwrap();
+            assert!(!run(&root, Run).unwrap().pending);
+        } else {
+            let recovered = run(&root, Once).unwrap();
+            assert!(recovered.paused && !recovered.pending && recovered.schedule_due);
+            assert_eq!((recovered.cycles, recovered.messages), (1, 1));
+        }
+    }
 }
 
 #[test]

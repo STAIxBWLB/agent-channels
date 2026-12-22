@@ -346,13 +346,10 @@ impl Relay<'_> {
         let session = self.session;
         let state = &mut *self.state;
         let manual = state.pending.as_ref().map_or(self.manual, |p| p.manual);
-        if !state.claims.due(schedule, at, manual)? {
+        // A paused run only emits heartbeats, even with a manual intent on disk.
+        if (!self.manual && state.claims.paused) || !state.claims.due(schedule, at, manual)? {
             if self.manual {
-                return Err(if state.claims.paused {
-                    Error::Paused
-                } else {
-                    Error::RetryLater
-                });
+                return Err(Error::RetryLater);
             }
             state.last_tick_ms = at;
             state.heartbeat(schedule, at)?;
@@ -509,7 +506,8 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
         state.finish(&session, &mut || Ok(()))?;
         return Ok(state.health);
     }
-    if state.claims.paused && action == Once {
+    // Never replace an unfinished scheduled batch with a manual one.
+    if state.claims.paused && action == Once && state.pending.as_ref().is_some_and(|p| !p.manual) {
         return Err(Error::Paused);
     }
     if pending.is_none() && upcoming.is_none() && action == Once {
@@ -519,7 +517,7 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
         state.save(&session, &mut || Ok(()))?;
     }
     let mut blocked = None;
-    let retry = pending.filter(|_| !state.claims.paused);
+    let retry = pending.filter(|_| !state.claims.paused || action == Once);
     let ticks = config.ticks[start..]
         .iter()
         .filter(|tick| retry.is_none_or(|t| tick.at_ms > t.at_ms));
