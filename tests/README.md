@@ -227,7 +227,8 @@ back the intake just saved.
   writer, such as a file sync tool, before collecting again.
 - `mismatch`: every page the checkpoint needs passed, but another file with
   a page name failed its check. Move aside files whose SHA-256 differs from
-  their name. If all match, move aside the file that is not a receipt page.
+  their name. If all match, move aside any file that `achan` did not write,
+  including a valid page saved with different JSON spacing.
 - Any other cause: a page the checkpoint needs is missing or damaged.
   Restore only that page from a backup. Its name is the SHA-256 of its bytes.
 
