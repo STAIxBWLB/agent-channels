@@ -9,6 +9,11 @@ use std::{
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum Action {
+    #[serde(rename = "test_send")]
+    TestSend {
+        id: String,
+        revision: String,
+    },
     Status {},
     Scan {},
     Register {
@@ -84,6 +89,7 @@ impl Operator<'_> {
             | Pause { revision }
             | Resume { revision }
             | Once { revision }
+            | TestSend { revision, .. }
             | Run { revision } => {
                 if digest(&state)? != *revision {
                     return Err(Error::StaleRevision);
@@ -128,6 +134,7 @@ impl Operator<'_> {
                         };
                         state.overrides.insert(slug.clone(), priority);
                     }
+                    TestSend { .. } => {}
                     Pause { .. } => command = Some(RelayAction::Pause),
                     Resume { .. } => command = Some(RelayAction::Resume),
                     Once { .. } => command = Some(RelayAction::Once),
@@ -135,7 +142,10 @@ impl Operator<'_> {
                     _ => unreachable!(),
                 }
                 state.save(self.session, &mut || Ok(()))?;
-                if let Some(command) = command {
+                // Consume the revision before dispatch, even if the reply is lost.
+                if let TestSend { id, .. } = &action {
+                    reply["queue"] = json!(super::queue::dispatch(self.session, id)?);
+                } else if let Some(command) = command {
                     apply(&config, state, Some(self.session), command)?;
                 }
                 config = Runtime::load(self.root)?;
@@ -449,6 +459,36 @@ mod tests {
     }
 
     #[test]
+    fn relay_panel_queue_checks_the_same_switch_and_claim_as_dispatch() {
+        let (_sender, relay, _keys, id) = crate::queue_tests::setup();
+        let session = Session::acquire(relay.path()).unwrap();
+        let op = Operator {
+            root: relay.path(),
+            session: &session,
+        };
+        let attempt = || {
+            let status = op.dispatch(Action::Status {}).unwrap();
+            op.dispatch(Action::TestSend {
+                id: id.clone(),
+                revision: status["revision"].as_str().unwrap().into(),
+            })
+            .unwrap()
+        };
+        let file = session.local().join("queue.json");
+        let original = fs::read(&file).unwrap();
+        let mut disabled: Value = serde_json::from_slice(&original).unwrap();
+        disabled["enabled"] = json!(false);
+        fs::write(&file, disabled.to_string()).unwrap();
+        assert_eq!(attempt()["queue"], "not_authorized");
+        fs::write(&file, original).unwrap();
+        assert_eq!(attempt()["queue"], "recorded");
+        assert_eq!(
+            crate::dispatch(&session, &id),
+            Ok(crate::QueueStatus::Recorded)
+        );
+    }
+
+    #[test]
     fn relay_http_auth_origin_and_command_allowlist() {
         let (_tmp, root) = fixture();
         assert!(matches!(
@@ -494,6 +534,25 @@ mod tests {
             assert!(send(TOKEN, "", json!({"action":action})).is_err());
         }
         assert!(!root.join("local/progress.json").exists());
+        let test = json!({
+            "action":"test_send", "id":"11223344-5566-4788-99aa-bbccddeeff00",
+            "revision":info["revision"]
+        });
+        assert!(send("bad", "", test.clone()).is_err());
+        for field in ["text", "approval", "target"] {
+            let mut extra = test.clone();
+            extra[field] = json!("forbidden");
+            assert!(send(TOKEN, "", extra).is_err());
+        }
+        assert!(!root.join("local/progress.json").exists());
+        let queued = send(TOKEN, "", test.clone()).unwrap();
+        assert_eq!(queued["queue"], "pending");
+        assert_ne!(queued["revision"], info["revision"]);
+        assert_eq!(
+            send(TOKEN, "", test).unwrap_err()["error"],
+            "stale_revision"
+        );
+        let pause = json!({"action":"pause","revision":queued["revision"]});
         let paused = send(TOKEN, "", pause.clone()).unwrap();
         assert_eq!(paused["health"]["paused"], true);
         let stale = send(TOKEN, "", pause).unwrap_err();

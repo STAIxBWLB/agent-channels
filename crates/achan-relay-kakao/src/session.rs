@@ -236,6 +236,16 @@ pub struct Session {
     pub(crate) locks: [File; 2],
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        // A concurrent verifier can briefly inherit these descriptors
+        // between fork and exec. Release our locks at the session boundary.
+        for file in &self.locks {
+            let _ = file.unlock();
+        }
+    }
+}
+
 impl Session {
     /// Check an uninitialized copy or verify its existing evidence without
     /// taking ownership, creating a binding, or upgrading a v1 binding.

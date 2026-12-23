@@ -375,7 +375,7 @@ fn kakao_refuses_any_attachment_before_and_after_approval() {
 
 #[test]
 fn two_senders_leave_one_stable_receipt_even_after_approval_removal() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     f.approved();
     let first = f
         .command("send", FILE)
@@ -396,6 +396,10 @@ fn two_senders_leave_one_stable_receipt_even_after_approval_removal() {
     assert!(receipt.is_object());
     fs::remove_file(f.path("approvals").join(FILE)).unwrap();
     fs::remove_file(f.path("approvals/sample.json.sig")).unwrap();
+    assert_eq!(f.run("send", 0)["outcome"], "replayed");
+    f.policy["revision"] = json!("later");
+    f.request["body"] = json!("later");
+    f.save();
     assert_eq!(f.run("send", 0)["outcome"], "replayed");
     assert_eq!(snapshot(&state), before);
 }
@@ -619,6 +623,12 @@ fn each_google_task_mutation_needs_one_known_available_owner() {
 #[test]
 fn notification_deferral_is_distinct_and_cannot_expand_the_owner_route() {
     let mut f = named("telegram", "bot.notify", "deferred");
+    // The rule and request agree on one target. Only owner_target differs.
+    f.policy["rules"][0]["owner_target"] = json!("PRIVATE_OTHER");
+    f.save();
+    f.refuse("prepare", &["unsupported"]);
+    f.policy["rules"][0]["owner_target"] = json!("PRIVATE_ROOM");
+    f.save();
     f.approved();
     f.request["recipients"] = json!(["PRIVATE_ROOM", "PRIVATE_OTHER"]);
     f.policy["rules"][0]["targets"] = f.request["recipients"].clone();
@@ -628,7 +638,77 @@ fn notification_deferral_is_distinct_and_cannot_expand_the_owner_route() {
     f.request["recipients"] = json!(["PRIVATE_ROOM"]);
     f.policy["rules"][0]["targets"] = f.request["recipients"].clone();
     f.save();
-    assert_eq!(f.run("send", 1)["reason"], "notification_deferred");
+    let reply = f.run("send", 1);
+    assert_eq!(reply["reason"], "notification_deferred");
+    assert!(reply["error"].as_str().unwrap().contains("receipt"));
+    assert!(f.state().join("receipt.json").is_file());
+}
+
+#[test]
+fn quiet_notification_has_no_provider_receipt() {
+    let mut f = named("telegram", "bot.notify", "deferred");
+    let now = Utc::now();
+    f.policy["quiet_hours"] = json!({
+        "start":(now - TimeDelta::hours(2)).format("%H:%M").to_string(),
+        "end":(now + TimeDelta::hours(2)).format("%H:%M").to_string(),
+    });
+    f.save();
+    f.approved();
+    let reply = f.run("send", 1);
+    assert_eq!(reply["reason"], "quiet_notification");
+    assert!(!reply["error"].as_str().unwrap().contains("receipt"));
+    f.no_dispatch();
+}
+
+#[test]
+fn v2_required_cc_is_mail_only_and_non_mail_refuses_cc() {
+    let mut f = named("gws", "tasks.create", "success");
+    f.policy["required_cc"] = json!([CC]);
+    f.request["cc"] = json!([CC]);
+    f.save();
+    f.refuse("prepare", &["unsupported"]);
+    f.request["cc"] = json!([]);
+    f.save();
+    f.approved();
+    assert_eq!(f.run("send", 0)["outcome"], "simulated");
+
+    let mut mail = named("mso", "mail.send", "success");
+    for cc in [json!([]), json!([CC, "extra@example.invalid"])] {
+        mail.request["cc"] = cc;
+        mail.save();
+        mail.refuse("prepare", &["missing_cc"]);
+    }
+}
+
+#[test]
+fn signed_send_rechecks_the_attachment_report_after_publishing_intent() {
+    use achan_core::delivery::{DeliveryError, send};
+
+    fn changed_report(root: &Path, name: &Path) -> Option<Value> {
+        let mut report = serde_json::to_value(achan_sanitize::inspect(root, name).ok()?).ok()?;
+        // The inspector receives a fresh private copy under delivery/ each time.
+        let state = root
+            .parent()?
+            .join("state")
+            .join(format!("{:x}", Sha256::digest(ID.as_bytes())));
+        if state.join("intent.json").exists() {
+            report["changed_after_intent"] = json!(true);
+        }
+        Some(report)
+    }
+
+    let f = named("mso", "mail.send", "success");
+    f.approved();
+    assert_eq!(
+        send(f.work.path(), FILE, changed_report),
+        Err(DeliveryError::Held)
+    );
+    assert!(f.state().join("intent.json").is_file());
+    assert!(!f.state().join("result.json").exists());
+    assert!(!f.state().join("receipt.json").exists());
+    let before = snapshot(&f.state());
+    assert_eq!(f.run("send", 1)["reason"], "held");
+    assert_eq!(snapshot(&f.state()), before);
 }
 
 #[test]
@@ -724,4 +804,68 @@ fn uploads_require_one_inspected_file_and_one_unambiguous_grant() {
     f.save();
     f.approved();
     assert_eq!(f.run("send", 0)["outcome"], "simulated");
+}
+
+#[test]
+fn verified_kakao_publication_is_pending_without_exposing_text_or_paths() {
+    let mut f = named("kakao", "message.send", "success");
+    f.policy["rules"][0]["verified_queue"] = json!(true);
+    f.save();
+    f.refuse("prepare", &["invalid_policy"]);
+    f.policy["principal"] = json!("human");
+    f.request["body"] = json!("bad\0body");
+    f.save();
+    f.refuse("prepare", &["unsupported"]);
+    f.request["body"] = json!(BODY);
+    generate(f.keys.path(), "result");
+    let public = |key: &str| fs::read_to_string(f.keys.path().join(format!("{key}.pub"))).unwrap();
+    let operator = f.work.path().join("operator");
+    fs::write(
+        operator.join("queue_signers"),
+        format!("human {}relay {}", public("owner"), public("result")),
+    )
+    .unwrap();
+    fs::write(operator.join("queue_revoked"), b"").unwrap();
+    f.save();
+    f.approved();
+    let revision = f.policy["revision"].clone();
+    f.policy["revision"] = json!("edited");
+    f.save();
+    f.refuse("prepare", &["changed"]);
+    f.policy["revision"] = revision;
+    f.save();
+    fs::remove_file(operator.join("queue_revoked")).unwrap();
+    let invalid = f.run("send", 1);
+    assert_eq!(invalid["reason"], "invalid_approval");
+    for file in ["queue_signers", "queue_revoked"] {
+        assert!(invalid["error"].as_str().unwrap().contains(file));
+    }
+    f.no_dispatch();
+    fs::write(operator.join("queue_revoked"), b"").unwrap();
+    let reply = f.run("send", 1);
+    assert_eq!(reply["reason"], "pending");
+    assert!(!reply.to_string().contains(BODY));
+    assert!(!f.state().join("receipt.json").exists());
+    let requests = f.path("bus/verified-v1/requests");
+    let original = snapshot(&requests);
+    assert_eq!(original.len(), 1);
+    f.policy["revision"] = json!("edited");
+    f.save();
+    let before = snapshot(&f.state());
+    let held = f.run("prepare", 1);
+    assert_eq!(held["reason"], "held");
+    assert!(!held["error"].as_str().unwrap().contains("new operation"));
+    assert_eq!(snapshot(&f.state()), before);
+    assert_eq!(f.run("send", 1)["reason"], "pending");
+    assert_eq!(snapshot(&requests), original);
+    for name in ["intent.json", "published.json"] {
+        let file = f.state().join(name);
+        let mut record: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        record["deadline"] = json!("2000-01-01T00:00:00Z");
+        fs::write(file, record.to_string()).unwrap();
+    }
+    let reply = f.run("send", 1);
+    assert_eq!(reply["reason"], "held");
+    assert!(reply["error"].as_str().unwrap().contains("window elapsed"));
+    assert_eq!(snapshot(&requests), original);
 }

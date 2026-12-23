@@ -875,7 +875,8 @@ to the prepared fingerprint. The CLI rechecks the request, policy, files,
 signature and clock after writing the intent.
 
 - GWS Gmail and MSO mail drafts and sends require the exact configured
-  CC list. Draft and send grants are separate. Only mail can have multiple
+  CC list. In v2, `required_cc` applies only to mail. Non-mail actions
+  reject all CC entries. Draft and send grants are separate. Only mail can have multiple
   targets or CC. Each upload requires one inspected file.
 - Label, move, category, sharing, settings, OneNote, task, event and text
   operations take a single resource or destination and no files.
@@ -886,14 +887,79 @@ signature and clock after writing the intent.
   and To Do require the latter. Unknown owners and unavailable handoffs
   block preparation. A simulated handoff records `delegated`.
 - Telegram `bot.notify` requires `owner_target` equal to its one target.
-  Its deferral reports `notification_deferred`. Telegram and Kakao
-  `message.send` simulate one text destination. No queue is published.
+  Quiet hours report `quiet_notification` before intent. A provider
+  deferral reports `notification_deferred` with a receipt. Telegram and
+  Kakao `message.send` simulate one text destination. The default
+  simulation publishes no queue entry.
 
 Set `response` to `success`, `rejected`, `deferred` or `unknown` in each
 rule. A definite rejection or provider deferral records that outcome in
 the result and receipt and returns a failure on every replay. An unknown
 attempt leaves the intent on hold without a receipt. Quiet hours before
 intent leave the operation unattempted and do not extend approval.
+
+### Verified Kakao queue fixture
+
+Run the [two-workspace tests](../crates/achan-relay-kakao/tests/queue.rs)
+with `cargo test --locked --offline -p achan-relay-kakao queue -- --test-threads=2`.
+They generate two disposable OpenSSH Ed25519 key pairs outside both roots.
+No key or provider credential ships with the fixture.
+
+1. Use the v2 policy with principal `human`, a direct Kakao `message.send`
+   rule, `verified_queue` true, `response` set to `success` and one exact chat
+   ID. No CC or attachments are allowed. Install the policy independently in
+   the sender's `operator` and the receiver's `local` directories. Each
+   directory also needs `queue_signers` with exactly two plain public key
+   lines for distinct principals `human` and `relay`, and a regular
+   `queue_revoked` file (empty for no revocations). Keep all three files
+   outside the synchronized bus. The application only verifies signatures.
+2. Prepare once. The private prepared plan includes a random v4 UUID bound
+   to the fingerprint. Sign the approval as above. The sender's `send`
+   command checks that proof against its own queue trust, persists intent
+   and publishes one complete packet without replacement under
+   `delivery/bus/verified-v1/requests/<uuid>.json`. A pending request exits
+   with a failure status and reason `pending`. Repeating the command checks
+   the local receipt, signed result and publication record in that order.
+   Keep the same operation ID. Changes to policy or request content cannot
+   redirect reconciliation. After confirmed publication the sender never
+   recreates a lost packet. Before confirmation it can finish publication
+   only with an identical packet and current authorization. Missing proof
+   holds that operation. Once the stored approval or request window ends,
+   check relay evidence for an earlier attempt. A late signed result can
+   still settle the operation. Do not start another operation to recover it.
+3. Initialize the marked relay and collect a fresh synthetic tick before
+   copying packets into its `bus/verified-v1/requests`. Use the test's
+   `local/queue.json` fixture for the account, master switch and recorded
+   driver observation. The authenticated panel accepts only a UUID and
+   revision for `test_send`. The same dispatch function checks the
+   local signer and revocation files, 15-minute maximum approval window,
+   original expiry, quiet hours, pause, allowlist, last successful heartbeat,
+   and a unique focused observation no older than five seconds.
+4. The relay persists a local in-flight marker before passing text to the
+   fake driver's input stream. The panel reports `not_authorized` before
+   that marker when a gate fails. The request can still run later. A
+   recorded provider refusal is final. An interrupted attempt stays held. A
+   matching observation records a simulated confirmation. Refusal and
+   uncertainty have separate outcomes. Sign the exact local
+   `verified-v1/<uuid>.result.json` bytes with the separate fixture relay
+   key in namespace `achan-kakao-result`. Place the detached `.sig` beside
+   that file. Run the queue test again to publish the signed result
+   without another driver call. A published result can also be negative.
+5. Copy the result packet back under `delivery/bus/verified-v1/results`.
+   Repeat `send` to reconcile the UUID, fingerprint and relay signature.
+   Only confirmed evidence yields `simulated`. Other outcomes include
+   `rejected`, `held`, `invalid_result` and `mismatched_result`. A local
+   verified receipt remains authoritative if the bus copy disappears.
+   Replay verifies it against current local trust. Rotating or revoking
+   the relay key can produce `invalid_result` for earlier receipts. Keep
+   the original receipt and compare its UUID and fingerprint with the
+   relay marker and signed outcome using the historical trust record.
+   Do not restore revoked keys or repeat the send.
+
+The legacy `outbox/pending` and `outbox/done` trees stay separate.
+`legacy_evidence` reports only presence for reconciliation. It never
+promotes an old request or treats an old done file as authenticated.
+Preserve local markers, results and receipts together across restarts.
 
 ## Synthetic Kakao relay producer
 
@@ -981,8 +1047,9 @@ number of failing rooms. If the
 last preflight failed, another unpaused `run` reports the failure until
 a fresh eligible observation succeeds. Use `status` to inspect progress.
 Append later synthetic ticks to exercise more cycles. Send permission in
-the room registry is preserved independently. Only synthetic file outcomes are replayed. Native input, sending and
-test sends remain unavailable.
+the room registry is preserved independently. The panel can rehearse a
+verified queue request against a fake driver. Native input and live sending
+remain unavailable.
 
 The recording is bounded to 8 MiB, 32 rooms and 512 increasing Unix
 millisecond ticks. A tick supplies a scan per managed room. Its optional

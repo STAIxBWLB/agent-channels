@@ -35,6 +35,7 @@ dependencies = [
  "serde_norway",
  "sha2",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]

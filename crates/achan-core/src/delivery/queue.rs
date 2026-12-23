@@ -1,0 +1,296 @@
+//! Synthetic, signed exchange. Only the two packet directories are shared.
+//! Neither endpoint loads trust settings from the bus.
+use super::*;
+use crate::signature::verify_queue;
+use uuid::Uuid;
+
+pub const QUEUE: &str = "verified-v1";
+const RESULT_NAMESPACE: &str = "achan-kakao-result";
+
+pub fn valid_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|v| {
+        v.get_version_num() == 4 && v.get_variant() == uuid::Variant::RFC4122 && v.to_string() == id
+    })
+}
+
+pub(super) fn prepared_id(path: &Path) -> Result<String> {
+    if !present(path)? {
+        return Ok(Uuid::new_v4().to_string());
+    }
+    let saved: Value = decode(&read(path, Held)?, Held)?;
+    saved["delivery"]["queue_id"]
+        .as_str()
+        .filter(|id| valid_id(id))
+        .map(str::to_owned)
+        .ok_or(Changed)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Packet {
+    schema: String,
+    id: String,
+    request: Request,
+    approval: String,
+    signature: String,
+}
+
+pub struct VerifiedRequest {
+    pub account: String,
+    pub target: String,
+    pub text: String,
+    pub fingerprint: String,
+    deadline: DateTime<Utc>,
+}
+
+/// Reconstruct the signed plan using the receiver's independent policy.
+/// Do not open any file named by a packet.
+pub fn verify_request(
+    local: &Path,
+    id: &str,
+    bytes: &[u8],
+    clock: impl FnOnce() -> DateTime<Utc>,
+) -> Result<VerifiedRequest> {
+    if !valid_id(id) || bytes.len() as u64 > LIMIT {
+        return Err(InvalidInput);
+    }
+    let packet: Packet = decode(bytes, InvalidInput)?;
+    let r = packet.request;
+    if packet.schema != "achan-kakao-request/v1"
+        || packet.id != id
+        || r.provider != "kakao"
+        || r.action != "message.send"
+        || !r.attachments.is_empty()
+        || !r.cc.is_empty()
+        || r.recipients.len() != 1
+        || r.body.contains('\0')
+    {
+        return Err(Unsupported);
+    }
+    let policy = Policy::local(local)?;
+    let text = r.body.clone();
+    let mut plan = Delivery::from_request(local, r, &policy, |_, _| None)?;
+    if policy.principal != "human" || !plan.plan.as_ref().is_some_and(|p| p.verified_queue) {
+        return Err(InvalidPolicy);
+    }
+    plan.queue_id = Some(id.into());
+    let fingerprint = digest(&encode(&json!(plan))?);
+    let proof = packet.approval.as_bytes();
+    let signed: Approval = decode(proof, InvalidApproval)?;
+    if signed.schema != "achan-approval/v1"
+        || signed.surface != "human"
+        || signed.operation_id != plan.operation_id
+        || signed.fingerprint != fingerprint
+    {
+        return Err(InvalidApproval);
+    }
+    verify_queue(
+        APPROVAL_NAMESPACE,
+        "human",
+        &local.join("queue_signers"),
+        &local.join("queue_revoked"),
+        packet.signature.as_bytes(),
+        proof,
+    )
+    .map_err(|_| InvalidApproval)?;
+    signed.authorize(&policy, &plan, clock())?;
+    Ok(VerifiedRequest {
+        account: plan.account,
+        target: plan.recipients[0].clone(),
+        text,
+        fingerprint,
+        deadline: instant(&signed.expires_at, InvalidApproval)?
+            .min(instant(&plan.expires_at, InvalidInput)?),
+    })
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Confirmed,
+    Refused,
+    Uncertain,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Completion {
+    schema: String,
+    id: String,
+    fingerprint: String,
+    status: Status,
+}
+
+pub fn completion(id: &str, fingerprint: &str, status: Status) -> Result<Vec<u8>> {
+    encode(&Completion {
+        schema: "achan-kakao-result/v1".into(),
+        id: id.into(),
+        fingerprint: fingerprint.into(),
+        status,
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedResult {
+    result: String,
+    signature: String,
+}
+
+pub struct VerifiedResult(Completion);
+
+fn verify_result(local: &Path, bytes: &[u8]) -> Result<VerifiedResult> {
+    let packet: SignedResult = decode(bytes, InvalidResult)?;
+    let result = packet.result.as_bytes();
+    verify_queue(
+        RESULT_NAMESPACE,
+        "relay",
+        &local.join("queue_signers"),
+        &local.join("queue_revoked"),
+        packet.signature.as_bytes(),
+        result,
+    )
+    .map_err(|_| InvalidResult)?;
+    let value: Completion = decode(result, InvalidResult)?;
+    if value.schema != "achan-kakao-result/v1" {
+        return Err(InvalidResult);
+    }
+    Ok(VerifiedResult(value))
+}
+
+/// Only an independently signed, already persisted outcome may leave the relay.
+pub fn signed_result(local: &Path, result: Vec<u8>, signature: Vec<u8>) -> Result<Vec<u8>> {
+    let bytes = encode(&SignedResult {
+        result: String::from_utf8(result).map_err(|_| InvalidResult)?,
+        signature: String::from_utf8(signature).map_err(|_| InvalidResult)?,
+    })?;
+    verify_result(local, &bytes)?;
+    Ok(bytes)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Intent {
+    id: String,
+    fingerprint: String,
+    packet_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline: Option<String>,
+}
+
+pub fn reconcile(intent: &Intent, result: &VerifiedResult) -> Result<Outcome> {
+    if result.0.id != intent.id || result.0.fingerprint != intent.fingerprint {
+        return Err(MismatchedResult);
+    }
+    match result.0.status {
+        Status::Confirmed => Ok(Outcome::Simulated),
+        Status::Refused => Err(Rejected),
+        Status::Uncertain => Err(Held),
+    }
+}
+
+fn text(path: &Path, error: DeliveryError) -> Result<String> {
+    String::from_utf8(read(path, error)?).map_err(|_| error)
+}
+
+pub(super) fn publish_or_reconcile(
+    root: &Path,
+    name: &str,
+    state: &Path,
+    id: &str,
+    fingerprint: &str,
+    clock: Clock<'_>,
+) -> Result<Outcome> {
+    let dir = root.join("delivery");
+    let local = root.join("operator");
+    let bus = dir.join("bus");
+    let queue = bus.join(QUEUE);
+    let requests = queue.join("requests");
+    let request = requests.join(format!("{id}.json"));
+    let result = queue.join("results").join(format!("{id}.json"));
+    let receipt = state.join("receipt.json");
+    let started = state.join("intent.json");
+    let published = state.join("published.json");
+    let prior = if present(&started)? {
+        let intent: Intent = decode(&read(&started, Held)?, Held)?;
+        if intent.id != id || intent.fingerprint != fingerprint {
+            return Err(Held);
+        }
+        // Local evidence wins over disappearance or substitution on the bus.
+        if present(&receipt)? {
+            let signed = verify_result(&local, &read(&receipt, Held)?)?;
+            return reconcile(&intent, &signed).map(|_| Outcome::Replayed);
+        }
+        if present(&result)? {
+            let bytes = read(&result, InvalidResult)?;
+            let verified = verify_result(&local, &bytes)?;
+            let decision = reconcile(&intent, &verified);
+            if decision != Err(MismatchedResult) {
+                publish(&receipt, &bytes)?;
+            }
+            return decision;
+        }
+        if let Some(end) = &intent.deadline
+            && clock() >= instant(end, Held)?
+        {
+            return Err(WindowElapsed);
+        }
+        if matches_record(&published, &encode(&intent)?)? {
+            return Err(Pending);
+        }
+        Some(intent)
+    } else {
+        if present(&receipt)? || present(&published)? || present(&result)? || present(&request)? {
+            return Err(Held);
+        }
+        None
+    };
+    // Recovery can finish an interrupted publication only with the identical
+    // packet and fresh authorization. Never suggest a new operation here.
+    let recovering = prior.is_some();
+    let publish_packet = || {
+        let approvals = dir.join("approvals");
+        let packet = encode(&Packet {
+            schema: "achan-kakao-request/v1".into(),
+            id: id.into(),
+            request: decode(
+                &read(&dir.join("requests").join(name), InvalidInput)?,
+                InvalidInput,
+            )?,
+            approval: text(&approvals.join(name), MissingApproval)?,
+            signature: text(&approvals.join(format!("{name}.sig")), InvalidApproval)?,
+        })?;
+        let check = || {
+            let verified = verify_request(&local, id, &packet, clock)?;
+            if verified.fingerprint != fingerprint {
+                return Err(Changed);
+            }
+            Ok(verified.deadline)
+        };
+        let intent = if let Some(old) = prior {
+            if old.packet_digest != digest(&packet) {
+                return Err(Held);
+            }
+            old
+        } else {
+            let new = Intent {
+                id: id.into(),
+                fingerprint: fingerprint.into(),
+                packet_digest: digest(&packet),
+                deadline: Some(check()?.to_rfc3339()),
+            };
+            publish(&started, &encode(&new)?)?;
+            new
+        };
+        if !matches_record(&request, &packet)? {
+            for path in [&bus, &queue, &requests] {
+                ensure_dir(path)?;
+            }
+            check().map_err(|_| Held)?;
+            publish(&request, &packet)?;
+        }
+        publish(&published, &encode(&intent)?)
+    };
+    publish_packet().map_err(|e| if recovering { Held } else { e })?;
+    Err(Pending)
+}

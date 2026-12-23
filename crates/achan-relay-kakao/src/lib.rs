@@ -11,6 +11,10 @@ mod session;
 mod storage;
 
 pub use bus::{RelayState, Snapshot};
+pub use cycle::queue::{QueueStatus, dispatch, legacy_evidence};
+#[cfg(test)]
+#[path = "../tests/queue.rs"]
+mod queue_tests;
 pub use cycle::{Health, RelayAction, run};
 pub use driver::{Driver, FakeDriver, Observation, Target};
 pub use session::Session;
