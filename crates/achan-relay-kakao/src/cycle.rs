@@ -261,6 +261,8 @@ struct Intent {
     at_ms: u64,
     manual: bool,
     digest: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    prior_retry: BTreeMap<String, Vec<String>>,
 }
 
 // Commit the retry set and the exact batch identity together BEFORE any
@@ -279,6 +281,8 @@ struct Progress {
     blocked: Option<Error>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     failures: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    failure_cycles: BTreeMap<String, String>,
     // Kept out of the legacy dedupe mirror. At most one day per retained ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     dates: BTreeMap<String, BTreeMap<String, String>>,
@@ -330,6 +334,45 @@ impl Progress {
         let bytes = encode(&("achan-relay-progress/v1", digest(self)?, self))?;
         session.put(&session.local().join("progress.json"), &bytes, false, guard)
     }
+    fn update_failures(
+        &mut self,
+        config: &Runtime,
+        tick: &Tick,
+        manual: bool,
+        failed: &[String],
+    ) -> Result<()> {
+        let cycle = match config.schedule {
+            Schedule::Daily { .. } => crate::schedule::kst(tick.at_ms)?.date().to_string(),
+            Schedule::Interval { .. } => tick.at_ms.to_string(),
+        };
+        self.failures.retain(|slug, _| {
+            config
+                .rooms
+                .iter()
+                .any(|room| room.managed && &room.slug == slug)
+        });
+        for (_, room) in config.managed_rooms() {
+            let slug = &room.slug;
+            if manual && !tick.scans.iter().any(|scan| &scan.slug == slug) {
+                continue;
+            }
+            if !failed.contains(slug) {
+                self.failures.remove(slug);
+                continue;
+            }
+            if self.failure_cycles.get(slug) == Some(&cycle) {
+                continue;
+            }
+            self.failure_cycles.insert(slug.clone(), cycle.clone());
+            let count = self.failures.entry(slug.clone()).or_default();
+            *count = count.saturating_add(1);
+        }
+        self.failure_cycles
+            .retain(|slug, _| self.failures.contains_key(slug));
+        self.health.failed_rooms = self.failures.len();
+        Ok(())
+    }
+
     fn heartbeat(&mut self, schedule: &Schedule, at: u64) -> Result<()> {
         self.health.paused = self.claims.paused;
         self.health.state = if self.claims.paused {
@@ -392,31 +435,19 @@ impl Relay<'_> {
         let selection = match preflight(self.config, tick, clock, driver) {
             Ok(s) => s,
             Err((reason, failed)) => {
-                if state.pending.is_none() {
-                    let mut blocked = state.clone();
-                    if !manual {
-                        blocked.claims.blocked(at)?;
-                    }
-                    blocked.last_tick_ms = at;
-                    blocked.blocked = Some(reason);
-                    blocked.failures = failed
-                        .into_iter()
-                        .map(|slug| {
-                            let count = state
-                                .failures
-                                .get(&slug)
-                                .copied()
-                                .unwrap_or(0)
-                                .saturating_add(1);
-                            (slug, count)
-                        })
-                        .collect();
-                    blocked.health.failed_rooms = blocked.failures.len();
-                    blocked.health.ready = false;
-                    blocked.heartbeat(schedule, at)?;
-                    blocked.finish(session, &mut || Ok(()))?;
-                    *state = blocked;
+                let mut blocked = state.clone();
+                // A recovery recheck can update health, never the pinned
+                // intent, retry deadline or a later paused heartbeat.
+                if !manual && state.pending.is_none() {
+                    blocked.claims.blocked(at)?;
                 }
+                blocked.last_tick_ms = blocked.last_tick_ms.max(at);
+                blocked.blocked = Some(reason);
+                blocked.update_failures(self.config, tick, manual, &failed)?;
+                blocked.health.ready = false;
+                blocked.heartbeat(schedule, blocked.last_tick_ms)?;
+                blocked.finish(session, &mut || Ok(()))?;
+                *state = blocked;
                 return Err(reason);
             }
         };
@@ -424,6 +455,11 @@ impl Relay<'_> {
         // Stage suppressed IDs with the completed cycle only. A pending
         // replay must still normalize against the original ring.
         let mut next = state.clone();
+        if let Some(intent) = &state.pending {
+            // Pending hashes are dateless. Replaying with those exceptions
+            // could admit older rows absent from the original batch.
+            next.dedupe.retry.clone_from(&intent.prior_retry);
+        }
         let mut batch = Vec::new();
         let mut truncated = 0;
         // Preserve the config-order fingerprint of existing pending batches.
@@ -455,12 +491,15 @@ impl Relay<'_> {
             if pending.at_ms != at || pending.digest != fingerprint {
                 return Err(Error::Conflict);
             }
+            // Clear the pinned retries only as each publication succeeds.
+            next.dedupe.retry.clone_from(&state.dedupe.retry);
         } else {
             let mut intent = state.clone();
             intent.pending = Some(Intent {
                 at_ms: at,
                 manual,
                 digest: fingerprint,
+                prior_retry: state.dedupe.retry.clone(),
             });
             intent.health.pending = true;
             for (room, event) in &batch {
@@ -484,14 +523,20 @@ impl Relay<'_> {
                 .join(&room.slug)
                 .join(&event.day)
                 .join(&event.name);
-            if session.put_message(&path, &event.envelope, &mut guard)? {
+            if session.put_message(&path, event, &mut guard)? {
                 added += 1;
             }
             messages::record(&mut next.dedupe, &room.name, event, true)?;
             next.dates
                 .entry(room.name.clone())
                 .or_default()
-                .insert(event.hash.clone(), event.day.clone());
+                .entry(event.hash.clone())
+                .and_modify(|day| {
+                    if *day < event.day {
+                        day.clone_from(&event.day);
+                    }
+                })
+                .or_insert_with(|| event.day.clone());
         }
         for (room, dates) in &mut next.dates {
             dates.retain(|hash, _| {
@@ -513,8 +558,7 @@ impl Relay<'_> {
         next.last_tick_ms = next.last_tick_ms.max(at);
         next.health.ready = true;
         next.blocked = None;
-        next.failures.clear();
-        next.health.failed_rooms = 0;
+        next.update_failures(self.config, tick, manual, &[])?;
         next.health.truncated = truncated;
         next.health.last_cycle_finished = Some(captured);
         next.health.cycles = next.health.cycles.checked_add(1).ok_or(Error::Checkpoint)?;
@@ -624,7 +668,7 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
     }
     // Old checkpoints saved only the failure count. Do not turn an
     // exhausted recording into successful collection after a restart.
-    if !state.claims.paused && state.health.failed_rooms > 0 {
+    if !state.claims.paused && (state.blocked.is_some() || state.health.failed_rooms > 0) {
         return Err(state.blocked.unwrap_or(Error::Driver));
     }
     Ok(state.health)

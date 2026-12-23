@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 const MINUTE: u64 = 60_000;
 const RETRY_MINUTES: [u64; 6] = [0, 1, 2, 4, 8, 15];
 
-fn kst(ms: u64) -> Result<NaiveDateTime> {
+pub(crate) fn kst(ms: u64) -> Result<NaiveDateTime> {
     DateTime::from_timestamp_millis(ms.try_into().map_err(|_| Error::Clock)?)
         .and_then(|utc| utc.naive_utc().checked_add_signed(TimeDelta::hours(9)))
         .ok_or(Error::Clock)

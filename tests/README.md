@@ -898,7 +898,11 @@ serializes controls and collection. Preflight and publication process
 managed rooms from high to medium to low priority, in configuration
 order within each priority. The heartbeat lists each failing room by
 `slug` and consecutive `count` in `rooms_failing`. A clean read resets
-that room. CLI health reports only the number of failing rooms. If the
+only that room. Daily retries count once per Korean calendar day. In
+interval mode each distinct tick counts once, including recovery retries.
+A manual attempt changes only the counters for managed rooms with a
+scan. Missing scans still block preflight. CLI health reports only the
+number of failing rooms. If the
 last preflight failed, another unpaused `run` reports the failure until
 a fresh eligible observation succeeds. Use `status` to inspect progress.
 Append later synthetic ticks to exercise more cycles. Send permission in
@@ -920,17 +924,21 @@ numbers within each day in the window. The same legacy message ID on
 a later, exact date can publish again in that day's directory. A shifted
 estimated date alone cannot establish a new occurrence. After ring
 eviction, an existing envelope with only an earlier valid `captured_at`
-is preserved without counting another message. Other byte differences
-still block publication. Expansion uses the preview ID and a failed
-expansion retains the preview with `text_truncated`. A clipped window or
+is preserved without counting another message. A late expansion also
+keeps the original truncated envelope if its preview and every other
+field match. Other differences still block publication. Expansion uses
+the preview ID and a failed expansion retains the preview with
+`text_truncated`. A clipped window or
 missing overlap can raise `truncated_last_cycle`. The checkpoint keeps
 200 recent hashes per room, high-water timestamps and retry exceptions.
 A completed scan also remembers IDs suppressed below the high-water
 mark. A later estimate above the mark cannot republish a retained ID.
-`local/progress.json` records the pending batch before publication and
-commits progress last. `local/dedupe.json` is a derived copy. After an
+`local/progress.json` tracks filed days separately from the legacy
+`local/dedupe.json` mirror. It pins the batch and prior retry list
+before publication and commits progress last. Replaying a pending ID
+cannot grant a retry to an older row with the same hash. After an
 interrupted publication, restore the original recording, verify the
-target and retry the same tick. Existing messages must match exactly.
+target and retry the same tick. The batch fingerprint must match exactly.
 All temporary files are staged in their destination directories.
 
 The [cycle tests](../crates/achan-relay-kakao/tests/cycles.rs) use the

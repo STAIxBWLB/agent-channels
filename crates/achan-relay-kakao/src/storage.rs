@@ -81,13 +81,14 @@ fn ensure_parent(base: &Path, parent: &Path) -> Result<()> {
 
 impl Session {
     // Identical bytes belong to this tick (including a resumed publication).
-    // After ring eviction only captured_at may differ from a prior tick.
+    // Compare against the original preview if expansion arrived later.
     pub(crate) fn put_message(
         &self,
         path: &Path,
-        envelope: &serde_json::Value,
+        event: &crate::messages::Event,
         guard: &mut impl FnMut() -> Result<()>,
     ) -> Result<bool> {
+        let envelope = &event.envelope;
         match self.put(path, &encode(envelope)?, true, guard) {
             Ok(()) => return Ok(true),
             Err(Error::Conflict) => (),
@@ -111,6 +112,12 @@ impl Session {
         }
         let mut expected = envelope.clone();
         expected["message"]["captured_at"] = first.clone();
+        if prior["message"]["text_truncated"] == true
+            && let Some(preview) = &event.expanded_from
+        {
+            expected["message"]["text"] = preview.clone().into();
+            expected["message"]["text_truncated"] = true.into();
+        }
         if encode(&expected)? != bytes {
             return Err(Error::Conflict);
         }

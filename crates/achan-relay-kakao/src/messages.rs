@@ -29,6 +29,7 @@ pub(crate) struct Event {
     pub day: String,
     pub name: String,
     pub envelope: Value,
+    pub expanded_from: Option<String>,
     pub sent_at: String,
 }
 
@@ -119,14 +120,15 @@ pub(crate) fn normalize(
         // The legacy hash has no date. Only an exact later day proves a
         // new occurrence. Estimated dates can shift between observations.
         let day = sent.date_naive().to_string();
+        let filed = dates.and_then(|d| d.get(&hash));
         let later = !row.sent_at_estimated
-            && dates.and_then(|d| d.get(&hash)).map_or_else(
+            && filed.map_or_else(
                 || mark.is_some_and(|m| sent.date_naive() > m.date_naive()),
                 |prior| &day > prior,
             );
         let seen = contains(state.rings.get(room), &hash) && !later;
         let retry = contains(state.retry.get(room), &hash);
-        let old = mark.is_some_and(|water| sent < water) && !retry;
+        let old = mark.is_some_and(|water| sent < water) && !retry && !(later && filed.is_some());
         if i < start {
             clipped |= !seen && !old;
             continue;
@@ -160,6 +162,7 @@ pub(crate) fn normalize(
             name: format!("{}-{}.json", sent.format("%H%M%S"), &hash[..8]),
             hash,
             envelope,
+            expanded_from: whole.map(|_| row.text.clone()),
             sent_at: row.sent_at.clone(),
         });
     }

@@ -151,9 +151,89 @@ fn exact_recurrence_on_a_later_day_keeps_the_legacy_id() {
 }
 
 #[test]
-fn evicted_bubble_is_reobserved_without_replacing_the_first_capture() {
+fn estimated_next_day_is_not_a_second_filing_after_restart() {
     let (_tmp, root) = setup();
     let mut data = read(&root, INPUT);
+    let second = &mut data["ticks"][1];
+    let at = second["at_ms"].as_u64().unwrap() + 86_400_000;
+    second["at_ms"] = json!(at);
+    let scan = &mut second["scans"][0];
+    scan["observation"]["observed_ms"] = json!(at - 100);
+    scan["rows"][0]["sent_at"] = json!("2026-01-11T11:40:00+09:00");
+    scan["rows"][0]["sent_at_estimated"] = json!(true);
+    recording(&root, &data);
+    run(&root, Once).unwrap();
+    let original = read(&root, "local/dedupe.json");
+    assert_eq!(run(&root, Run).unwrap().messages, 1);
+    assert_eq!(read(&root, "local/dedupe.json"), original);
+    assert!(!root.join("bus/messages/alpha/2026-01-11").exists());
+}
+
+#[test]
+fn a_pending_next_day_id_does_not_resurrect_a_suppressed_older_row() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    data["ticks"][0]["scans"][0]["rows"][0]["text"] = json!("OTHER");
+    let second = &mut data["ticks"][1];
+    let at = second["at_ms"].as_u64().unwrap() + 86_400_000;
+    second["at_ms"] = json!(at);
+    let scan = &mut second["scans"][0];
+    scan["observation"]["observed_ms"] = json!(at - 100);
+    let mut old = scan["rows"][0].clone();
+    old["sent_at"] = json!("2026-01-09T11:40:00+09:00");
+    let mut later = old.clone();
+    later["sent_at"] = json!("2026-01-11T11:40:00+09:00");
+    scan["rows"] = json!([old, later]);
+    recording(&root, &data);
+    run(&root, Once).unwrap();
+    let day = root.join("bus/messages/alpha/2026-01-11");
+    symlink(root.join("local"), &day).unwrap();
+    assert_eq!(run(&root, Run).unwrap_err(), Error::Isolation);
+    fs::remove_file(day).unwrap();
+    let done = run(&root, Run).unwrap();
+    assert_eq!((done.cycles, done.messages, done.pending), (2, 2, false));
+    assert!(!root.join("bus/messages/alpha/2026-01-09").exists());
+}
+
+#[test]
+fn daily_retries_count_once_per_kst_day() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    data["schedule"] = json!({"mode":"daily","at":"11:40"});
+    for tick in data["ticks"].as_array_mut().unwrap() {
+        tick["scans"][0]["observation"]["protected_dialog"] = json!(true);
+    }
+    let mut tick = data["ticks"].as_array_mut().unwrap().pop().unwrap();
+    for (offset, expected) in [(0, 1), (60_000, 1), (86_400_000, 2)] {
+        if offset > 0 {
+            let at = data["ticks"][0]["at_ms"].as_u64().unwrap() + offset;
+            tick["at_ms"] = json!(at);
+            tick["scans"][0]["observation"]["observed_ms"] = json!(at - 100);
+            data["ticks"].as_array_mut().unwrap().push(tick.clone());
+        }
+        recording(&root, &data);
+        assert_eq!(run(&root, Run).unwrap_err(), Error::Protected);
+        assert_eq!(
+            read(&root, "bus/status/relay.json")["rooms_failing"],
+            json!([{"slug":"alpha","count":expected}])
+        );
+    }
+}
+
+#[test]
+fn evicted_bubble_is_reobserved_without_replacing_the_first_capture() {
+    check_recapture(false);
+}
+
+#[test]
+fn late_expansion_after_eviction_preserves_the_original_preview() {
+    check_recapture(true);
+}
+
+fn check_recapture(preview: bool) {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    data["ticks"][0]["scans"][0]["rows"][0]["preview"] = json!(preview);
     let tick = data["ticks"][0].clone();
     let row = tick["scans"][0]["rows"][0].clone();
     data["ticks"] = json!([]);
@@ -178,12 +258,26 @@ fn evicted_bubble_is_reobserved_without_replacing_the_first_capture() {
             let mut old = row.clone();
             old["sent_at"] = json!("2026-01-10T11:39:00+09:00");
             scan["rows"] = json!([old, row]);
+            if preview && n == 4 {
+                scan["rows"][1]["expanded"] = json!("SYNTHETIC_BODY expanded");
+            }
         }
         data["ticks"].as_array_mut().unwrap().push(frame);
     }
     recording(&root, &data);
     run(&root, Once).unwrap();
     let first = fs::read(root.join(MESSAGE)).unwrap();
+    for _ in 1..4 {
+        run(&root, Once).unwrap();
+    }
+    let hash = "2a53a97b614805e724423302f04f8f8b57ddd50a37601456aac6bbc4d0750d97";
+    let retained = || {
+        read(&root, "local/dedupe.json")["rings"]["Fixture A"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(hash))
+    };
+    assert!(!retained());
     let mut altered = read(&root, MESSAGE);
     altered["message"]["text"] = json!("OTHER_CONTENT");
     let mut bytes = serde_json::to_vec(&altered).unwrap();
@@ -194,6 +288,7 @@ fn evicted_bubble_is_reobserved_without_replacing_the_first_capture() {
     fs::write(root.join(MESSAGE), &first).unwrap();
     let done = run(&root, Run).unwrap();
     assert_eq!((done.cycles, done.messages), (5, 200));
+    assert!(retained() && !done.pending);
     assert_eq!(fs::read(root.join(MESSAGE)).unwrap(), first);
 }
 
@@ -243,6 +338,20 @@ fn heartbeat_counts_only_consecutive_failures_per_room() {
         );
         redacted(&json!(run(&root, Status).unwrap()));
     }
+    // Incomplete manual input remains a preflight error, without counting
+    // an unobserved room as another failed read.
+    let mut partial = data["ticks"][1].clone();
+    let at = partial["at_ms"].as_u64().unwrap() + 60_000;
+    partial["at_ms"] = json!(at);
+    partial["scans"].as_array_mut().unwrap().truncate(1);
+    partial["scans"][0]["observation"]["observed_ms"] = json!(at - 100);
+    data["ticks"].as_array_mut().unwrap().push(partial);
+    recording(&root, &data);
+    assert_eq!(run(&root, Once).unwrap_err(), Error::Driver);
+    assert_eq!(
+        read(&root, "bus/status/relay.json")["rooms_failing"],
+        json!([{"slug":"beta","count":2}])
+    );
 }
 
 #[test]
@@ -508,6 +617,27 @@ fn interrupt_publication(root: &Path, action: crate::RelayAction) -> Value {
     assert_eq!(run(root, action).unwrap_err(), Error::Expired);
     data["ticks"][0]["checks_ms"] = json!([]);
     data
+}
+
+#[test]
+fn failed_rechecks_of_one_pending_tick_count_once_without_losing_its_intent() {
+    let (_tmp, root) = setup();
+    let data = interrupt_publication(&root, Once);
+    let mut blocked = data.clone();
+    blocked["ticks"][0]["scans"][0]["observation"]["protected_dialog"] = json!(true);
+    recording(&root, &blocked);
+    for _ in 0..2 {
+        assert_eq!(run(&root, Once).unwrap_err(), Error::Protected);
+        assert!(run(&root, Status).unwrap().pending);
+        assert_eq!(
+            read(&root, "bus/status/relay.json")["rooms_failing"],
+            json!([{"slug":"alpha","count":1}])
+        );
+    }
+    recording(&root, &data);
+    let recovered = run(&root, Once).unwrap();
+    assert_eq!((recovered.messages, recovered.failed_rooms), (1, 0));
+    assert!(!recovered.pending);
 }
 
 #[test]
