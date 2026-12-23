@@ -211,16 +211,34 @@ pub(crate) fn descend(mut dir: File, path: &Path, create: bool) -> Result<Option
 
 /// Sorted names in an open directory. Anything but a regular file is refused.
 pub(crate) fn names(dir: &File) -> Result<Vec<String>> {
-    let mut names = Vec::new();
+    match listing(dir)? {
+        (names, None) => Ok(names),
+        (_, Some(error)) => Err(error),
+    }
+}
+
+/// The plain files, and the first error of an entry that is something else.
+/// Only a failure that can be repeated ends the listing.
+pub(crate) fn listing(dir: &File) -> Result<(Vec<String>, Option<Error>)> {
+    let (mut names, mut odd) = (Vec::new(), None);
     for entry in fs::Dir::read_from(dir).map_err(isolation)? {
         let entry = entry.map_err(isolation)?;
-        let name = entry.file_name().to_str().map_err(|_| Error::Isolation)?;
-        if name != "." && name != ".." && regular(dir, name.as_ref())? {
-            names.push(name.to_owned());
+        let Ok(name) = entry.file_name().to_str() else {
+            odd = odd.or(Some(Error::Isolation));
+            continue;
+        };
+        if name == "." || name == ".." {
+            continue;
+        }
+        match regular(dir, name.as_ref()) {
+            Ok(true) => names.push(name.to_owned()),
+            Ok(false) => {}
+            Err(error @ (Error::Busy | Error::Storage)) => return Err(error),
+            Err(error) => odd = odd.or(Some(error)),
         }
     }
     names.sort();
-    Ok(names)
+    Ok((names, odd))
 }
 
 pub(crate) fn fetch(dir: &File, name: &OsStr) -> Result<Option<Vec<u8>>> {
@@ -229,7 +247,29 @@ pub(crate) fn fetch(dir: &File, name: &OsStr) -> Result<Option<Vec<u8>>> {
     }
     let file = open_file(dir, name)?;
     let len = file.metadata()?.len();
-    read_bytes(file, len)
+    let bytes = read_bytes(file, len)?;
+    #[cfg(test)]
+    watched(name);
+    Ok(bytes)
+}
+
+#[cfg(test)]
+type Watch = Box<dyn FnMut(&OsStr)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called after every read of a file, so that a test can count the reads
+    /// or change a file between two of them.
+    pub(crate) static WATCH: std::cell::RefCell<Option<Watch>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn watched(name: &OsStr) {
+    let Some(mut watch) = WATCH.take() else {
+        return;
+    };
+    watch(name);
+    WATCH.set(Some(watch));
 }
 
 /// Replace one file in an open directory through an exclusive staging file.

@@ -69,19 +69,37 @@ pub fn run(root: &Path, action: &Action, report: &mut Report) -> (Value, bool) {
 }
 
 fn refused(error: achan_relay_kakao::Error, report: &mut Report) -> (Value, bool) {
+    advise(error, error.advice(), report)
+}
+
+fn advise(error: achan_relay_kakao::Error, advice: &str, report: &mut Report) -> (Value, bool) {
     report.bullet(MarkerName::Fail, error.code(), false);
-    report.note(error.advice(), None);
+    report.note(advice, None);
     (
-        json!({"ok":false, "error":error.code(), "advice":error.advice()}),
+        json!({"ok":false, "error":error.code(), "advice":advice}),
         true,
     )
 }
 
 /// Read-only. Takeover and rollback have no command.
 fn preview(root: &Path, report: &mut Report) -> (Value, bool) {
+    use achan_relay_kakao::Error;
     report.header("achan", "Kakao takeover preview", Some("fixture"));
-    let result = achan_relay_kakao::FakeManager::open(root)
-        .and_then(|manager| achan_relay_kakao::preview(root, &manager));
+    // The default workspace is where the command runs, without any link.
+    let here = root.as_os_str() == ".";
+    if root.is_relative() && !here {
+        let advice = "Relative root path. Use an absolute path without links, or run preview from inside the rehearsal root.";
+        return advise(Error::NonCanonical, advice, report);
+    }
+    let root = if here {
+        std::env::current_dir().and_then(|dir| dir.canonicalize())
+    } else {
+        Ok(root.to_owned())
+    };
+    let result = root.map_err(|_| Error::MissingDirectory).and_then(|root| {
+        let manager = achan_relay_kakao::FakeManager::open(&root)?;
+        achan_relay_kakao::preview(&root, &manager)
+    });
     match result {
         Ok(found) => {
             let mut value = json!(found);

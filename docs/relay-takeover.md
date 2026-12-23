@@ -64,10 +64,31 @@ journal without it is refused.
 - The next owner's own copy is compared with the record again right before its start.
 - An accepted copy raises the record before anything stops. A refused copy never
   changes it.
+- An error at that point that can be repeated (contention, storage or a service call)
+  is returned, and nothing was stopped. At most new proof was written. A takeover does so for every error.
+  A rollback carries any other error, such as a link in place of the relay's state,
+  past the stop. It is returned once both relays are stopped with sending off.
+- A completion or an attempt that the gate saw right before or after a start is recorded
+  before the command reports success, and may not be gone again.
+- Each check takes one reading of the old checkpoint, the completion files and the
+  attempts, and reads each of these files once. It decides, counts and records with that
+  reading alone. A damaged file marks the reading and does not hide the others. A marker
+  without a valid request id and fingerprint is damage. It is never recorded.
+- Attempts, and matching completion files of recorded sends, are proof whatever the
+  checkpoint says. A command saves new proof before anything can refuse the copies. A
+  first takeover has no journal yet. Its own preview gives it the first record.
+- The checkpoint's own send ids and statuses are recorded only when the same reading was
+  accepted. A refused checkpoint, or one that was not compared, adds nothing, so the
+  right one can still replace it. A checkpoint beside damaged or lost sends is refused.
+- Every completion file of a known send must match it, even if the send is already done.
+  A send that is done needs no file.
+- Send evidence that was damaged or lost before the stop ends in a hold, even if it
+  looks right after the stop. The decision is saved before the first stop and survives
+  an interruption. Only a new rollback from `held` judges the evidence again.
 - Every retry passes the gate again. If the new relay moved on after an export, it
   is exported again.
-- After any attempt to start a relay, every error stops both, forces sending off and
-  records a hold. The first error is reported, even if the cleanup fails too.
+- After any attempt to start a relay, every error records a hold, stops both and forces
+  sending off. The first error is reported, even if the cleanup fails too.
 
 ## Takeover sequence
 
@@ -84,12 +105,14 @@ journal without it is refused.
    again.
 8. Collect only after a separate approval. A collection on evidence behind the
    record, or by a running relay that can send, stops both relays and holds. So does
-   a run that leaves older or damaged state or ends beside a blocker. If the state
+   a run that leaves older or damaged state or ends beside a blocker, and a finished
+   batch whose manifest does not match the file claims (`file_evidence`). If the state
    cannot be read after the run, the collection returns that error.
 
 ## Rollback sequence
 
-1. Record the newest accepted evidence, then stop and unload both relays, force
+1. Record the newest accepted evidence. After an error that can be repeated, return it
+   and leave both relays as they are. Otherwise stop and unload both relays, force
    sending off and take the relay's own locks, as above.
 2. Move pending v1 requests to the hold.
 3. Compare both copies with the record. If the new relay moved on, translate its
@@ -101,8 +124,10 @@ journal without it is refused.
 6. Move requests that arrived during the restart to the hold.
 
 An interrupted takeover can be repeated or rolled back. An interrupted rollback can
-be repeated. A busy lock or a storage error before a start is not a hold: both relays
-stay stopped with sending off, and the same command can be repeated. If the new relay
+be repeated. A busy lock or a storage error after the stop and before a start is not a
+hold: both relays stay stopped with sending off, and the same command can be repeated.
+An unreadable relay marker is such an error. Only a missing or wrong one is
+`relay_marker`. If the new relay
 never collected, the old relay gets its own pause setting back. Otherwise it gets the
 newest one, also after a hold. It is read under the new relay's locks, before the gate
 sets its own pause. If it cannot be read, the rollback holds.
@@ -129,6 +154,9 @@ The preview keeps showing the reason until then. Run the rollback again after
 reconciling. It is the only way out of a hold, and there is no override.
 
 ## Preview blockers
+
+Without `--workspace` the preview reads the physical current directory. Any other
+relative path is refused as `non_canonical`, and the error asks for an absolute path.
 
 `dual_ownership`, `respawn`, `untrusted_program`, `service_definitions`,
 `send_setting`, `send_evidence`, `relay_config`, `relay_marker`, `relay_binding`,
@@ -161,6 +189,9 @@ The release smoke test runs it on the packaged bytes.
   counters, a link put in place of a relay directory, or an invented full history.
   [#96](https://github.com/STAIxBWLB/agent-channels/issues/96) must be settled before
   stage 3, the collection cutover.
+- The relay settings, the new relay's state and ledger, and the bus manifest are not part
+  of the one reading per check. A change of these files in the middle of a check is not
+  covered. This also belongs to #96.
 - The old relay's checkpoint is a synthetic format, `achan-relay-checkpoint/v1`. A
   real export must be mapped to it and compared before stage 3.
 - The fake manager models loading, respawn, a busy driver and startup settings. It
