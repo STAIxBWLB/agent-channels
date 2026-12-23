@@ -147,4 +147,34 @@ mod preview {
             ask(&root, &[action], 2);
         }
     }
+
+    #[test]
+    fn rollback_preview_defaults_to_the_physical_current_directory() {
+        let (_tmp, root) = rehearsal();
+        let links = tempfile::tempdir().unwrap();
+        let alias = links.path().canonicalize().unwrap().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let ask = |dir: &Path, workspace: &[&str], code: i32| -> Value {
+            let before = snapshot(&root);
+            let out = achan(dir)
+                .env("PWD", dir)
+                .args(workspace)
+                .args(["relay", "kakao", "preview", "--json"])
+                .output()
+                .unwrap();
+            assert_eq!(snapshot(&root), before, "preview changed the rehearsal");
+            serde_json::from_str(&check(out, code)).unwrap()
+        };
+        for dir in [&root, &alias] {
+            assert_eq!(ask(dir, &[], 0)["phase"], "legacy");
+        }
+        // Every other relative path is still refused, and so is a link.
+        for path in ["relay/..", "..", "missing"] {
+            let found = ask(&root, &["--workspace", path], 1);
+            assert_eq!(found["error"], "non_canonical", "{path}");
+            assert!(found["advice"].as_str().unwrap().contains("absolute path"));
+        }
+        let found = ask(&root, &["--workspace", alias.to_str().unwrap()], 1);
+        assert_eq!(found["error"], "non_canonical");
+    }
 }

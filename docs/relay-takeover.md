@@ -63,7 +63,10 @@ journal without it is refused.
   relay that ends up beside a blocker is stopped and held with that reason.
 - The next owner's own copy is compared with the record again right before its start.
 - An accepted copy raises the record before anything stops. A refused copy never
-  changes it.
+  changes it. If a read fails at that point, the command returns the error and nothing
+  was stopped or written.
+- A completion or an attempt that arrives while a relay starts is recorded before the
+  command reports success.
 - Every retry passes the gate again. If the new relay moved on after an export, it
   is exported again.
 - After any attempt to start a relay, every error stops both, forces sending off and
@@ -84,12 +87,14 @@ journal without it is refused.
    again.
 8. Collect only after a separate approval. A collection on evidence behind the
    record, or by a running relay that can send, stops both relays and holds. So does
-   a run that leaves older or damaged state or ends beside a blocker. If the state
+   a run that leaves older or damaged state or ends beside a blocker, and a finished
+   batch whose manifest does not match the file claims (`file_evidence`). If the state
    cannot be read after the run, the collection returns that error.
 
 ## Rollback sequence
 
-1. Record the newest accepted evidence, then stop and unload both relays, force
+1. Record the newest accepted evidence. If it cannot be read, return the error and
+   leave both relays as they are. Then stop and unload both relays, force
    sending off and take the relay's own locks, as above.
 2. Move pending v1 requests to the hold.
 3. Compare both copies with the record. If the new relay moved on, translate its
@@ -101,8 +106,10 @@ journal without it is refused.
 6. Move requests that arrived during the restart to the hold.
 
 An interrupted takeover can be repeated or rolled back. An interrupted rollback can
-be repeated. A busy lock or a storage error before a start is not a hold: both relays
-stay stopped with sending off, and the same command can be repeated. If the new relay
+be repeated. A busy lock or a storage error after the stop and before a start is not a
+hold: both relays stay stopped with sending off, and the same command can be repeated.
+An unreadable relay marker is such an error. Only a missing or wrong one is
+`relay_marker`. If the new relay
 never collected, the old relay gets its own pause setting back. Otherwise it gets the
 newest one, also after a hold. It is read under the new relay's locks, before the gate
 sets its own pause. If it cannot be read, the rollback holds.
@@ -129,6 +136,9 @@ The preview keeps showing the reason until then. Run the rollback again after
 reconciling. It is the only way out of a hold, and there is no override.
 
 ## Preview blockers
+
+Without `--workspace` the preview reads the physical current directory. Any other
+relative path is refused as `non_canonical`, and the error asks for an absolute path.
 
 `dual_ownership`, `respawn`, `untrusted_program`, `service_definitions`,
 `send_setting`, `send_evidence`, `relay_config`, `relay_marker`, `relay_binding`,

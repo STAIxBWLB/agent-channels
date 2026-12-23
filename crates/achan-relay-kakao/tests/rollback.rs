@@ -92,6 +92,16 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     all
 }
 
+/// The file cannot be read while its mode is part of the test.
+fn tree_without(root: &Path, skip: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |bits| fs::set_permissions(skip, fs::Permissions::from_mode(bits)).unwrap();
+    mode(0o600);
+    let all = tree(root);
+    mode(0o000);
+    all
+}
+
 impl Rehearsal {
     /// The old relay owns the bus with sending on. It has filed one message.
     fn new() -> Self {
@@ -1015,6 +1025,19 @@ fn rollback_carries_file_claims_and_never_repeats_a_save() {
     doc["ticks"].as_array_mut().unwrap().push(third);
     set(&runtime, &doc);
     takeover(&r.root, &mut r.manager).unwrap();
+    // A confirmation whose published line is gone again is not recorded.
+    let before = tree(&r.root);
+    let result = collect_checked(&r.root, &mut r.manager, &mut |step| {
+        if step == "ran" {
+            fs::remove_file(&manifest).unwrap();
+        }
+        Ok(())
+    });
+    assert_eq!(result.err(), Some(Error::Checkpoint));
+    assert_eq!(r.preview().phase, Phase::Held);
+    r.blocked("file_evidence");
+    assert!(r.manager.status(Role::Achan).unwrap().quiet());
+    r.rewind(&before);
     assert_eq!(collect(&r.root, &mut r.manager).unwrap().pending_files, 0);
     let once = fs::read(&manifest).unwrap();
     assert_eq!(once.iter().filter(|b| **b == b'\n').count(), 1);
@@ -2557,6 +2580,7 @@ fn gate_repeats_a_takeover_after_a_failed_read() {
     use std::os::unix::fs::PermissionsExt;
     for file in [
         "relay/local/binding.json",
+        "relay/.achan-relay",
         CONFIG,
         SERVICES,
         "programs/achan",
@@ -2636,4 +2660,95 @@ fn gate_loses_nothing_to_a_failed_read_before_or_during_a_stop() {
     assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Storage));
     mode(&r.path(SWITCH), 0o600);
     assert_eq!(r.preview().phase, Phase::Active);
+}
+
+#[test]
+fn gate_records_a_completion_that_arrives_during_a_start() {
+    for (command, step) in [
+        (Command::First, "achan_started"),
+        (Command::Rollback, "legacy_started"),
+        (Command::Rollback, "late_requests_held"),
+    ] {
+        let (mut r, _) = command.story();
+        let done = r.path(DONE).join("maybe.json");
+        command
+            .run(&mut r, &mut |now| {
+                if now == step {
+                    set(&done, &json!({"schema":"kakao-send/v1","id":"maybe"}));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(r.preview().compatible, "{step}");
+        fs::remove_file(&done).unwrap();
+        r.blocked("send_evidence");
+    }
+}
+
+#[test]
+fn gate_stops_nothing_before_a_rollback_is_recorded() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut r, _) = Command::Rollback.story();
+    let marker = r.path(ATTEMPT);
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, format!("sha256:{}", "0".repeat(64))).unwrap();
+    let mode = |bits| fs::set_permissions(&marker, fs::Permissions::from_mode(bits)).unwrap();
+    mode(0o000);
+    let before = tree_without(&r.root, &marker);
+    assert_eq!(
+        rollback(&r.root, &mut r.manager).err(),
+        Some(Error::Storage)
+    );
+    assert_eq!(tree_without(&r.root, &marker), before);
+    assert!(r.manager.status(Role::Achan).unwrap().running);
+
+    // Neither does a link in place of the relay's state.
+    let (mut r, _) = Command::Rollback.story();
+    let path = r.path(PROGRESS);
+    fs::rename(&path, r.path("copy")).unwrap();
+    symlink(r.path("copy"), &path).unwrap();
+    let before = tree(&r.root);
+    let refused = rollback(&r.root, &mut r.manager).err();
+    assert_eq!(refused, Some(Error::Isolation));
+    assert_eq!(tree(&r.root), before);
+}
+
+#[test]
+fn gate_holds_for_send_evidence_that_was_damaged_before_the_stop() {
+    let (mut r, _) = Command::Rollback.story();
+    let marker = r.path(ATTEMPT);
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, [0xff]).unwrap();
+    let found = rollback_checked(&r.root, &mut r.manager, &mut |step| {
+        if step == "sending_off" {
+            fs::remove_file(&marker).unwrap();
+        }
+        Ok(())
+    });
+    assert_eq!(found.unwrap().phase, Phase::Held);
+    r.blocked("send_evidence");
+}
+
+#[test]
+fn gate_tells_an_unreadable_relay_marker_from_a_missing_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut r = Rehearsal::new();
+    takeover(&r.root, &mut r.manager).unwrap();
+    let relay = r.path("relay");
+    let marker = r.path("relay/.achan-relay");
+    let every = |expected: Error| {
+        assert_eq!(Session::inspect_only(&relay), Err(expected));
+        assert_eq!(Session::inspect_import(&relay), Err(expected));
+        assert_eq!(Session::acquire(&relay).err(), Some(expected));
+    };
+    let bytes = fs::read(&marker).unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o000)).unwrap();
+    every(Error::Storage);
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&marker, b"other").unwrap();
+    every(Error::Marker);
+    fs::remove_file(&marker).unwrap();
+    every(Error::Marker);
+    fs::write(&marker, bytes).unwrap();
+    assert!(Session::acquire(&relay).is_ok());
 }

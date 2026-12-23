@@ -137,8 +137,10 @@ fn observe(root: &Path) -> Result<Observation> {
     {
         return Err(Error::Isolation);
     }
-    if !exact(&marker, MARKER).unwrap_or(false) {
-        return Err(Error::Marker);
+    match exact(&marker, MARKER) {
+        Ok(true) => {}
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(Error::Storage),
+        _ => return Err(Error::Marker),
     }
     Ok(Observation {
         runtime: [a, b, c],
