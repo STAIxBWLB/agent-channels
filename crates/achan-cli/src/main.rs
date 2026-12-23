@@ -59,9 +59,13 @@ enum Command {
         reference: Option<String>,
         #[arg(long, conflicts_with_all = ["page", "reference"])]
         source: Option<String>,
+        #[arg(long, requires = "source")]
+        bound: bool,
     },
     Collect {
         channel: Option<String>,
+        #[arg(long)]
+        bound: bool,
     },
     Stage {
         handle: Option<String>,
@@ -123,6 +127,8 @@ enum IoAction {
         operation: Option<String>,
         #[arg(long)]
         source: Option<String>,
+        #[arg(long)]
+        bound: bool,
     },
     Describe {
         provider: Option<String>,
@@ -367,6 +373,12 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         if topic == "collect" {
             flags.push("  Replay one managed channel or all channels in a .achan-read copy.");
             flags.push("  A failed source does not advance its collection cursor.");
+        }
+        if matches!(topic, "io" | "collect" | "compare") {
+            flags.extend([
+                "  --bound                     Use the fixture program bound in transports.json",
+                "  Off by default. Requires a recorded source in a .achan-read copy.",
+            ]);
         }
         if topic == "stage" {
             flags.push("  Use a handle from io read or collect in the same .achan-read copy.");
@@ -722,15 +734,22 @@ fn main() -> ExitCode {
             page: Some(page),
             reference: Some(reference),
             source: None,
+            bound: false,
         }) => compare::run(&args.workspace, page, reference, &mut report),
         Some(Command::Compare {
             source: Some(key),
             page: None,
             reference: None,
-        }) => provider_io::run(&args.workspace, Query::Compare(key), &mut report),
+            bound,
+        }) => provider_io::run(&args.workspace, Query::Compare(key, *bound), &mut report),
         Some(Command::Collect {
             channel: Some(channel),
-        }) => provider_io::run(&args.workspace, Query::Collect(channel), &mut report),
+            bound,
+        }) => provider_io::run(
+            &args.workspace,
+            Query::Collect(channel, *bound),
+            &mut report,
+        ),
         Some(Command::Stage {
             handle: Some(handle),
         }) => provider_io::run(&args.workspace, Query::Stage(handle), &mut report),
@@ -908,7 +927,8 @@ fn main() -> ExitCode {
                     provider: Some(provider),
                     operation: Some(operation),
                     source: Some(source),
-                } => Query::Read(provider, operation, source),
+                    bound,
+                } => Query::Read(provider, operation, source, *bound),
                 IoAction::Read { .. } => return usage(),
                 IoAction::Describe {
                     provider: Some(name),

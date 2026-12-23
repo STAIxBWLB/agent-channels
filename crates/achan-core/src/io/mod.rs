@@ -4,6 +4,7 @@ pub mod compare;
 mod config;
 pub mod kakao;
 pub mod read;
+pub mod transport;
 pub(crate) mod write;
 
 use crate::Result;
