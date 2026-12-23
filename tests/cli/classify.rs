@@ -260,7 +260,8 @@ fn label_file_name_is_reserved_in_any_case() {
 
 #[test]
 fn existing_commands_ignore_shadow_labels() {
-    // The two time zones are 26 hours apart, so on Unix their dates always differ.
+    // These POSIX zones need no time zone data and are 26 hours apart, so on Unix
+    // their dates always differ.
     let outputs = |labels: Option<&str>, zone: &str| {
         let f = Fixture::new();
         f.populate();
@@ -300,15 +301,15 @@ fn existing_commands_ignore_shadow_labels() {
             .count();
         (seen, files, rows)
     };
-    let absent = outputs(None, "Etc/GMT+12");
+    let absent = outputs(None, "AAA12");
     assert!(absent.0.iter().all(|(code, _, _)| *code == Some(0)));
     let valid = json!({
         "schema":"inbox-shadow-label/v1", "item_id":"PRIVATE_ITEM",
         "label":"noise", "at":"2026-01-02T03:04:05Z"
     })
     .to_string();
-    assert_eq!(absent, outputs(Some(&valid), "Etc/GMT-14"));
-    assert_eq!(absent, outputs(Some("not json"), "Etc/GMT+12"));
+    assert_eq!(absent, outputs(Some(&valid), "AAA-14"));
+    assert_eq!(absent, outputs(Some("not json"), "AAA12"));
 }
 
 #[test]
