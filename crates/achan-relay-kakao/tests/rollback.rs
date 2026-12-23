@@ -1579,10 +1579,6 @@ impl Failing {
 }
 
 impl ServiceManager for Failing {
-    fn root(&self) -> &Path {
-        self.inner.root()
-    }
-
     fn dir(&self) -> &File {
         self.inner.dir()
     }
@@ -2105,11 +2101,13 @@ fn gate_refuses_a_journal_without_its_record() {
         assert_eq!(takeover(&r.root, &mut r.manager).err(), refused);
         assert_eq!(tree(&r.root), before);
     }
-    // Active without a completed transfer is damaged as well.
+    // Active without a completed transfer stops the owner.
     let (mut r, _) = Command::Collect.story();
     r.edit(JOURNAL, "/synced", Value::Null);
     let result = collect(&r.root, &mut r.manager);
     assert_eq!(result.err(), Some(Error::Checkpoint));
+    r.blocked("relay_state_present");
+    assert!(r.manager.status(Role::Achan).unwrap().quiet());
 }
 
 #[test]

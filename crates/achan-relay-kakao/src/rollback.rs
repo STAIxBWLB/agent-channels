@@ -256,9 +256,8 @@ impl Status {
 /// The rehearsal has one implementation, FakeManager. A manager for a real
 /// machine needs its own approval and is not part of this crate.
 pub trait ServiceManager {
-    /// The one rehearsal this manager may touch.
-    fn root(&self) -> &Path;
-    /// The directory it opened there, which a rename cannot exchange.
+    /// The one opened rehearsal this manager may touch. A rename or another
+    /// path cannot exchange it.
     fn dir(&self) -> &File;
     fn status(&self, role: Role) -> Result<Status>;
     fn unload(&mut self, role: Role) -> Result<()>;
@@ -365,10 +364,6 @@ impl FakeManager {
 }
 
 impl ServiceManager for FakeManager {
-    fn root(&self) -> &Path {
-        &self.root.path
-    }
-
     fn dir(&self) -> &File {
         &self.root.dir
     }
@@ -836,17 +831,11 @@ struct Gate {
 
 impl Gate {
     fn open(path: &Path, manager: &impl ServiceManager, change: bool) -> Result<Self> {
-        if manager.root() != path {
-            return Err(Error::Isolation);
-        }
         let root = Root::open_as(path, Some(manager.dir()))?;
         let lock = change.then(|| root.lock()).transpose()?;
         let saved: Option<Journal> = root.load(JOURNAL)?;
         // Every saved journal has a record. Without it nothing can be judged.
-        if saved
-            .as_ref()
-            .is_some_and(|j| j.record.is_none() || j.phase == Phase::Active && j.synced.is_none())
-        {
+        if saved.as_ref().is_some_and(|j| j.record.is_none()) {
             return Err(Error::Checkpoint);
         }
         let journal = saved.unwrap_or(Journal {
