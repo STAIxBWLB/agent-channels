@@ -75,7 +75,7 @@ fn digest(value: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(value.as_bytes()))
 }
 
-fn object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+pub(crate) fn object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     // Derived structs also accept positional arrays. Both formats here
     // require named fields, and direct deserialization rejects duplicates.
     if bytes.trim_ascii_start().first() != Some(&b'{') {
@@ -172,6 +172,20 @@ fn history(path: &Path, id_hash: &str) -> Result<Vec<u8>, RequestError> {
 }
 
 impl Workspace {
+    /// Report whether intake recorded a signed request with this content.
+    /// The ledger keeps only its fingerprint. This never consumes an ID.
+    pub(crate) fn owner_recorded(&self, content: &str) -> Result<bool, RequestError> {
+        if self.owner_requests.is_none() {
+            return Ok(false);
+        }
+        let bytes = history(&self.state.join(LEDGER), "")?;
+        let fingerprint = digest(content);
+        Ok(bytes
+            .split(|&byte| byte == b'\n')
+            .filter_map(object::<ReplayEntry>)
+            .any(|row| row.fingerprint == fingerprint))
+    }
+
     /// Consume a signed ID once, regardless of filename or signing key rotation.
     /// No command, delivery, approval or automatic admission follows intake.
     pub fn intake_request(&self, name: &str) -> Result<(), RequestError> {

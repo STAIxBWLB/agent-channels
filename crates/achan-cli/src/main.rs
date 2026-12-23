@@ -1,3 +1,4 @@
+mod classify;
 mod compare;
 mod mcp;
 mod meeting;
@@ -47,6 +48,10 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    Classify {
+        #[command(subcommand)]
+        action: Option<classify::Classify>,
+    },
     Compare {
         #[arg(long)]
         page: Option<String>,
@@ -209,6 +214,10 @@ fn print_report(args: &Args, report: Report) -> ExitCode {
 fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
     let commands = [
         (
+            "classify report",
+            "Compare shadow labels with recorded routing.",
+        ),
+        (
             "compare",
             "Compare a recording with its independent reference.",
         ),
@@ -259,6 +268,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             topic
         };
         let topic = match topic {
+            "classify" => "classify report",
             "drop" => "drop import",
             #[cfg(all(feature = "relay", target_os = "macos"))]
             "relay" => "relay kakao",
@@ -269,7 +279,12 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         let Some((cmd, text)) = commands.iter().find(|(cmd, _)| *cmd == topic) else {
             return usage();
         };
-        let (form, example) = if topic == "compare" {
+        let (form, example) = if topic == "classify report" {
+            (
+                " --since <time> --until <time>",
+                " --since 2027-01-04T00:00:00Z --until 2027-01-11T00:00:00Z",
+            )
+        } else if topic == "compare" {
             (
                 " (--page <file> --reference <file> | --source <key>)",
                 " --page first.page.json --reference first.reference.json --json",
@@ -328,6 +343,15 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 "  kakao collect               Write the index and collection checkpoint",
                 "  kakao exports               List manual export handles",
                 "  kakao stage <handle>        Stage a selected message or export once",
+            ]);
+        }
+        if topic == "classify report" {
+            flags.extend([
+                "  --since <time>              First RFC 3339 time in the period",
+                "  --until <time>              End of the period, not included",
+                "  Reads shadow-labels.jsonl in the inbox state directory. Counts only.",
+                "  Routing, delivery and inbox state never change.",
+                "  Live stays off until a signed owner request names the report ID.",
             ]);
         }
         if topic == "compare" {
@@ -657,6 +681,7 @@ fn main() -> ExitCode {
             &args,
             report,
             match cmd {
+                Some(Command::Classify { .. }) => "classify report",
                 Some(Command::Compare { .. }) => "compare",
                 Some(Command::Collect { .. }) => "collect",
                 Some(Command::Stage { .. }) => "stage",
@@ -686,6 +711,13 @@ fn main() -> ExitCode {
                 action: Some(action),
             }),
         }) => relay::run(&args.workspace, action, &mut report),
+        Some(Command::Classify {
+            action:
+                Some(classify::Classify::Report {
+                    since: Some(since),
+                    until: Some(until),
+                }),
+        }) => classify::run(&args.workspace, since, until, &mut report),
         Some(Command::Compare {
             page: Some(page),
             reference: Some(reference),
