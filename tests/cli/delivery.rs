@@ -1075,6 +1075,77 @@ mod bound {
     }
 
     #[test]
+    fn bound_reconciles_signed_kakao_completion_without_running_a_fixture() {
+        use achan_core::delivery::queue::{self, Status};
+
+        let mut f = named("kakao", "message.send", "success");
+        f.policy["principal"] = json!("human");
+        f.policy["rules"][0]["verified_queue"] = json!(true);
+        queue_signers(&f);
+        f.save();
+        f.approved();
+        assert_eq!(f.run("send", 1)["reason"], "pending");
+
+        let intent: Value =
+            serde_json::from_slice(&fs::read(f.state().join("intent.json")).unwrap()).unwrap();
+        let id = intent["id"].as_str().unwrap();
+        let bytes = queue::completion(
+            id,
+            intent["fingerprint"].as_str().unwrap(),
+            Status::Confirmed,
+        )
+        .unwrap();
+        let result = f.keys.path().join("completion");
+        fs::write(&result, &bytes).unwrap();
+        assert!(
+            keygen(f.keys.path())
+                .args(["-Y", "sign", "-f", "result", "-n", "achan-kakao-result"])
+                .arg(&result)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let packet = queue::signed_result(
+            &f.work.path().join("operator"),
+            bytes,
+            fs::read(result.with_extension("sig")).unwrap(),
+        )
+        .unwrap();
+        let results = f.path("bus/verified-v1/results");
+        fs::create_dir_all(&results).unwrap();
+        fs::write(results.join(format!("{id}.json")), &packet).unwrap();
+
+        let text = check(
+            achan(f.work.path())
+                .args(["send", FILE, "--bound"])
+                .output()
+                .unwrap(),
+            0,
+        );
+        assert!(!text.contains("fixture ran"), "{text}");
+        assert!(text.contains("queue"), "{text}");
+        assert_eq!(fs::read(f.state().join("receipt.json")).unwrap(), packet);
+        assert_eq!(send(&f, 0)["outcome"], "replayed");
+        assert_eq!(starts(&f), 0);
+    }
+
+    #[test]
+    fn bound_explains_v1_and_kakao_before_intent() {
+        for f in [Fixture::mail(), named("kakao", "message.send", "success")] {
+            f.approved();
+            bind(&f, "exit 1");
+            let reply = send(&f, 1);
+            assert_eq!(reply["reason"], "unsupported");
+            let message = reply["error"].as_str().unwrap();
+            for phrase in ["--bound", "named v2", "Kakao", "plain send"] {
+                assert!(message.contains(phrase), "{message}");
+            }
+            f.no_dispatch();
+            assert_eq!(starts(&f), 0);
+        }
+    }
+
+    #[test]
     fn default_simulation_and_kakao_never_launch_programs() {
         for (provider, action) in [("gws", "gmail.label"), ("kakao", "message.send")] {
             let f = named(provider, action, "success");

@@ -1,5 +1,6 @@
-//! Local preparation and simulated dispatch only. The operator policy and
-//! human signer registry are outside the request and approval drop directories.
+//! Local preparation, simulated dispatch and verified queue reconciliation.
+//! Explicitly bound sends can run an operator-selected fixture for a signed
+//! named plan. Operator policy and trust files stay outside request drops.
 mod bound;
 pub use bound::Launcher;
 pub mod queue;
@@ -40,6 +41,8 @@ pub enum DeliveryError {
     Unbound,
     InvalidPolicy,
     Unsupported,
+    #[serde(rename = "unsupported")]
+    UnsupportedBinding,
     MissingCc,
     UncleanAttachment,
     NotPrepared,
@@ -549,7 +552,7 @@ fn run(
     inspect: Inspector,
     clock: Clock<'_>,
     send: bool,
-    launch: Option<Launcher>,
+    launch: Option<bound::Launch<'_>>,
 ) -> Result<(Outcome, String)> {
     if !single(name) || !valid(name) || !name.ends_with(".json") {
         return Err(InvalidInput);
@@ -705,9 +708,9 @@ pub fn send_bound(
     root: &Path,
     name: &str,
     inspect: Inspector,
-    launch: Launcher,
+    mut launch: impl FnMut(&crate::io::transport::Program, Vec<u8>) -> Option<Vec<u8>>,
 ) -> Result<(Outcome, String)> {
-    run(root, name, inspect, &Utc::now, true, Some(launch))
+    run(root, name, inspect, &Utc::now, true, Some(&mut launch))
 }
 
 /// Simulate an approved request without selecting a provider executable.

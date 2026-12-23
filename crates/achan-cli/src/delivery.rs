@@ -9,8 +9,11 @@ fn inspect(root: &Path, name: &Path) -> Option<Value> {
 
 pub fn run(root: &Path, file: &str, send: bool, bound: bool, report: &mut Report) -> (Value, bool) {
     report.header("achan", "Delivery", None);
+    // Reconciliation can finish without invoking the selected launcher.
+    let mut launched = false;
     let result = if bound {
         delivery::send_bound(root, file, inspect, |program, request| {
+            launched = true;
             crate::provider_io::runner::launch(&program.path(), request, true).ok()
         })
     } else if send {
@@ -22,10 +25,11 @@ pub fn run(root: &Path, file: &str, send: bool, bound: bool, report: &mut Report
         Ok((outcome, fingerprint)) => {
             let message = match outcome {
                 Outcome::Prepared => "Prepared for separate human approval.",
-                Outcome::Simulated if bound => "The bound fixture ran and reported success.",
-                Outcome::Delegated if bound => {
+                Outcome::Simulated if launched => "The bound fixture ran and reported success.",
+                Outcome::Delegated if launched => {
                     "The bound fixture ran and reported a successful handoff."
                 }
+                Outcome::Simulated if bound => "Verified the signed queue result. No new attempt.",
                 Outcome::Simulated => "Simulated once. No external delivery.",
                 Outcome::Delegated => "Simulated owner handoff. No external delivery.",
                 Outcome::Replayed => "Verified an existing result. No new attempt.",
@@ -62,6 +66,9 @@ pub fn run(root: &Path, file: &str, send: bool, bound: bool, report: &mut Report
                 }
                 InvalidInput => "Check the workspace and local request file.",
                 InvalidPolicy => "Check the operator delivery policy.",
+                UnsupportedBinding => {
+                    "--bound requires a named v2 plan and does not support Kakao. Use plain send for v1 plans and Kakao."
+                }
                 Unsupported => {
                     "Check the action, target, grant, scopes, owner route, CC and attachment limits."
                 }
