@@ -3,6 +3,7 @@
 use crate::{
     RequestError, Workspace,
     import::sync_dir,
+    io::write::{Adapter, Plan, Response, Rule},
     signature::{read_once, verify},
     workspace::{check_path, single},
 };
@@ -35,6 +36,9 @@ pub enum DeliveryError {
     InvalidApproval,
     Expired,
     QuietHours,
+    Deferred,
+    NotificationDeferred,
+    Rejected,
     Held,
 }
 use DeliveryError::*;
@@ -45,6 +49,7 @@ type Result<T> = std::result::Result<T, DeliveryError>;
 pub enum Outcome {
     Prepared,
     Simulated,
+    Delegated,
     Replayed,
 }
 
@@ -72,6 +77,8 @@ struct Policy {
     required_cc: Vec<String>,
     utc_offset_minutes: i32,
     quiet_hours: Quiet,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rules: Option<Vec<Rule>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -113,6 +120,8 @@ struct Delivery {
     expires_at: String,
     policy_revision: String,
     policy_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<Plan>,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -172,8 +181,10 @@ impl Policy {
     fn load(root: &Path) -> Result<Self> {
         let bytes = read(&root.join("operator/delivery.json"), InvalidPolicy)?;
         let policy: Self = decode(&bytes, InvalidPolicy)?;
-        if policy.schema != "achan-delivery-policy/v1"
-            || !valid(&policy.revision)
+        if !matches!(
+            (policy.schema.as_str(), &policy.rules),
+            ("achan-delivery-policy/v1", None) | ("achan-delivery-policy/v2", Some(_))
+        ) || !valid(&policy.revision)
             || !valid(&policy.principal)
             || !policy
                 .principal
@@ -266,18 +277,40 @@ impl Delivery {
             return Err(InvalidInput);
         }
         instant(&r.expires_at, InvalidInput)?;
-        if !policy.required_cc.iter().all(|cc| r.cc.contains(cc)) {
-            return Err(MissingCc);
-        }
-        match (r.provider.as_str(), r.action.as_str()) {
-            ("kakao", "message.send")
-                if r.recipients.len() == 1 && r.cc.is_empty() && r.attachments.is_empty() => {}
-            // Exercise CC and file policy without introducing a mail adapter.
-            ("fixture", "mail.send") => {}
-            _ => return Err(Unsupported),
-        }
+        let plan = if let Some(rules) = &policy.rules {
+            let mut candidates = rules
+                .iter()
+                .filter(|rule| rule.matches(&r.provider, &r.account, &r.action, &r.recipients));
+            let rule = candidates.next().ok_or(Unsupported)?;
+            if candidates.next().is_some() {
+                return Err(InvalidPolicy);
+            }
+            let plan = rule.plan(&r.provider, &r.account, &r.action, &r.recipients)?;
+            match plan.adapter {
+                Adapter::Mail if r.cc != policy.required_cc => return Err(MissingCc),
+                Adapter::Mail => {}
+                Adapter::Upload if r.cc.is_empty() && r.attachments.len() == 1 => {}
+                Adapter::Upload => return Err(Unsupported),
+                _ if !r.cc.is_empty() || !r.attachments.is_empty() => return Err(Unsupported),
+                _ => {}
+            }
+            Some(plan)
+        } else {
+            // Preserve the two original v1 simulations and their fingerprints.
+            if !policy.required_cc.iter().all(|cc| r.cc.contains(cc)) {
+                return Err(MissingCc);
+            }
+            match (r.provider.as_str(), r.action.as_str()) {
+                ("kakao", "message.send")
+                    if r.recipients.len() == 1 && r.cc.is_empty() && r.attachments.is_empty() => {}
+                ("fixture", "mail.send") => {}
+                _ => return Err(Unsupported),
+            }
+            None
+        };
         Ok(Self {
             schema: "achan-prepared/v1",
+            plan,
             operation_id: r.operation_id,
             provider: r.provider,
             account: r.account,
@@ -384,13 +417,16 @@ fn matches_record(path: &Path, expected: &[u8]) -> Result<bool> {
 }
 
 trait Transport {
-    fn attempt(&mut self, delivery: &Delivery) -> Result<()>;
+    fn attempt(&mut self, delivery: &Delivery) -> Result<Response>;
 }
 
 struct Simulation;
 impl Transport for Simulation {
-    fn attempt(&mut self, _: &Delivery) -> Result<()> {
-        Ok(())
+    fn attempt(&mut self, delivery: &Delivery) -> Result<Response> {
+        Ok(delivery
+            .plan
+            .as_ref()
+            .map_or(Response::Success, |plan| plan.response))
     }
 }
 
@@ -409,34 +445,65 @@ fn dispatch(
         }))
     };
     let intent = record("achan-delivery-intent/v1", "in_flight")?;
-    let result = record("achan-delivery-result/v1", "simulated")?;
-    let receipt = record("achan-delivery-receipt/v1", "simulated")?;
+    let adapter = delivery.plan.as_ref().map(|plan| plan.adapter);
+    let success = if adapter == Some(Adapter::Handoff) {
+        "delegated"
+    } else {
+        "simulated"
+    };
+    let deferred = if adapter == Some(Adapter::Notification) {
+        "notification_deferred"
+    } else {
+        "deferred"
+    };
     let intent_path = state.join("intent.json");
     let result_path = state.join("result.json");
     let receipt_path = state.join("receipt.json");
     let started = matches_record(&intent_path, &intent)?;
-    let confirmed = matches_record(&result_path, &result)?;
-    let recorded = matches_record(&receipt_path, &receipt)?;
-    if started {
-        if !confirmed {
+    // In a recording the expected response is pinned by the operator
+    // policy. A changed result must never repair a receipt as success.
+    let expected = delivery
+        .plan
+        .as_ref()
+        .map_or(Response::Success, |p| p.response);
+    if !started {
+        if present(&receipt_path)? || present(&result_path)? {
             return Err(Held);
         }
-        if !recorded {
-            publish(&receipt_path, &receipt)?;
+        authorize()?;
+        publish(&intent_path, &intent)?;
+        // The durable write can cross an expiry or quiet-hours boundary.
+        authorize().map_err(|_| Held)?;
+        if transport.attempt(delivery).map_err(|_| Held)? != expected {
+            return Err(Held);
         }
-        return Ok(Outcome::Replayed);
     }
-    if confirmed || recorded {
-        return Err(Held);
+    let status = match expected {
+        Response::Success => success,
+        Response::Rejected => "rejected",
+        Response::Deferred => deferred,
+        Response::Unknown => return Err(Held),
+    };
+    let result = record("achan-delivery-result/v1", status)?;
+    let receipt = record("achan-delivery-receipt/v1", status)?;
+    if started {
+        if !matches_record(&result_path, &result)? {
+            return Err(Held);
+        }
+    } else {
+        publish(&result_path, &result)?;
     }
-    authorize()?;
-    publish(&intent_path, &intent)?;
-    // The durable write can cross an approval expiry or quiet-hours boundary.
-    authorize().map_err(|_| Held)?;
-    transport.attempt(delivery).map_err(|_| Held)?;
-    publish(&result_path, &result)?;
-    publish(&receipt_path, &receipt)?;
-    Ok(Outcome::Simulated)
+    if !matches_record(&receipt_path, &receipt)? {
+        publish(&receipt_path, &receipt)?;
+    }
+    match status {
+        "rejected" => Err(Rejected),
+        "deferred" => Err(Deferred),
+        "notification_deferred" => Err(NotificationDeferred),
+        _ if started => Ok(Outcome::Replayed),
+        "delegated" => Ok(Outcome::Delegated),
+        _ => Ok(Outcome::Simulated),
+    }
 }
 
 fn run(
@@ -492,11 +559,26 @@ fn run(
             || {
                 // Re-read operator policy as well as the proof after publishing intent.
                 let current = Policy::load(&root)?;
-                if digest(&encode(&current)?) != delivery.policy_hash {
+                if digest(&encode(&current)?) != delivery.policy_hash
+                    || digest(&encode(&json!(Delivery::load(
+                        &dir, name, &current, inspect
+                    )?))?)
+                        != fingerprint
+                {
                     return Err(Changed);
                 }
                 let signed = Approval::verify(&root, name, &policy, &delivery, &fingerprint)?;
-                signed.authorize(&policy, &delivery, clock())
+                match signed.authorize(&policy, &delivery, clock()) {
+                    Err(QuietHours)
+                        if delivery
+                            .plan
+                            .as_ref()
+                            .is_some_and(|p| p.adapter == Adapter::Notification) =>
+                    {
+                        Err(NotificationDeferred)
+                    }
+                    other => other,
+                }
             },
             &mut Simulation,
         )?
@@ -536,13 +618,17 @@ mod tests {
     }
 
     impl Transport for Counter<'_> {
-        fn attempt(&mut self, _: &Delivery) -> Result<()> {
+        fn attempt(&mut self, _: &Delivery) -> Result<Response> {
             let intent = read(&self.dir.join("intent.json"), Held)?;
             assert_eq!(decode::<Value>(&intent, Held)?["status"], "in_flight");
             assert!(!self.dir.join("result.json").exists());
             assert!(!self.dir.join("receipt.json").exists());
             self.calls += 1;
-            if self.fail { Err(Held) } else { Ok(()) }
+            if self.fail {
+                Err(Held)
+            } else {
+                Ok(Response::Success)
+            }
         }
     }
 
@@ -560,6 +646,7 @@ mod tests {
             expires_at: "2026-12-18T00:15:00Z".into(),
             policy_revision: "one".into(),
             policy_hash: digest(b"policy"),
+            plan: None,
         }
     }
 
@@ -629,6 +716,7 @@ mod tests {
             revision: "one".into(),
             principal: "human".into(),
             required_cc: vec![],
+            rules: None,
             utc_offset_minutes: 540,
             quiet_hours: Quiet::Window {
                 start: "22:00".into(),

@@ -1,0 +1,12 @@
+{
+  "provider": "mso",
+  "account": "fixture",
+  "action": "teams.channel.post",
+  "targets": ["team-a/channel-a"],
+  "enabled": true,
+  "granted": true,
+  "scopes": ["ChannelMessage.Send"],
+  "owner": "direct",
+  "handoff": false,
+  "response": "success"
+}

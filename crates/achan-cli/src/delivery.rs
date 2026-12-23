@@ -19,6 +19,7 @@ pub fn run(root: &Path, file: &str, send: bool, report: &mut Report) -> (Value, 
             let message = match outcome {
                 Outcome::Prepared => "Prepared for separate human approval.",
                 Outcome::Simulated => "Simulated once. No external delivery.",
+                Outcome::Delegated => "Simulated owner handoff. No external delivery.",
                 Outcome::Replayed => "Already simulated. No new attempt.",
             };
             report.bullet(MarkerName::Ok, message, false);
@@ -32,7 +33,7 @@ pub fn run(root: &Path, file: &str, send: bool, report: &mut Report) -> (Value, 
             let guidance = match reason {
                 InvalidInput => "Check the workspace and local request file.",
                 InvalidPolicy => "Check the operator delivery policy.",
-                Unsupported => "Only simulated Kakao text and the mail fixture are supported.",
+                Unsupported => "Check the named action, target, grant and owner route.",
                 MissingCc => "A mandatory CC recipient is missing.",
                 UncleanAttachment => "Cannot verify a clean report for every attachment.",
                 NotPrepared => "Prepare this operation before requesting approval.",
@@ -41,6 +42,11 @@ pub fn run(root: &Path, file: &str, send: bool, report: &mut Report) -> (Value, 
                 InvalidApproval => "Cannot verify the signed human approval for this operation.",
                 Expired => "The request or approval expired.",
                 QuietHours => "Deferred during quiet hours. Approval expiry still applies.",
+                Rejected => "The simulated provider refused the operation. Review the plan.",
+                Deferred => "The simulated provider deferred delivery. Check the receipt.",
+                NotificationDeferred => {
+                    "Owner notification deferred. Check quiet hours and receipt status."
+                }
                 Held => "Operation on hold. Check local evidence before taking further action.",
             };
             report.bullet(MarkerName::Fail, guidance, false);

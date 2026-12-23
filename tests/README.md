@@ -822,6 +822,47 @@ Only the private plan contains recipient and file names. CLI diagnostics
 omit paths, names, message text and signer data. MCP exposes no approval
 or delivery action. The simulated receipt proves no external delivery.
 
+### Named write simulations
+
+For the provider matrix, run both the delivery command above and
+`cargo test --locked --offline -p achan-core io::write -- --test-threads=2`.
+Use the same request, signature and file layout. Change the operator policy
+schema to `achan-delivery-policy/v2` and add a `rules` array. For example,
+use the [channel rule](fixtures/io/write/channel.json) with a request for
+`mso`, account `fixture`, action `teams.channel.post`, recipients
+`["team-a/channel-a"]`, empty CC and attachments, and synthetic body text.
+The v1 simulations retain their original fingerprints and never select a
+named provider adapter. Neither policy version enables a live transport.
+
+Each request must match exactly one rule by provider, account, canonical
+action and ordered targets. Use exact synthetic identifiers in `recipients`.
+Both `enabled` and `granted` must be true. Include required catalog scopes
+in `scopes`. A channel post needs its own `ChannelMessage.Send` scope.
+The local policy pins the entire rule set, including the fake response,
+to the prepared fingerprint. The CLI rechecks the request, policy, files,
+signature and clock after writing the intent.
+
+- GWS Gmail and MSO mail drafts and sends require the exact configured
+  CC list. Draft and send grants are separate. Only mail can have multiple
+  targets or CC. Each upload requires one inspected file.
+- Label, move, category, sharing, settings, OneNote, task, event and text
+  operations take a single resource or destination and no files.
+  The fake uses the body as opaque data. It never interprets commands.
+- One-off Google Tasks create, update and complete and calendar event
+  mutations use `owner: "direct"` and `handoff: false` or, for managed
+  targets, `owner: "managed"` and `handoff: true`. Managed sync, Planner
+  and To Do require the latter. Unknown owners and unavailable handoffs
+  block preparation. A simulated handoff records `delegated`.
+- Telegram `bot.notify` requires `owner_target` equal to its one target.
+  Its deferral reports `notification_deferred`. Telegram and Kakao
+  `message.send` simulate one text destination. No queue is published.
+
+Set `response` to `success`, `rejected`, `deferred` or `unknown` in each
+rule. A definite rejection or provider deferral records that outcome in
+the result and receipt and returns a failure on every replay. An unknown
+attempt leaves the intent on hold without a receipt. Quiet hours before
+intent leave the operation unattempted and do not extend approval.
+
 ## Synthetic Kakao relay producer
 
 Run `cargo test --locked --offline -p achan-relay-kakao -- --test-threads=2`
