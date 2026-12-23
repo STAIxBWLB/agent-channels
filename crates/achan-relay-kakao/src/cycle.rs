@@ -286,6 +286,10 @@ struct Progress {
     // Kept out of the legacy dedupe mirror. At most one day per retained ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     dates: BTreeMap<String, BTreeMap<String, String>>,
+    // The ID authenticates neither the expansion nor its original preview bytes.
+    // Only rows at the watermark can be recaptured after ring eviction.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    expansions: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Progress {
@@ -523,10 +527,25 @@ impl Relay<'_> {
                 .join(&room.slug)
                 .join(&event.day)
                 .join(&event.name);
-            if session.put_message(&path, event, &mut guard)? {
-                added += 1;
-            }
+            let filed =
+                session.put_message(&path, event, state.expansions.get(&room.name), &mut guard)?;
+            let previous = next.dedupe.high_water.get(&room.name).cloned();
             messages::record(&mut next.dedupe, &room.name, event, true)?;
+            let mark = &next.dedupe.high_water[&room.name];
+            if previous.as_ref() != Some(mark) {
+                next.expansions.remove(&room.name);
+            }
+            if filed {
+                added += 1;
+                if mark == &event.sent_at
+                    && let Some(preview) = &event.expanded_from
+                {
+                    next.expansions
+                        .entry(room.name.clone())
+                        .or_default()
+                        .insert(digest(&(preview, &event.envelope))?);
+                }
+            }
             next.dates
                 .entry(room.name.clone())
                 .or_default()

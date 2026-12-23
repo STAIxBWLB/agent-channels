@@ -86,6 +86,7 @@ impl Session {
         &self,
         path: &Path,
         event: &crate::messages::Event,
+        expansions: Option<&std::collections::BTreeSet<String>>,
         guard: &mut impl FnMut() -> Result<()>,
     ) -> Result<bool> {
         let envelope = &event.envelope;
@@ -112,11 +113,29 @@ impl Session {
         }
         let mut expected = envelope.clone();
         expected["message"]["captured_at"] = first.clone();
+        let estimated = prior["message"]["sent_at_estimated"]
+            .as_bool()
+            .ok_or(Error::Conflict)?;
+        expected["message"]["sent_at_estimated"] = estimated.into();
         if prior["message"]["text_truncated"] == true
             && let Some(preview) = &event.expanded_from
         {
             expected["message"]["text"] = preview.clone().into();
             expected["message"]["text_truncated"] = true.into();
+        } else if expected["message"]["text_truncated"] == true
+            && prior["message"].get("text_truncated").is_none()
+        {
+            // The preview-based ID alone cannot distinguish a genuine
+            // expansion from arbitrary replacement text.
+            let proof = digest(&(&expected["message"]["text"], &prior))?;
+            if !expansions.is_some_and(|saved| saved.contains(&proof)) {
+                return Err(Error::Conflict);
+            }
+            expected["message"]
+                .as_object_mut()
+                .ok_or(Error::Conflict)?
+                .remove("text_truncated");
+            expected["message"]["text"] = prior["message"]["text"].clone();
         }
         if encode(&expected)? != bytes {
             return Err(Error::Conflict);

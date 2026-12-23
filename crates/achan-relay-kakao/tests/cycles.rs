@@ -222,17 +222,35 @@ fn daily_retries_count_once_per_kst_day() {
 
 #[test]
 fn evicted_bubble_is_reobserved_without_replacing_the_first_capture() {
-    check_recapture(false);
+    check_recapture(Recapture::Same);
 }
 
 #[test]
 fn late_expansion_after_eviction_preserves_the_original_preview() {
-    check_recapture(true);
+    check_recapture(Recapture::LateExpansion);
 }
 
-fn check_recapture(preview: bool) {
+#[test]
+fn failed_expansion_after_eviction_preserves_the_verified_expansion() {
+    check_recapture(Recapture::FailedExpansion);
+}
+
+#[test]
+fn estimated_flag_change_after_eviction_preserves_the_first_envelope() {
+    check_recapture(Recapture::Estimated);
+}
+
+enum Recapture {
+    Same,
+    LateExpansion,
+    FailedExpansion,
+    Estimated,
+}
+
+fn check_recapture(case: Recapture) {
     let (_tmp, root) = setup();
     let mut data = read(&root, INPUT);
+    let preview = matches!(case, Recapture::LateExpansion | Recapture::FailedExpansion);
     data["ticks"][0]["scans"][0]["rows"][0]["preview"] = json!(preview);
     let tick = data["ticks"][0].clone();
     let row = tick["scans"][0]["rows"][0].clone();
@@ -243,6 +261,9 @@ fn check_recapture(preview: bool) {
         frame["at_ms"] = json!(at);
         let scan = &mut frame["scans"][0];
         scan["observation"]["observed_ms"] = json!(at - 100);
+        if n == 0 && matches!(case, Recapture::FailedExpansion) {
+            scan["rows"][0]["expanded"] = json!("SYNTHETIC_BODY expanded");
+        }
         if n == 1 || n == 2 {
             let count = if n == 1 { 100 } else { 99 };
             scan["rows"] = Value::Array(
@@ -258,8 +279,14 @@ fn check_recapture(preview: bool) {
             let mut old = row.clone();
             old["sent_at"] = json!("2026-01-10T11:39:00+09:00");
             scan["rows"] = json!([old, row]);
-            if preview && n == 4 {
-                scan["rows"][1]["expanded"] = json!("SYNTHETIC_BODY expanded");
+            if n == 4 {
+                match case {
+                    Recapture::LateExpansion => {
+                        scan["rows"][1]["expanded"] = json!("SYNTHETIC_BODY expanded")
+                    }
+                    Recapture::Estimated => scan["rows"][1]["sent_at_estimated"] = json!(true),
+                    _ => (),
+                }
             }
         }
         data["ticks"].as_array_mut().unwrap().push(frame);
@@ -279,7 +306,11 @@ fn check_recapture(preview: bool) {
     };
     assert!(!retained());
     let mut altered = read(&root, MESSAGE);
-    altered["message"]["text"] = json!("OTHER_CONTENT");
+    if matches!(case, Recapture::Estimated) {
+        altered["message"]["sender"] = json!("foreign-sender");
+    } else {
+        altered["message"]["text"] = json!("OTHER_CONTENT");
+    }
     let mut bytes = serde_json::to_vec(&altered).unwrap();
     bytes.push(b'\n');
     fs::write(root.join(MESSAGE), &bytes).unwrap();
@@ -289,6 +320,11 @@ fn check_recapture(preview: bool) {
     let done = run(&root, Run).unwrap();
     assert_eq!((done.cycles, done.messages), (5, 200));
     assert!(retained() && !done.pending);
+    let restarted = run(&root, Run).unwrap();
+    assert_eq!(
+        (restarted.cycles, restarted.messages, restarted.pending),
+        (5, 200, false)
+    );
     assert_eq!(fs::read(root.join(MESSAGE)).unwrap(), first);
 }
 

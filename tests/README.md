@@ -923,13 +923,21 @@ Each read uses the newest 100 rows. Repeated bubbles get occurrence
 numbers within each day in the window. The same legacy message ID on
 a later, exact date can publish again in that day's directory. A shifted
 estimated date alone cannot establish a new occurrence. After ring
-eviction, an existing envelope with only an earlier valid `captured_at`
-is preserved without counting another message. A late expansion also
-keeps the original truncated envelope if its preview and every other
-field match. Other differences still block publication. Expansion uses
-the preview ID and a failed expansion retains the preview with
-`text_truncated`. A clipped window or
-missing overlap can raise `truncated_last_cycle`. The checkpoint keeps
+eviction a recapture keeps the first immutable envelope and adds no
+message. An earlier valid `captured_at` and a changed boolean
+`sent_at_estimated` are allowed. The room, sender, message ID, sent time
+and other fields must still match.
+
+Expansion uses the preview ID. A late expansion preserves a previously
+filed matching preview marked `text_truncated`. If the expansion came
+first and a later attempt fails, the relay verifies the preview and
+the stored envelope together against a digest in `local/progress.json`.
+It retains these digests at the room's high-water time until that time
+advances. A missing proof (including an older checkpoint) or altered
+content returns `conflict` and leaves the original file untouched.
+
+A clipped window or missing overlap can raise `truncated_last_cycle`.
+The checkpoint keeps
 200 recent hashes per room, high-water timestamps and retry exceptions.
 A completed scan also remembers IDs suppressed below the high-water
 mark. A later estimate above the mark cannot republish a retained ID.
