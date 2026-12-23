@@ -15,6 +15,9 @@ pub use cycle::queue::{QueueStatus, dispatch, legacy_evidence};
 #[cfg(test)]
 #[path = "../tests/queue.rs"]
 mod queue_tests;
+pub use cycle::rollback::{
+    FakeManager, Phase, Preview, Role, ServiceManager, Status, collect, preview, rollback, takeover,
+};
 pub use cycle::{Health, RelayAction, run};
 pub use driver::{Driver, FakeDriver, Observation, Target};
 pub use session::Session;
@@ -66,6 +69,8 @@ pub enum Error {
     Registry,
     Recording,
     Checkpoint,
+    Blocked,
+    Untrusted,
 }
 
 impl Error {
@@ -207,6 +212,14 @@ impl Error {
             Recording => (
                 "recording",
                 "Missing or invalid runtime recording. Check the local fixture schema and limits.",
+            ),
+            Blocked => (
+                "blocked",
+                "Takeover step refused. Run the preview and clear its blockers before retrying.",
+            ),
+            Untrusted => (
+                "untrusted",
+                "Unverified service definition or program. Check the fake services file, program name and SHA-256.",
             ),
             Checkpoint => (
                 "checkpoint",

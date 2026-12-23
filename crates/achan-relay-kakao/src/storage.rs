@@ -103,7 +103,7 @@ fn open_file(dir: &File, name: &OsStr) -> Result<File> {
     Ok(file)
 }
 
-fn same(a: &File, b: &File) -> Result<bool> {
+pub(crate) fn same(a: &File, b: &File) -> Result<bool> {
     let a = a.metadata()?;
     let b = b.metadata()?;
     Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
@@ -179,46 +179,108 @@ fn readable(envelope: &serde_json::Value) -> bool {
             .is_none_or(|v| v.is_null() || v.is_array())
 }
 
+/// Open a directory below an open one. Each lookup consumes exactly one
+/// normal component and never follows a link.
+pub(crate) fn descend(mut dir: File, path: &Path, create: bool) -> Result<Option<File>> {
+    for part in path.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(Error::Isolation);
+        };
+        let open = || {
+            fs::openat(
+                &dir,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        };
+        let fd = match open() {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) if !create => return Ok(None),
+            Err(Errno::NOENT) => {
+                fs::mkdirat(&dir, name, Mode::RWXU).map_err(isolation)?;
+                dir.sync_all()?;
+                open().map_err(isolation)?
+            }
+            Err(e) => return Err(isolation(e)),
+        };
+        dir = File::from(fd);
+    }
+    Ok(Some(dir))
+}
+
+/// Sorted names in an open directory. Anything but a regular file is refused.
+pub(crate) fn names(dir: &File) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::Dir::read_from(dir).map_err(isolation)? {
+        let entry = entry.map_err(isolation)?;
+        let name = entry.file_name().to_str().map_err(|_| Error::Isolation)?;
+        if name != "." && name != ".." && regular(dir, name.as_ref())? {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+pub(crate) fn fetch(dir: &File, name: &OsStr) -> Result<Option<Vec<u8>>> {
+    if !regular(dir, name)? {
+        return Ok(None);
+    }
+    let file = open_file(dir, name)?;
+    let len = file.metadata()?.len();
+    read_bytes(file, len)
+}
+
+/// Replace one file in an open directory through an exclusive staging file.
+pub(crate) fn place(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
+    let (temp, mut file) = stage(dir)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if !same(&file, &open_file(dir, temp.as_ref())?)? {
+            return Err(Error::Isolation);
+        }
+        regular(dir, name.as_ref())?;
+        publish(dir, &temp, name.as_ref(), false)
+    })();
+    if result.is_err()
+        && open_file(dir, temp.as_ref())
+            .and_then(|f| same(&file, &f))
+            .unwrap_or(false)
+    {
+        let _ = fs::unlinkat(dir, temp.as_str(), AtFlags::empty());
+    }
+    result?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+/// Move one entry between open directories. The caller owns the target.
+pub(crate) fn relocate(from: &File, to: &File, name: &str) -> Result<()> {
+    fs::renameat(from, name, to, name).map_err(isolation)?;
+    to.sync_all()?;
+    from.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn discard(dir: &File, name: &str) -> Result<()> {
+    fs::unlinkat(dir, name, AtFlags::empty()).map_err(isolation)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
 impl Session {
-    // Start at the directory locked during acquisition. Each lookup consumes
-    // exactly one normal component and never follows a replacement link.
+    // Start at the directory locked during acquisition.
     fn parent(&self, path: &Path, create: bool) -> Result<Option<File>> {
         let parent = path.parent().ok_or(Error::Isolation)?;
         let (base, lock) = if parent.starts_with(self.local()) {
-            (self.local(), &self.locks[0])
+            (self.local(), &self.locks[0].0)
         } else {
-            (self.bus(), &self.locks[1])
+            (self.bus(), &self.locks[1].0)
         };
-        let mut dir = lock.try_clone()?;
-        for part in parent
-            .strip_prefix(base)
-            .map_err(|_| Error::Isolation)?
-            .components()
-        {
-            let std::path::Component::Normal(name) = part else {
-                return Err(Error::Isolation);
-            };
-            let open = || {
-                fs::openat(
-                    &dir,
-                    name,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-            };
-            let fd = match open() {
-                Ok(fd) => fd,
-                Err(Errno::NOENT) if !create => return Ok(None),
-                Err(Errno::NOENT) => {
-                    fs::mkdirat(&dir, name, Mode::RWXU).map_err(isolation)?;
-                    dir.sync_all()?;
-                    open().map_err(isolation)?
-                }
-                Err(e) => return Err(isolation(e)),
-            };
-            dir = File::from(fd);
-        }
-        Ok(Some(dir))
+        let below = parent.strip_prefix(base).map_err(|_| Error::Isolation)?;
+        descend(lock.try_clone()?, below, create)
     }
 
     pub(crate) fn check_output(&self, path: &Path) -> Result<()> {
@@ -232,13 +294,7 @@ impl Session {
         let Some(dir) = self.parent(path, false)? else {
             return Ok(None);
         };
-        let name = path.file_name().ok_or(Error::Isolation)?;
-        if !regular(&dir, name)? {
-            return Ok(None);
-        }
-        let file = open_file(&dir, name)?;
-        let len = file.metadata()?.len();
-        read_bytes(file, len)
+        fetch(&dir, path.file_name().ok_or(Error::Isolation)?)
     }
 
     pub(crate) fn existing_message(

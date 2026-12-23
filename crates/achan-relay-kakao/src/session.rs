@@ -105,6 +105,15 @@ fn absolute(root: &Path) -> Result<PathBuf> {
 }
 
 fn inspect(root: &Path) -> Result<Observation> {
+    let observed = observe(root)?;
+    // Even a dangling link or an unreadable status leaves ownership uncertain.
+    if !absent(&root.join("local/incumbent.running")) {
+        return Err(Error::Incumbent);
+    }
+    Ok(observed)
+}
+
+fn observe(root: &Path) -> Result<Observation> {
     for parent in root
         .ancestors()
         .skip(1)
@@ -131,10 +140,6 @@ fn inspect(root: &Path) -> Result<Observation> {
     if !exact(&marker, MARKER).unwrap_or(false) {
         return Err(Error::Marker);
     }
-    // Even a dangling link or an unreadable status leaves ownership uncertain.
-    if !absent(&local.join("incumbent.running")) {
-        return Err(Error::Incumbent);
-    }
     Ok(Observation {
         runtime: [a, b, c],
         persistent: [first, second, third],
@@ -157,6 +162,12 @@ enum Existing {
 // A missing binding is only a fresh start if no previous publication is visible.
 // In particular, runtime.json is a fixture input, not a commit record.
 fn existing(root: &Path, observed: &Observation) -> Result<Existing> {
+    existing_or(root, observed, false)
+}
+
+// An explicit import may bind a bus that the old relay already filled. Local
+// relay state without its binding stays lost evidence in both cases.
+fn existing_or(root: &Path, observed: &Observation, import: bool) -> Result<Existing> {
     let local = root.join("local");
     let path = local.join("binding.json");
     let meta = match path.symlink_metadata() {
@@ -170,7 +181,7 @@ fn existing(root: &Path, observed: &Observation) -> Result<Existing> {
             ]
             .iter()
             .any(|file| !absent(&local.join(file)))
-                || std::fs::read_dir(root.join("bus"))?.next().is_some()
+                || !import && std::fs::read_dir(root.join("bus"))?.next().is_some()
             {
                 return Err(Error::Binding);
             }
@@ -216,16 +227,32 @@ fn existing(root: &Path, observed: &Observation) -> Result<Existing> {
     Ok(Existing::Current)
 }
 
-fn lock(path: &Path, expected: Identity) -> Result<File> {
+/// A helper forked by another thread can hold a copy of the descriptor until
+/// it execs. Closing ours would then keep the lock, so release it explicitly.
+pub(crate) struct Lock(pub(crate) File);
+
+impl Lock {
+    pub(crate) fn acquire(dir: File) -> Result<Self> {
+        dir.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => Error::Busy,
+            TryLockError::Error(_) => Error::Storage,
+        })?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(path: &Path, expected: Identity) -> Result<Lock> {
     let dir = File::open(path)?;
     if identity(&dir.metadata()?) != expected {
         return Err(Error::Binding);
     }
-    dir.try_lock().map_err(|e| match e {
-        TryLockError::WouldBlock => Error::Busy,
-        TryLockError::Error(_) => Error::Storage,
-    })?;
-    Ok(dir)
+    Lock::acquire(dir)
 }
 
 pub struct Session {
@@ -233,17 +260,7 @@ pub struct Session {
     local: PathBuf,
     bus: PathBuf,
     ids: Observation,
-    pub(crate) locks: [File; 2],
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        // A concurrent verifier can briefly inherit these descriptors
-        // between fork and exec. Release our locks at the session boundary.
-        for file in &self.locks {
-            let _ = file.unlock();
-        }
-    }
+    pub(crate) locks: [Lock; 2],
 }
 
 impl Session {
@@ -255,8 +272,54 @@ impl Session {
         Ok(())
     }
 
+    /// Read-only prerequisites of an import. The old relay may still run.
+    pub(crate) fn inspect_import(root: &Path) -> Result<()> {
+        let root = absolute(root)?;
+        existing_or(&root, &observe(&root)?, true)?;
+        Ok(())
+    }
+
     pub fn acquire(root: &Path) -> Result<Self> {
         Self::acquire_after(root, |_| Ok(())).map(|(session, ())| session)
+    }
+
+    /// Continue under locks the caller already holds. They come back with an
+    /// error, so a refused session never opens a gap. An import may bind a
+    /// bus that the old relay filled.
+    pub(crate) fn adopt(
+        root: &Path,
+        locks: [Lock; 2],
+        import: bool,
+    ) -> std::result::Result<Self, (Error, [Lock; 2])> {
+        let ids = || {
+            let root = absolute(root)?;
+            let ids = inspect(&root)?;
+            for (lock, expected) in locks.iter().zip(&ids.runtime[1..]) {
+                if identity(&lock.0.metadata()?) != *expected {
+                    return Err(Error::Binding);
+                }
+            }
+            Ok((root, ids))
+        };
+        let (root, ids) = match ids() {
+            Ok(found) => found,
+            Err(e) => return Err((e, locks)),
+        };
+        let session = Self {
+            local: root.join("local"),
+            bus: root.join("bus"),
+            root,
+            ids,
+            locks,
+        };
+        match session.bind(import, |_| Ok(())) {
+            Ok(()) => Ok(session),
+            Err(e) => Err((e, session.locks)),
+        }
+    }
+
+    pub(crate) fn release(self) -> [Lock; 2] {
+        self.locks
     }
 
     /// Finish the caller's startup checks under both locks before creating
@@ -277,27 +340,36 @@ impl Session {
             ids,
             locks,
         };
-        let prior = session.check()?;
-        let value = ready(&session)?;
+        let value = session.bind(false, ready)?;
+        Ok((session, value))
+    }
+
+    fn bind<T>(&self, import: bool, ready: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let prior = self.check_or(import)?;
+        let value = ready(self)?;
         if prior != Existing::Current {
-            let file = session.local().join("binding.json");
-            let bytes = binding(&session.ids.persistent)?;
-            session.install(&file, &bytes, prior == Existing::Empty, || {
-                if session.check()? != prior {
+            let file = self.local().join("binding.json");
+            let bytes = binding(&self.ids.persistent)?;
+            self.install(&file, &bytes, prior == Existing::Empty, || {
+                if self.check_or(import)? != prior {
                     return Err(Error::Binding);
                 }
                 Ok(())
             })?;
         }
-        session.verify_binding()?;
-        Ok((session, value))
+        self.verify_binding()?;
+        Ok(value)
     }
 
     fn check(&self) -> Result<Existing> {
+        self.check_or(false)
+    }
+
+    fn check_or(&self, import: bool) -> Result<Existing> {
         if inspect(&self.root)? != self.ids {
             return Err(Error::Binding);
         }
-        existing(&self.root, &self.ids)
+        existing_or(&self.root, &self.ids, import)
     }
 
     pub fn verify_binding(&self) -> Result<()> {
@@ -368,8 +440,7 @@ mod tests {
         let ids = inspect(&root).unwrap();
         let legacy = serde_json::to_vec(&("achan-relay-binding/v1", ids.runtime)).unwrap();
         fs::write(&file, &legacy).unwrap();
-        let bus = File::open(root.join("bus")).unwrap();
-        bus.try_lock().unwrap();
+        let bus = Lock::acquire(File::open(root.join("bus")).unwrap()).unwrap();
         Session::inspect_only(&root).unwrap();
         assert_eq!(Session::acquire(&root).err(), Some(Error::Busy));
         assert_eq!(fs::read(&file).unwrap(), legacy);
@@ -460,10 +531,9 @@ mod tests {
         assert!(matches!(Session::acquire(&root), Err(Error::Busy)));
         assert_eq!(fs::read_dir(session.bus()).unwrap().count(), 0);
         drop(session);
-        let bus = File::open(root.join("bus")).unwrap();
-        bus.try_lock().unwrap();
+        let bus = Lock::acquire(File::open(root.join("bus")).unwrap()).unwrap();
         assert!(matches!(Session::acquire(&root), Err(Error::Busy)));
-        File::open(root.join("local")).unwrap().try_lock().unwrap();
+        drop(Lock::acquire(File::open(root.join("local")).unwrap()).unwrap());
         drop(bus);
         Session::acquire(&root).unwrap().verify_binding().unwrap();
     }

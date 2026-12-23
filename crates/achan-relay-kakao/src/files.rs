@@ -220,6 +220,60 @@ pub(crate) fn initialize(session: &Session, guard: &mut impl FnMut() -> Result<(
     session.put(&path, &encode(&(digest(&empty)?, &empty))?, true, guard)
 }
 
+/// Check a claim ledger against the published manifest without a session.
+/// An unfinished publication has no safe meaning for another owner.
+pub(crate) fn inspect(claims: Option<&Value>, manifest: &[u8]) -> Result<usize> {
+    let claims = claims
+        .map(|v| Claims::deserialize(v).map_err(|_| Error::Checkpoint))
+        .transpose()?
+        .unwrap_or_default();
+    if claims.publishing.is_some() || claims.manifest_sha != manifest_sha(manifest) {
+        return Err(Error::Conflict);
+    }
+    Ok(claims.pending.len())
+}
+
+pub(crate) fn import(
+    session: &Session,
+    claims: &Value,
+    guard: &mut impl FnMut() -> Result<()>,
+) -> Result<()> {
+    Claims::deserialize(claims)
+        .map_err(|_| Error::Checkpoint)?
+        .save(session, guard)
+}
+
+/// The exact bytes that import writes.
+pub(crate) fn sealed(claims: &Value) -> Result<Vec<u8>> {
+    let claims = Claims::deserialize(claims).map_err(|_| Error::Checkpoint)?;
+    encode(&(digest(&claims)?, &claims))
+}
+
+/// Every Save by key, with its proof and whether it was confirmed.
+pub(crate) fn saves(claims: &Value) -> Result<BTreeMap<String, (String, bool)>> {
+    let claims = Claims::deserialize(claims).map_err(|_| Error::Checkpoint)?;
+    let done = claims.completed.into_iter().map(|(k, p)| (k, (p, true)));
+    let open = claims.pending.into_iter();
+    Ok(done
+        .chain(open.map(|(k, p)| (k, (p.proof, false))))
+        .collect())
+}
+
+/// The one written form, so equal ledgers compare equal.
+pub(crate) fn normal(claims: &Value) -> Result<Value> {
+    let claims = Claims::deserialize(claims).map_err(|_| Error::Checkpoint)?;
+    Ok(json!(claims))
+}
+
+pub(crate) fn export(bytes: &[u8]) -> Result<Value> {
+    let (checksum, claims): (String, Claims) =
+        serde_json::from_slice(bytes).map_err(|_| Error::Checkpoint)?;
+    if digest(&claims)? != checksum {
+        return Err(Error::Checkpoint);
+    }
+    Ok(json!(claims))
+}
+
 pub(crate) fn pending(session: &Session) -> Result<usize> {
     Ok(Claims::load(session)?.pending.len())
 }
