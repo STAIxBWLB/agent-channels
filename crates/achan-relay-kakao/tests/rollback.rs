@@ -139,7 +139,7 @@ impl Rehearsal {
     /// A late, synchronized v1 request.
     fn request(&self, id: &str) {
         set(
-            &self.path("relay").join(PENDING).join(format!("{id}.json")),
+            &self.path(PENDING).join(format!("{id}.json")),
             &json!({"schema":"kakao-send/v1","id":id,"text":"PRIVATE_TEXT"}),
         );
     }
@@ -171,7 +171,7 @@ impl Rehearsal {
     }
 
     fn held(&self) -> Vec<String> {
-        let mut names: Vec<_> = requests(&self.path(HELD))
+        let mut names: Vec<_> = requests(&self.root, HELD)
             .unwrap()
             .iter()
             .map(|n| {
@@ -370,7 +370,7 @@ fn rollback_full_sequence_keeps_new_work_and_never_sends() {
     let mut late = |step: &str| {
         if step == "verified_off" {
             set(
-                &root.join("relay").join(PENDING).join("late-restart.json"),
+                &root.join(PENDING).join("late-restart.json"),
                 &json!({"schema":"kakao-send/v1","id":"late-restart"}),
             );
         }
@@ -568,6 +568,8 @@ fn lost(r: &mut Rehearsal, reason: &str) {
         assert_eq!(found.phase, Phase::Held, "{reason}");
         assert!(!found.compatible);
         assert!(found.blockers.contains(&"forward_state"), "{found:?}");
+        // A later, separate preview still names the reason.
+        r.blocked("forward_state");
         for role in [Role::Legacy, Role::Achan] {
             assert!(r.manager.status(role).unwrap().quiet(), "{reason}");
         }
@@ -672,6 +674,144 @@ fn rollback_second_round_trip_survives_an_interruption_at_every_step() {
 }
 
 #[test]
+fn rollback_never_follows_a_link_into_or_out_of_the_queue() {
+    for linked in ["relay/bus/outbox", PENDING] {
+        let mut r = Rehearsal::new();
+        let outside = tempfile::tempdir().unwrap();
+        let pending = outside.path().join("pending");
+        set(&pending.join("other.json"), &json!({"private":1}));
+        let link = r.path(linked);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        let target = if linked == PENDING {
+            &pending
+        } else {
+            outside.path()
+        };
+        symlink(target, &link).unwrap();
+        let before = tree(outside.path());
+        assert_eq!(r.manager.poll().err(), Some(Error::Isolation), "{linked}");
+        assert_eq!(hold(&r.root).err(), Some(Error::Isolation), "{linked}");
+        assert!(takeover(&r.root, &mut r.manager).is_err());
+        assert_eq!(tree(outside.path()), before, "{linked}");
+        assert_eq!(r.manager.sends(), 0);
+    }
+}
+
+#[test]
+fn rollback_hold_keeps_a_request_that_is_replaced_while_it_is_taken() {
+    let r = Rehearsal::new();
+    let pending = r.path(PENDING);
+    fs::create_dir_all(&pending).unwrap();
+    fs::write(pending.join("same.json"), b"first").unwrap();
+    hold_checked(&r.root, &mut || {
+        fs::write(pending.join("same.json"), b"second").unwrap();
+        Err(Error::Storage)
+    })
+    .unwrap_err();
+    // Interrupted after taking the first one. Nothing is lost or runnable.
+    let found = r.preview();
+    assert_eq!((found.requests_pending, found.requests_held), (1, 1));
+    hold(&r.root).unwrap();
+    let mut held: Vec<_> = requests(&r.root, HELD)
+        .unwrap()
+        .iter()
+        .map(|n| get(&r.path(HELD).join(n))["content"].clone())
+        .collect();
+    held.sort_by_key(Value::to_string);
+    assert_eq!(held, ["first", "second"]);
+    assert!(requests(&r.root, PENDING).unwrap().is_empty());
+    assert!(requests(&r.root, CLAIMED).unwrap().is_empty());
+}
+
+#[test]
+fn rollback_waits_for_a_writer_that_still_holds_the_relay() {
+    let mut r = Rehearsal::new();
+    takeover(&r.root, &mut r.manager).unwrap();
+    collect(&r.root, &r.manager).unwrap();
+    let checkpoint = fs::read(r.path(CHECKPOINT)).unwrap();
+    let writer = Session::acquire(&r.path("relay")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(rollback(&r.root, &mut r.manager).err(), Some(Error::Busy));
+        for role in [Role::Legacy, Role::Achan] {
+            assert!(r.manager.status(role).unwrap().quiet());
+        }
+        r.sending_off();
+        assert_eq!(fs::read(r.path(CHECKPOINT)).unwrap(), checkpoint);
+        r.blocked("unfinished_rollback");
+    }
+    drop(writer);
+    let found = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(found.phase, Phase::RolledBack);
+    assert_eq!(hashes(&get(&r.path(CHECKPOINT))).len(), 2);
+}
+
+#[test]
+fn rollback_never_restarts_without_a_current_checkpoint() {
+    let stop = |at: &'static str| {
+        move |step: &str| {
+            if step == at {
+                Err(Error::Storage)
+            } else {
+                Ok(())
+            }
+        }
+    };
+    type Change = fn(&Rehearsal, &[u8]);
+    let damage: [(&str, Change); 3] = [
+        ("checkpoint", |r, _| {
+            fs::remove_file(r.path(CHECKPOINT)).unwrap()
+        }),
+        ("incompatible_protocol", |r, _| {
+            r.edit(CHECKPOINT, "/protocol", json!("kakao-relay/v9"))
+        }),
+        ("older_checkpoint", |r, old| {
+            fs::write(r.path(CHECKPOINT), old).unwrap()
+        }),
+    ];
+    for exported in [true, false] {
+        for (reason, change) in damage {
+            let mut r = Rehearsal::new();
+            let old = fs::read(r.path(CHECKPOINT)).unwrap();
+            if exported {
+                takeover(&r.root, &mut r.manager).unwrap();
+                collect(&r.root, &r.manager).unwrap();
+                let mut stop = stop("checkpoint_exported");
+                assert!(rollback_checked(&r.root, &mut r.manager, &mut stop).is_err());
+            } else if reason == "older_checkpoint" {
+                continue;
+            } else {
+                let mut stop = stop("legacy_stopped");
+                assert!(takeover_checked(&r.root, &mut r.manager, &mut stop).is_err());
+            }
+            let good = fs::read(r.path(CHECKPOINT)).unwrap();
+            change(&r, &old);
+            let found = rollback(&r.root, &mut r.manager).unwrap();
+            assert_eq!(found.phase, Phase::Held, "{reason}");
+            r.blocked(reason);
+            for role in [Role::Legacy, Role::Achan] {
+                assert!(r.manager.status(role).unwrap().quiet(), "{reason}");
+            }
+            fs::write(r.path(CHECKPOINT), good).unwrap();
+            let found = rollback(&r.root, &mut r.manager).unwrap();
+            assert_eq!(found.phase, Phase::RolledBack, "{reason}");
+        }
+    }
+}
+
+#[test]
+fn rollback_preview_checks_import_prerequisites_before_anything_stops() {
+    let mut r = Rehearsal::new();
+    fs::remove_file(r.path("relay/.achan-relay")).unwrap();
+    r.blocked("relay_marker");
+    let before = tree(&r.root);
+    assert_eq!(
+        takeover(&r.root, &mut r.manager).err(),
+        Some(Error::Blocked)
+    );
+    assert_eq!(tree(&r.root), before);
+}
+
+#[test]
 fn rollback_lock_is_released_while_a_copied_descriptor_is_open() {
     let r = Rehearsal::new();
     let held = lock(&r.root).unwrap();
@@ -748,7 +888,7 @@ fn rollback_restores_the_newest_deliberate_pause() {
 #[test]
 fn rollback_holds_requests_byte_for_byte() {
     let mut r = Rehearsal::new();
-    let pending = r.path("relay").join(PENDING);
+    let pending = r.path(PENDING);
     fs::create_dir_all(&pending).unwrap();
     fs::write(pending.join("raw.json"), [0xff, b'x']).unwrap();
     takeover(&r.root, &mut r.manager).unwrap();
@@ -756,7 +896,7 @@ fn rollback_holds_requests_byte_for_byte() {
     r.request("raw");
     rollback(&r.root, &mut r.manager).unwrap();
     assert_eq!(r.held(), ["raw.json", "raw.json"]);
-    let raw = requests(&r.path(HELD))
+    let raw = requests(&r.root, HELD)
         .unwrap()
         .iter()
         .map(|n| get(&r.path(HELD).join(n)))
@@ -809,6 +949,10 @@ fn rollback_carries_file_claims_and_never_repeats_a_save() {
     let session = Session::acquire(&r.path("relay")).unwrap();
     files::import(&session, &value, &mut || Ok(())).unwrap();
     drop(session);
+    // A run without new ticks must not record the older ledger as newest.
+    for _ in 0..2 {
+        assert_eq!(collect(&r.root, &r.manager).err(), Some(Error::Checkpoint));
+    }
     lost(&mut r, "older ledger");
     fs::write(&ledger, newest).unwrap();
     rollback(&r.root, &mut r.manager).unwrap();
@@ -851,7 +995,29 @@ fn rollback_counts_an_uncertain_verified_attempt_and_leaves_it_alone() {
     let found = rollback(&r.root, &mut r.manager).unwrap();
     // One old marker and one verified marker, neither with a result.
     assert_eq!(found.sends_uncertain, 2);
-    assert_eq!(fs::read(marker).unwrap(), b"sha256:0");
+    assert_eq!(fs::read(&marker).unwrap(), b"sha256:0");
+    let fingerprint = format!("sha256:{}", "0".repeat(64));
+    fs::write(&marker, &fingerprint).unwrap();
+    let result = marker.with_file_name(format!("{id}.result.json"));
+    for (status, count) in [
+        (Sent::Uncertain, 2),
+        (Sent::Confirmed, 1),
+        (Sent::Refused, 1),
+    ] {
+        fs::write(&result, completion(id, &fingerprint, status).unwrap()).unwrap();
+        let found = r.preview();
+        assert_eq!(found.sends_uncertain, count);
+        assert!(found.compatible, "{found:?}");
+    }
+    fs::write(&result, b"{}").unwrap();
+    r.blocked("send_evidence");
+    fs::write(
+        &result,
+        completion(id, &fingerprint, Sent::Refused).unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(&marker).unwrap();
+    r.blocked("send_evidence");
     assert_eq!(r.manager.sends(), 0);
 }
 

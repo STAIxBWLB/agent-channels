@@ -2,7 +2,11 @@
 //! Every step can be repeated after an interruption. Sending is forced off
 //! first and no step here can turn it on again.
 use super::*;
-use crate::session::Lock;
+use crate::{
+    session::Lock,
+    storage::{descend, discard, fetch, names, relocate},
+};
+use achan_core::delivery::queue::{QUEUE, Status as Sent, completion};
 use serde_json::Map;
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,8 +20,10 @@ const JOURNAL: &str = "takeover.json";
 const CONFIG: &str = "legacy/config.json";
 const CHECKPOINT: &str = "legacy/checkpoint.json";
 const HELD: &str = "legacy/held";
-const PENDING: &str = "bus/outbox/pending";
-const DONE: &str = "bus/outbox/done";
+/// Requests taken out of the runnable queue and not yet recorded in HELD.
+const CLAIMED: &str = "legacy/claimed";
+const PENDING: &str = "relay/bus/outbox/pending";
+const DONE: &str = "relay/bus/outbox/done";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -147,14 +153,13 @@ impl FakeManager {
         if !services.legacy.running || !services.legacy.sending {
             return Ok(());
         }
-        let relay = self.root.join("relay");
-        for name in requests(&relay.join(PENDING))? {
+        let Some(pending) = folder(&self.root, PENDING, false)? else {
+            return Ok(());
+        };
+        let done = folder(&self.root, DONE, true)?.ok_or(Error::Isolation)?;
+        for name in names(&pending)? {
             self.sends += 1;
-            fs::create_dir_all(relay.join(DONE))?;
-            fs::rename(
-                relay.join(PENDING).join(&name),
-                relay.join(DONE).join(&name),
-            )?;
+            relocate(&pending, &done, &name)?;
         }
         Ok(())
     }
@@ -382,14 +387,19 @@ pub enum Phase {
     RolledBack,
 }
 
-/// The newest relay state this round is known to have reached. Pause and
-/// heartbeat changes are left out, because they carry no evidence.
+/// The newest state this round is known to have reached. Pause and heartbeat
+/// changes are left out, because they carry no evidence.
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Floor {
     tick: u64,
     cycles: u64,
-    content: String,
+    revision: u64,
+    pending: bool,
+    /// Messages, cursor and file claims. Only a collection changes them.
+    work: String,
+    /// Schedule claims, failures and rooms.
+    control: String,
 }
 
 impl Floor {
@@ -399,27 +409,42 @@ impl Floor {
         Ok(Self {
             tick: state.last_tick_ms,
             cycles: state.health.cycles,
-            content: digest(&(
-                claims,
+            revision: state.revision.unwrap_or_default(),
+            pending: state.pending.is_some(),
+            work: digest(&(
                 &state.dedupe,
                 &state.dates,
-                &state.failures,
-                &state.failure_cycles,
                 &state.pending,
-                &state.overrides,
                 state.health.messages,
                 state.health.content_differences,
                 files,
             ))?,
+            control: digest(&(
+                claims,
+                &state.failures,
+                &state.failure_cycles,
+                &state.overrides,
+            ))?,
         })
     }
 
-    // Evidence changes only together with the tick or the cycle count.
+    fn of(saved: &Checkpoint, config: &Runtime) -> Result<Self> {
+        let claims = saved.file_claims.as_ref().map(files::normal).transpose()?;
+        Self::new(&saved.progress(config, 0)?, claims.as_ref())
+    }
+
+    fn behind(&self, state: &Self) -> bool {
+        state.tick < self.tick || state.cycles < self.cycles || state.revision < self.revision
+    }
+
+    // Changed evidence needs a counter that moved with it. A pinned batch is
+    // newer than the same cycle without one.
     fn reached(&self, state: &Self) -> bool {
-        state.tick >= self.tick
-            && state.cycles >= self.cycles
-            && ((state.tick, state.cycles) != (self.tick, self.cycles)
-                || state.content == self.content)
+        let cycle = state.cycles > self.cycles || state.pending && !self.pending;
+        let moved = cycle || state.tick > self.tick || state.revision > self.revision;
+        !self.behind(state)
+            && (cycle || state.work == self.work)
+            && (moved || state.control == self.control)
     }
 }
 
@@ -440,7 +465,26 @@ struct Journal {
     floor: Option<Floor>,
     /// Digest of the relay state that a finished rollback already exported.
     retired: Option<String>,
+    /// Why the last rollback stopped in Held.
+    reason: Option<String>,
 }
+
+const REASONS: [&str; 14] = [
+    "checkpoint",
+    "checkpoint_changed",
+    "file_evidence",
+    "forward_state",
+    "incompatible_protocol",
+    "older_checkpoint",
+    "older_forward_state",
+    "relay_config",
+    "room_changes",
+    "room_mapping",
+    "sending_on",
+    "unfinished_publication",
+    "unfinished_rollback",
+    "held",
+];
 
 impl Journal {
     fn load(root: &Path) -> Result<Self> {
@@ -454,6 +498,7 @@ impl Journal {
             exported: false,
             floor: None,
             retired: None,
+            reason: None,
         });
         if journal.schema != "achan-takeover/v1" {
             return Err(Error::Checkpoint);
@@ -560,26 +605,13 @@ fn lock(root: &Path) -> Result<Lock> {
     Lock::acquire(File::open(root)?)
 }
 
-fn requests(dir: &Path) -> Result<Vec<String>> {
-    match dir.symlink_metadata() {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        _ => directory(dir)?,
-    }
-    let mut names = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            return Err(Error::Isolation);
-        }
-        names.push(
-            entry
-                .file_name()
-                .into_string()
-                .map_err(|_| Error::Isolation)?,
-        );
-    }
-    names.sort();
-    Ok(names)
+/// A directory inside the rehearsal, reached without following any link.
+fn folder(root: &Path, path: &str, create: bool) -> Result<Option<File>> {
+    descend(File::open(root)?, Path::new(path), create)
+}
+
+fn requests(root: &Path, path: &str) -> Result<Vec<String>> {
+    folder(root, path, false)?.map_or(Ok(Vec::new()), |dir| names(&dir))
 }
 
 fn setting(root: &Path) -> Result<Map<String, Value>> {
@@ -606,29 +638,45 @@ fn force_off(root: &Path) -> Result<()> {
     Ok(())
 }
 
-// Copy first, then remove. An interruption leaves the same bytes in both
-// places and the next pass finishes the move.
+// Another program may replace a request at any moment. Take each entry out of
+// the runnable queue first, then record the bytes that were taken.
 fn hold(root: &Path) -> Result<()> {
-    let relay = root.join("relay");
-    for name in requests(&relay.join(PENDING))? {
-        let source = relay.join(PENDING).join(&name);
-        let bytes = read(&source)?.ok_or(Error::Conflict)?;
-        // A reused name with other content is separate evidence.
-        let target = root.join(HELD).join(format!(
-            "{}.json",
-            sha(&[name.as_bytes(), b"\0", &bytes].concat())
-        ));
-        let content = std::str::from_utf8(&bytes).map_or_else(|_| json!(bytes), |s| json!(s));
-        let record = encode(&json!({"name":name, "sha256":sha(&bytes), "content":content}))?;
-        match read(&target)? {
-            Some(saved) if saved == record => {}
-            Some(_) => return Err(Error::Conflict),
-            None => replace(&target, &record)?,
-        }
-        fs::remove_file(&source)?;
-        File::open(relay.join(PENDING))?.sync_all()?;
+    hold_checked(root, &mut || Ok(()))
+}
+
+fn hold_checked(root: &Path, taken: &mut impl FnMut() -> Result<()>) -> Result<()> {
+    let claimed = folder(root, CLAIMED, true)?.ok_or(Error::Isolation)?;
+    // An interrupted pass left these behind. Finish them before the same
+    // name can be taken again.
+    for name in names(&claimed)? {
+        record(root, &claimed, &name)?;
+    }
+    let Some(pending) = folder(root, PENDING, false)? else {
+        return Ok(());
+    };
+    for name in names(&pending)? {
+        relocate(&pending, &claimed, &name)?;
+        taken()?;
+        record(root, &claimed, &name)?;
     }
     Ok(())
+}
+
+fn record(root: &Path, claimed: &File, name: &str) -> Result<()> {
+    let bytes = fetch(claimed, name.as_ref())?.ok_or(Error::Conflict)?;
+    // A reused name with other content is separate evidence.
+    let target = root.join(HELD).join(format!(
+        "{}.json",
+        sha(&[name.as_bytes(), b"\0", &bytes].concat())
+    ));
+    let content = std::str::from_utf8(&bytes).map_or_else(|_| json!(bytes), |s| json!(s));
+    let record = encode(&json!({"name":name, "sha256":sha(&bytes), "content":content}))?;
+    match read(&target)? {
+        Some(saved) if saved == record => {}
+        Some(_) => return Err(Error::Conflict),
+        None => replace(&target, &record)?,
+    }
+    discard(claimed, name)
 }
 
 fn halt(manager: &mut impl ServiceManager, role: Role) -> Result<()> {
@@ -642,25 +690,89 @@ fn halt(manager: &mut impl ServiceManager, role: Role) -> Result<()> {
 }
 
 // Sends that may have happened: an old marker without a done record, or a
-// verified attempt without a stored result.
+// verified attempt without a final result. Other evidence is refused.
 fn uncertain(root: &Path, sends: &BTreeMap<String, String>) -> Result<usize> {
-    let relay = root.join("relay");
-    let done = requests(&relay.join(DONE))?;
-    let old = sends
+    let done = requests(root, DONE)?;
+    let mut count = sends
         .iter()
         .filter(|(id, state)| *state != "done" && !done.contains(&format!("{id}.json")))
         .count();
-    let local = requests(&relay.join("local/verified-v1"))?;
-    let verified = local
-        .iter()
-        .filter_map(|name| name.strip_suffix(".in-flight"))
-        .filter(|id| !local.contains(&format!("{id}.result.json")))
-        .count();
-    Ok(old + verified)
+    let Some(local) = folder(root, &format!("relay/local/{QUEUE}"), false)? else {
+        return Ok(count);
+    };
+    for name in names(&local)? {
+        if let Some(id) = name.strip_suffix(".result.json")
+            && fetch(&local, format!("{id}.in-flight").as_ref())?.is_none()
+        {
+            return Err(Error::Checkpoint);
+        }
+        let Some(id) = name.strip_suffix(".in-flight") else {
+            continue;
+        };
+        let marker = fetch(&local, name.as_ref())?.ok_or(Error::Conflict)?;
+        let Some(result) = fetch(&local, format!("{id}.result.json").as_ref())? else {
+            count += 1;
+            continue;
+        };
+        let fingerprint = std::str::from_utf8(&marker).map_err(|_| Error::Checkpoint)?;
+        let is = |status| completion(id, fingerprint, status).is_ok_and(|v| v == result);
+        if is(Sent::Uncertain) {
+            count += 1;
+        } else if !is(Sent::Confirmed) && !is(Sent::Refused) {
+            return Err(Error::Checkpoint);
+        }
+    }
+    Ok(count)
 }
 
 fn manifest(root: &Path) -> Result<Vec<u8>> {
-    Ok(read(&root.join("relay/bus/media/captured.jsonl"))?.unwrap_or_default())
+    let Some(dir) = folder(root, "relay/bus/media", false)? else {
+        return Ok(Vec::new());
+    };
+    Ok(fetch(&dir, "captured.jsonl".as_ref())?.unwrap_or_default())
+}
+
+// Whether either relay could start from this checkpoint.
+fn usable(root: &Path, saved: &Checkpoint, config: &Runtime) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    if saved.protocol != "kakao-relay/v1" {
+        found.push("incompatible_protocol");
+    }
+    if manifest(root)
+        .and_then(|bytes| files::inspect(saved.file_claims.as_ref(), &bytes))
+        .is_err()
+    {
+        found.push("file_evidence");
+    }
+    if !saved.maps(config) {
+        found.push("room_mapping");
+    }
+    if saved.progress(config, 0).is_err() {
+        found.push("checkpoint");
+    }
+    found
+}
+
+// The old relay may have moved on since the export, but never backwards.
+fn restartable(root: &Path, journal: &Journal) -> std::result::Result<(), &'static str> {
+    let config = Runtime::load(&root.join("relay")).map_err(|_| "relay_config")?;
+    let (saved, _) = Checkpoint::load(root).map_err(|_| "checkpoint")?;
+    if let Some(reason) = usable(root, &saved, &config).first() {
+        return Err(reason);
+    }
+    let found = Floor::of(&saved, &config).map_err(|_| "checkpoint")?;
+    let reached = match (&journal.floor, &journal.imported) {
+        (Some(known), _) => known.reached(&found),
+        (None, Some((_, pinned))) => Floor::of(pinned, &config)
+            .map_err(|_| "checkpoint")?
+            .reached(&found),
+        (None, None) => true,
+    };
+    if reached {
+        Ok(())
+    } else {
+        Err("older_checkpoint")
+    }
 }
 
 /// Read-only. Takes no lock and creates no binding, journal or directory.
@@ -695,17 +807,23 @@ pub fn preview(root: &Path, manager: &impl ServiceManager) -> Result<Preview> {
     if config.is_err() {
         block("relay_config");
     }
-    if read(&relay.join("local/binding.json"))?.is_some()
-        && !matches!(
-            Session::inspect_only(&relay),
-            Ok(()) | Err(Error::Incumbent)
-        )
-    {
-        block("relay_binding");
+    match Session::inspect_import(&relay) {
+        Ok(()) => {}
+        Err(Error::Marker) => block("relay_marker"),
+        Err(_) => block("relay_binding"),
     }
     let before = matches!(journal.phase, Phase::Legacy | Phase::RolledBack);
-    if before && journal.unretired(root)? {
+    if before && journal.unretired(root)? || read(&relay.join("local/snapshot.sha256"))?.is_some() {
         block("relay_state_present");
+    }
+    // The phase alone would hide why a rollback stopped.
+    let reason = match journal.phase {
+        Phase::Held => Some(journal.reason.as_deref().unwrap_or("held")),
+        Phase::RollingBack => Some("unfinished_rollback"),
+        _ => None,
+    };
+    if let Some(reason) = reason {
+        block(REASONS.into_iter().find(|r| *r == reason).unwrap_or("held"));
     }
     let mut result = Preview {
         phase: journal.phase,
@@ -716,9 +834,13 @@ pub fn preview(root: &Path, manager: &impl ServiceManager) -> Result<Preview> {
         retries: 0,
         failed_rooms: 0,
         files_pending: 0,
-        requests_pending: requests(&relay.join(PENDING))?.len(),
-        requests_done: requests(&relay.join(DONE))?.len(),
-        requests_held: requests(&root.join(HELD))?.len(),
+        requests_pending: requests(root, PENDING)?.len(),
+        requests_done: requests(root, DONE)?.len(),
+        requests_held: requests(root, HELD)?
+            .iter()
+            .filter(|name| name.ends_with(".json"))
+            .count()
+            + requests(root, CLAIMED)?.len(),
         sends_uncertain: 0,
         unknown_fields: 0,
     };
@@ -729,15 +851,14 @@ pub fn preview(root: &Path, manager: &impl ServiceManager) -> Result<Preview> {
             result.remembered_messages = saved.dedupe.rings.values().map(Vec::len).sum();
             result.retries = saved.dedupe.retry.values().map(Vec::len).sum();
             result.failed_rooms = saved.failures.len();
-            result.sends_uncertain = uncertain(root, &saved.sends)?;
-            result.unknown_fields = saved.extra.len();
-            result.compatible = saved.protocol == "kakao-relay/v1";
-            if !result.compatible {
-                block("incompatible_protocol");
+            match uncertain(root, &saved.sends) {
+                Ok(count) => result.sends_uncertain = count,
+                Err(_) => block("send_evidence"),
             }
-            match files::inspect(saved.file_claims.as_ref(), &manifest(root)?) {
-                Ok(pending) => result.files_pending = pending,
-                Err(_) => block("file_evidence"),
+            result.unknown_fields = saved.extra.len();
+            result.compatible = true;
+            if let Ok(pending) = files::inspect(saved.file_claims.as_ref(), &manifest(root)?) {
+                result.files_pending = pending;
             }
             if before
                 && saved.file_claims.is_none()
@@ -746,12 +867,9 @@ pub fn preview(root: &Path, manager: &impl ServiceManager) -> Result<Preview> {
                 block("relay_state_present");
             }
             if let Ok(config) = &config {
-                if !saved.maps(config) {
-                    block("room_mapping");
-                }
-                if saved.progress(config, 0).is_err() {
-                    block("checkpoint");
-                }
+                usable(root, &saved, config)
+                    .into_iter()
+                    .for_each(&mut block);
             }
         }
     }
@@ -777,8 +895,7 @@ fn import(root: &Path, journal: &mut Journal) -> Result<()> {
     if !same && current.is_some_and(|b| journal.retired.as_ref() != Some(&sha(&b))) {
         return Err(Error::Conflict);
     }
-    let claims = saved.file_claims.as_ref().map(files::normal).transpose()?;
-    journal.floor = Some(Floor::new(&state, claims.as_ref())?);
+    journal.floor = Some(Floor::of(&saved, &config)?);
     journal.enter(root, Phase::TakingOver)?;
     let mut guard = || Ok(());
     if let Some(claims) = &saved.file_claims {
@@ -872,6 +989,11 @@ pub fn collect(root: &Path, manager: &impl ServiceManager) -> Result<Health> {
     {
         return Err(Error::Blocked);
     }
+    // Never build on older evidence, and never record it as the newest.
+    let known = journal.floor.as_ref().ok_or(Error::Checkpoint)?;
+    if !known.reached(&reading(root)?) {
+        return Err(Error::Checkpoint);
+    }
     if !journal.collected {
         journal.collected = true;
         journal.enter(root, Phase::Active)?;
@@ -880,13 +1002,18 @@ pub fn collect(root: &Path, manager: &impl ServiceManager) -> Result<Health> {
     run(&relay, RelayAction::Resume)?;
     let result = run(&relay, RelayAction::Run);
     // A failed run can also have saved new state.
-    if let Ok(state) = forward(root)
-        && let Ok(claims) = ledger(root, &state)
+    if let Ok(found) = reading(root)
+        && !journal.floor.as_ref().is_some_and(|f| f.behind(&found))
     {
-        journal.floor = Some(Floor::new(&state, claims.as_ref())?);
+        journal.floor = Some(found);
         journal.enter(root, Phase::Active)?;
     }
     result
+}
+
+fn reading(root: &Path) -> Result<Floor> {
+    let state = forward(root)?;
+    Floor::new(&state, ledger(root, &state)?.as_ref())
 }
 
 fn forward(root: &Path) -> Result<Progress> {
@@ -942,6 +1069,17 @@ fn translate(root: &Path, journal: &Journal) -> std::result::Result<Checkpoint, 
     Ok(next)
 }
 
+fn stay_held(
+    root: &Path,
+    manager: &impl ServiceManager,
+    journal: &mut Journal,
+    reason: &str,
+) -> Result<Preview> {
+    journal.reason = Some(reason.into());
+    journal.enter(root, Phase::Held)?;
+    preview(root, manager)
+}
+
 /// Return to the old relay in collection-only mode. If its state cannot be
 /// brought up to date safely, both services stay stopped with sending off.
 pub fn rollback(root: &Path, manager: &mut impl ServiceManager) -> Result<Preview> {
@@ -955,6 +1093,7 @@ fn rollback_checked(
 ) -> Result<Preview> {
     let _lock = lock(root)?;
     let mut journal = Journal::load(root)?;
+    journal.reason = None;
     match journal.phase {
         Phase::Legacy | Phase::RolledBack => return Err(Error::Conflict),
         Phase::Active => {
@@ -976,6 +1115,14 @@ fn rollback_checked(
     step("achan_paused")?;
     halt(manager, Role::Achan)?;
     halt(manager, Role::Legacy)?;
+    // A stopped service does not prove that its last writer finished. Own the
+    // same locks as every session until the old relay is running again. The
+    // binding is not needed, so damaged state can still be held.
+    let mut owned = Vec::new();
+    for path in ["relay/local", "relay/bus"] {
+        let dir = folder(root, path, false)?.ok_or(Error::Isolation)?;
+        owned.push(Lock::acquire(dir)?);
+    }
     step("both_stopped")?;
     hold(root)?;
     step("requests_held")?;
@@ -986,21 +1133,18 @@ fn rollback_checked(
                 // From here the old checkpoint is the newest state. A repeat
                 // must not compare it with this export once it advances.
                 journal.exported = true;
+                // The checkpoint has no room revision of its own.
+                journal.floor = Some(Floor::of(&next, &Runtime::load(&relay)?)?);
                 journal.retired =
                     read(&relay.join("local/progress.json"))?.map(|bytes| sha(&bytes));
                 journal.enter(root, Phase::RollingBack)?;
             }
-            Err(reason) => {
-                journal.enter(root, Phase::Held)?;
-                let mut report = preview(root, manager)?;
-                report.compatible = false;
-                if !report.blockers.contains(&reason) {
-                    report.blockers.push(reason);
-                }
-                return Ok(report);
-            }
+            Err(reason) => return stay_held(root, manager, &mut journal, reason),
         }
         step("checkpoint_exported")?;
+    }
+    if let Err(reason) = restartable(root, &journal) {
+        return stay_held(root, manager, &mut journal, reason);
     }
     // Verify with everything stopped, immediately before the restart.
     force_off(root)?;
@@ -1009,7 +1153,7 @@ fn rollback_checked(
     if send_setting(root)? || manager.status(Role::Legacy)?.sending {
         halt(manager, Role::Legacy)?;
         force_off(root)?;
-        journal.enter(root, Phase::Held)?;
+        stay_held(root, manager, &mut journal, "sending_on")?;
         return Err(Error::Forbidden);
     }
     step("legacy_started")?;

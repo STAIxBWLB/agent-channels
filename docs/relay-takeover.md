@@ -52,14 +52,17 @@ Each stage needs its own approval. Finishing one does not start the next.
 
 1. Force sending off, then pause, unload and stop the new relay. Check that both
    relays are quiet.
-2. Move pending v1 requests to the hold.
-3. Translate the new state onto the pinned checkpoint. Keep unknown fields, old send
+2. Take the relay's own locks, so no collection or send is still in flight. If they
+   are busy, stop here with both relays stopped, and repeat later.
+3. Move pending v1 requests to the hold.
+4. Translate the new state onto the pinned checkpoint. Keep unknown fields, old send
    markers and file claims.
-4. If translation is not exact, stop here in `held`.
-5. Check with both stopped that sending is off. Start the old relay.
-6. Check both the setting and the running relay. If either allows sending, stop it,
+5. If translation is not exact, stop here in `held`.
+6. Check that the old checkpoint is present, compatible and not older than the export.
+7. Check with both stopped that sending is off. Start the old relay.
+8. Check both the setting and the running relay. If either allows sending, stop it,
    force sending off and stay in `held`.
-7. Move requests that arrived during the restart to the hold.
+9. Move requests that arrived during the restart to the hold.
 
 An interrupted takeover can be repeated or rolled back. An interrupted rollback can
 be repeated. If the new relay never collected, the old relay gets its own pause
@@ -74,16 +77,21 @@ setting back. Otherwise it gets the newest one.
 | `checkpoint_changed` | The old checkpoint changed after it was pinned. Find the writer and restore the pinned bytes |
 | `older_forward_state` | The new state is behind the pinned checkpoint. Find the newer state |
 | `forward_state` | The new state is missing, damaged or older than the last recorded collection. Restore the newest `progress.json` and `file-claims.json` with their bus |
+| `older_checkpoint` | The old checkpoint is behind the last export. Restore the exported one |
+| `incompatible_protocol`, `room_mapping`, `relay_config` | The checkpoint and the relay settings no longer match. Restore the ones used for the takeover |
+| `sending_on` | Sending was on right after the restart. Find the writer of the setting and block it first |
 | `file_evidence`, `checkpoint` | Evidence is damaged or missing. Restore verified files together with their bus |
 
-Run the rollback again after reconciling. There is no override.
+The preview keeps showing the reason until then. Run the rollback again after
+reconciling. There is no override.
 
 ## Preview blockers
 
 `dual_ownership`, `respawn`, `untrusted_program`, `service_definitions`,
-`send_setting`, `relay_config`, `relay_binding`, `relay_state_present`,
-`checkpoint`, `incompatible_protocol`, `room_mapping` and `file_evidence`. The output
-has only the phase, counts, compatibility and these names.
+`send_setting`, `send_evidence`, `relay_config`, `relay_marker`, `relay_binding`,
+`relay_state_present`, `unfinished_rollback`,
+`checkpoint`, `incompatible_protocol`, `room_mapping` and `file_evidence`. After a
+hold, the reasons above are listed too. The output has only the phase, counts, compatibility and these names.
 
 Unknown top-level and room fields are kept. An unknown field inside claims, counts,
 dedupe or file evidence is refused, because it could change their meaning.

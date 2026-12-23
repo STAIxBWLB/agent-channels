@@ -105,6 +105,15 @@ fn absolute(root: &Path) -> Result<PathBuf> {
 }
 
 fn inspect(root: &Path) -> Result<Observation> {
+    let observed = observe(root)?;
+    // Even a dangling link or an unreadable status leaves ownership uncertain.
+    if !absent(&root.join("local/incumbent.running")) {
+        return Err(Error::Incumbent);
+    }
+    Ok(observed)
+}
+
+fn observe(root: &Path) -> Result<Observation> {
     for parent in root
         .ancestors()
         .skip(1)
@@ -130,10 +139,6 @@ fn inspect(root: &Path) -> Result<Observation> {
     }
     if !exact(&marker, MARKER).unwrap_or(false) {
         return Err(Error::Marker);
-    }
-    // Even a dangling link or an unreadable status leaves ownership uncertain.
-    if !absent(&local.join("incumbent.running")) {
-        return Err(Error::Incumbent);
     }
     Ok(Observation {
         runtime: [a, b, c],
@@ -264,6 +269,13 @@ impl Session {
     pub(crate) fn inspect_only(root: &Path) -> Result<()> {
         let root = absolute(root)?;
         existing(&root, &inspect(&root)?)?;
+        Ok(())
+    }
+
+    /// Read-only prerequisites of acquire_import. The old relay may still run.
+    pub(crate) fn inspect_import(root: &Path) -> Result<()> {
+        let root = absolute(root)?;
+        existing_or(&root, &observe(&root)?, true)?;
         Ok(())
     }
 
