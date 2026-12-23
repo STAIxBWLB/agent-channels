@@ -84,8 +84,8 @@ journal without it is refused.
   an interruption. Only a new rollback from `held` judges the evidence again.
 - Every retry passes the gate again. If the new relay moved on after an export, it
   is exported again.
-- After any attempt to start a relay, every error stops both, forces sending off and
-  records a hold. The first error is reported, even if the cleanup fails too.
+- After any attempt to start a relay, every error records a hold, stops both and forces
+  sending off. The first error is reported, even if the cleanup fails too.
 
 ## Takeover sequence
 

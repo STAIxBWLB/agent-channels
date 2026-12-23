@@ -1667,6 +1667,11 @@ impl ServiceManager for Failing {
         if self.hit("stop", role) {
             return Err(Error::Driver);
         }
+        if self.started && self.at == "saved" {
+            let journal = get(&self.inner.root.path.join(JOURNAL));
+            assert_eq!(journal["phase"], json!("held"));
+            assert_eq!(journal["reason"], json!("send_evidence"));
+        }
         let result = self.inner.stop(role);
         // The cleanup fails too, after the start has failed.
         if self.started && self.at == "cleanup" {
@@ -1692,7 +1697,7 @@ impl ServiceManager for Failing {
             // The evidence is gone right after a start that succeeded.
             "evidence" if role == Role::Achan => fs::remove_file(root.join(PROGRESS)).unwrap(),
             "evidence" => fs::remove_file(root.join(CHECKPOINT)).unwrap(),
-            "done" => set(&root.join(DONE).join("maybe.json"), &json!({"id":"other"})),
+            "done" | "saved" => set(&root.join(DONE).join("maybe.json"), &json!({"id":"other"})),
             // The completion that was there before the start is gone again.
             "undone" => fs::remove_file(root.join(DONE).join("maybe.json")).unwrap(),
             "moved" => fs::rename(&root, root.with_extension("away")).unwrap(),
@@ -3006,6 +3011,30 @@ fn gate_keeps_a_hold_through_an_interruption() {
             let found = rollback(&r.root, &mut r.manager).unwrap();
             assert_eq!(found.phase, Phase::RolledBack, "{step} {again}");
         }
+    }
+}
+
+#[test]
+fn gate_saves_a_hold_before_it_stops_a_started_owner() {
+    for (command, role) in [
+        (Command::First, Role::Achan),
+        (Command::Rollback, Role::Legacy),
+    ] {
+        let (r, _) = command.story();
+        // Its stop checks the journal.
+        let mut manager = Failing {
+            inner: FakeManager::open(&r.root).unwrap(),
+            at: "saved",
+            role,
+            started: false,
+        };
+        let result = if role == Role::Achan {
+            takeover(&r.root, &mut manager)
+        } else {
+            rollback(&r.root, &mut manager)
+        };
+        assert_eq!(result.err(), Some(Error::Checkpoint), "{role:?}");
+        assert!(manager.started && manager.status(role).unwrap().quiet());
     }
 }
 

@@ -1256,7 +1256,8 @@ impl Gate {
         Ok(compared)
     }
 
-    /// The check after the stop. A hold that was decided before it stays.
+    /// The check after the stop, unless a hold was already decided. An error
+    /// from before the stop comes first. What is accepted here is saved.
     fn settled(
         &mut self,
         manager: &impl ServiceManager,
@@ -1583,10 +1584,11 @@ impl Gate {
             Stop::Hold(reason) => reason,
             Stop::Fail(_) => "start_failed",
         };
-        // A failed cleanup never hides the first error.
-        let _ = self.stop_services(manager);
+        // Saved first, so that an interruption cannot lose the decision. A
+        // failed cleanup never hides the first error.
         self.journal.reason = Some(reason.into());
         let _ = self.enter(Phase::Held);
+        let _ = self.stop_services(manager);
         Err(stop.into())
     }
 
