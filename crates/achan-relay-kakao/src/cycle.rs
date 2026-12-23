@@ -20,6 +20,8 @@ use std::{
 mod operator;
 #[path = "queue.rs"]
 pub(crate) mod queue;
+#[path = "rollback.rs"]
+pub(crate) mod rollback;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelayAction {
@@ -110,6 +112,13 @@ pub(crate) fn time(ms: u64) -> Result<String> {
 }
 
 impl Runtime {
+    fn key(&self) -> Result<String> {
+        match &self.file_limits {
+            Some(limits) => digest(&(&self.rooms, &self.schedule, limits)),
+            None => digest(&(&self.rooms, &self.schedule)),
+        }
+    }
+
     fn managed_rooms(&self) -> Vec<&Room> {
         let mut rooms: Vec<_> = self.rooms.iter().filter(|r| r.managed).collect();
         rooms.sort_by_key(|room| match room.priority.as_str() {
@@ -388,10 +397,7 @@ struct Progress {
 
 impl Progress {
     fn load(root: &Path, config: &mut Runtime) -> Result<Self> {
-        let key = match &config.file_limits {
-            Some(limits) => digest(&(&config.rooms, &config.schedule, limits))?,
-            None => digest(&(&config.rooms, &config.schedule))?,
-        };
+        let key = config.key()?;
         let local = root.join("local");
         if read(&local.join("snapshot.sha256"))?.is_some() {
             return Err(Error::Conflict);

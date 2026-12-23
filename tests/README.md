@@ -1203,6 +1203,10 @@ Run `bun test crates/achan-relay-kakao/tests/panel.test.js` for delayed
 UI responses and the relay crate tests for loopback requests, conflicts
 and interrupted file confirmation.
 
+The [takeover rehearsal](../docs/relay-takeover.md) moves ownership from a fake
+old relay and back, with interruptions at every step. `relay kakao preview`
+checks a marked rehearsal without writing. No live stage is verified.
+
 ## Offline Kakao relay copy
 
 The [Kakao bus fixture](fixtures/io/kakao/) is entirely synthetic. Run

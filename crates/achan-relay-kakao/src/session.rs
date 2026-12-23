@@ -157,6 +157,12 @@ enum Existing {
 // A missing binding is only a fresh start if no previous publication is visible.
 // In particular, runtime.json is a fixture input, not a commit record.
 fn existing(root: &Path, observed: &Observation) -> Result<Existing> {
+    existing_or(root, observed, false)
+}
+
+// An explicit import may bind a bus that the old relay already filled. Local
+// relay state without its binding stays lost evidence in both cases.
+fn existing_or(root: &Path, observed: &Observation, import: bool) -> Result<Existing> {
     let local = root.join("local");
     let path = local.join("binding.json");
     let meta = match path.symlink_metadata() {
@@ -170,7 +176,7 @@ fn existing(root: &Path, observed: &Observation) -> Result<Existing> {
             ]
             .iter()
             .any(|file| !absent(&local.join(file)))
-                || std::fs::read_dir(root.join("bus"))?.next().is_some()
+                || !import && std::fs::read_dir(root.join("bus"))?.next().is_some()
             {
                 return Err(Error::Binding);
             }
@@ -265,6 +271,18 @@ impl Session {
         root: &Path,
         ready: impl FnOnce(&Self) -> Result<T>,
     ) -> Result<(Self, T)> {
+        Self::acquire_or(root, false, ready)
+    }
+
+    pub(crate) fn acquire_import(root: &Path) -> Result<Self> {
+        Self::acquire_or(root, true, |_| Ok(())).map(|(session, ())| session)
+    }
+
+    fn acquire_or<T>(
+        root: &Path,
+        import: bool,
+        ready: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<(Self, T)> {
         let root = absolute(root)?;
         let ids = inspect(&root)?;
         let local = root.join("local");
@@ -277,13 +295,13 @@ impl Session {
             ids,
             locks,
         };
-        let prior = session.check()?;
+        let prior = session.check_or(import)?;
         let value = ready(&session)?;
         if prior != Existing::Current {
             let file = session.local().join("binding.json");
             let bytes = binding(&session.ids.persistent)?;
             session.install(&file, &bytes, prior == Existing::Empty, || {
-                if session.check()? != prior {
+                if session.check_or(import)? != prior {
                     return Err(Error::Binding);
                 }
                 Ok(())
@@ -294,10 +312,14 @@ impl Session {
     }
 
     fn check(&self) -> Result<Existing> {
+        self.check_or(false)
+    }
+
+    fn check_or(&self, import: bool) -> Result<Existing> {
         if inspect(&self.root)? != self.ids {
             return Err(Error::Binding);
         }
-        existing(&self.root, &self.ids)
+        existing_or(&self.root, &self.ids, import)
     }
 
     pub fn verify_binding(&self) -> Result<()> {

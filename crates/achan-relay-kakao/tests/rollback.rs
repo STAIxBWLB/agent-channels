@@ -1,0 +1,742 @@
+//! The whole rehearsal on synthetic data. No process, service or device.
+use super::*;
+use std::os::unix::fs::symlink;
+
+const RUNTIME: &[u8] = include_bytes!("../../../tests/fixtures/relay/runtime.json");
+const DEDUPE: &[u8] = include_bytes!("../../../tests/fixtures/relay/dedupe.json");
+const FILES: &[u8] = include_bytes!("../../../tests/fixtures/relay/file.json");
+const ENVELOPE: &[u8] = include_bytes!(
+    "../../../tests/fixtures/io/kakao/bus/messages/alpha/2026-01-10/114000-2a53a97b.json"
+);
+const MESSAGE: &str = "relay/bus/messages/alpha/2026-01-10/114000-2a53a97b.json";
+const FIRST: u64 = 1_768_013_101_000;
+const TAKEOVER: [&str; 8] = [
+    "journal",
+    "sending_off",
+    "legacy_stopped",
+    "requests_held",
+    "checkpoint_pinned",
+    "imported",
+    "achan_started",
+    "active",
+];
+const ROLLBACK: [&str; 10] = [
+    "journal",
+    "sending_off",
+    "achan_paused",
+    "both_stopped",
+    "requests_held",
+    "checkpoint_exported",
+    "verified_off",
+    "legacy_started",
+    "late_requests_held",
+    "rolled_back",
+];
+
+struct Rehearsal {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    manager: FakeManager,
+}
+
+fn get(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn set(path: &Path, value: &Value) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, value.to_string()).unwrap();
+}
+
+fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut all = BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(tree(&path));
+            all.insert(path, vec![]);
+        } else {
+            all.insert(path.clone(), fs::read(path).unwrap());
+        }
+    }
+    all
+}
+
+impl Rehearsal {
+    /// The old relay owns the bus with sending on. It has filed one message.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for path in ["legacy/held", "programs", "relay/local", "relay/bus"] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        fs::write(root.join(".achan-rehearsal"), MARKER).unwrap();
+        fs::write(root.join("relay/.achan-relay"), b"achan-relay-fixture/v1\n").unwrap();
+        fs::write(root.join("relay/local/incumbent.running"), b"{}").unwrap();
+        let mut runtime: Value = serde_json::from_slice(RUNTIME).unwrap();
+        // A second row in the second tick is new work after the switch.
+        let scan = &mut runtime["ticks"][1]["scans"][0];
+        let mut row = scan["rows"][0].clone();
+        row["text"] = json!("SYNTHETIC_NEW");
+        row["sent_at"] = json!("2026-01-10T11:45:30+09:00");
+        scan["rows"].as_array_mut().unwrap().push(row);
+        set(&root.join("relay/local/runtime.json"), &runtime);
+        let message = root.join(MESSAGE);
+        fs::create_dir_all(message.parent().unwrap()).unwrap();
+        fs::write(message, ENVELOPE).unwrap();
+        let service = |name: &str, running: bool| {
+            let bytes = format!("synthetic {name}\n");
+            fs::write(root.join("programs").join(name), &bytes).unwrap();
+            json!({"program":name,"sha256":sha(bytes.as_bytes()),"respawn":"while_loaded",
+                "loaded":running,"running":running,"driver_active":running,
+                "sending":running,"label":"PRIVATE_LABEL"})
+        };
+        set(
+            &root.join("services.json"),
+            &json!({"schema":"achan-fake-services/v1","legacy":service("legacy", true),
+                "achan":service("achan", false),"future":1}),
+        );
+        set(
+            &root.join(CONFIG),
+            &json!({"send_enabled":true,"operator_note":"PRIVATE_NOTE"}),
+        );
+        let mut room = runtime["rooms"][0].clone();
+        room["opaque"] = json!({"kept":[1, 2]});
+        let dedupe: Value = serde_json::from_slice(DEDUPE).unwrap();
+        set(
+            &root.join(CHECKPOINT),
+            &json!({
+                "schema":"achan-relay-checkpoint/v1","protocol":"kakao-relay/v1","rooms":[room],
+                "claims":{"paused":false,"last_ms":FIRST,"daily_ms":null,
+                    "interval_ms":FIRST,"blocks":0},
+                "last_tick_ms":FIRST,"last_cycle_finished":"2026-01-10T11:45:01+09:00",
+                "counts":{"cycles":1,"messages":1,"content_differences":0},
+                "dedupe":dedupe,"dates":{},"failures":{},"failure_cycles":{},
+                "file_claims":null,"sends":{"old":"done","maybe":"in_flight"},
+                "future":{"nested":["PRIVATE_FUTURE"]}
+            }),
+        );
+        let manager = FakeManager::open(&root).unwrap();
+        Self {
+            _dir: dir,
+            root,
+            manager,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn edit(&self, name: &str, pointer: &str, value: Value) {
+        let path = self.path(name);
+        let mut doc = get(&path);
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        doc.pointer_mut(parent).unwrap()[key] = value;
+        set(&path, &doc);
+    }
+
+    /// A late, synchronized v1 request.
+    fn request(&self, id: &str) {
+        set(
+            &self.path("relay").join(PENDING).join(format!("{id}.json")),
+            &json!({"schema":"kakao-send/v1","id":id,"text":"PRIVATE_TEXT"}),
+        );
+    }
+
+    fn preview(&self) -> Preview {
+        preview(&self.root, &self.manager).unwrap()
+    }
+
+    fn blocked(&self, reason: &str) {
+        let found = self.preview();
+        assert!(found.blockers.contains(&reason), "{reason}: {found:?}");
+        assert!(!found.compatible);
+    }
+
+    fn one_writer(&self) {
+        let running =
+            [Role::Legacy, Role::Achan].map(|role| self.manager.status(role).unwrap().running);
+        assert_ne!(running, [true, true]);
+        if running[0] {
+            // The old relay's presence alone keeps the new one out.
+            let relay = self.path("relay");
+            assert_eq!(run(&relay, RelayAction::Run).err(), Some(Error::Incumbent));
+        }
+    }
+
+    fn sending_off(&self) {
+        assert!(!send_setting(&self.root).unwrap());
+        assert!(!self.manager.status(Role::Legacy).unwrap().sending);
+    }
+
+    fn held(&self) -> Vec<String> {
+        let mut names: Vec<_> = requests(&self.path(HELD))
+            .unwrap()
+            .iter()
+            .map(|n| {
+                get(&self.path(HELD).join(n))["name"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn hashes(checkpoint: &Value) -> BTreeSet<String> {
+    checkpoint["dedupe"]["rings"]["Fixture A"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn rollback_preview_is_read_only_and_reports_only_counts() {
+    let r = Rehearsal::new();
+    r.request("PRIVATE_REQUEST");
+    let before = tree(&r.root);
+    let found = r.preview();
+    assert_eq!(tree(&r.root), before);
+    assert!(found.compatible && found.blockers.is_empty(), "{found:?}");
+    assert_eq!(
+        (found.rooms, found.remembered_messages, found.unknown_fields),
+        (1, 1, 1)
+    );
+    assert_eq!((found.requests_pending, found.sends_uncertain), (1, 1));
+    let text = json!(found).to_string();
+    for private in ["PRIVATE_", "Fixture", "fixture", "SYNTHETIC", "alpha", "/"] {
+        assert!(!text.contains(private), "{private}");
+    }
+}
+
+#[test]
+fn rollback_preview_and_takeover_refuse_every_unsafe_start() {
+    let cases: [(&str, &str, Value, &str); 14] = [
+        (
+            "services.json",
+            "/achan/loaded",
+            json!(true),
+            "dual_ownership",
+        ),
+        (
+            "services.json",
+            "/legacy/respawn",
+            json!("always"),
+            "respawn",
+        ),
+        (
+            "services.json",
+            "/achan/respawn",
+            json!("always"),
+            "respawn",
+        ),
+        (
+            "services.json",
+            "/achan/program",
+            json!("../achan"),
+            "untrusted_program",
+        ),
+        (
+            "services.json",
+            "/legacy/sha256",
+            json!("0"),
+            "untrusted_program",
+        ),
+        (
+            "services.json",
+            "/schema",
+            json!("other"),
+            "service_definitions",
+        ),
+        (CONFIG, "/send_enabled", json!("yes"), "send_setting"),
+        (
+            CHECKPOINT,
+            "/protocol",
+            json!("kakao-relay/v9"),
+            "incompatible_protocol",
+        ),
+        (CHECKPOINT, "/claims/future", json!(1), "checkpoint"),
+        (CHECKPOINT, "/dedupe/future", json!(1), "checkpoint"),
+        (CHECKPOINT, "/last_tick_ms", json!(1), "checkpoint"),
+        (
+            CHECKPOINT,
+            "/rooms/0/chat_id",
+            json!("other"),
+            "room_mapping",
+        ),
+        (
+            CHECKPOINT,
+            "/file_claims",
+            json!({"pending":{},"completed":{},"manifest_sha":"0","publishing":null}),
+            "file_evidence",
+        ),
+        (
+            "relay/local/runtime.json",
+            "/schema",
+            json!("other"),
+            "relay_config",
+        ),
+    ];
+    for (file, pointer, value, reason) in cases {
+        let mut r = Rehearsal::new();
+        r.edit(file, pointer, value);
+        r.blocked(reason);
+        let before = tree(&r.root);
+        assert_eq!(
+            takeover(&r.root, &mut r.manager).err(),
+            Some(Error::Blocked)
+        );
+        assert_eq!(tree(&r.root), before, "{reason}");
+    }
+    let mut r = Rehearsal::new();
+    fs::remove_file(r.path(CHECKPOINT)).unwrap();
+    r.blocked("checkpoint");
+    assert_eq!(
+        takeover(&r.root, &mut r.manager).err(),
+        Some(Error::Blocked)
+    );
+
+    let r = Rehearsal::new();
+    let program = r.path("programs/achan");
+    fs::rename(&program, r.path("copy")).unwrap();
+    symlink(r.path("copy"), &program).unwrap();
+    r.blocked("untrusted_program");
+
+    let r = Rehearsal::new();
+    set(&r.path("relay/local/progress.json"), &json!({}));
+    r.blocked("relay_state_present");
+}
+
+#[test]
+fn rollback_manager_refuses_a_second_owner_and_an_unpaused_start() {
+    let mut r = Rehearsal::new();
+    assert_eq!(r.manager.start(Role::Achan), Err(Error::Incumbent));
+    // Stopping without unloading lets the service come back.
+    r.manager.stop(Role::Legacy).unwrap();
+    assert!(r.manager.status(Role::Legacy).unwrap().running);
+    halt(&mut r.manager, Role::Legacy).unwrap();
+    // No imported state, so there is nothing to start from.
+    assert!(r.manager.start(Role::Achan).is_err());
+
+    let mut r = Rehearsal::new();
+    takeover(&r.root, &mut r.manager).unwrap();
+    assert_eq!(r.manager.start(Role::Legacy), Err(Error::Incumbent));
+    halt(&mut r.manager, Role::Achan).unwrap();
+    run(&r.path("relay"), RelayAction::Resume).unwrap();
+    assert_eq!(r.manager.start(Role::Achan), Err(Error::Blocked));
+}
+
+#[test]
+fn rollback_fake_sender_does_send_when_the_setting_allows_it() {
+    // Positive control. Zero elsewhere means refused, not unobserved.
+    let mut r = Rehearsal::new();
+    r.request("control");
+    r.manager.poll().unwrap();
+    assert_eq!(r.manager.sends(), 1);
+    halt(&mut r.manager, Role::Legacy).unwrap();
+    r.request("restart");
+    r.manager.start(Role::Legacy).unwrap();
+    assert_eq!(r.manager.sends(), 2);
+}
+
+#[test]
+fn rollback_full_sequence_keeps_new_work_and_never_sends() {
+    let mut r = Rehearsal::new();
+    let original = get(&r.path(CHECKPOINT));
+    let first = fs::read(r.path(MESSAGE)).unwrap();
+    r.request("before-takeover");
+    let found = takeover(&r.root, &mut r.manager).unwrap();
+    assert_eq!(found.phase, Phase::Active);
+    r.one_writer();
+    r.sending_off();
+    let status = run(&r.path("relay"), RelayAction::Status).unwrap();
+    assert!(status.paused && !status.send_enabled);
+    assert_eq!((status.cycles, status.messages), (1, 1));
+
+    // Only an explicit call collects. The filed message is not filed again.
+    let health = collect(&r.root, &r.manager).unwrap();
+    assert_eq!((health.cycles, health.messages), (2, 2));
+    assert_eq!(fs::read(r.path(MESSAGE)).unwrap(), first);
+    r.edit(CONFIG, "/send_enabled", json!(true));
+
+    // One late request is waiting before the restart, one arrives right at it.
+    r.request("late-before");
+    let root = r.root.clone();
+    let mut late = |step: &str| {
+        if step == "verified_off" {
+            set(
+                &root.join("relay").join(PENDING).join("late-restart.json"),
+                &json!({"schema":"kakao-send/v1","id":"late-restart"}),
+            );
+        }
+        Ok(())
+    };
+    let found = rollback_checked(&r.root, &mut r.manager, &mut late).unwrap();
+    assert_eq!(found.phase, Phase::RolledBack);
+    r.request("late-after");
+    r.manager.poll().unwrap();
+    assert_eq!(r.manager.sends(), 0);
+    r.one_writer();
+    r.sending_off();
+    assert!(r.manager.status(Role::Legacy).unwrap().running);
+    assert_eq!(
+        r.held(),
+        [
+            "before-takeover.json",
+            "late-before.json",
+            "late-restart.json"
+        ]
+    );
+    assert_eq!(r.preview().requests_pending, 1);
+
+    // The old state has everything the new owner learned, and nothing less.
+    let rolled = get(&r.path(CHECKPOINT));
+    assert!(hashes(&rolled).is_superset(&hashes(&original)));
+    assert_eq!(hashes(&rolled).len(), 2);
+    assert_eq!(
+        rolled["counts"],
+        json!({"cycles":2,"messages":2,"content_differences":0})
+    );
+    assert_eq!(
+        rolled["dedupe"]["high_water"]["Fixture A"],
+        "2026-01-10T11:45:30+09:00"
+    );
+    for key in ["future", "rooms", "sends", "protocol"] {
+        assert_eq!(rolled[key], original[key], "{key}");
+    }
+    assert_eq!(rolled["claims"]["paused"], false);
+    assert_eq!(get(&r.path(CONFIG))["operator_note"], "PRIVATE_NOTE");
+    assert_eq!(
+        get(&r.path("services.json"))["legacy"]["label"],
+        "PRIVATE_LABEL"
+    );
+
+    // A second takeover from the returned state files nothing twice.
+    let bus = tree(&r.path("relay/bus/messages"));
+    takeover(&r.root, &mut r.manager).unwrap();
+    let health = collect(&r.root, &r.manager).unwrap();
+    assert_eq!((health.cycles, health.messages), (2, 2));
+    assert_eq!(tree(&r.path("relay/bus/messages")), bus);
+    assert_eq!(r.manager.sends(), 0);
+}
+
+#[test]
+fn rollback_after_an_interruption_at_any_step_completes_once() {
+    let interrupt = |stop: &'static str| {
+        move |step: &str| {
+            if step == stop {
+                Err(Error::Storage)
+            } else {
+                Ok(())
+            }
+        }
+    };
+    for stop in TAKEOVER {
+        for resume in [true, false] {
+            let mut r = Rehearsal::new();
+            r.request("late");
+            let result = takeover_checked(&r.root, &mut r.manager, &mut interrupt(stop));
+            assert_eq!(result.err(), Some(Error::Storage), "{stop}");
+            r.one_writer();
+            if resume && stop != "active" {
+                takeover(&r.root, &mut r.manager).unwrap();
+                let health = collect(&r.root, &r.manager).unwrap();
+                assert_eq!((health.cycles, health.messages), (2, 2), "{stop}");
+            }
+            let found = rollback(&r.root, &mut r.manager).unwrap();
+            assert_eq!(found.phase, Phase::RolledBack, "{stop}");
+            r.manager.poll().unwrap();
+            // Until sending is off the old relay is still the lawful sender.
+            assert_eq!(r.manager.sends(), 0, "{stop}");
+            r.one_writer();
+            r.sending_off();
+            assert_eq!(r.held(), ["late.json"], "{stop}");
+            assert_eq!(get(&r.path(CHECKPOINT))["claims"]["paused"], false);
+        }
+    }
+    for stop in ROLLBACK {
+        let mut r = Rehearsal::new();
+        takeover(&r.root, &mut r.manager).unwrap();
+        collect(&r.root, &r.manager).unwrap();
+        r.edit(CONFIG, "/send_enabled", json!(true));
+        r.request("late");
+        let result = rollback_checked(&r.root, &mut r.manager, &mut interrupt(stop));
+        assert_eq!(result.err(), Some(Error::Storage), "{stop}");
+        r.one_writer();
+        r.manager.poll().unwrap();
+        if stop != "rolled_back" {
+            rollback(&r.root, &mut r.manager).unwrap();
+        }
+        r.manager.poll().unwrap();
+        assert_eq!(r.manager.sends(), 0, "{stop}");
+        r.sending_off();
+        let rolled = get(&r.path(CHECKPOINT));
+        assert_eq!(hashes(&rolled).len(), 2, "{stop}");
+        assert_eq!(rolled["claims"]["paused"], false, "{stop}");
+        assert_eq!(r.held(), ["late.json"], "{stop}");
+    }
+}
+
+#[test]
+fn rollback_holds_state_without_an_exact_old_form() {
+    let hold = |r: &mut Rehearsal, reason: &str| {
+        r.edit(CONFIG, "/send_enabled", json!(true));
+        r.request("late");
+        let checkpoint = fs::read(r.path(CHECKPOINT)).unwrap();
+        for _ in 0..2 {
+            let found = rollback(&r.root, &mut r.manager).unwrap();
+            assert_eq!(found.phase, Phase::Held, "{reason}");
+            assert!(found.blockers.contains(&reason), "{found:?}");
+            assert!(!found.compatible);
+            for role in [Role::Legacy, Role::Achan] {
+                assert!(r.manager.status(role).unwrap().quiet(), "{reason}");
+            }
+            r.sending_off();
+            // The older snapshot was not written over anything.
+            assert_eq!(fs::read(r.path(CHECKPOINT)).unwrap(), checkpoint);
+        }
+        r.manager.poll().unwrap();
+        assert_eq!(r.manager.sends(), 0);
+        assert_eq!(
+            takeover(&r.root, &mut r.manager).err(),
+            Some(Error::Conflict)
+        );
+        assert_eq!(collect(&r.root, &r.manager).err(), Some(Error::Blocked));
+    };
+
+    // Unfinished publication: the clock expires after the batch is pinned.
+    let mut r = Rehearsal::new();
+    takeover(&r.root, &mut r.manager).unwrap();
+    let runtime = r.path("relay/local/runtime.json");
+    let good = get(&runtime);
+    let at = good["ticks"][1]["at_ms"].as_u64().unwrap();
+    r.edit(
+        "relay/local/runtime.json",
+        "/ticks/1/checks_ms",
+        json!([at, at, at, at + 5000]),
+    );
+    assert_eq!(collect(&r.root, &r.manager).err(), Some(Error::Expired));
+    hold(&mut r, "unfinished_publication");
+
+    // Damaged forward state.
+    let mut r = Rehearsal::new();
+    takeover(&r.root, &mut r.manager).unwrap();
+    fs::write(r.path("relay/local/progress.json"), b"{}").unwrap();
+    hold(&mut r, "forward_state");
+
+    // The old checkpoint changed under another hand.
+    let mut r = Rehearsal::new();
+    takeover(&r.root, &mut r.manager).unwrap();
+    r.edit(CHECKPOINT, "/future", json!("newer"));
+    hold(&mut r, "checkpoint_changed");
+
+    // Rooms changed in the panel have no old form.
+    let mut r = Rehearsal::new();
+    takeover(&r.root, &mut r.manager).unwrap();
+    let progress = r.path("relay/local/progress.json");
+    let mut doc = get(&progress);
+    doc[2]["overrides"] = json!({"alpha":"low"});
+    let relay = r.path("relay");
+    let mut config = Runtime::load(&relay).unwrap();
+    let mut state: Progress = serde_json::from_value(doc[2].clone()).unwrap();
+    config.rooms[0].priority = "low".into();
+    state.config = config_key(&r.path("relay"));
+    set(
+        &progress,
+        &json!(["achan-relay-progress/v2", digest(&state).unwrap(), state]),
+    );
+    hold(&mut r, "room_changes");
+}
+
+// Overrides are applied after the key is taken from the unchanged recording.
+fn config_key(relay: &Path) -> String {
+    Runtime::load(relay).unwrap().key().unwrap()
+}
+
+#[test]
+fn rollback_repeated_after_the_restart_keeps_what_the_old_relay_did_since() {
+    let mut r = Rehearsal::new();
+    takeover(&r.root, &mut r.manager).unwrap();
+    collect(&r.root, &r.manager).unwrap();
+    let mut stop = |step: &str| {
+        if step == "legacy_started" {
+            Err(Error::Storage)
+        } else {
+            Ok(())
+        }
+    };
+    assert!(rollback_checked(&r.root, &mut r.manager, &mut stop).is_err());
+    r.edit(CHECKPOINT, "/counts/cycles", json!(9));
+    let found = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(found.phase, Phase::RolledBack);
+    assert_eq!(get(&r.path(CHECKPOINT))["counts"]["cycles"], 9);
+    r.sending_off();
+}
+
+#[test]
+fn rollback_stops_an_old_relay_that_starts_with_sending_on() {
+    let mut r = Rehearsal::new();
+    takeover(&r.root, &mut r.manager).unwrap();
+    r.request("late");
+    let config = r.path(CONFIG);
+    let mut flip = |step: &str| {
+        if step == "verified_off" {
+            set(&config, &json!({"send_enabled":true}));
+        }
+        Ok(())
+    };
+    let result = rollback_checked(&r.root, &mut r.manager, &mut flip);
+    assert_eq!(result.err(), Some(Error::Forbidden));
+    assert_eq!(r.preview().phase, Phase::Held);
+    assert!(r.manager.status(Role::Legacy).unwrap().quiet());
+    r.sending_off();
+    // The waiting request was already out of reach.
+    assert_eq!(r.manager.sends(), 0);
+    let found = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(found.phase, Phase::RolledBack);
+    r.sending_off();
+}
+
+#[test]
+fn rollback_restores_the_newest_deliberate_pause() {
+    for (collected, paused, expected) in [
+        (false, false, false),
+        (false, true, true),
+        (true, false, true),
+    ] {
+        let mut r = Rehearsal::new();
+        r.edit(CHECKPOINT, "/claims/paused", json!(paused));
+        takeover(&r.root, &mut r.manager).unwrap();
+        if collected {
+            collect(&r.root, &r.manager).unwrap();
+            run(&r.path("relay"), RelayAction::Pause).unwrap();
+        }
+        rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(get(&r.path(CHECKPOINT))["claims"]["paused"], expected);
+    }
+}
+
+#[test]
+fn rollback_holds_requests_byte_for_byte() {
+    let mut r = Rehearsal::new();
+    let pending = r.path("relay").join(PENDING);
+    fs::create_dir_all(&pending).unwrap();
+    fs::write(pending.join("raw.json"), [0xff, b'x']).unwrap();
+    takeover(&r.root, &mut r.manager).unwrap();
+    // The same name with other bytes is kept as separate evidence.
+    r.request("raw");
+    rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(r.held(), ["raw.json", "raw.json"]);
+    let raw = requests(&r.path(HELD))
+        .unwrap()
+        .iter()
+        .map(|n| get(&r.path(HELD).join(n)))
+        .any(|held| held["content"] == json!([255, 120]));
+    assert!(raw);
+}
+
+#[test]
+fn rollback_from_a_hold_continues_after_reconciliation() {
+    let mut r = Rehearsal::new();
+    takeover(&r.root, &mut r.manager).unwrap();
+    collect(&r.root, &r.manager).unwrap();
+    let saved = fs::read(r.path(CHECKPOINT)).unwrap();
+    r.edit(CHECKPOINT, "/future", json!("newer"));
+    assert_eq!(
+        rollback(&r.root, &mut r.manager).unwrap().phase,
+        Phase::Held
+    );
+    fs::write(r.path(CHECKPOINT), saved).unwrap();
+    let found = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(found.phase, Phase::RolledBack);
+    assert_eq!(hashes(&get(&r.path(CHECKPOINT))).len(), 2);
+    r.sending_off();
+}
+
+#[test]
+fn rollback_carries_file_claims_and_never_repeats_a_save() {
+    let mut r = Rehearsal::new();
+    let files: Value = serde_json::from_slice(FILES).unwrap();
+    let runtime = r.path("relay/local/runtime.json");
+    let mut doc = get(&runtime);
+    let message = r.path(MESSAGE);
+    let mut envelope = get(&message);
+    envelope["message"]["attachments"] = json!([{"type":"file","name":"sample.txt","path":null}]);
+    set(&message, &envelope);
+    let mut third = doc["ticks"][1].clone();
+    // The Save times out under the new owner. Its outcome is uncertain.
+    doc["ticks"][1]["scans"][0]["files"] = json!([files[0]]);
+    set(&runtime, &doc);
+    takeover(&r.root, &mut r.manager).unwrap();
+    assert_eq!(collect(&r.root, &r.manager).unwrap().pending_files, 1);
+    rollback(&r.root, &mut r.manager).unwrap();
+    let claims = get(&r.path(CHECKPOINT))["file_claims"].clone();
+    assert_eq!(claims["pending"].as_object().unwrap().len(), 1);
+    assert_eq!(r.preview().files_pending, 1);
+    let manifest = r.path("relay/bus/media/captured.jsonl");
+    assert!(!manifest.exists());
+
+    // Back under achan, a repeated Save is skipped and one confirmation lands.
+    let at = third["at_ms"].as_u64().unwrap() + 60_000;
+    third["at_ms"] = json!(at);
+    third["scans"][0]["scan_id"] = json!(3);
+    third["scans"][0]["observation"]["scan_id"] = json!(3);
+    third["scans"][0]["observation"]["observed_ms"] = json!(at - 100);
+    third["scans"][0]["files"] = json!([files[1]]);
+    doc["ticks"].as_array_mut().unwrap().push(third);
+    set(&runtime, &doc);
+    takeover(&r.root, &mut r.manager).unwrap();
+    assert_eq!(collect(&r.root, &r.manager).unwrap().pending_files, 0);
+    let once = fs::read(&manifest).unwrap();
+    assert_eq!(once.iter().filter(|b| **b == b'\n').count(), 1);
+    rollback(&r.root, &mut r.manager).unwrap();
+    takeover(&r.root, &mut r.manager).unwrap();
+    collect(&r.root, &r.manager).unwrap();
+    assert_eq!(fs::read(&manifest).unwrap(), once);
+    assert_eq!(r.manager.sends(), 0);
+}
+
+#[test]
+fn rollback_counts_an_uncertain_verified_attempt_and_leaves_it_alone() {
+    let mut r = Rehearsal::new();
+    takeover(&r.root, &mut r.manager).unwrap();
+    let id = "abcdef12-1234-4123-8123-0123456789ab";
+    let marker = r
+        .path("relay/local/verified-v1")
+        .join(format!("{id}.in-flight"));
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, b"sha256:0").unwrap();
+    let found = rollback(&r.root, &mut r.manager).unwrap();
+    // One old marker and one verified marker, neither with a result.
+    assert_eq!(found.sends_uncertain, 2);
+    assert_eq!(fs::read(marker).unwrap(), b"sha256:0");
+    assert_eq!(r.manager.sends(), 0);
+}
+
+#[test]
+fn rollback_steps_are_serialized_and_stay_in_the_marked_root() {
+    let mut r = Rehearsal::new();
+    let held = File::open(&r.root).unwrap();
+    held.try_lock().unwrap();
+    assert_eq!(takeover(&r.root, &mut r.manager).err(), Some(Error::Busy));
+    drop(held);
+    assert_eq!(
+        rollback(&r.root, &mut r.manager).err(),
+        Some(Error::Conflict)
+    );
+    assert_eq!(collect(&r.root, &r.manager).err(), Some(Error::Blocked));
+    let outside = tempfile::tempdir().unwrap();
+    fs::remove_dir(r.path(HELD)).unwrap();
+    symlink(outside.path(), r.path(HELD)).unwrap();
+    assert_eq!(
+        takeover(&r.root, &mut r.manager).err(),
+        Some(Error::Isolation)
+    );
+    fs::remove_file(r.path(".achan-rehearsal")).unwrap();
+    assert_eq!(FakeManager::open(&r.root).err(), Some(Error::Marker));
+}

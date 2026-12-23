@@ -22,6 +22,7 @@ pub enum Action {
     Pause,
     Resume,
     Panel { port: u16 },
+    Preview,
 }
 
 pub fn run(root: &Path, action: &Action, report: &mut Report) -> (Value, bool) {
@@ -33,6 +34,7 @@ pub fn run(root: &Path, action: &Action, report: &mut Report) -> (Value, bool) {
         Action::Pause => RelayAction::Pause,
         Action::Resume => RelayAction::Resume,
         Action::Panel { port } => RelayAction::Panel(*port),
+        Action::Preview => return preview(root, report),
     };
     report.header("achan", "Kakao relay", Some("fixture"));
     match achan_relay_kakao::run(root, action) {
@@ -62,13 +64,55 @@ pub fn run(root: &Path, action: &Action, report: &mut Report) -> (Value, bool) {
             report.kv(&rows, 2, &Default::default());
             (value, false)
         }
-        Err(error) => {
-            report.bullet(MarkerName::Fail, error.code(), false);
-            report.note(error.advice(), None);
-            (
-                json!({"ok":false, "error":error.code(), "advice":error.advice()}),
-                true,
-            )
+        Err(error) => refused(error, report),
+    }
+}
+
+fn refused(error: achan_relay_kakao::Error, report: &mut Report) -> (Value, bool) {
+    report.bullet(MarkerName::Fail, error.code(), false);
+    report.note(error.advice(), None);
+    (
+        json!({"ok":false, "error":error.code(), "advice":error.advice()}),
+        true,
+    )
+}
+
+/// Read-only. Takeover and rollback have no command.
+fn preview(root: &Path, report: &mut Report) -> (Value, bool) {
+    report.header("achan", "Kakao takeover preview", Some("fixture"));
+    let result = achan_relay_kakao::FakeManager::open(root)
+        .and_then(|manager| achan_relay_kakao::preview(root, &manager));
+    match result {
+        Ok(found) => {
+            let mut value = json!(found);
+            value["ok"] = found.compatible.into();
+            let rows = [
+                ("Phase", "phase"),
+                ("Compatible", "compatible"),
+                ("Rooms", "rooms"),
+                ("Remembered messages", "remembered_messages"),
+                ("Retries", "retries"),
+                ("Failed rooms", "failed_rooms"),
+                ("Files pending", "files_pending"),
+                ("Requests pending", "requests_pending"),
+                ("Requests done", "requests_done"),
+                ("Requests held", "requests_held"),
+                ("Uncertain sends", "sends_uncertain"),
+                ("Unknown fields", "unknown_fields"),
+            ]
+            .map(|(label, key)| {
+                let field = &value[key];
+                let text = field
+                    .as_str()
+                    .map_or_else(|| field.to_string(), str::to_owned);
+                (label, text)
+            });
+            report.kv(&rows, 2, &Default::default());
+            for blocker in &found.blockers {
+                report.bullet(MarkerName::Fail, blocker, false);
+            }
+            (value, !found.compatible)
         }
+        Err(error) => refused(error, report),
     }
 }

@@ -10,7 +10,7 @@ digest=$(scripts/verify-release.py "$tag" "$(dirname "$archive")" --target "$tar
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 tar -xzf "$archive" -C "$work"
-cp tests/fixtures/sanitize/clean.pdf "$work/"
+cp tests/fixtures/sanitize/clean.pdf scripts/check-inert.sh "$work/"
 signed=${SIGNED:-false}
 case "$target" in
   *-apple-darwin)
@@ -33,6 +33,7 @@ case "$target" in
       offline=(sandbox-exec -p '(version 1)(allow default)(deny network*)')
       actual=$("${offline[@]}" ./achan --version)
       test "$actual" = "achan $version"
+      "${offline[@]}" ./check-inert.sh ./achan >&2
       "${offline[@]}" ./achan sanitize inspect clean.pdf --json
     ) >"$work/report.json"
     ;;
@@ -48,6 +49,7 @@ case "$target" in
         test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
         actual=$(./achan --version)
         test "$actual" = "achan $VERSION"
+        ./check-inert.sh ./achan >&2
         ./achan sanitize inspect clean.pdf --json
       ' >"$work/report.json"
     ;;
