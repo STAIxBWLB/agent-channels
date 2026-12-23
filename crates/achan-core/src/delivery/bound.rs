@@ -5,12 +5,14 @@ use crate::io::transport::{self, Program, Refusal};
 
 pub type Launcher = fn(&Program, Vec<u8>) -> Option<Vec<u8>>;
 
+pub(super) type Launch<'a> = &'a mut dyn FnMut(&Program, Vec<u8>) -> Option<Vec<u8>>;
+
 pub(super) struct Bound<'a> {
     root: &'a Path,
     identity: String,
     input: Vec<u8>,
     fingerprint: &'a str,
-    launch: Launcher,
+    launch: Launch<'a>,
 }
 
 fn resolve(root: &Path, delivery: &Delivery) -> Result<Program> {
@@ -42,11 +44,11 @@ impl<'a> Bound<'a> {
         delivery: &Delivery,
         raw: &[u8],
         fingerprint: &'a str,
-        launch: Launcher,
+        launch: Launch<'a>,
     ) -> Result<Self> {
-        let plan = delivery.plan.as_ref().ok_or(Unsupported)?;
+        let plan = delivery.plan.as_ref().ok_or(UnsupportedBinding)?;
         if delivery.provider == "kakao" {
-            return Err(Unsupported);
+            return Err(UnsupportedBinding);
         }
         let identity = resolve(root, delivery)?.identity().to_owned();
         // The request was parsed and inspected under the workspace lock.
