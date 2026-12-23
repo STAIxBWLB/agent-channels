@@ -260,10 +260,15 @@ fn label_file_name_is_reserved_in_any_case() {
 
 #[test]
 fn existing_commands_ignore_shadow_labels() {
-    let outputs = |labels: Option<&str>| {
+    // The two time zones are 26 hours apart, so on Unix their dates always differ.
+    let outputs = |labels: Option<&str>, zone: &str| {
         let f = Fixture::new();
         f.populate();
         let root = f.work.path();
+        let config = root.join("workspace.config.yaml");
+        let text = fs::read_to_string(&config).unwrap();
+        assert!(text.contains("{date}-"));
+        fs::write(config, text.replace("{date}-", "")).unwrap();
         if let Some(text) = labels {
             fs::write(root.join(LABELS), text).unwrap();
         }
@@ -276,7 +281,7 @@ fn existing_commands_ignore_shadow_labels() {
             &["drop", "import", SECRET, "--channel", "incoming", "--json"],
             &["status", "--json"],
         ] {
-            let out = achan(root).args(args).output().unwrap();
+            let out = achan(root).env("TZ", zone).args(args).output().unwrap();
             seen.push((out.status.code(), out.stdout, out.stderr));
         }
         assert_eq!(
@@ -295,15 +300,15 @@ fn existing_commands_ignore_shadow_labels() {
             .count();
         (seen, files, rows)
     };
-    let absent = outputs(None);
+    let absent = outputs(None, "Etc/GMT+12");
     assert!(absent.0.iter().all(|(code, _, _)| *code == Some(0)));
     let valid = json!({
         "schema":"inbox-shadow-label/v1", "item_id":"PRIVATE_ITEM",
         "label":"noise", "at":"2026-01-02T03:04:05Z"
     })
     .to_string();
-    assert_eq!(absent, outputs(Some(&valid)));
-    assert_eq!(absent, outputs(Some("not json")));
+    assert_eq!(absent, outputs(Some(&valid), "Etc/GMT-14"));
+    assert_eq!(absent, outputs(Some("not json"), "Etc/GMT+12"));
 }
 
 #[test]
