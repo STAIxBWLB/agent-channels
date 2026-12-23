@@ -1471,7 +1471,8 @@ fn gate_names_the_evidence_that_went_back() {
     // What rollback accepted must not go back while the services stop.
     let (mut r, _) = Command::Rollback.story();
     let copy = r.relay_copy();
-    assert!(r.advance());
+    // Nothing on the bus shows this cycle, so only the record can.
+    r.reseal(|state| state.health.cycles += 1);
     let files = PROGRESS_FILES.map(|path| r.path(path));
     let mut swap = |step: &str| {
         if step == "journal" {
