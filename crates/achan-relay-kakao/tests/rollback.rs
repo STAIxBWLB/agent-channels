@@ -10,22 +10,24 @@ const ENVELOPE: &[u8] = include_bytes!(
 );
 const MESSAGE: &str = "relay/bus/messages/alpha/2026-01-10/114000-2a53a97b.json";
 const FIRST: u64 = 1_768_013_101_000;
-const TAKEOVER: [&str; 8] = [
+const TAKEOVER: [&str; 9] = [
     "journal",
     "sending_off",
     "requests_held",
     "import_planned",
     "ledger_imported",
+    "import_written",
     "imported",
     "achan_started",
     "active",
 ];
 const COLLECT: [&str; 4] = ["checked", "resumed", "ran", "recorded"];
-const ROLLBACK: [&str; 9] = [
+const ROLLBACK: [&str; 10] = [
     "journal",
     "sending_off",
     "requests_held",
     "export_planned",
+    "export_written",
     "exported",
     "verified_off",
     "legacy_started",
@@ -650,7 +652,7 @@ fn rollback_second_round_trip_survives_an_interruption_at_every_step() {
         r.request("late");
         r
     };
-    // Nine pairs cover every takeover and every rollback step.
+    // Ten pairs cover every takeover and every rollback step.
     for (first, last) in TAKEOVER.into_iter().cycle().zip(ROLLBACK) {
         let mut r = second();
         assert!(takeover_checked(&r.root, &mut r.manager, &mut stop_at(first)).is_err());
@@ -1032,12 +1034,17 @@ fn rollback_counts_an_uncertain_verified_attempt_and_leaves_it_alone() {
         .path("relay/local/verified-v1")
         .join(format!("{id}.in-flight"));
     fs::create_dir_all(marker.parent().unwrap()).unwrap();
-    fs::write(&marker, b"sha256:0").unwrap();
+    let fingerprint = format!("sha256:{}", "0".repeat(64));
+    fs::write(&marker, &fingerprint).unwrap();
     let found = rollback(&r.root, &mut r.manager).unwrap();
     // One old marker and one verified marker, neither with a result.
     assert_eq!(found.sends_uncertain, 2);
-    assert_eq!(fs::read(&marker).unwrap(), b"sha256:0");
-    let fingerprint = format!("sha256:{}", "0".repeat(64));
+    assert_eq!(fs::read(&marker).unwrap(), fingerprint.as_bytes());
+    // Until a result matches, neither the marker nor its content may change.
+    fs::write(&marker, format!("sha256:{}", "1".repeat(64))).unwrap();
+    r.blocked("send_evidence");
+    fs::remove_file(&marker).unwrap();
+    r.blocked("send_evidence");
     fs::write(&marker, &fingerprint).unwrap();
     let result = marker.with_file_name(format!("{id}.result.json"));
     for (status, count) in [
@@ -1059,6 +1066,14 @@ fn rollback_counts_an_uncertain_verified_attempt_and_leaves_it_alone() {
     .unwrap();
     fs::remove_file(&marker).unwrap();
     r.blocked("send_evidence");
+    // Once the matching result was recorded, both may go, but not go back.
+    fs::write(&marker, &fingerprint).unwrap();
+    takeover(&r.root, &mut r.manager).unwrap();
+    fs::remove_file(&result).unwrap();
+    r.blocked("send_evidence");
+    fs::remove_file(&marker).unwrap();
+    rollback(&r.root, &mut r.manager).unwrap();
+    assert!(r.preview().compatible, "{:?}", r.preview());
     assert_eq!(r.manager.sends(), 0);
 }
 
@@ -1890,44 +1905,6 @@ fn gate_does_not_hold_for_contention_or_storage() {
     assert!(matches!(held, Stop::Hold("checkpoint")));
 }
 
-#[test]
-fn gate_starts_no_owner_beside_a_damaged_completion() {
-    let damage = |r: &Rehearsal| {
-        set(
-            &r.path(DONE).join("maybe.json"),
-            &json!({"schema":"kakao-send/v1","id":"other"}),
-        );
-    };
-    let quiet = |r: &Rehearsal| {
-        for role in [Role::Legacy, Role::Achan] {
-            assert!(r.manager.status(role).unwrap().quiet());
-        }
-        assert_eq!(r.preview().phase, Phase::Held);
-        r.blocked("send_evidence");
-        r.sending_off();
-    };
-    // Present before a rollback, then after the takeover's own preview.
-    let (mut r, _) = Command::Rollback.story();
-    damage(&r);
-    rollback(&r.root, &mut r.manager).unwrap();
-    quiet(&r);
-    let done = r.path(DONE).join("maybe.json");
-    set(&done, &json!({"schema":"kakao-send/v1","id":"maybe"}));
-    let found = rollback(&r.root, &mut r.manager).unwrap();
-    assert_eq!((found.phase, found.compatible), (Phase::RolledBack, true));
-
-    let mut r = Rehearsal::new();
-    let done = r.path(DONE).join("maybe.json");
-    let mut late = |step: &str| {
-        if step == "journal" {
-            set(&done, &json!({}));
-        }
-        Ok(())
-    };
-    takeover_checked(&r.root, &mut r.manager, &mut late).unwrap();
-    quiet(&r);
-}
-
 /// More cycles never excuse a copy that forgot something still open.
 #[test]
 fn gate_refuses_a_newer_cycle_that_lost_known_work() {
@@ -2111,22 +2088,6 @@ fn gate_refuses_a_journal_without_its_record() {
 }
 
 #[test]
-fn gate_stops_a_running_copy_that_can_send_before_a_collection() {
-    let (mut r, _) = Command::Collect.story();
-    r.edit(SERVICES, "/achan/sending", json!(true));
-    r.blocked("sending_on");
-    let state = fs::read(r.path(PROGRESS)).unwrap();
-    let result = collect(&r.root, &mut r.manager);
-    assert_eq!(result.err(), Some(Error::Forbidden));
-    assert_eq!(fs::read(r.path(PROGRESS)).unwrap(), state);
-    for role in [Role::Legacy, Role::Achan] {
-        assert!(r.manager.status(role).unwrap().quiet());
-    }
-    assert_eq!(r.preview().phase, Phase::Held);
-    r.blocked("sending_on");
-}
-
-#[test]
 fn gate_stops_an_owner_whose_directory_moved_while_it_started() {
     let (r, _) = Command::First.story();
     let mut manager = Failing {
@@ -2143,4 +2104,209 @@ fn gate_stops_an_owner_whose_directory_moved_while_it_started() {
     }
     r.blocked("start_failed");
     r.sending_off();
+}
+
+/// A finished retry leaves no plan that would still vouch for an older copy.
+#[test]
+fn gate_settles_the_journal_without_a_new_transfer() {
+    let settled = |r: &Rehearsal| {
+        let journal: Journal = Root::open(&r.root).unwrap().load(JOURNAL).unwrap().unwrap();
+        assert!(journal.planned.is_none());
+        let synced = journal.synced.unwrap();
+        assert_eq!(synced.old, sha(&fs::read(r.path(CHECKPOINT)).unwrap()));
+        let mut config = Runtime::load(&r.path("relay")).unwrap();
+        let state = Progress::load(&r.path("relay"), &mut config).unwrap();
+        assert!(synced.relay.same(&Evidence::new(&state, None).unwrap()));
+    };
+    // The export was written, but its result was not recorded.
+    let (mut r, _) = Command::Rollback.story();
+    let older = fs::read(r.path(CHECKPOINT)).unwrap();
+    assert!(rollback_checked(&r.root, &mut r.manager, &mut stop_at("export_written")).is_err());
+    rollback(&r.root, &mut r.manager).unwrap();
+    settled(&r);
+    fs::write(r.path(CHECKPOINT), older).unwrap();
+    r.blocked("older_checkpoint");
+
+    // The import was written, and achan's own state moved on before a retry.
+    let (mut r, _) = Command::First.story();
+    assert!(takeover_checked(&r.root, &mut r.manager, &mut stop_at("import_written")).is_err());
+    assert!(r.advance());
+    takeover(&r.root, &mut r.manager).unwrap();
+    settled(&r);
+
+    // The old relay worked on after the restart, and the rollback is repeated.
+    let (mut r, _) = Command::Rollback.story();
+    assert!(rollback_checked(&r.root, &mut r.manager, &mut stop_at("legacy_started")).is_err());
+    r.edit(CHECKPOINT, "/counts/cycles", json!(9));
+    rollback(&r.root, &mut r.manager).unwrap();
+    settled(&r);
+}
+
+// Every blocker against every entry point. It appears right before the start,
+// right after it, or between an interruption and the retry.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum When {
+    Before,
+    After,
+    Retry,
+}
+
+const BLOCKERS: [(&str, &str); 12] = [
+    ("respawn", "respawn"),
+    ("legacy program", "untrusted_program"),
+    ("achan program", "untrusted_program"),
+    ("both loaded", "dual_ownership"),
+    ("completion", "send_evidence"),
+    ("attempt", "send_evidence"),
+    ("config", "relay_config"),
+    ("marker", "relay_marker"),
+    ("binding", "relay_binding"),
+    ("setting", "sending_on"),
+    ("running copy", "sending_on"),
+    ("setting and copy", "sending_on"),
+];
+
+const ATTEMPT: &str = "relay/local/verified-v1/abcdef12-1234-4123-8123-0123456789ab.in-flight";
+
+/// The owner is the relay that runs or is about to.
+fn obstruct(root: &Path, blocker: &str, owner: Role) {
+    let name = |role| {
+        if role == Role::Achan {
+            "achan"
+        } else {
+            "legacy"
+        }
+    };
+    let edit = |file: &str, change: &dyn Fn(&mut Value)| {
+        let path = root.join(file);
+        let mut doc = get(&path);
+        change(&mut doc);
+        set(&path, &doc);
+    };
+    let other = name(owner.other());
+    let setting = |doc: &mut Value| doc["send_enabled"] = json!(true);
+    let copy = |doc: &mut Value| {
+        for state in ["loaded", "running", "sending"] {
+            doc[name(owner)][state] = json!(true);
+        }
+    };
+    match blocker {
+        // The stopped relay would now come back by itself.
+        "respawn" => edit(SERVICES, &|doc| doc[other]["respawn"] = json!("always")),
+        "legacy program" => fs::write(root.join("programs/legacy"), b"other").unwrap(),
+        "achan program" => fs::write(root.join("programs/achan"), b"other").unwrap(),
+        "both loaded" => edit(SERVICES, &|doc| {
+            for role in ["legacy", "achan"] {
+                doc[role]["loaded"] = json!(true);
+            }
+        }),
+        "completion" => set(&root.join(DONE).join("maybe.json"), &json!({"id":"other"})),
+        "attempt" => fs::remove_file(root.join(ATTEMPT)).unwrap(),
+        "config" => fs::write(root.join("relay/local/runtime.json"), b"{}").unwrap(),
+        "marker" => fs::remove_file(root.join("relay/.achan-relay")).unwrap(),
+        "binding" => fs::write(root.join("relay/local/binding.json"), b"{}").unwrap(),
+        "setting" => edit(CONFIG, &setting),
+        "running copy" => edit(SERVICES, &copy),
+        "setting and copy" => {
+            edit(CONFIG, &setting);
+            edit(SERVICES, &copy);
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn every_blocker(command: Command, moments: &[(When, &str)]) {
+    let owner = if command == Command::Rollback {
+        Role::Legacy
+    } else {
+        Role::Achan
+    };
+    let mut r = Rehearsal::new();
+    // An open attempt that every command must keep in its record.
+    fs::create_dir_all(r.path(ATTEMPT).parent().unwrap()).unwrap();
+    fs::write(r.path(ATTEMPT), format!("sha256:{}", "0".repeat(64))).unwrap();
+    if command != Command::First {
+        takeover(&r.root, &mut r.manager).unwrap();
+    }
+    if command == Command::Rollback {
+        collect(&r.root, &mut r.manager).unwrap();
+    }
+    let start = tree(&r.root);
+    for (when, step) in moments {
+        for (blocker, reason) in BLOCKERS {
+            let context = format!("{command:?} {when:?} {blocker}");
+            r.rewind(&start);
+            r.request("late");
+            let root = r.root.clone();
+            let result = if *when == When::Retry {
+                assert!(command.run(&mut r, &mut stop_at(step)).is_err());
+                obstruct(&root, blocker, owner);
+                command.run(&mut r, &mut |_| Ok(()))
+            } else if step.is_empty() {
+                obstruct(&root, blocker, owner);
+                command.run(&mut r, &mut |_| Ok(()))
+            } else {
+                command.run(&mut r, &mut |now| {
+                    if now == *step {
+                        obstruct(&root, blocker, owner);
+                    }
+                    Ok(())
+                })
+            };
+            r.manager.poll().unwrap();
+            assert_eq!(r.manager.sends(), 0, "{context}");
+            r.sending_off();
+            r.one_writer();
+            let found = r.preview();
+            // A retry stops both and turns sending off, which clears these.
+            let cleared = ["dual_ownership", "sending_on"].contains(&reason);
+            if *when == When::Retry && command != Command::Collect && cleared {
+                result.unwrap();
+                assert_ne!(found.phase, Phase::Held, "{context}: {found:?}");
+                continue;
+            }
+            assert_eq!(found.phase, Phase::Held, "{context}: {result:?}");
+            assert!(found.blockers.contains(&reason), "{context}: {found:?}");
+            for role in [Role::Legacy, Role::Achan] {
+                assert!(r.manager.status(role).unwrap().quiet(), "{context}");
+            }
+            if *when == When::After {
+                assert!(result.is_err(), "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn gate_takeover_meets_every_blocker() {
+    every_blocker(
+        Command::First,
+        &[
+            (When::Before, "imported"),
+            (When::After, "achan_started"),
+            (When::Retry, "requests_held"),
+        ],
+    );
+}
+
+#[test]
+fn gate_collect_meets_every_blocker() {
+    every_blocker(
+        Command::Collect,
+        &[(When::Before, ""), (When::Retry, "resumed")],
+    );
+}
+
+#[test]
+fn gate_rollback_meets_every_blocker() {
+    every_blocker(
+        Command::Rollback,
+        &[
+            (When::Before, "verified_off"),
+            (When::After, "legacy_started"),
+            (When::After, "late_requests_held"),
+            (When::Retry, "exported"),
+        ],
+    );
 }

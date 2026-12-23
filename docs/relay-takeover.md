@@ -30,7 +30,7 @@ Owners are roles. Assign a person to each before starting, and record it private
 | 0. Offline rehearsal | Covered by the tests below | Implementer | Rehearsal, preview and package checks pass on the reviewed commit | Any failure | Fix and repeat. No live effect is possible |
 | 1. Device validation | **Unverified** | Device operator | Signed program and helper identity, version, permissions and local management access. Existing readers accept the bus format | Any mismatch, missing permission or need for a permission change | Leave the old relay in service. Remove only what this stage added |
 | 2. Opt-in reads | **Unverified** | Provider account owner | One approved read per provider and account into an isolated copy, compared with the incumbent. The incumbent cursor is unchanged | Wrong account, cursor movement, any write or an unexplained difference | Turn the binding off and discard the copy. The incumbent continues |
-| 3. Collection cutover | **Unverified** | Relay operator | Preview without blockers. Old relay unloaded, stopped and not returning. Final checkpoint pinned. New relay started paused, with sending off, before an approved collection | A blocker, a second writer, a changed checkpoint, a lost or repeated record, or sending on | Run the rollback below |
+| 3. Collection cutover | **Unverified** | Relay operator | #96 settled. Preview without blockers. Old relay unloaded, stopped and not returning. Final checkpoint pinned. New relay started paused, with sending off, before an approved collection | A blocker, a second writer, a changed checkpoint, a lost or repeated record, or sending on | Run the rollback below |
 | 4. Outbound validation | **Unverified** | Delivery approver | A separate approval and a controlled test of the verified queue: one attempt, one signed result, one receipt | An uncertain result, a second attempt or a request outside the approved scope | Turn sending off, keep the evidence and reconcile by hand. Never resend |
 | 5. Retirement | **Unverified** | System owner | Written acceptance after an agreed period with stages 3 and 4 verified, and a tested rollback | Any open hold, uncertain send or unverified stage | Keep the old relay, its definition and its checkpoint restorable |
 
@@ -50,7 +50,12 @@ journal without it is refused.
   history of 200. A Save must stay open or be confirmed, and an unfinished send must
   still be listed. Otherwise the copy counts as behind the record.
 - A pause or a heartbeat is not evidence.
-- No relay starts while a completion file does not match its request.
+- An in-flight attempt of the verified queue is recorded with its fingerprint. Its
+  marker may leave only after a matching result was seen.
+- One list of conditions decides whether a relay may start or collect: both services
+  (ownership, respawn, program), sending, send evidence, relay settings, marker and
+  binding. It is checked before a start, again after it, and before a collection. A
+  relay that ends up beside a blocker is stopped and held with that reason.
 - An accepted copy raises the record before anything stops. A refused copy never
   changes it.
 - Every retry passes the gate again. If the new relay moved on after an export, it
@@ -104,7 +109,10 @@ newest one.
 | `room_changes` | Rooms were registered or changed in the new relay. Apply them to the old configuration by hand |
 | `incompatible_protocol`, `room_mapping`, `relay_config` | The checkpoint and the relay settings no longer match. Restore the ones used for the takeover |
 | `file_evidence`, `checkpoint` | Evidence is damaged or missing. Restore verified files together with their bus |
-| `send_evidence` | A completion does not match its request. Check by hand whether it was sent, then restore the right file |
+| `send_evidence` | A completion does not match its request, or the marker or result of a verified attempt is gone or changed. Check by hand whether it was sent, then restore the right file |
+| `dual_ownership`, `respawn`, `untrusted_program`, `service_definitions` | A service changed around a start. Restore its definition and program |
+| `send_setting` | The setting is missing or unreadable. Restore it with sending off |
+| `relay_marker`, `relay_binding`, `relay_state_present` | The relay directory is not the one that was taken over, or holds unknown state. Restore it |
 | `sending_on` | Sending was on right after a start or before a collection. Find the writer of the setting and block it first |
 | `start_failed` | A start, or a check after it, failed. Check both services and the setting |
 
@@ -138,6 +146,12 @@ The release smoke test runs it on the packaged bytes.
 
 ## Limits of the rehearsal
 
+- The gate covers interruption at any step, retries, restored older copies, work by
+  the other relay and a sender left on. It does not cover evidence edited on purpose
+  or a directory exchanged while a command runs: a replaced pinned batch at equal
+  counters, a link put in place of a relay directory, or an invented full history.
+  [#96](https://github.com/STAIxBWLB/agent-channels/issues/96) must be settled before
+  stage 3, the collection cutover.
 - The old relay's checkpoint is a synthetic format, `achan-relay-checkpoint/v1`. A
   real export must be mapped to it and compared before stage 3.
 - The fake manager models loading, respawn, a busy driver and startup settings. It
