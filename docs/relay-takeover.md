@@ -72,7 +72,8 @@ journal without it is refused.
   before the command reports success, and may not be gone again.
 - Each check takes one reading of the old checkpoint, the completion files and the
   attempts, and reads each of these files once. It decides, counts and records with that
-  reading alone. A damaged file marks the reading and does not hide the others.
+  reading alone. A damaged file marks the reading and does not hide the others. A marker
+  without a valid request id and fingerprint is damage. It is never recorded.
 - Attempts, and matching completion files of recorded sends, are proof whatever the
   checkpoint says. A command saves new proof before anything can refuse the copies. A
   first takeover has no journal yet, so its proof is saved with the first record.

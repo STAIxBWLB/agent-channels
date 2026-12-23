@@ -8,7 +8,7 @@ use crate::{
     session::Lock,
     storage::{descend, discard, fetch, listing, names, place, relocate, same},
 };
-use achan_core::delivery::queue::{QUEUE, Status as Sent, completion};
+use achan_core::delivery::queue::{QUEUE, Status as Sent, completion, valid_id};
 use serde_json::Map;
 use sha2::{Digest, Sha256};
 use std::{fs::File, path::PathBuf};
@@ -296,7 +296,10 @@ impl Reading {
                 continue;
             };
             let marker = lasting(fetch(dir, name.as_ref()))?.flatten();
-            let Some(marker) = marker.and_then(|bytes| String::from_utf8(bytes).ok()) else {
+            let marker = marker.and_then(|bytes| String::from_utf8(bytes).ok());
+            // The queue writes nothing else. Recorded as proof, a damaged
+            // marker would keep the right one out for good.
+            let Some(marker) = marker.filter(|m| valid_id(id) && fingerprint(m)) else {
                 self.damaged = true;
                 continue;
             };
@@ -327,6 +330,12 @@ impl Reading {
         let sends = self.sends().filter(|(_, done)| !done).count();
         sends + self.attempts.values().filter(|a| !a.resolved).count()
     }
+}
+
+fn fingerprint(marker: &str) -> bool {
+    marker.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -1534,7 +1543,7 @@ impl Gate {
 
     fn record(&mut self, role: Role, evidence: &Evidence, seen: &Reading) -> Result<()> {
         self.raise(evidence);
-        // Nothing compares the old checkpoint while achan is the owner.
+        // This check compares the old checkpoint only for the old relay.
         if role == Role::Legacy {
             self.claim(seen);
         }
@@ -1604,7 +1613,13 @@ impl Gate {
             .and_then(|seen| Ok((self.look(manager, &seen)?, seen)))
             .map_err(Stop::from)
             // The report and the last check use the same reading.
-            .and_then(|(found, seen)| self.confirm(manager, role, &seen).map(|()| found));
+            .and_then(|(found, seen)| {
+                // The report compared the old checkpoint, whoever owns now.
+                if found.compatible {
+                    self.claim(&seen);
+                }
+                self.confirm(manager, role, &seen).map(|()| found)
+            });
         self.guarded(manager, done)
     }
 
@@ -1742,7 +1757,8 @@ impl Gate {
             requests_pending: root.names(PENDING)?.len(),
             requests_done: seen.done_files,
             requests_held: held + root.names(CLAIMED)?.len(),
-            sends_uncertain: 0,
+            // Damage is already one of the conditions.
+            sends_uncertain: seen.uncertain(),
             unknown_fields: 0,
         };
         if let Some((saved, _)) = &seen.checkpoint {
@@ -1754,8 +1770,6 @@ impl Gate {
             if let Ok(pending) = files::inspect(saved.file_claims.as_ref(), &root.manifest()?) {
                 result.files_pending = pending;
             }
-            // Damage is already one of the conditions.
-            result.sends_uncertain = seen.uncertain();
         }
         result.compatible = blockers.is_empty();
         result.blockers = blockers;

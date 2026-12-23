@@ -2724,6 +2724,61 @@ fn gate_records_a_completion_that_arrives_during_a_start() {
 }
 
 #[test]
+fn gate_records_a_new_send_that_the_last_report_accepted() {
+    let (mut r, _) = Command::First.story();
+    let (path, done) = (r.path(CHECKPOINT), r.path(DONE).join("late.json"));
+    let found = takeover_checked(&r.root, &mut r.manager, &mut |step| {
+        if step == "achan_started" {
+            let mut doc = get(&path);
+            doc["sends"]["late"] = json!("in_flight");
+            set(&path, &doc);
+            set(&done, &json!({"schema":"kakao-send/v1","id":"late"}));
+        }
+        Ok(())
+    });
+    assert!(found.unwrap().compatible);
+    fs::remove_file(&done).unwrap();
+    r.blocked("send_evidence");
+}
+
+#[test]
+fn gate_does_not_record_a_damaged_marker() {
+    let right = format!("sha256:{}", "0".repeat(64));
+    let upper = format!("sha256:{}", "A".repeat(64));
+    let other = "relay/local/verified-v1/note.in-flight";
+    for (file, bytes) in [
+        (ATTEMPT, ""),
+        (ATTEMPT, &right[..20]),
+        (ATTEMPT, &upper),
+        (other, &right),
+    ] {
+        let (mut r, _) = Command::Rollback.story();
+        let path = r.path(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let held = rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(held.phase, Phase::Held, "{file} {bytes:?}");
+        r.blocked("send_evidence");
+        // The right marker can still take its place.
+        fs::remove_file(&path).unwrap();
+        fs::write(r.path(ATTEMPT), &right).unwrap();
+        let found = rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(found.phase, Phase::RolledBack, "{file} {bytes:?}");
+        assert_eq!(found.sends_uncertain, 2, "{file} {bytes:?}");
+    }
+}
+
+#[test]
+fn preview_counts_attempts_beside_an_unreadable_checkpoint() {
+    let (r, _) = Command::Rollback.story();
+    fs::create_dir_all(r.path(ATTEMPT).parent().unwrap()).unwrap();
+    fs::write(r.path(ATTEMPT), format!("sha256:{}", "0".repeat(64))).unwrap();
+    fs::write(r.path(CHECKPOINT), b"{").unwrap();
+    assert_eq!(r.preview().sends_uncertain, 1);
+    r.blocked("checkpoint");
+}
+
+#[test]
 fn gate_stops_nothing_before_a_rollback_is_recorded() {
     use std::os::unix::fs::PermissionsExt;
     let (mut r, _) = Command::Rollback.story();
