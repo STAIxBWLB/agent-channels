@@ -246,6 +246,15 @@ impl Session {
     }
 
     pub fn acquire(root: &Path) -> Result<Self> {
+        Self::acquire_after(root, |_| Ok(())).map(|(session, ())| session)
+    }
+
+    /// Finish the caller's startup checks under both locks before creating
+    /// or upgrading a binding, so a refused start changes no relay state.
+    pub(crate) fn acquire_after<T>(
+        root: &Path,
+        ready: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<(Self, T)> {
         let root = absolute(root)?;
         let ids = inspect(&root)?;
         let local = root.join("local");
@@ -259,6 +268,7 @@ impl Session {
             locks,
         };
         let prior = session.check()?;
+        let value = ready(&session)?;
         if prior != Existing::Current {
             let file = session.local().join("binding.json");
             let bytes = binding(&session.ids.persistent)?;
@@ -270,7 +280,7 @@ impl Session {
             })?;
         }
         session.verify_binding()?;
-        Ok(session)
+        Ok((session, value))
     }
 
     fn check(&self) -> Result<Existing> {

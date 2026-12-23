@@ -20,6 +20,8 @@ jobs:
           bun-version: 1.5.0
       - name: Test the console panel with the built achan binary
         run: bun test tests/console.test.ts
+      - name: Test the relay panel handlers
+        run: bun test ./crates/achan-relay-kakao/tests/panel.test.js
 
   windows-core:
     runs-on: windows-latest

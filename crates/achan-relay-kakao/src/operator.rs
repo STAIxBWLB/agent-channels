@@ -254,14 +254,27 @@ fn respond(mut stream: TcpStream, op: &Operator<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn serve(root: &Path, session: &Session, port: u16) -> Result<Health> {
+fn bind_error(error: std::io::Error) -> Error {
+    if error.kind() == std::io::ErrorKind::AddrInUse {
+        Error::PortBusy
+    } else {
+        Error::Listen
+    }
+}
+
+pub(super) fn serve(root: &Path, port: u16) -> Result<Health> {
     if port < 1024 {
         return Err(Error::Invalid);
     }
-    credential(session)?;
-    let op = Operator { root, session };
+    let (session, listener) = Session::acquire_after(root, |session| {
+        credential(session)?;
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(bind_error)
+    })?;
+    let op = Operator {
+        root,
+        session: &session,
+    };
     op.dispatch(Action::Status {})?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     for incoming in listener.incoming().take(128) {
         let stream = incoming?;
         session.verify_binding()?;
@@ -408,12 +421,41 @@ mod tests {
     }
 
     #[test]
+    fn relay_panel_names_an_occupied_port_without_changing_state() {
+        let (_tmp, root) = fixture();
+        fs::write(root.join("local/operator.token"), TOKEN).unwrap();
+        let files = || {
+            ["", "local", "bus"].map(|dir| {
+                let mut all: Vec<_> = fs::read_dir(root.join(dir))
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .map(|p| (p.is_file().then(|| fs::read(&p).unwrap()), p))
+                    .collect();
+                all.sort();
+                all
+            })
+        };
+        let before = files();
+        let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let error = run(&root, RelayAction::Panel(port)).err().unwrap();
+        assert_eq!(error.code(), "port_busy");
+        assert!(error.advice().contains("another port"));
+        // A first start must not even leave a new session binding.
+        assert_eq!(files(), before);
+        let other = bind_error(std::io::ErrorKind::PermissionDenied.into());
+        assert_eq!(other.code(), "listen");
+        assert!(other.advice().contains("127.0.0.1"));
+    }
+
+    #[test]
     fn relay_http_auth_origin_and_command_allowlist() {
         let (_tmp, root) = fixture();
         assert!(matches!(
             run(&root, RelayAction::Panel(8123)),
             Err(Error::OperatorToken)
         ));
+        assert!(!root.join("local/binding.json").exists());
         fs::write(root.join("local/operator.token"), TOKEN).unwrap();
         let session = Session::acquire(&root).unwrap();
         let op = Operator {
