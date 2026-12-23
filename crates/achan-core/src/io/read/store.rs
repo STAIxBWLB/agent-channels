@@ -39,6 +39,8 @@ fn immutable(file: &Path, bytes: &[u8]) -> Result<()> {
 // Split by successive hex digits, so lookups never scan previous runs.
 const INLINE_LIMIT: usize = 2048;
 const LEAF_LIMIT: usize = 512;
+// Bound retained generations even when every update rewrites the whole tree.
+const MAX_SWEEP_SKIP: u64 = 4;
 
 type Entries = BTreeMap<String, String>;
 
@@ -181,7 +183,12 @@ impl Pages {
         Ok(seen.into_keys().collect())
     }
 
-    fn prune(&self, previous: Option<&str>, committed: &str, locked_at: SystemTime) -> Result<()> {
+    fn prune(
+        &self,
+        previous: Option<&str>,
+        committed: &str,
+        locked_at: SystemTime,
+    ) -> Result<usize> {
         use std::fs;
         // The cache was populated before publication and cannot attest to
         // files on disk after an interruption or an external restore.
@@ -236,7 +243,7 @@ impl Pages {
         if !obsolete.is_empty() || !temps.is_empty() {
             crate::import::sync_dir(&self.dir).map_err(|_| Error::Storage)?;
         }
-        Ok(())
+        Ok(live.len())
     }
 
     fn write(&self, page: ReceiptHistory) -> Result<String> {
@@ -410,19 +417,10 @@ impl Progress {
     // Amortize a complete verification across changes. A countdown is
     // only a scheduling hint, never evidence that a page is safe to unlink.
     fn sweep_due(&mut self) -> bool {
-        if let Some(left) = self.sweep_in {
-            self.sweep_in = left.checked_sub(1).filter(|n| *n > 0);
-            return false;
-        }
-        let Ok(mut entries) = std::fs::read_dir(&self.pages.dir) else {
-            return false;
-        };
-        let Ok(files) = entries.try_fold(0_u64, |n, entry| entry.map(|_| n + 1)) else {
-            return false;
-        };
-        let skip = files / 64;
-        self.sweep_in = (skip > 0).then_some(skip);
-        true
+        // A legacy checkpoint may count garbage in its remaining interval.
+        let left = self.sweep_in.unwrap_or(0).min(MAX_SWEEP_SKIP);
+        self.sweep_in = left.checked_sub(1).filter(|n| *n > 0);
+        left == 0
     }
 
     fn publish_history(&mut self, step: &impl Fn(&str) -> Result<()>) -> Result<()> {
@@ -868,7 +866,23 @@ impl Batch {
         {
             // The checkpoint is already committed. Cleanup is best effort
             // within this scope and must never make the caller retry intake.
-            let _ = state.pages.prune(previous.as_deref(), root, locked_at);
+            // Keep the durable checkpoint due until both trees and the
+            // directory have been verified and cleanup has finished.
+            if let Ok(live) = state.pages.prune(previous.as_deref(), root, locked_at)
+                && live >= 64
+            {
+                state.sweep_in = Some((live as u64 / 64).min(MAX_SWEEP_SKIP));
+                state.checksum.clear();
+                state.checksum = compare::digest(&state);
+                if let Ok(rearmed) = encoded(&state) {
+                    let _ = compare::publish_bytes(&checkpoint, &rearmed, || {
+                        if compare::read(&checkpoint)? != bytes {
+                            return Err(compare::Failure::Stale);
+                        }
+                        Ok(())
+                    });
+                }
+            }
         }
         Ok(report)
     }
@@ -1097,10 +1111,7 @@ mod history_tests {
         assert!(!stale.exists() && !old.exists());
     }
 
-    #[test]
-    fn read_large_history_batches_full_sweeps() {
-        let tmp = fixture_for("tasks.list");
-        let root = tmp.path();
+    fn large_history(root: &Path) -> (Session, String) {
         let (session, scope) = seed_history(root, true);
         let mut state = Progress::load(&session, &scope, true).unwrap();
         for i in INLINE_LIMIT..10000 {
@@ -1113,6 +1124,104 @@ mod history_tests {
             encoded(&state).unwrap(),
         )
         .unwrap();
+        (session, scope)
+    }
+
+    #[test]
+    fn read_sweep_caps_legacy_countdowns_after_checksum_verification() {
+        let tmp = fixture_for("tasks.list");
+        let (session, scope) = seed_history(tmp.path(), true);
+        let mut state = Progress::load(&session, &scope, true).unwrap();
+        state.sweep_in = Some(1000);
+        state.checksum = compare::digest(&state);
+        fs::write(
+            Progress::path(&session, &scope, true),
+            encoded(&state).unwrap(),
+        )
+        .unwrap();
+        let mut loaded = Progress::load(&session, &scope, true).unwrap();
+        for _ in 0..MAX_SWEEP_SKIP {
+            assert!(!loaded.sweep_due());
+        }
+        assert!(loaded.sweep_due());
+    }
+
+    #[test]
+    fn read_sweep_interval_ignores_accumulated_garbage() {
+        let tmp = fixture_for("tasks.list");
+        let root = tmp.path();
+        let (session, scope) = large_history(root);
+        let mut state = Progress::load(&session, &scope, true).unwrap();
+        for run in 0..16 {
+            // Model an interrupted batch leaving more than 64 immutable pages
+            // before each successful change to the same live tree.
+            for row in 0..80 {
+                state
+                    .pages
+                    .write(ReceiptHistory::Leaf(BTreeMap::from([(
+                        sha(format!("{run}-{row}").as_bytes()),
+                        "c".repeat(64),
+                    )])))
+                    .unwrap();
+            }
+            let previous = state.history.unwrap();
+            change_task_status(root, &format!("change{run}"));
+            assert!(tasks(root, true).ok);
+            state = Progress::load(&session, &scope, true).unwrap();
+            let live = state
+                .pages
+                .reachable(&[&previous, state.history.as_ref().unwrap()])
+                .unwrap()
+                .len();
+            let files = fs::read_dir(&state.pages.dir).unwrap().count();
+            assert!(files <= 3 * live, "run {run}: {files} files, {live} live");
+        }
+    }
+
+    #[test]
+    fn read_sweep_retries_after_block_or_interruption() {
+        for blocked in [true, false] {
+            let tmp = fixture_for("tasks.list");
+            let root = tmp.path();
+            let (session, scope) = large_history(root);
+            let state = Progress::load(&session, &scope, true).unwrap();
+            let old = state.pages.dir.join(state.history.unwrap());
+            assert!(fs::read_dir(&state.pages.dir).unwrap().count() >= 64);
+            change_task_status(root, "completed");
+            if blocked {
+                let recent = state.pages.dir.join(".tmp123abc");
+                fs::File::create(&recent)
+                    .unwrap()
+                    .set_modified(SystemTime::now() + std::time::Duration::from_secs(3600))
+                    .unwrap();
+                assert!(tasks(root, true).ok);
+                fs::remove_file(recent).unwrap();
+            } else {
+                let result = execute_checked(root, Mode::Managed("all"), &Replay(root), |step| {
+                    if step == "checkpoint" {
+                        Err(Error::Storage)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap();
+                assert_eq!(result.error, Some(Error::Storage));
+            }
+            let saved = Progress::load(&session, &scope, true).unwrap();
+            let committed = saved.pages.dir.join(saved.history.unwrap());
+            assert!(old.exists() && committed.exists());
+            change_task_status(root, "archived");
+            assert!(tasks(root, true).ok);
+            assert!(!old.exists() && committed.exists(), "blocked={blocked}");
+        }
+    }
+
+    #[test]
+    fn read_large_history_batches_full_sweeps() {
+        let tmp = fixture_for("tasks.list");
+        let root = tmp.path();
+        let (session, scope) = large_history(root);
+        let state = Progress::load(&session, &scope, true).unwrap();
         let old = state.pages.dir.join(state.history.unwrap());
         let pages = fs::read_dir(&state.pages.dir).unwrap().count();
         assert!(pages > 256);

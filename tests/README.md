@@ -192,7 +192,8 @@ commits the root hash last. Only a changed root can trigger cleanup. The writer
 holds its lock until cleanup finishes and deletes files only after the
 checkpoint is durable. A full sweep verifies both trees and the entire
 directory. To spread that cost across updates, the next sweep skips one
-root change per 64 directory entries counted before cleanup. Skipped
+root change per 64 distinct pages reachable from the two roots, up to
+four changes. The same cap applies to existing countdowns. Skipped
 changes incur no sweep reads and can retain extra generations. A sweep
 itself still takes time proportional to history size. Old checkpoints
 remain readable. Older binaries reject checkpoints containing the optional
@@ -207,9 +208,10 @@ writer. A sweep can remove these regular files only when their modification
 time predates the lock attempt. Newer files block that sweep.
 
 An incomplete traversal, unknown file, invalid page or unsafe link skips
-cleanup. A cleanup failure leaves the committed intake valid. A later
-root change can reclaim leftover pages. A missing or damaged referenced
-page reports `digest`. Restore the verified checkpoint, history and
+cleanup. The committed checkpoint keeps the sweep due until cleanup
+succeeds and the writer atomically saves the new countdown. A blocked or
+interrupted sweep leaves intake valid and retries on the next root change.
+A missing or damaged referenced page reports `digest`. Restore the verified checkpoint, history and
 artifacts together. A provider download with mismatched bytes also reports
 `digest`. Verify the download against its SHA-256 and retry with a corrected
 recording. Check storage access separately for `storage`.
