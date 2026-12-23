@@ -2,6 +2,7 @@
 //! driver's observation. The session lock covers the complete input stream.
 use crate::{
     Clock, Driver, Error, FakeDriver, Observation, RelayState, Result, Session, Target,
+    files::{self, Capture, Limits},
     messages::{self, Row},
     schedule::{Claims, Schedule},
     storage::{digest, encode, read},
@@ -15,6 +16,9 @@ use std::{
     path::Path,
 };
 
+#[path = "operator.rs"]
+mod operator;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelayAction {
     Doctor,
@@ -23,6 +27,7 @@ pub enum RelayAction {
     Run,
     Pause,
     Resume,
+    Panel(u16),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -41,11 +46,14 @@ pub struct Health {
     pub truncated: usize,
     pub schedule_due: bool,
     pub pending: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pending_files: usize,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Room {
+    #[serde(flatten, skip_serializing)]
+    _extra: BTreeMap<String, serde::de::IgnoredAny>,
     name: String,
     chat_id: String,
     slug: String,
@@ -55,8 +63,10 @@ struct Room {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Runtime {
+    #[serde(flatten)]
+    _extra: BTreeMap<String, serde::de::IgnoredAny>,
+    file_limits: Option<Limits>,
     schema: String,
     rooms: Vec<Room>,
     schedule: Schedule,
@@ -80,9 +90,15 @@ struct Scan {
     scan_id: u64,
     observation: Value,
     rows: Vec<Row>,
+    #[serde(default)]
+    files: Vec<Capture>,
 }
 
-fn time(ms: u64) -> Result<String> {
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+pub(crate) fn time(ms: u64) -> Result<String> {
     let utc = DateTime::from_timestamp_millis(ms.try_into().map_err(|_| Error::Clock)?)
         .filter(|t| t.timestamp() > 0)
         .ok_or(Error::Clock)?;
@@ -113,6 +129,9 @@ impl Runtime {
             return Err(Error::Recording);
         }
         config.schedule.validate()?;
+        if let Some(limits) = &config.file_limits {
+            limits.validate()?;
+        }
         let (mut names, mut ids, mut slugs) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for r in &config.rooms {
             if [&r.name, &r.chat_id, &r.slug]
@@ -148,10 +167,7 @@ impl Runtime {
             }
             let mut selected = BTreeSet::new();
             for scan in &tick.scans {
-                if !config
-                    .rooms
-                    .iter()
-                    .any(|r| r.managed && r.slug == scan.slug)
+                if !config.rooms.iter().any(|r| r.slug == scan.slug)
                     || !selected.insert(&scan.slug)
                     || scan.rows.len() > 1024
                 {
@@ -273,6 +289,8 @@ struct Intent {
     manual: bool,
     gaps: BTreeMap<String, bool>,
     messages: Vec<Publication>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    files: BTreeMap<String, Vec<Capture>>,
     next: Box<Progress>,
 }
 
@@ -344,6 +362,12 @@ impl Intent {
 #[serde(deny_unknown_fields)]
 struct Progress {
     config: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    overrides: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    file_ledger: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<u64>,
     last_tick_ms: u64,
     claims: Claims,
     health: Health,
@@ -361,8 +385,11 @@ struct Progress {
 }
 
 impl Progress {
-    fn load(root: &Path, config: &Runtime) -> Result<Self> {
-        let key = digest(&(&config.rooms, &config.schedule))?;
+    fn load(root: &Path, config: &mut Runtime) -> Result<Self> {
+        let key = match &config.file_limits {
+            Some(limits) => digest(&(&config.rooms, &config.schedule, limits))?,
+            None => digest(&(&config.rooms, &config.schedule))?,
+        };
         let local = root.join("local");
         if read(&local.join("snapshot.sha256"))?.is_some() {
             return Err(Error::Conflict);
@@ -380,6 +407,21 @@ impl Progress {
         };
         let (version, checksum, state): (String, String, Self) =
             serde_json::from_slice(&bytes).map_err(|_| Error::Checkpoint)?;
+        if state.file_ledger && read(&local.join("file-claims.json"))?.is_none() {
+            return Err(Error::Checkpoint);
+        }
+        for (slug, priority) in &state.overrides {
+            let room = config
+                .rooms
+                .iter_mut()
+                .find(|r| &r.slug == slug)
+                .ok_or(Error::Checkpoint)?;
+            if !matches!(priority.as_str(), "high" | "medium" | "low") {
+                return Err(Error::Checkpoint);
+            }
+            room.managed = true;
+            room.priority.clone_from(priority);
+        }
         if version != "achan-relay-progress/v2"
             || digest(&state)? != checksum
             || state.health.send_enabled
@@ -401,6 +443,16 @@ impl Progress {
             return Err(Error::Conflict);
         }
         if let Some(intent) = &state.pending {
+            if intent.next.file_ledger != state.file_ledger
+                || (!intent.files.is_empty() && !state.file_ledger)
+                || intent.next.overrides != state.overrides
+                || intent
+                    .files
+                    .keys()
+                    .any(|slug| !config.rooms.iter().any(|r| r.managed && &r.slug == slug))
+            {
+                return Err(Error::Checkpoint);
+            }
             intent.validate(config, &key)?;
         }
         Ok(state)
@@ -529,7 +581,12 @@ impl Relay<'_> {
         let mut guard = || selection.check(clock);
         if state.pending.is_none() {
             let mut pinned = state.clone();
-            let intent = pinned.plan(self.config, tick, manual, session)?;
+            let mut intent = pinned.plan(self.config, tick, manual, session)?;
+            if !intent.files.is_empty() && !pinned.file_ledger {
+                files::initialize(session, &mut guard)?;
+                pinned.file_ledger = true;
+                intent.next.file_ledger = true;
+            }
             pinned.pending = Some(intent);
             pinned.health.pending = true;
             pinned.save(session, &mut guard)?;
@@ -573,6 +630,23 @@ impl Relay<'_> {
                 session.put(&path, &encode(&item.envelope)?, true, &mut guard)?;
             }
         }
+        for room in self.config.managed_rooms() {
+            if let Some(files) = intent.files.get(&room.slug) {
+                files::capture(
+                    session,
+                    &room.slug,
+                    &room.name,
+                    at,
+                    &self.config.file_limits.clone().unwrap_or_default(),
+                    files,
+                    &mut guard,
+                )?;
+            }
+        }
+        if next.file_ledger {
+            next.health.pending_files = files::pending(session)?;
+        }
+        next.revision = state.revision;
         session.put(
             &session.local().join("dedupe.json"),
             &encode(&next.dedupe)?,
@@ -606,12 +680,19 @@ impl Progress {
         let mut next = self.clone();
         let mut gaps = BTreeMap::new();
         let mut messages = Vec::new();
+        let mut files = BTreeMap::new();
+        let limits = config.file_limits.clone().unwrap_or_default();
         for room in config.managed_rooms() {
+            let input = tick.scan(room)?;
+            if !input.files.is_empty() {
+                limits.check(&input.files, at)?;
+                files.insert(room.slug.clone(), input.files.clone());
+            }
             let scan = messages::normalize(
                 &room.name,
                 &room.slug,
                 &captured,
-                &tick.scan(room)?.rows,
+                &input.rows,
                 &mut next.dedupe,
                 self.dates.get(&room.name),
             )?;
@@ -694,6 +775,7 @@ impl Progress {
             at_ms: at,
             manual,
             messages,
+            files,
             gaps,
             next: Box::new(next),
         };
@@ -713,8 +795,25 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
     } else {
         Some(Session::acquire(root)?)
     };
-    let config = Runtime::load(root)?;
-    let mut state = Progress::load(root, &config)?;
+    if let Panel(port) = action {
+        return operator::serve(root, session.as_ref().ok_or(Error::Busy)?, port);
+    }
+    execute(root, session.as_ref(), action)
+}
+
+fn execute(root: &Path, session: Option<&Session>, action: RelayAction) -> Result<Health> {
+    let mut config = Runtime::load(root)?;
+    let state = Progress::load(root, &mut config)?;
+    apply(&config, state, session, action)
+}
+
+fn apply(
+    config: &Runtime,
+    mut state: Progress,
+    session: Option<&Session>,
+    action: RelayAction,
+) -> Result<Health> {
+    use RelayAction::*;
     let start = config
         .ticks
         .partition_point(|t| t.at_ms <= state.last_tick_ms);
@@ -743,7 +842,7 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
             let tick = pending
                 .or(upcoming)
                 .unwrap_or_else(|| config.ticks.last().unwrap());
-            preflight(&config, tick, &mut tick.clock(), &mut Frames(&config, tick))
+            preflight(config, tick, &mut tick.clock(), &mut Frames(config, tick))
                 .map_err(|(reason, _)| reason)?;
             state.health.ready = true;
         }
@@ -752,8 +851,8 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
     if matches!(action, Pause | Resume) {
         state.claims.paused = action == Pause;
         state.heartbeat(&config.schedule, initial)?;
-        state.save(&session, &mut || Ok(()))?;
-        state.finish(&session, &mut || Ok(()))?;
+        state.save(session, &mut || Ok(()))?;
+        state.finish(session, &mut || Ok(()))?;
         return Ok(state.health);
     }
     // Never replace an unfinished scheduled batch with a manual one.
@@ -768,7 +867,7 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
         return Err(Error::Exhausted);
     }
     if state.last_tick_ms == 0 && state.pending.is_none() {
-        state.save(&session, &mut || Ok(()))?;
+        state.save(session, &mut || Ok(()))?;
     }
     let retry = pending.filter(|_| !state.claims.paused || action == Once);
     let ticks = config.ticks[start..]
@@ -776,13 +875,13 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
         .filter(|tick| retry.is_none_or(|t| tick.at_ms > t.at_ms));
     for tick in retry.into_iter().chain(ticks) {
         let result = Relay {
-            session: &session,
-            config: &config,
+            session,
+            config,
             tick,
             state: &mut state,
             manual: action == Once,
         }
-        .cycle(&mut tick.clock(), &mut Frames(&config, tick));
+        .cycle(&mut tick.clock(), &mut Frames(config, tick));
         if action == Once {
             return result;
         }

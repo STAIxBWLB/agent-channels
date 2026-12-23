@@ -4,6 +4,7 @@
 mod bus;
 mod cycle;
 mod driver;
+mod files;
 mod messages;
 mod schedule;
 mod session;
@@ -29,6 +30,7 @@ pub enum Error {
     Invalid,
     Driver,
     Forbidden,
+    OperatorToken,
     Helper,
     Permission,
     Protected,
@@ -68,6 +70,10 @@ impl Error {
             Driver => (
                 "driver",
                 "No observation available. Check the recording for a fresh scan of each managed room.",
+            ),
+            OperatorToken => (
+                "operator_token",
+                "Missing or invalid operator token. Configure a synthetic fixture token before starting the panel.",
             ),
             Forbidden => (
                 "forbidden",

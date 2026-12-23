@@ -1108,3 +1108,96 @@ fn complete_hundred_row_scan_with_prior_watermark_is_not_truncated() {
     );
     assert_eq!(run(&root, Status).unwrap().truncated, 0);
 }
+
+#[test]
+fn relay_file_confirmation_after_restart_links_only_verified_bytes() {
+    let (_tmp, root) = setup();
+    let mut input = read(&root, INPUT);
+    let file: Value =
+        serde_json::from_slice(include_bytes!("../../../tests/fixtures/relay/file.json")).unwrap();
+    input["file_limits"] = json!({"max_files":1, "max_bytes":3});
+    for i in 0..2 {
+        let scan = &mut input["ticks"][i]["scans"][0];
+        scan["rows"][0]["file_name"] = json!("sample.txt");
+        scan["files"] = json!([file[i]]);
+    }
+    fs::write(root.join(INPUT), input.to_string()).unwrap();
+    let manifest = root.join("bus/media/captured.jsonl");
+    assert_eq!(run(&root, Once).unwrap().pending_files, 1);
+    assert!(!manifest.exists());
+    assert_eq!(run(&root, Status).unwrap().pending_files, 1);
+    let ledger = root.join("local/file-claims.json");
+    let original = fs::read(&ledger).unwrap();
+    fs::remove_file(&ledger).unwrap();
+    assert!(matches!(run(&root, Run), Err(Error::Checkpoint)));
+    fs::write(&ledger, b"{}").unwrap();
+    assert!(matches!(run(&root, Run), Err(Error::Checkpoint)));
+    assert!(!manifest.exists());
+    fs::write(&ledger, original).unwrap();
+    assert_eq!(run(&root, Run).unwrap().pending_files, 0);
+    assert_eq!(fs::read_to_string(manifest).unwrap().lines().count(), 1);
+    fs::write(root.join(".achan-kakao"), b"achan-kakao/v1\n").unwrap();
+    fs::write(
+        root.join("workspace.config.yaml"),
+        include_bytes!("../../../tests/fixtures/io/kakao/workspace.config.yaml"),
+    )
+    .unwrap();
+    let mut config: Value = serde_json::from_slice(include_bytes!(
+        "../../../tests/fixtures/io/kakao/kakao.json"
+    ))
+    .unwrap();
+    config["registry"].as_array_mut().unwrap().truncate(1);
+    fs::write(root.join("kakao.json"), config.to_string()).unwrap();
+    fs::create_dir(root.join("intake")).unwrap();
+    fs::write(root.join("intake/sample.txt"), b"abc").unwrap();
+    let result = json!(kakao::collect(&root, false).unwrap());
+    assert_eq!(result["captures"]["linked"], 1);
+    redacted(&result);
+}
+
+#[test]
+fn relay_later_estimate_refiles_only_after_two_hundred_other_hashes() {
+    let (_tmp, root) = setup();
+    let mut input = read(&root, INPUT);
+    let mut row = input["ticks"][0]["scans"][0]["rows"][0].clone();
+    row["sent_at_estimated"] = json!(true);
+    row["time_raw"] = json!("11:40");
+    let mut later = row.clone();
+    later["sent_at"] = json!("2026-01-10T11:41:00+09:00");
+    let mut ticks = Vec::new();
+    for (i, count) in [0, 100, 99, 0, 1, 0].into_iter().enumerate() {
+        let mut tick = input["ticks"][0].clone();
+        let at = tick["at_ms"].as_u64().unwrap() + 60_000 * i as u64;
+        tick["at_ms"] = json!(at);
+        let scan = &mut tick["scans"][0];
+        scan["observation"]["observed_ms"] = json!(at - 100);
+        scan["rows"] = if i == 0 {
+            json!([row])
+        } else if count == 0 {
+            json!([later])
+        } else {
+            Value::Array(
+                (0..count)
+                    .map(|n| {
+                        let mut other = row.clone();
+                        other["text"] = json!(format!("other-{i}-{n}"));
+                        other
+                    })
+                    .collect(),
+            )
+        };
+        ticks.push(tick);
+    }
+    input["ticks"] = json!(ticks);
+    recording(&root, &input);
+    let destination = MESSAGE.replace("114000", "114100");
+    for expected in [1, 101, 200, 200, 201] {
+        assert_eq!(run(&root, Once).unwrap().messages, expected);
+        assert!(!root.join(&destination).exists());
+    }
+    assert_eq!(run(&root, Once).unwrap().messages, 202);
+    assert_eq!(
+        read(&root, MESSAGE)["message"]["id"],
+        read(&root, &destination)["message"]["id"]
+    );
+}

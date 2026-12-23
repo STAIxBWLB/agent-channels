@@ -21,6 +21,7 @@ pub enum Action {
     Run,
     Pause,
     Resume,
+    Panel { port: u16 },
 }
 
 pub fn run(root: &Path, action: &Action, report: &mut Report) -> (Value, bool) {
@@ -31,6 +32,7 @@ pub fn run(root: &Path, action: &Action, report: &mut Report) -> (Value, bool) {
         Action::Run => RelayAction::Run,
         Action::Pause => RelayAction::Pause,
         Action::Resume => RelayAction::Resume,
+        Action::Panel { port } => RelayAction::Panel(*port),
     };
     report.header("achan", "Kakao relay", Some("fixture"));
     match achan_relay_kakao::run(root, action) {

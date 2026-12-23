@@ -1,0 +1,21 @@
+[
+  {
+    "message_id": "sha256:2a53a97b614805e724423302f04f8f8b57ddd50a37601456aac6bbc4d0750d97",
+    "sent_at": "2026-01-10T11:40:00+09:00",
+    "name": "sample.txt",
+    "size_bytes": 3,
+    "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "operation": "save",
+    "outcome": "timeout"
+  },
+  {
+    "message_id": "sha256:2a53a97b614805e724423302f04f8f8b57ddd50a37601456aac6bbc4d0750d97",
+    "sent_at": "2026-01-10T11:40:00+09:00",
+    "name": "sample.txt",
+    "size_bytes": 3,
+    "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "operation": "confirm",
+    "outcome": "confirmed",
+    "content": "abc"
+  }
+]
