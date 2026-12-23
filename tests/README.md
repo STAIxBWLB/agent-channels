@@ -301,7 +301,7 @@ for this feature and requires no SSH installation.
 ## Channel status and Inbox refresh
 
 Run the CLI checks and API 1 panel test from the repository root with
-Rust 1.93 and Bun 1.4.4. No console registration is needed.
+Rust 1.93 and Bun 1.5.0. No console registration is needed.
 
 ```sh
 CARGO_BUILD_JOBS=2 cargo test --locked --offline -p achan-cli --test cli -- channel_status manifest_matches_suite_schema --test-threads=2
