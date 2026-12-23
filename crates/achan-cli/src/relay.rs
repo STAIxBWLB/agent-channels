@@ -86,7 +86,7 @@ fn preview(root: &Path, report: &mut Report) -> (Value, bool) {
     use achan_relay_kakao::Error;
     report.header("achan", "Kakao takeover preview", Some("fixture"));
     // The default workspace is where the command runs, without any link.
-    let here = root == Path::new(".");
+    let here = root.as_os_str() == ".";
     if root.is_relative() && !here {
         let advice = "Relative root path. Use an absolute path without links, or run preview from inside the rehearsal root.";
         return advise(Error::NonCanonical, advice, report);

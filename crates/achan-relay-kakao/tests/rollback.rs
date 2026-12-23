@@ -1662,6 +1662,8 @@ impl ServiceManager for Failing {
             "evidence" if role == Role::Achan => fs::remove_file(root.join(PROGRESS)).unwrap(),
             "evidence" => fs::remove_file(root.join(CHECKPOINT)).unwrap(),
             "done" => set(&root.join(DONE).join("maybe.json"), &json!({"id":"other"})),
+            // The completion that was there before the start is gone again.
+            "undone" => fs::remove_file(root.join(DONE).join("maybe.json")).unwrap(),
             "moved" => fs::rename(&root, root.with_extension("away")).unwrap(),
             "older" => drop(fs::copy(root.join("older.json"), root.join(CHECKPOINT)).unwrap()),
             _ => {}
@@ -2715,18 +2717,58 @@ fn gate_stops_nothing_before_a_rollback_is_recorded() {
 
 #[test]
 fn gate_holds_for_send_evidence_that_was_damaged_before_the_stop() {
-    let (mut r, _) = Command::Rollback.story();
-    let marker = r.path(ATTEMPT);
-    fs::create_dir_all(marker.parent().unwrap()).unwrap();
-    fs::write(&marker, [0xff]).unwrap();
-    let found = rollback_checked(&r.root, &mut r.manager, &mut |step| {
-        if step == "sending_off" {
-            fs::remove_file(&marker).unwrap();
-        }
-        Ok(())
-    });
-    assert_eq!(found.unwrap().phase, Phase::Held);
-    r.blocked("send_evidence");
+    let result = ATTEMPT.replace(".in-flight", ".result.json");
+    let other = json!({"schema":"kakao-send/v1","id":"other"}).to_string();
+    for (file, bytes) in [
+        (ATTEMPT.to_owned(), &[0xff][..]),
+        (result, b"{}"),
+        (format!("{DONE}/maybe.json"), other.as_bytes()),
+    ] {
+        let (mut r, _) = Command::Rollback.story();
+        let path = r.path(&file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let found = rollback_checked(&r.root, &mut r.manager, &mut |step| {
+            if step == "sending_off" {
+                fs::remove_file(&path).unwrap();
+            }
+            Ok(())
+        });
+        assert_eq!(found.unwrap().phase, Phase::Held, "{file}");
+        r.blocked("send_evidence");
+    }
+}
+
+#[test]
+fn gate_remembers_a_completion_that_is_gone_after_the_start() {
+    for (command, role, step) in [
+        (Command::First, Role::Achan, "imported"),
+        (Command::Rollback, Role::Legacy, "verified_off"),
+    ] {
+        let (r, _) = command.story();
+        let done = r.path(DONE).join("maybe.json");
+        let mut manager = Failing {
+            inner: FakeManager::open(&r.root).unwrap(),
+            at: "undone",
+            role,
+            started: false,
+        };
+        let mut arrive = |now: &str| {
+            if now == step {
+                set(&done, &json!({"schema":"kakao-send/v1","id":"maybe"}));
+            }
+            Ok(())
+        };
+        let result = if role == Role::Achan {
+            takeover_checked(&r.root, &mut manager, &mut arrive)
+        } else {
+            rollback_checked(&r.root, &mut manager, &mut arrive)
+        };
+        assert_eq!(result.err(), Some(Error::Checkpoint), "{step}");
+        assert!(manager.started && !done.exists(), "{step}");
+        assert_eq!(r.preview().phase, Phase::Held, "{step}");
+        r.blocked("send_evidence");
+    }
 }
 
 #[test]

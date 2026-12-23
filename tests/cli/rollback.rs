@@ -169,7 +169,7 @@ mod preview {
             assert_eq!(ask(dir, &[], 0)["phase"], "legacy");
         }
         // Every other relative path is still refused, and so is a link.
-        for path in ["relay/..", "..", "missing"] {
+        for path in ["relay/..", "..", "./", "././", "missing"] {
             let found = ask(&root, &["--workspace", path], 1);
             assert_eq!(found["error"], "non_canonical", "{path}");
             assert!(found["advice"].as_str().unwrap().contains("absolute path"));

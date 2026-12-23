@@ -65,8 +65,10 @@ journal without it is refused.
 - An accepted copy raises the record before anything stops. A refused copy never
   changes it. If a read fails at that point, the command returns the error and nothing
   was stopped or written.
-- A completion or an attempt that arrives while a relay starts is recorded before the
-  command reports success.
+- A completion or an attempt that the gate saw right before or after a start is recorded
+  before the command reports success, and may not be gone again.
+- Send evidence that was damaged or lost before the stop ends in a hold, even if it
+  looks right after the stop.
 - Every retry passes the gate again. If the new relay moved on after an export, it
   is exported again.
 - After any attempt to start a relay, every error stops both, forces sending off and
