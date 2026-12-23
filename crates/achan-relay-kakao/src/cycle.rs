@@ -618,14 +618,18 @@ impl Progress {
                 comparisons.chain(scan.events.into_iter().map(|event| (event, false)))
             {
                 let destination = format!("messages/{}/{}/{}", room.slug, event.day, event.name);
-                let prior = match session
-                    .existing_message(&session.bus().join(&destination), &event.envelope)
-                {
-                    // This row is comparison-only. An unavailable or foreign
-                    // record provides no evidence and is never written.
-                    Ok(None) | Err(_) if suppressed => continue,
-                    result => result?,
-                };
+                let prior =
+                    match session
+                        .existing_message(&session.bus().join(&destination), &event.envelope)
+                    {
+                        // This row is comparison-only. An unavailable or foreign
+                        // record provides no evidence and is never written.
+                        Ok(None)
+                        | Err(
+                            Error::UnreadableMessage | Error::MessageIdentity | Error::Isolation,
+                        ) if suppressed => continue,
+                        result => result?,
+                    };
                 let different = prior.as_ref().is_some_and(|p| differs(p, &event.envelope));
                 if different {
                     next.health.content_differences = next

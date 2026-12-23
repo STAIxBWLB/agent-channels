@@ -297,6 +297,10 @@ fn check_recapture(case: Recapture) {
 fn replay_recapture(case: Recapture, advance: bool) {
     let (_tmp, root) = setup();
     let mut data = read(&root, INPUT);
+    let unavailable = matches!(
+        case,
+        Recapture::Unreadable | Recapture::Linked | Recapture::Foreign | Recapture::Missing
+    );
     let preview = matches!(case, Recapture::LateExpansion | Recapture::FailedExpansion);
     data["ticks"][0]["scans"][0]["rows"][0]["preview"] = json!(preview);
     let tick = data["ticks"][0].clone();
@@ -330,6 +334,12 @@ fn replay_recapture(case: Recapture, advance: bool) {
             old["sent_at"] = json!("2026-01-10T11:39:00+09:00");
             scan["rows"] = json!([old, row]);
             if n == 4 {
+                if unavailable {
+                    scan["rows"].as_array_mut().unwrap().push(json!({
+                        "sender": "fixture-source", "text": "new arrival",
+                        "sent_at": "2026-01-10T11:42:00+09:00"
+                    }));
+                }
                 match case {
                     Recapture::Drift => scan["rows"][1]["text"] = json!("  SYNTHETIC_BODY  "),
                     Recapture::LateExpansion => {
@@ -388,21 +398,23 @@ fn replay_recapture(case: Recapture, advance: bool) {
         recording(&root, &data);
     }
     let done = run(&root, Run).unwrap();
-    assert_eq!((done.cycles, done.messages), (5, 200));
+    let messages = if unavailable { 201 } else { 200 };
     assert!(retained() && !done.pending);
-    let expected = u64::from(!matches!(
-        case,
-        Recapture::Same
-            | Recapture::Unreadable
-            | Recapture::Linked
-            | Recapture::Foreign
-            | Recapture::Missing
-    ));
+    let expected = u64::from(!unavailable && !matches!(case, Recapture::Same));
     for health in [done, run(&root, Run).unwrap(), run(&root, Status).unwrap()] {
         assert_eq!(
             (health.cycles, health.messages, health.pending),
-            (5, 200, false)
+            (5, messages, false)
         );
+        if unavailable {
+            let new = read(&root, "bus/messages/alpha/2026-01-10/114200-88cbbf11.json");
+            assert_eq!(new["message"]["text"], "new arrival");
+            assert!(
+                read(&root, "local/progress.json")[2]["dates"]["Fixture A"]
+                    .get(hash)
+                    .is_none()
+            );
+        }
         assert_eq!(json!(health)["content_differences"], expected);
         redacted(&json!(health));
     }

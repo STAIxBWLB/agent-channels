@@ -931,10 +931,11 @@ suppressed below the mark. The legacy `local/dedupe.json` mirror keeps
 its original format.
 
 Under the session lock, the relay checks the observations and all
-destinations before saving a batch. A link, unreadable message or
-conflicting identity stops the attempt before it can leave a pending
-batch. The private v2 `local/progress.json` checkpoint contains message
-bodies while a batch is pending. Keep it with the isolated fixture.
+destinations it plans to publish to. A link, unreadable message or
+conflicting identity at a publication destination stops the attempt
+before it can leave a pending batch. The private v2 checkpoint in
+`local/progress.json` contains message bodies while a batch is pending.
+Keep it with the isolated fixture.
 Use a fresh fixture for this version of the unreleased role.
 
 The checkpoint pins the envelopes, relative destinations, gap flag
@@ -960,11 +961,12 @@ the first record beyond `captured_at`, including altered text, expansion
 and estimate changes. After eviction, a row below the high-water mark
 is compared once against its own readable, matching envelope. Missing,
 unreadable, linked or foreign files for these suppressed rows are skipped
-without blocking collection. The saved plan includes the count, so retry
-does not repeat the comparison. Rows still recognized by the ring are
-not compared. This count does not indicate which version is
-correct. Message content stays out of diagnostics and the bus heartbeat
-keeps its existing fields.
+without recording a difference or a filing date. New messages in the same
+scan still publish. The saved plan includes the count, so retry does not
+repeat the comparison. Rows still recognized by the 200-hash ring are
+not compared. This count does not indicate which version is correct.
+Message content stays out of diagnostics and the bus heartbeat keeps
+its existing fields.
 
 The relay stages and publishes files relative to the locked local and
 bus directories. Tests replace a parent before staging and before
