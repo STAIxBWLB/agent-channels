@@ -54,17 +54,17 @@ impl Bound {
 
     pub(super) fn run(&self, plan: &ReadPlan) -> Result<Vec<u8>> {
         let program = self.program.take().ok_or(Error::Unbound)?;
-        launch(&program.path(), plan.request())
+        launch(&program.path(), plan.request(), false)
     }
 }
 
 #[cfg(not(unix))]
-fn launch(_: &Path, _: Vec<u8>) -> Result<Vec<u8>> {
+pub(crate) fn launch(_: &Path, _: Vec<u8>, _: bool) -> Result<Vec<u8>> {
     Err(Error::UnsupportedRuntime)
 }
 
 #[cfg(unix)]
-fn launch(program: &Path, request: Vec<u8>) -> Result<Vec<u8>> {
+pub(crate) fn launch(program: &Path, request: Vec<u8>, require_input: bool) -> Result<Vec<u8>> {
     use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
     use std::{
         io::Write,
@@ -106,7 +106,8 @@ fn launch(program: &Path, request: Vec<u8>) -> Result<Vec<u8>> {
                 .map(drop)
                 .map_err(|_| Error::Runner)
         };
-        spawn(Box::new(move || drop(stdin.write_all(&request))))?;
+        let (sent, written) = mpsc::channel();
+        spawn(Box::new(move || drop(sent.send(stdin.write_all(&request)))))?;
         spawn(Box::new(move || drop(output.send(bounded(stdout, PAGE)))))?;
         spawn(Box::new(move || drop(errors.send(bounded(stderr, STDERR)))))?;
         // Observe the exit without reaping, so the group ID stays reserved
@@ -123,6 +124,12 @@ fn launch(program: &Path, request: Vec<u8>) -> Result<Vec<u8>> {
         }
         let _ = kill_process_group(pid, Signal::KILL);
         let left = || deadline.saturating_duration_since(Instant::now());
+        if require_input {
+            written
+                .recv_timeout(left())
+                .map_err(|_| Error::Timeout)?
+                .map_err(|_| Error::Runner)?;
+        }
         let bytes = bytes.recv_timeout(left()).map_err(|_| Error::Timeout)?;
         let diagnostics = diagnostics
             .recv_timeout(left())

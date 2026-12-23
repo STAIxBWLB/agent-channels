@@ -1,4 +1,4 @@
-# Opt-in read transports
+# Opt-in fixture transports
 
 Status: fixture programs only. No live provider has been contacted or verified
 through this path. A live runtime kind does not exist yet and needs its own
@@ -34,7 +34,7 @@ resource grant are still checked, before each page and before results are saved.
 ```
 
 - Each row covers one provider, account and operation, and never implies another.
-  Exactly one enabled row may match.
+  Exactly one enabled row may match. Duplicate enabled rows invalidate the file.
 - The file sits with the operator's delivery policy, outside the inbox and request
   directories. Links are refused. It is limited to 1 MiB.
 - `program` is a file name directly inside `operator/transports/`. Links are
@@ -44,8 +44,11 @@ resource grant are still checked, before each page and before results are saved.
 - The program must be a script whose first line is exactly `#!/bin/sh`. Everything
   else, native executables included, is refused before launch, because the system
   can hand a file it cannot start to a shell. A live kind needs its own launch path.
-- Kakao, write, send and notification rows make the whole file invalid, even when
-  disabled.
+- Read and write rows can coexist. Each uses the exact catalog operation name.
+  Unknown operations, aliases and direct Kakao rows invalidate the whole file
+  even when disabled. Kakao keeps its separate verified queue.
+
+Read commands report the following binding errors.
 
 | Error | Meaning |
 | --- | --- |
@@ -54,11 +57,51 @@ resource grant are still checked, before each page and before results are saved.
 | `program_digest` | The program differs from its recorded SHA-256 |
 | `binding_changed` | The binding was replaced during the command |
 
-A malformed file reports `invalid`, and an unreadable or linked one `unsafe`. All are refused with zero launches when found before a call. If a binding
+A malformed file reports `invalid`, and an unreadable or linked one `unsafe`.
+All are refused with zero launches when found before a read. If a binding
 is withdrawn or replaced while its program runs, even by another valid one, the
 result is discarded. One command keeps the binding it first resolved.
 
-## Program contract
+## Write and send fixtures
+
+Use `send sample.json --bound` only in an isolated synthetic delivery workspace.
+A new bound attempt requires a regular file named `.achan-delivery` in the
+workspace root containing exactly `achan-delivery/v1` followed by one LF.
+Links and extra bytes are refused. The read marker `.achan-read` grants no
+write access. The marker is checked at binding selection, before intent and
+again before launch. Preparation, ordinary simulation and replay of existing
+evidence require no delivery marker.
+
+Without the flag, `send` retains the existing simulation and verified queue behavior.
+The flag selects only a named v2 plan with a matching operator binding. The
+signed human approval, grants, recipient rules, attachment checks, expiry and
+quiet hours still apply. No program runs during preparation. Before intent,
+malformed, duplicate or forbidden rows report `invalid`. Missing or unusable
+bindings report `unbound`. After intent, a failed binding recheck holds the
+operation. A change after launch cannot undo an attempt.
+
+The fixture receives the same argument and process limits as a read. Its first
+stdin line is JSON with schema `achan-transport/v1`, provider, account, operation,
+operation_id, fingerprint, adapter, recipients, cc, body and attachments. Each
+attachment entry has a name, size in bytes and sha256. The exact inspected
+bytes follow the newline in array order. A failed write to stdin holds the
+attempt even if the program returns success. Bytes that fit in the pipe can
+be written successfully even when the program never reads them.
+
+Return a single JSON object with schema `achan-write-result/v1`, the same
+fingerprint and a status matching the signed simulation plan. Only `success`,
+`rejected` or `deferred` produces a definite result. Any mismatch, unknown
+status, failed input write, timeout, nonzero exit, stderr output or malformed
+reply leaves the attempt held. Inspect local evidence before further action.
+Reusing the same operation ID checks existing evidence even if the flag or
+binding changed. It cannot launch another write after intent.
+
+A bound success or handoff reports the program's reply. It cannot establish
+whether an unsandboxed program had external effects. JSON outcome names
+(`simulated`, `delegated`, `replayed`) and stored receipts retain their
+existing format.
+
+## Read program contract
 
 Each page is one launch of a private copy of the verified bytes, with the single
 argument `--achan-transport-v1` and an empty environment. One JSON line on stdin
@@ -82,9 +125,9 @@ A bound program is not sandboxed. Bind only programs you have reviewed.
 ## Checks
 
 ```sh
-cargo test --locked --offline -p achan-cli --test cli transport:: -- --test-threads=2
+cargo test --locked --offline -p achan-cli --test cli -- transport:: delivery::bound --test-threads=2
 ```
 
 The tests write their own shell programs in temporary directories. They cover
-every GWS, Microsoft and Telegram read and import operation, and use no network,
-credentials or installed provider tools.
+every named GWS, Microsoft and Telegram read, import, write, send and notification
+operation. They use no network, credentials or installed provider tools.
