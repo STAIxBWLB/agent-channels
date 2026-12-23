@@ -25,6 +25,7 @@ test("a late scan blocks collection and registration survives refresh", async ()
     async fetch(url, options) {
       const body = JSON.parse(options.body);
       requests.push({ url, auth: options.headers.Authorization, body });
+      if (body.action === "once") return { ok: false, json: () => ({ error: "protected", advice: "Protected dialog. Wait for a clear scan." }) };
       if (body.action === "scan") await delayed.promise;
       if (body.action === "register") beta.managed = true;
       return { ok: true, json: () => ({
@@ -48,4 +49,6 @@ test("a late scan blocks collection and registration survives refresh", async ()
   await byId("run").onclick();
   expect(requests[3].body).toEqual({ action: "run", revision: "b".repeat(64) });
   expect(byId("registered").textContent).toBe("Registered beta");
+  await byId("once").onclick();
+  expect(byId("notice").textContent).toContain("Protected dialog. Wait for a clear scan.");
 });

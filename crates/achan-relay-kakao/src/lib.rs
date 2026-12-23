@@ -31,6 +31,8 @@ pub enum Error {
     Driver,
     Forbidden,
     OperatorToken,
+    FileConfirmation,
+    StaleRevision,
     Helper,
     Permission,
     Protected,
@@ -70,6 +72,14 @@ impl Error {
             Driver => (
                 "driver",
                 "No observation available. Check the recording for a fresh scan of each managed room.",
+            ),
+            FileConfirmation => (
+                "file_confirmation",
+                "File confirmation pending. Reconcile held files before registering a room.",
+            ),
+            StaleRevision => (
+                "stale_revision",
+                "Relay state changed. Refresh status before submitting another action.",
             ),
             OperatorToken => (
                 "operator_token",

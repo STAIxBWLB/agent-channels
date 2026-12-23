@@ -114,6 +114,7 @@ async function request(action, fields = {}) {
   controls.inert = true;
   byId('refresh').disabled = true;
   byId('notice').textContent = 'Waiting for the relay...';
+  let failure = 'Result unavailable. Refresh status before continuing.';
   try {
     const response = await fetch('/api', {
       method: 'POST', mode: 'same-origin', redirect: 'error', cache: 'no-store',
@@ -121,8 +122,11 @@ async function request(action, fields = {}) {
       headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + token.value},
       body: JSON.stringify(body)
     });
-    if (!response.ok) throw new Error();
     const data = await response.json();
+    if (!response.ok) {
+      if (typeof data.advice === 'string' && data.advice) failure = data.advice;
+      throw new Error();
+    }
     if (!/^[a-f0-9]{64}$/.test(data.revision)) throw new Error();
     revision = data.revision;
     render(data);
@@ -132,7 +136,7 @@ async function request(action, fields = {}) {
     revision = null;
     controls.hidden = true;
     scanned.clear();
-    byId('notice').textContent = 'Result unavailable. Check the token and refresh status before continuing.';
+    byId('notice').textContent = failure;
   } finally {
     controls.inert = false;
     byId('refresh').disabled = false;

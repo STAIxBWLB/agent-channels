@@ -1010,7 +1010,10 @@ result. The manifest carries metadata only. A full message ID, room,
 timestamp and attachment must agree. Neither a name nor a path is
 sufficient. A local claim in `local/file-claims.json` precedes Save.
 Timeout, incomplete Save, uncertain outcome, lost focus or a protected
-dialog stops further saves in that tick. A later `confirm` must prove
+dialog stops further saves in that tick. Later ticks skip new saves in
+the affected room until confirmation. Other rooms may continue. A legacy
+claim without a room holds all rooms. Registration waits for all claims
+to clear. A later `confirm` must prove
 the same identity, size and SHA-256. Never discard claims to retry.
 Keep the recording, checkpoint, claims and bus together across restarts.
 

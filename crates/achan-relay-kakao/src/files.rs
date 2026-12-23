@@ -150,11 +150,36 @@ impl Capture {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Pending {
+    Scoped { slug: String, proof: String },
+    // Older ledgers hashed the slug into the key. Keep all rooms held until
+    // the original proof is reconciled, without changing its checksum.
+    Legacy(String),
+}
+
+impl Pending {
+    fn holds(&self, room: &str) -> bool {
+        match self {
+            Self::Scoped { slug, .. } => slug == room,
+            Self::Legacy(_) => true,
+        }
+    }
+
+    fn matches(&self, room: &str, expected: &str) -> bool {
+        self.holds(room)
+            && match self {
+                Self::Scoped { proof, .. } | Self::Legacy(proof) => proof == expected,
+            }
+    }
+}
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Claims {
     // The consumer can identify only one capture per (slug, message ID).
-    pending: BTreeMap<String, String>,
+    pending: BTreeMap<String, Pending>,
     completed: BTreeMap<String, (String, String)>,
     stopped_at: Option<u64>,
 }
@@ -245,6 +270,12 @@ pub(crate) fn capture(
     for file in files {
         guard()?;
         let key = digest(&(slug, &file.message_id))?;
+        if file.operation == Operation::Save
+            && !published.contains_key(&key)
+            && claims.pending.values().any(|claim| claim.holds(slug))
+        {
+            continue;
+        }
         let row = file.record(session, slug, chat, at)?;
         let proof = digest(&(
             chat,
@@ -261,17 +292,28 @@ pub(crate) fn capture(
                 continue;
             }
             // A crash may leave the manifest one publication ahead.
-            if claims.pending.get(&key) != Some(&proof) || prior != &digest(&row)? {
+            if !claims
+                .pending
+                .get(&key)
+                .is_some_and(|p| p.matches(slug, &proof))
+                || prior != &digest(&row)?
+            {
                 return Err(Error::Conflict);
             }
         } else {
             match claims.pending.get(&key) {
-                Some(saved) if saved != &proof => return Err(Error::Conflict),
-                Some(_) if file.operation == Operation::Save => continue,
+                Some(saved) if !saved.matches(slug, &proof) => return Err(Error::Conflict),
+                Some(_) if file.operation == Operation::Save => return Err(Error::Conflict),
                 Some(_) => {}
                 None if file.operation == Operation::Confirm => return Err(Error::Conflict),
                 None => {
-                    claims.pending.insert(key.clone(), proof.clone());
+                    claims.pending.insert(
+                        key.clone(),
+                        Pending::Scoped {
+                            slug: slug.into(),
+                            proof: proof.clone(),
+                        },
+                    );
                     claims.stopped_at = (file.outcome != SaveOutcome::Confirmed).then_some(at);
                     claims.save(session, guard)?;
                     guard()?;
@@ -341,6 +383,86 @@ mod tests {
             std::slice::from_ref(file),
             &mut || Ok(()),
         )
+    }
+
+    #[test]
+    fn relay_legacy_pending_proof_requires_confirmation() {
+        let (_tmp, session, mut file) = fixture();
+        let key = digest(&("alpha", &file.message_id)).unwrap();
+        let proof = digest(&(
+            "Fixture A",
+            &file.sent_at,
+            &file.name,
+            file.size_bytes,
+            &file.sha256,
+        ))
+        .unwrap();
+        #[derive(Serialize)]
+        struct OldLedger {
+            pending: BTreeMap<String, String>,
+            completed: BTreeMap<String, (String, String)>,
+            stopped_at: Option<u64>,
+        }
+        let old = OldLedger {
+            pending: BTreeMap::from([(key, proof)]),
+            completed: BTreeMap::new(),
+            stopped_at: Some(AT),
+        };
+        let bytes = encode(&(digest(&old).unwrap(), old)).unwrap();
+        fs::write(session.local().join("file-claims.json"), bytes).unwrap();
+        apply(&session, AT + 1, &file).unwrap();
+        assert_eq!(pending(&session).unwrap(), 1);
+        file.operation = Operation::Confirm;
+        apply(&session, AT + 2, &file).unwrap();
+        assert_eq!(pending(&session).unwrap(), 0);
+    }
+
+    #[test]
+    fn relay_pending_room_blocks_new_saves_until_verified() {
+        let (_tmp, session, mut file) = fixture();
+        let root = session.local().parent().unwrap().to_owned();
+        let mut held = file.clone();
+        held.content = None;
+        held.outcome = SaveOutcome::Timeout;
+        apply(&session, AT, &held).unwrap();
+        drop(session);
+        let session = Session::acquire(&root).unwrap();
+        let mut second = file.clone();
+        second.message_id = format!("sha256:{}", "b".repeat(64));
+        second.name = "second.txt".into();
+        for slug in ["alpha", "beta"] {
+            let envelope = json!({"schema":"kakao-msg/v1","message":{
+                "room_slug":slug,"chat":"Fixture A","id":second.message_id,"sent_at":second.sent_at,"sender":"fixture",
+                "attachments":[{"type":"file","name":second.name,"path":null}]}});
+            session
+                .put(
+                    &session
+                        .bus()
+                        .join(format!("messages/{slug}/2026-01-10/114000-bbbbbbbb.json")),
+                    &encode(&envelope).unwrap(),
+                    true,
+                    &mut || Ok(()),
+                )
+                .unwrap();
+        }
+        apply(&session, AT + 1, &second).unwrap();
+        let manifest = session.bus().join("media/captured.jsonl");
+        assert!(!manifest.exists());
+        capture(
+            &session,
+            "beta",
+            "Fixture A",
+            AT + 1,
+            &Limits::default(),
+            std::slice::from_ref(&second),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&manifest).unwrap().lines().count(), 1);
+        file.operation = Operation::Confirm;
+        apply(&session, AT + 2, &file).unwrap();
+        apply(&session, AT + 3, &second).unwrap();
+        assert_eq!(fs::read_to_string(&manifest).unwrap().lines().count(), 3);
     }
 
     #[test]

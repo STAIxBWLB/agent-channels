@@ -86,7 +86,7 @@ impl Operator<'_> {
             | Once { revision }
             | Run { revision } => {
                 if digest(&state)? != *revision {
-                    return Err(Error::Conflict);
+                    return Err(Error::StaleRevision);
                 }
                 state.revision = Some(
                     state
@@ -99,6 +99,12 @@ impl Operator<'_> {
                     Register { slug, .. } | Settings { slug, .. } => {
                         if state.pending.is_some() {
                             return Err(Error::Busy);
+                        }
+                        if matches!(action, Register { .. })
+                            && state.file_ledger
+                            && files::pending(self.session)? > 0
+                        {
+                            return Err(Error::FileConfirmation);
                         }
                         let room = config
                             .rooms
@@ -205,11 +211,11 @@ fn request(stream: &mut TcpStream, op: &Operator<'_>) -> Result<Option<Value>> {
     if route == "GET / HTTP/1.1" {
         return Ok(None);
     }
-    if route != "POST /api HTTP/1.1"
-        || headers.get("content-type") != Some(&"application/json")
-        || headers.get("authorization") != Some(&credential(op.session)?.as_str())
-    {
+    if route != "POST /api HTTP/1.1" || headers.get("content-type") != Some(&"application/json") {
         return Err(Error::Forbidden);
+    }
+    if headers.get("authorization") != Some(&credential(op.session)?.as_str()) {
+        return Err(Error::OperatorToken);
     }
     let len = headers
         .get("content-length")
@@ -234,7 +240,7 @@ fn respond(mut stream: TcpStream, op: &Operator<'_>) -> Result<()> {
         Err(e) => (
             "403 Forbidden",
             "application/json",
-            encode(&json!({"error":e.code()}))?,
+            encode(&json!({"error":e.code(),"advice":e.advice()}))?,
         ),
     };
     write!(
@@ -315,7 +321,7 @@ mod tests {
         assert!(b["rooms"][1].get("opaque").is_none());
         assert_eq!(
             call(json!({"action":"pause","revision":a["revision"]})),
-            Err(Error::Conflict)
+            Err(Error::StaleRevision)
         );
         let c = call(
             json!({"action":"settings","slug":"beta","priority":"high","revision":b["revision"]}),
@@ -330,6 +336,48 @@ mod tests {
         let rooms: Value =
             serde_json::from_slice(&fs::read(root.join("bus/rooms/rooms.json")).unwrap()).unwrap();
         assert_eq!(rooms["rooms"], c["rooms"]);
+    }
+
+    #[test]
+    fn relay_registration_waits_for_file_only_hold() {
+        let (_tmp, root) = fixture();
+        let mut config: Value = serde_json::from_slice(RUNTIME).unwrap();
+        let files: Value =
+            serde_json::from_slice(include_bytes!("../../../tests/fixtures/relay/file.json"))
+                .unwrap();
+        let scan = &mut config["ticks"][0]["scans"][0];
+        scan["rows"][0]["file_name"] = json!("sample.txt");
+        scan["files"] = json!([files[0]]);
+        config["rooms"].as_array_mut().unwrap().push(json!({"slug":"beta","chat_id":"beta-id","name":"Beta","priority":"low","managed":false,"send_allowed":false}));
+        let mut candidate = config["ticks"][1]["scans"][0].clone();
+        candidate["slug"] = json!("beta");
+        candidate["observation"]["title"] = json!("Beta");
+        candidate["observation"]["id"] = json!("beta-id");
+        config["ticks"][1]["scans"]
+            .as_array_mut()
+            .unwrap()
+            .push(candidate);
+        fs::write(root.join("local/runtime.json"), config.to_string()).unwrap();
+        let h = run(&root, RelayAction::Once).unwrap();
+        assert!(!h.pending);
+        assert_eq!(h.pending_files, 1);
+        let session = Session::acquire(&root).unwrap();
+        let op = Operator {
+            root: &root,
+            session: &session,
+        };
+        let info = op.dispatch(Action::Scan {}).unwrap();
+        assert_eq!(
+            op.dispatch(Action::Register {
+                slug: "beta".into(),
+                revision: info["revision"].as_str().unwrap().into()
+            }),
+            Err(Error::FileConfirmation)
+        );
+        assert_eq!(
+            op.dispatch(Action::Status {}).unwrap()["revision"],
+            info["revision"]
+        );
     }
 
     #[test]
@@ -379,7 +427,9 @@ mod tests {
         assert!(!root.join("local/progress.json").exists());
         let paused = send(TOKEN, "", pause.clone()).unwrap();
         assert_eq!(paused["health"]["paused"], true);
-        assert!(send(TOKEN, "", pause).is_err());
+        let stale = send(TOKEN, "", pause).unwrap_err();
+        assert_eq!(stale["error"], "stale_revision");
+        assert_eq!(stale["advice"], Error::StaleRevision.advice());
         let once = send(
             TOKEN,
             "",
