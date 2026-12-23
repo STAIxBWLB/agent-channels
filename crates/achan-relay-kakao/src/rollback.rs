@@ -16,6 +16,8 @@ use std::{fs::File, path::PathBuf};
 const MARKER: &[u8] = b"achan-rehearsal/v1\n";
 const JOURNAL: &str = "takeover.json";
 const CONFIG: &str = "legacy/config.json";
+/// The switch of achan's verified queue. Without the file it cannot send.
+const SWITCH: &str = "relay/local/queue.json";
 const CHECKPOINT: &str = "legacy/checkpoint.json";
 const SERVICES: &str = "services.json";
 const HELD: &str = "legacy/held";
@@ -115,17 +117,51 @@ impl Root {
     }
 
     fn sending(&self) -> Result<bool> {
-        Ok(self.setting()?["send_enabled"] == true)
+        // Read both, so that one switch never hides damage in the other.
+        let queue = self.queue_on()?;
+        Ok(self.setting()?["send_enabled"] == true || queue)
     }
 
+    fn queue(&self) -> Result<Option<Map<String, Value>>> {
+        let queue: Option<Map<String, Value>> = self.load(SWITCH)?;
+        if queue
+            .as_ref()
+            .is_some_and(|q| !q.get("enabled").is_some_and(Value::is_boolean))
+        {
+            return Err(Error::Forbidden);
+        }
+        Ok(queue)
+    }
+
+    fn queue_on(&self) -> Result<bool> {
+        Ok(self.queue()?.is_some_and(|q| q["enabled"] == true))
+    }
+
+    /// Both switches are tried before the first error is returned.
     fn force_off(&self) -> Result<()> {
+        let queue = self.queue_off();
+        self.legacy_off().and(queue)?;
+        if self.sending()? {
+            return Err(Error::Forbidden);
+        }
+        Ok(())
+    }
+
+    fn queue_off(&self) -> Result<()> {
+        if let Some(mut queue) = self.queue()?
+            && queue["enabled"] != false
+        {
+            queue.insert("enabled".into(), false.into());
+            self.store(SWITCH, &queue)?;
+        }
+        Ok(())
+    }
+
+    fn legacy_off(&self) -> Result<()> {
         let mut config = self.setting()?;
         if config["send_enabled"] != false {
             config.insert("send_enabled".into(), false.into());
             self.store(CONFIG, &config)?;
-        }
-        if self.sending()? {
-            return Err(Error::Forbidden);
         }
         Ok(())
     }
@@ -171,21 +207,37 @@ impl Root {
         discard(claimed, name)
     }
 
+    /// Whether a v1 send has a completion that matches it, if it has any.
+    fn completed(&self, id: &str) -> Result<Option<bool>> {
+        let name = format!("{id}.json");
+        if !self.names(DONE)?.contains(&name) {
+            return Ok(None);
+        }
+        let done: Option<Value> = match self.load(&format!("{DONE}/{name}")) {
+            Err(error @ (Error::Busy | Error::Storage)) => return Err(error),
+            done => done.unwrap_or_default(),
+        };
+        let fits = |v: Value| v["schema"] == "kakao-send/v1" && v["id"] == id;
+        Ok(Some(done.is_some_and(fits)))
+    }
+
+    /// Every v1 send of the old checkpoint and whether it is known to be done.
+    fn sent(&self, sends: &BTreeMap<String, String>) -> Result<BTreeMap<String, bool>> {
+        let done = |(id, status): (&String, &String)| {
+            let done = status == "done" || self.completed(id)? == Some(true);
+            Ok((id.clone(), done))
+        };
+        sends.iter().map(done).collect()
+    }
+
     /// Sends that may have happened, and whether other evidence is damaged.
     /// A completion counts only when it matches its request.
     fn uncertain(&self, sends: &BTreeMap<String, String>) -> Result<(usize, bool)> {
         let (mut count, mut damaged) = (0, false);
         for id in sends.iter().filter(|(_, s)| *s != "done").map(|(id, _)| id) {
-            let name = format!("{id}.json");
-            if !self.names(DONE)?.contains(&name) {
-                count += 1;
-                continue;
-            }
-            let done: Option<Value> = self.load(&format!("{DONE}/{name}")).unwrap_or_default();
-            if !done.is_some_and(|v| v["schema"] == "kakao-send/v1" && v["id"] == **id) {
-                count += 1;
-                damaged = true;
-            }
+            let completed = self.completed(id)?;
+            count += usize::from(completed != Some(true));
+            damaged |= completed == Some(false);
         }
         let Some(local) = self.folder(&format!("relay/local/{QUEUE}"), false)? else {
             return Ok((count, damaged));
@@ -345,17 +397,18 @@ impl FakeManager {
         self.sends
     }
 
-    fn trusted(&self, service: &Service) -> bool {
+    fn trusted(&self, service: &Service) -> Result<bool> {
         let name = &service.program;
-        !name.is_empty()
-            && !name.starts_with('.')
-            && !name.contains(['/', '\\', ':'])
-            && self
-                .root
-                .read(&format!("programs/{name}"))
+        if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', ':']) {
+            return Ok(false);
+        }
+        match self.root.read(&format!("programs/{name}")) {
+            Err(Error::Storage) => Err(Error::Storage),
+            found => Ok(found
                 .ok()
                 .flatten()
-                .is_some_and(|bytes| sha(&bytes) == service.sha256)
+                .is_some_and(|bytes| sha(&bytes) == service.sha256)),
+        }
     }
 
     /// One pass of the old relay's request loop.
@@ -388,9 +441,11 @@ impl ServiceManager for FakeManager {
             loaded: service.loaded,
             running: service.running,
             driver_active: service.driver_active,
-            sending: service.sending,
+            // A running achan reads the switch again for every request.
+            sending: service.sending
+                || role == Role::Achan && service.running && self.root.queue_on().unwrap_or(true),
             always_respawns: service.respawn == Respawn::Always,
-            trusted: self.trusted(service),
+            trusted: self.trusted(service)?,
         })
     }
 
@@ -612,8 +667,6 @@ struct Evidence {
     dedupe: RelayState,
     /// Every Save, with its proof and whether it was confirmed.
     saves: BTreeMap<String, (String, bool)>,
-    /// Old v1 sends and whether they are done. Achan's state has none.
-    sends: Option<BTreeMap<String, bool>>,
     /// Messages, cursor and file claims. Only a collection changes them.
     work: String,
     /// Schedule claims and failures.
@@ -633,7 +686,6 @@ impl Evidence {
             pending: state.pending.is_some(),
             dedupe: state.dedupe.clone(),
             saves: files.map(files::saves).transpose()?.unwrap_or_default(),
-            sends: None,
             work: digest(&(
                 &state.dedupe,
                 &state.dates,
@@ -652,13 +704,6 @@ impl Evidence {
         let claims = saved.file_claims.as_ref().map(files::normal).transpose()?;
         Ok(Self {
             revision: None,
-            sends: Some(
-                saved
-                    .sends
-                    .iter()
-                    .map(|(id, status)| (id.clone(), status == "done"))
-                    .collect(),
-            ),
             ..Self::new(&saved.progress(config, 0)?, claims.as_ref())?
         })
     }
@@ -698,10 +743,6 @@ impl Evidence {
                     .saves
                     .get(key)
                     .is_some_and(|(p, d)| p == proof && (*d || !done))
-            })
-            || found.sends.as_ref().is_some_and(|all| {
-                let mut sends = self.sends.iter().flatten();
-                sends.any(|(id, done)| !all.get(id).is_some_and(|d| *d || !done))
             })
     }
 
@@ -766,8 +807,14 @@ struct Journal {
     planned: Option<Plan>,
     /// Verified send attempts seen so far. An open one never leaves this list.
     attempts: BTreeMap<String, Attempt>,
+    /// Old v1 sends seen so far and whether they are done. None may leave this
+    /// list or open again, whoever owns the bus.
+    sends: BTreeMap<String, bool>,
     /// The pause setting to restore, taken from the newest owner.
     paused: bool,
+    /// The operator's pause was read after the last run. A pause found from
+    /// here on is the gate's own.
+    pause_read: bool,
     /// Achan ran since the last transfer, so its pause and the status it
     /// published are its own.
     resumed: bool,
@@ -892,7 +939,9 @@ impl Gate {
             synced: None,
             planned: None,
             attempts: BTreeMap::new(),
+            sends: BTreeMap::new(),
             paused: true,
+            pause_read: false,
             resumed: false,
         });
         if journal.schema != "achan-takeover/v2" {
@@ -936,18 +985,26 @@ impl Gate {
             }))
     }
 
+    fn sends_lost(&self, sends: &BTreeMap<String, String>) -> Result<bool> {
+        let found = self.root.sent(sends)?;
+        let mut known = self.journal.sends.iter();
+        Ok(known.any(|(id, done)| !found.get(id).is_some_and(|now| *now || !done)))
+    }
+
     /// Only for evidence the gate accepted.
     fn raise(&mut self, found: &Evidence) -> Result<()> {
-        let known = self.journal.record.take();
-        let (revision, sends) = known.map_or((None, None), |r| (r.revision, r.sends));
+        let revision = self.journal.record.take().and_then(|r| r.revision);
         self.journal.record = Some(Evidence {
             revision: found.revision.max(revision),
-            sends: found.sends.clone().or(sends),
             ..found.clone()
         });
         for (id, now) in self.root.attempts()? {
             let known = self.journal.attempts.entry(id).or_insert(now.clone());
             known.resolved |= now.resolved && now.marker == known.marker;
+        }
+        let (saved, _) = Checkpoint::load(&self.root)?;
+        for (id, done) in self.root.sent(&saved.sends)? {
+            *self.journal.sends.entry(id).or_default() |= done;
         }
         Ok(())
     }
@@ -1163,6 +1220,16 @@ impl Gate {
         }
         // Damaged or older state is held later. It is not rewritten here.
         let ready = self.relay_ready();
+        // Under the locks no operator can change the pause any more. Read it
+        // before the gate sets its own. A later resume is a new choice.
+        if self.journal.resumed
+            && let Ok(relay) = &ready
+            && (!self.journal.pause_read || !relay.state.claims.paused)
+        {
+            self.journal.paused = relay.state.claims.paused;
+            self.journal.pause_read = true;
+            self.save()?;
+        }
         if ready.is_ok_and(|relay| !relay.state.claims.paused)
             && let Some(locks) = self.locks.take()
         {
@@ -1329,20 +1396,9 @@ impl Gate {
         };
         // A failed cleanup never hides the first error.
         let _ = self.stop_services(manager);
-        self.keep_pause();
         self.journal.reason = Some(reason.into());
         let _ = self.enter(Phase::Held);
         Err(stop.into())
-    }
-
-    // After a run the pause is the operator's choice, until a rollback pauses
-    // achan itself. If it cannot be read, the old relay stays paused.
-    fn keep_pause(&mut self) {
-        if self.journal.phase == Phase::Active && self.journal.resumed {
-            self.journal.paused = self
-                .relay_ready()
-                .map_or(true, |relay| relay.state.claims.paused);
-        }
     }
 
     /// The owner runs. It is reported only if nothing blocks it by now.
@@ -1372,6 +1428,15 @@ impl Gate {
         manager: &impl ServiceManager,
         owner: Option<Role>,
     ) -> Checked<Vec<Reason>> {
+        // Contention and storage errors are not conditions.
+        let add = |found: &mut Vec<Reason>, reason, result: Result<()>| {
+            match result.map_err(because(reason)) {
+                Err(Stop::Hold(reason)) if !found.contains(&reason) => found.push(reason),
+                Err(Stop::Fail(error)) => return Err(error),
+                _ => {}
+            }
+            Ok(())
+        };
         let mut found = Vec::new();
         let mut sending = false;
         match (manager.status(Role::Legacy), manager.status(Role::Achan)) {
@@ -1387,11 +1452,15 @@ impl Gate {
                     found.push("untrusted_program");
                 }
             }
-            _ => found.push("service_definitions"),
+            (legacy, achan) => {
+                for status in [legacy, achan] {
+                    add(&mut found, "service_definitions", status.map(|_| ()))?;
+                }
+            }
         }
         match self.root.sending() {
             Ok(on) => sending |= on && owner.is_some(),
-            Err(_) => found.push("send_setting"),
+            Err(error) => add(&mut found, "send_setting", Err(error))?,
         }
         if sending {
             found.insert(0, "sending_on");
@@ -1399,7 +1468,7 @@ impl Gate {
         match Session::inspect_import(&self.root.relay()) {
             Ok(()) => {}
             Err(Error::Marker) => found.push("relay_marker"),
-            Err(_) => found.push("relay_binding"),
+            Err(error) => add(&mut found, "relay_binding", Err(error))?,
         }
         if self.root.read("relay/local/snapshot.sha256")?.is_some() {
             found.push("relay_state_present");
@@ -1408,7 +1477,9 @@ impl Gate {
         let sends = Checkpoint::load(&self.root).map(|(saved, _)| saved.sends);
         let evidence = sends.map_err(because("checkpoint")).and_then(|sends| {
             let damaged = self.root.uncertain(&sends).map(|(_, damaged)| damaged);
-            let lost = damaged.and_then(|damaged| Ok(damaged || self.attempt_lost()?));
+            let lost = damaged.and_then(|damaged| {
+                Ok(damaged || self.attempt_lost()? || self.sends_lost(&sends)?)
+            });
             lost.map_err(because("send_evidence"))
         });
         for checked in [self.config().map(|_| false), evidence] {
@@ -1626,6 +1697,7 @@ fn collect_checked(
     };
     gate.raise(&relay.evidence)?;
     gate.journal.resumed = true;
+    gate.journal.pause_read = false;
     gate.save()?;
     step("checked")?;
     execute(&gate.root.relay(), Some(&session), RelayAction::Resume)?;
@@ -1634,7 +1706,9 @@ fn collect_checked(
     step("ran")?;
     // A failed run can also have saved new state. A recovery that fails again
     // may have added file claims to the same pinned batch.
-    let found = gate.config().and_then(|mut c| gate.relay(&mut c));
+    let found = gate
+        .clear(manager, Role::Achan)
+        .and_then(|()| gate.relay(&mut gate.config()?));
     let seen = match found {
         Ok(Relay::Found(found))
             if gate.reached(&found.evidence)
@@ -1642,11 +1716,16 @@ fn collect_checked(
                     record.pending && found.evidence.pending && !record.behind(&found.evidence)
                 }) =>
         {
-            gate.raise(&found.evidence).and_then(|()| gate.save())
+            gate.raise(&found.evidence)
+                .map_err(because("send_evidence"))
+                .and_then(|()| Ok(gate.save()?))
         }
-        Ok(_) => gate.guarded(manager, Err(Stop::Hold("forward_state"))),
+        Ok(_) => Err(Stop::Hold("forward_state")),
+        Err(stop) => Err(stop),
+    };
+    let seen = match seen {
         Err(Stop::Fail(error)) => Err(error),
-        Err(hold) => gate.guarded(manager, Err(hold)),
+        seen => gate.guarded(manager, seen),
     };
     // The run's own error comes first.
     let health = result?;
@@ -1670,7 +1749,6 @@ fn rollback_checked(
     if matches!(gate.journal.phase, Phase::Legacy | Phase::RolledBack) {
         return Err(Error::Conflict);
     }
-    gate.keep_pause();
     gate.journal.reason = None;
     if let Ok((_, evidence)) = gate.compare(Role::Legacy) {
         // As above, the check after the stop decides about the attempts.

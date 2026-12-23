@@ -47,8 +47,13 @@ journal without it is refused.
 - No owner starts or collects on evidence behind the record. This comes before every
   other rule. Equal counters with different evidence cannot be ordered, so they hold.
 - A higher cycle does not excuse lost work. A known message may only leave a full
-  history of 200. A Save or a v1 send must stay listed, and one that is done may not
-  open again. Otherwise the copy counts as behind the record.
+  history of 200. A Save must stay listed, and a confirmed one may not open again.
+  Otherwise the copy counts as behind the record.
+- The same holds for every v1 send in the old checkpoint, whichever relay owns the bus.
+  A matching completion file counts as done and is remembered. A send that is lost or
+  open again blocks as `send_evidence`.
+- Sending has two switches: the old relay's setting and the new relay's verified queue
+  (`local/queue.json`). Both are forced off, and either one blocks as `sending_on`.
 - A pause or a heartbeat is not evidence.
 - An in-flight attempt of the verified queue is recorded with its fingerprint. Its
   marker may leave only after a matching result was seen.
@@ -79,8 +84,8 @@ journal without it is refused.
    again.
 8. Collect only after a separate approval. A collection on evidence behind the
    record, or by a running relay that can send, stops both relays and holds. So does
-   a run that leaves older or damaged state. If the state cannot be read after the
-   run, the collection returns that error.
+   a run that leaves older or damaged state or ends beside a blocker. If the state
+   cannot be read after the run, the collection returns that error.
 
 ## Rollback sequence
 
@@ -99,7 +104,8 @@ An interrupted takeover can be repeated or rolled back. An interrupted rollback 
 be repeated. A busy lock or a storage error before a start is not a hold: both relays
 stay stopped with sending off, and the same command can be repeated. If the new relay
 never collected, the old relay gets its own pause setting back. Otherwise it gets the
-newest one, also after a hold. If that one cannot be read, the old relay stays paused.
+newest one, also after a hold. It is read under the new relay's locks, before the gate
+sets its own pause. If it cannot be read, the rollback holds.
 
 ### Leaving a hold
 
