@@ -716,22 +716,28 @@ fn blocked_history_cleanup_is_reported_without_failing_intake() {
     let grown = blank.replace(&sum(""), &sum(&hash(blank.as_bytes())));
     let history = file.with_extension("history");
     fs::create_dir(&history).unwrap();
-    fs::write(history.join("PRIVATE_NOTE"), "synthetic").unwrap();
+    for (name, cause, advice) in [
+        ("PRIVATE_NOTE".to_owned(), "unsafe", "unknown files"),
+        ("f".repeat(64), "mismatch", "Do not restore a backup"),
+    ] {
+        let unknown = history.join(&name);
+        fs::write(&unknown, "synthetic").unwrap();
+        fs::write(&file, &grown).unwrap();
+        let blocked = run(root, COLLECT, 0);
+        assert_eq!(blocked["sources"][0]["cleanup"], cause);
+        assert!(blocked["sources"][0].get("error").is_none());
 
-    fs::write(&file, &grown).unwrap();
-    let blocked = run(root, COLLECT, 0);
-    assert_eq!(blocked["sources"][0]["cleanup"], "unsafe");
-    assert!(blocked["sources"][0].get("error").is_none());
-
-    fs::write(&file, &grown).unwrap();
-    let text = check(achan(root).args(COLLECT).output().unwrap(), 0);
-    // The note may wrap at any space.
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(
-        text.contains("(unsafe)") && text.contains("Remove unknown files"),
-        "{text}"
-    );
-    assert!(!text.contains("PRIVATE_") && !text.contains(".history"));
+        fs::write(&file, &grown).unwrap();
+        let text = check(achan(root).args(COLLECT).output().unwrap(), 0);
+        // The note may wrap at any space.
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            text.contains(&format!("({cause})")) && text.contains(advice),
+            "{text}"
+        );
+        assert!(!text.contains(&name) && !text.contains(".history"));
+        fs::remove_file(unknown).unwrap();
+    }
 }
 
 #[test]

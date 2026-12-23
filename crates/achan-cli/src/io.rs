@@ -164,10 +164,18 @@ fn recorded(result: read::Result<read::Report>, report: &mut Report) -> (Value, 
         if let Some(cause) = source["cleanup"].as_str() {
             let advice = match cause {
                 "unsafe" => {
-                    "Remove unknown files and links from this source's receipt history folder."
+                    "Check this source's checkpoint and history folder for links and unknown files."
                 }
                 "storage" => "Check this copy's free space and permissions.",
-                _ => "Restore this source's verified checkpoint, history and artifacts together.",
+                "stale" => {
+                    "Another program changed this source's checkpoint. Stop it before collecting again."
+                }
+                "mismatch" => {
+                    "Current history is intact. Do not restore a backup. Move aside history files whose SHA-256 differs from their name."
+                }
+                _ => {
+                    "Keep the saved checkpoint. Restore only the damaged history pages from a backup."
+                }
             };
             report.note(
                 &format!(

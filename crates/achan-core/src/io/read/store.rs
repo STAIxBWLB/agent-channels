@@ -220,10 +220,15 @@ impl Pages {
         let live = self.reachable(&roots)?;
         pages.retain(|hash| !live.contains(hash));
         for hash in &pages {
-            // A digest-shaped filename alone never proves ownership.
-            let page = self.read(hash)?;
-            if sha(&encoded(page.as_ref())?) != *hash {
-                return Err(Error::Conflict);
+            // A digest-shaped filename alone never proves ownership. Both
+            // retained trees passed, so keep this apart from their damage.
+            let valid = match self.read(hash) {
+                Ok(page) => sha(&encoded(page.as_ref())?) == *hash,
+                Err(error @ (Error::Storage | Error::Unsafe)) => return Err(error),
+                Err(_) => false,
+            };
+            if !valid {
+                return Err(Error::Mismatch);
             }
         }
         for name in &temps {
@@ -865,13 +870,19 @@ impl Batch {
         step("checkpoint")?;
         if let Some(root) = state.history.as_deref()
             && sweep
-            && compare::read(&checkpoint).is_ok_and(|saved| saved == bytes)
         {
             // The checkpoint is already committed. Cleanup is best effort
             // within this scope and must never make the caller retry intake.
             // Keep the durable checkpoint due until both trees and the
             // directory have been verified and cleanup has finished.
-            match state.pages.prune(previous.as_deref(), root, locked_at) {
+            let pruned = match compare::read(&checkpoint) {
+                Ok(saved) if saved == bytes => {
+                    state.pages.prune(previous.as_deref(), root, locked_at)
+                }
+                Ok(_) => Err(Error::Stale),
+                Err(failure) => Err(failure.into()),
+            };
+            match pruned {
                 Err(error) => report.cleanup = Some(error),
                 Ok(live) if live >= 64 => {
                     state.sweep_in = Some((live as u64 / 64).min(MAX_SWEEP_SKIP));
@@ -1056,7 +1067,7 @@ mod history_tests {
             .unwrap();
         assert_eq!(
             pages.prune(None, &root, SystemTime::now()),
-            Err(Error::Conflict)
+            Err(Error::Mismatch)
         );
         assert!(pages.dir.join(&orphan).exists());
         fs::remove_file(pages.dir.join(invalid)).unwrap();
@@ -1250,6 +1261,33 @@ mod history_tests {
     }
 
     #[test]
+    fn read_unconfirmed_checkpoint_skips_cleanup_and_reports_it() {
+        for (replace, cause) in [(true, Error::Stale), (false, Error::Storage)] {
+            let tmp = fixture_for("tasks.list");
+            let root = tmp.path();
+            let (session, scope) = large_history(root);
+            let state = Progress::load(&session, &scope, true).unwrap();
+            let old = state.pages.dir.join(state.history.unwrap());
+            let checkpoint = Progress::path(&session, &scope, true);
+            change_task_status(root, "completed");
+            let report = execute_checked(root, Mode::Managed("all"), &Replay(root), |step| {
+                if step == "checkpoint" {
+                    if replace {
+                        fs::write(&checkpoint, b"{}").unwrap();
+                    } else {
+                        fs::remove_file(&checkpoint).unwrap();
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(report.ok && report.error.is_none());
+            assert_eq!(report.sources[0].cleanup, Some(cause));
+            assert!(old.exists());
+        }
+    }
+
+    #[test]
     fn read_large_history_batches_full_sweeps() {
         let tmp = fixture_for("tasks.list");
         let root = tmp.path();
@@ -1358,7 +1396,9 @@ mod history_tests {
         fs::write(&bad, b"foreign data").unwrap();
         for name in ["completed", "archived"] {
             change_task_status(root, name);
-            assert!(tasks(root, true).ok);
+            let report = tasks(root, true);
+            assert!(report.ok);
+            assert_eq!(report.sources[0].cleanup, Some(Error::Mismatch));
         }
         assert!(file.is_file());
         assert_eq!(fs::read(&bad).unwrap(), b"foreign data");
