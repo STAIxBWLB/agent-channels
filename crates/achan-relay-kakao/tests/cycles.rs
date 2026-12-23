@@ -958,6 +958,27 @@ fn obstruction_before_and_after_intent_never_overwrites_foreign_bytes() {
         ))
         .unwrap();
         let mut cases = vec![("invalid".to_owned(), Error::UnreadableMessage)];
+        for (pointer, value) in [
+            ("/schema", json!("other")),
+            ("/provider", json!("other")),
+            ("/kind", json!("other")),
+            ("/message/text", json!(3)),
+            ("/message/sender", json!([])),
+            ("/message/reply_to", json!({})),
+            ("/message/sent_at_estimated", json!("false")),
+            ("/message/is_me", json!(1)),
+            ("/message/text_truncated", json!(null)),
+            ("/message/captured_at", json!("invalid")),
+            ("/message/attachments", json!({})),
+        ] {
+            let mut malformed = reference.clone();
+            let (parent, key) = pointer.rsplit_once('/').unwrap();
+            malformed.pointer_mut(parent).unwrap()[key] = value;
+            cases.push((malformed.to_string(), Error::UnreadableMessage));
+        }
+        let mut missing = reference.clone();
+        missing.as_object_mut().unwrap().remove("schema");
+        cases.push((missing.to_string(), Error::UnreadableMessage));
         for (field, replacement) in [
             ("id", format!("sha256:2a53a97b{}", "f".repeat(56))),
             ("sent_at", "2026-01-10T11:40:01+09:00".into()),
@@ -1028,4 +1049,62 @@ fn doctor_distinguishes_recorded_causes_without_disclosing_or_writing() {
         assert_eq!(fs::read_dir(root.join("local")).unwrap().count(), 1);
         assert_eq!(fs::read_dir(root.join("bus")).unwrap().count(), 0);
     }
+}
+
+#[test]
+fn pending_recapture_requires_the_original_file_before_recovery() {
+    let (_tmp, root) = setup();
+    run(&root, Resume).unwrap();
+    let path = root.join(MESSAGE);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = include_bytes!(
+        "../../../tests/fixtures/io/kakao/bus/messages/alpha/2026-01-10/114000-2a53a97b.json"
+    );
+    fs::write(&path, original).unwrap();
+    let mut data = read(&root, INPUT);
+    let tick = &mut data["ticks"][0];
+    let at = tick["at_ms"].as_u64().unwrap();
+    tick["checks_ms"] = json!([at, at, at, at + 5000]);
+    recording(&root, &data);
+    assert_eq!(run(&root, Once).unwrap_err(), Error::Expired);
+    fs::remove_file(&path).unwrap();
+    data["ticks"][0]["checks_ms"] = json!([]);
+    data["ticks"][0]["scans"][0]["rows"] = json!([]);
+    recording(&root, &data);
+    for _ in 0..2 {
+        let error = run(&root, Once).unwrap_err();
+        assert_eq!(error, Error::MissingCapture);
+        assert!(error.advice().contains("Restore"));
+        assert!(!path.exists());
+        assert!(run(&root, Status).unwrap().pending);
+    }
+    fs::write(&path, original).unwrap();
+    let done = run(&root, Once).unwrap();
+    assert_eq!((done.cycles, done.messages, done.pending), (1, 0, false));
+    assert_eq!(json!(done)["content_differences"], 1);
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn complete_hundred_row_scan_with_prior_watermark_is_not_truncated() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    let mut next = data["ticks"][0].clone();
+    let at = next["at_ms"].as_u64().unwrap() + 60000;
+    next["at_ms"] = json!(at);
+    let scan = &mut next["scans"][0];
+    scan["observation"]["observed_ms"] = json!(at - 100);
+    let mut row = scan["rows"][0].clone();
+    row["sent_at"] = json!("2026-01-10T11:41:00+09:00");
+    scan["rows"] = json!(vec![row; 100]);
+    data["ticks"] = json!([data["ticks"][0], next]);
+    recording(&root, &data);
+    run(&root, Once).unwrap();
+    let done = run(&root, Run).unwrap();
+    assert_eq!((done.messages, done.truncated), (101, 0));
+    assert_eq!(
+        read(&root, "bus/status/relay.json")["truncated_last_cycle"],
+        0
+    );
+    assert_eq!(run(&root, Status).unwrap().truncated, 0);
 }

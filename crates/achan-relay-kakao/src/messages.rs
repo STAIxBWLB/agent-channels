@@ -170,7 +170,7 @@ pub(crate) fn normalize(
     for event in &suppressed {
         remember(&mut state.rings, room, event.hash.clone());
     }
-    let gap = clipped || (rows.len() >= WINDOW && mark.is_some() && !overlap);
+    let gap = clipped || (rows.len() > WINDOW && mark.is_some() && !overlap);
     Ok(Scan {
         events,
         suppressed,
@@ -247,6 +247,21 @@ mod tests {
         let events = read(std::slice::from_ref(&marked), &state).0;
         assert_eq!(events[0].hash, expected[0].hash);
         assert_eq!(events[0].envelope["message"]["text"], marked.text);
+    }
+
+    #[test]
+    fn display_meridiem_variants_keep_the_legacy_destination() {
+        let (reference, _) = read(&[row()], &RelayState::default());
+        for label in ["11:40 AM", "11:40 am", "aM  11:40", "오전 11:40"] {
+            let mut bubble = row();
+            bubble.time_raw = Some(label.into());
+            let (events, _) = read(&[bubble], &RelayState::default());
+            assert_eq!(events[0].hash, reference[0].hash);
+            assert_eq!(events[0].name, "114000-2a53a97b.json");
+        }
+        assert_eq!(clock("1:26 pm"), "13:26");
+        assert_eq!(clock("pm 12:00"), "12:00");
+        assert_eq!(clock("12:00 am"), "00:00");
     }
 
     #[test]
@@ -388,9 +403,10 @@ mod tests {
         assert_eq!(events.len(), 100);
         assert_eq!(events[0].name, "114000-2a53a97b.json");
         record(&mut state, ROOM, &events[0], true).unwrap();
-        assert!(read(&rows[1..], &state).1);
-        rows[1].sent_at_estimated = true;
         assert!(!read(&rows[1..], &state).1);
+        assert!(read(&rows, &state).1);
+        rows[1].sent_at_estimated = true;
+        assert!(!read(&rows, &state).1);
         rows[0].text = "unseen".into();
         assert!(read(&rows, &state).1);
     }

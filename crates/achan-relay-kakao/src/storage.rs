@@ -153,6 +153,32 @@ fn publish(dir: &File, temp: &str, name: &OsStr, immutable: bool) -> Result<()> 
     }
 }
 
+// Match the portable reader's kakao-msg/v1 checks before relying on
+// identity. Optional fields may be absent in older bus records.
+fn readable(envelope: &serde_json::Value) -> bool {
+    let msg = &envelope["message"];
+    envelope["schema"] == "kakao-msg/v1"
+        && envelope.get("provider").is_none_or(|v| v == "kakao")
+        && envelope.get("kind").is_none_or(|v| v == "message")
+        && msg["id"].as_str().is_some_and(|id| !id.trim().is_empty())
+        && ["text", "sender", "reply_to"]
+            .iter()
+            .all(|k| msg.get(k).is_none_or(|v| v.is_null() || v.is_string()))
+        && ["sent_at_estimated", "text_truncated", "is_me"]
+            .iter()
+            .all(|k| msg.get(k).is_none_or(serde_json::Value::is_boolean))
+        && ["sent_at", "captured_at"].iter().all(|k| {
+            msg.get(k).is_none_or(|v| {
+                v.is_null()
+                    || v.as_str()
+                        .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+            })
+        })
+        && msg
+            .get("attachments")
+            .is_none_or(|v| v.is_null() || v.is_array())
+}
+
 impl Session {
     // Start at the directory locked during acquisition. Each lookup consumes
     // exactly one normal component and never follows a replacement link.
@@ -229,7 +255,7 @@ impl Session {
         };
         let prior: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| Error::UnreadableMessage)?;
-        if !prior["message"].is_object() {
+        if !readable(&prior) {
             return Err(Error::UnreadableMessage);
         }
         for field in ["id", "chat", "room_slug", "sent_at"] {

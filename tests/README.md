@@ -921,7 +921,9 @@ require a separate fixture.
 
 ### Commit and recover a recorded cycle
 
-Each scan uses the newest 100 rows. Repeated bubbles get occurrence
+Each scan uses the newest 100 rows. A complete 100-row scan reports
+no gap, even without overlap. Display labels with narrow spaces and
+mixed-case AM/PM retain the same ID. Repeated bubbles get occurrence
 numbers within each day in the window. Expansion keeps the preview ID.
 An exact later date can file that ID again in a separate directory.
 An estimated date shift alone cannot establish another occurrence.
@@ -933,9 +935,10 @@ its original format.
 Under the session lock, the relay checks the observations and all
 destinations it plans to publish to. A link, unreadable message or
 conflicting identity at a publication destination stops the attempt
-before it can leave a pending batch. The private v2 checkpoint in
-`local/progress.json` contains message bodies while a batch is pending.
-Keep it with the isolated fixture.
+before it can leave a pending batch. The relay checks the envelope
+schema and field types against the portable reader's requirements.
+The private v2 checkpoint in `local/progress.json` contains message
+bodies while a batch is pending. Keep it with the isolated fixture.
 Use a fresh fixture for this version of the unreleased role.
 
 The checkpoint pins the envelopes, relative destinations, gap flag
@@ -951,6 +954,9 @@ the saved batch even if rows have changed or disappeared. Removing a
 clipped row cannot hide the original gap in `truncated_last_cycle`.
 If a destination becomes obstructed after the checkpoint, preserve
 the obstruction separately, restore the correct destination and retry.
+If a previously filed message disappears while a batch is pending,
+restore the original file at its destination and retry. The saved
+observation cannot replace that first capture.
 A paused schedule keeps sending heartbeats locally until resumed.
 
 A readable envelope at the destination with matching full ID, room

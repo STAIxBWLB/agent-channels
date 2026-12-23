@@ -566,6 +566,9 @@ impl Relay<'_> {
                         .checked_add(1)
                         .ok_or(Error::Checkpoint)?;
                 }
+            } else if item.existing {
+                // The checkpoint holds the observation, not the first capture.
+                return Err(Error::MissingCapture);
             } else {
                 session.put(&path, &encode(&item.envelope)?, true, &mut guard)?;
             }

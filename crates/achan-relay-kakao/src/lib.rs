@@ -40,6 +40,7 @@ pub enum Error {
     Storage,
     Conflict,
     UnreadableMessage,
+    MissingCapture,
     MessageIdentity,
     NonCanonical,
     MissingDirectory,
@@ -111,6 +112,10 @@ impl Error {
             UnreadableMessage => (
                 "unreadable_message",
                 "Unreadable message destination. Restore a readable message file or move the obstruction aside before retrying.",
+            ),
+            MissingCapture => (
+                "missing_capture",
+                "Previously filed message is missing. Restore the original file at its destination and retry the pending batch.",
             ),
             MessageIdentity => (
                 "message_identity",
