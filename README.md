@@ -361,8 +361,8 @@ achan --workspace samples classify report \
 The external tool appends one object per line to `shadow-labels.jsonl` in the
 inbox state directory (default `_state/`). `achan` only reads this file. All
 four fields are required, and any other field refuses the report. The file must
-be a regular file without links, at most 64 MiB.
-Do not use its name for `paths.receipts` or `paths.cursors`.
+be a regular file without symlinks or, on Unix, additional hard links, at most
+64 MiB. Do not use its name for `paths.receipts` or `paths.cursors`.
 
 ```json
 {"schema":"inbox-shadow-label/v1","item_id":"sample-item","label":"info","at":"2027-01-04T09:00:00+09:00"}
