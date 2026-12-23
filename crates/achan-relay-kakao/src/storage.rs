@@ -270,8 +270,19 @@ impl Session {
         immutable: bool,
         guard: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let name = path.file_name().ok_or(Error::Isolation)?;
         let dir = self.parent(path, true)?.ok_or(Error::Isolation)?;
+        self.install_at(dir, path, bytes, immutable, guard)
+    }
+
+    fn install_at(
+        &self,
+        dir: File,
+        path: &Path,
+        bytes: &[u8],
+        immutable: bool,
+        guard: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let name = path.file_name().ok_or(Error::Isolation)?;
         let (tmp, mut file) = stage(&dir)?;
         let temp = tmp.as_str();
         let result = (|| {
@@ -302,17 +313,32 @@ impl Session {
 #[test]
 fn staging_uses_the_open_directory_even_if_its_name_changes() {
     use std::{fs, os::unix::fs::symlink};
-    let root = tempfile::tempdir().unwrap();
-    let parent = root.path().join("parent");
-    let original = root.path().join("original");
-    let other = root.path().join("other");
-    fs::create_dir(&parent).unwrap();
-    fs::create_dir(&other).unwrap();
-    let dir = File::open(&parent).unwrap();
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    fs::create_dir(root.join("bus")).unwrap();
+    fs::create_dir(root.join("local")).unwrap();
+    fs::write(root.join(".achan-relay"), b"achan-relay-fixture/v1\n").unwrap();
+    let session = Session::acquire(&root).unwrap();
+    let parent = session.bus().join("status");
+    let path = parent.join("relay.json");
+    let original = root.join("original");
+    let other = tempfile::tempdir().unwrap();
+    let dir = session.parent(&path, true).unwrap().unwrap();
+    // Swap after opening the verified parent, before creating the temp file.
     fs::rename(&parent, &original).unwrap();
-    symlink(&other, &parent).unwrap();
-    let (name, mut file) = stage(&dir).unwrap();
-    file.write_all(b"fixture").unwrap();
-    assert_eq!(fs::read(original.join(name)).unwrap(), b"fixture");
-    assert!(fs::read_dir(other).unwrap().next().is_none());
+    symlink(other.path(), &parent).unwrap();
+    let result = session.install_at(dir, &path, b"fixture", false, || {
+        assert_eq!(fs::read_dir(&original).unwrap().count(), 1);
+        assert!(fs::read_dir(other.path()).unwrap().next().is_none());
+        session.verify_binding()
+    });
+    assert_eq!(result, Err(Error::Isolation));
+    assert!(fs::read_dir(&original).unwrap().next().is_none());
+    fs::remove_file(&parent).unwrap();
+    fs::rename(original, parent).unwrap();
+    session
+        .put(&path, b"fixture", false, &mut || Ok(()))
+        .unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"fixture");
+    assert!(fs::read_dir(other.path()).unwrap().next().is_none());
 }

@@ -254,6 +254,10 @@ fn canonical_drift_and_altered_text_keep_the_first_file() {
 }
 
 enum Recapture {
+    Missing,
+    Linked,
+    Foreign,
+    Unreadable,
     Drift,
     Altered,
     Same,
@@ -269,6 +273,18 @@ fn evicted_recaptures_below_high_water_still_report_differences() {
         Recapture::LateExpansion,
         Recapture::Estimated,
         Recapture::Altered,
+    ] {
+        replay_recapture(case, true);
+    }
+}
+
+#[test]
+fn unusable_older_records_do_not_block_collection() {
+    for case in [
+        Recapture::Unreadable,
+        Recapture::Linked,
+        Recapture::Foreign,
+        Recapture::Missing,
     ] {
         replay_recapture(case, true);
     }
@@ -340,19 +356,48 @@ fn replay_recapture(case: Recapture, advance: bool) {
             .contains(&json!(hash))
     };
     assert!(!retained());
-    let original = if matches!(case, Recapture::Altered) {
-        let mut altered = read(&root, MESSAGE);
-        altered["message"]["text"] = json!("PRIVATE_OTHER_CONTENT");
-        let bytes = serde_json::to_vec_pretty(&altered).unwrap();
-        fs::write(root.join(MESSAGE), &bytes).unwrap();
-        bytes
-    } else {
-        first
-    };
+    let path = root.join(MESSAGE);
+    match case {
+        Recapture::Altered | Recapture::Foreign => {
+            let mut altered = read(&root, MESSAGE);
+            altered["message"]["text"] = json!("PRIVATE_OTHER_CONTENT");
+            if matches!(case, Recapture::Foreign) {
+                altered["message"]["id"] = json!("foreign");
+            }
+            fs::write(&path, serde_json::to_vec_pretty(&altered).unwrap()).unwrap();
+        }
+        Recapture::Unreadable => fs::write(&path, b"invalid").unwrap(),
+        Recapture::Linked => {
+            let saved = root.join("saved");
+            fs::rename(&path, &saved).unwrap();
+            symlink(saved, &path).unwrap();
+        }
+        Recapture::Missing => fs::remove_file(&path).unwrap(),
+        _ => assert!(fs::read(&path).unwrap() == first),
+    }
+    let original = fs::read(&path).ok();
+    if advance && matches!(case, Recapture::LateExpansion) {
+        let tick = &mut data["ticks"][4];
+        let at = tick["at_ms"].as_u64().unwrap();
+        tick["checks_ms"] = json!([at, at, at, at + 5000]);
+        recording(&root, &data);
+        assert_eq!(run(&root, Run).unwrap_err(), Error::Expired);
+        assert!(run(&root, Status).unwrap().pending);
+        data["ticks"][4]["checks_ms"] = json!([]);
+        data["ticks"][4]["scans"][0]["rows"] = json!([]);
+        recording(&root, &data);
+    }
     let done = run(&root, Run).unwrap();
     assert_eq!((done.cycles, done.messages), (5, 200));
     assert!(retained() && !done.pending);
-    let expected = u64::from(!matches!(case, Recapture::Same));
+    let expected = u64::from(!matches!(
+        case,
+        Recapture::Same
+            | Recapture::Unreadable
+            | Recapture::Linked
+            | Recapture::Foreign
+            | Recapture::Missing
+    ));
     for health in [done, run(&root, Run).unwrap(), run(&root, Status).unwrap()] {
         assert_eq!(
             (health.cycles, health.messages, health.pending),
@@ -361,7 +406,8 @@ fn replay_recapture(case: Recapture, advance: bool) {
         assert_eq!(json!(health)["content_differences"], expected);
         redacted(&json!(health));
     }
-    assert!(fs::read(root.join(MESSAGE)).unwrap() == original);
+    assert!(fs::read(&path).ok() == original);
+    assert_eq!(path.is_symlink(), matches!(case, Recapture::Linked));
 }
 
 #[test]

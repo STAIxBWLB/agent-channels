@@ -618,8 +618,14 @@ impl Progress {
                 comparisons.chain(scan.events.into_iter().map(|event| (event, false)))
             {
                 let destination = format!("messages/{}/{}/{}", room.slug, event.day, event.name);
-                let prior =
-                    session.existing_message(&session.bus().join(&destination), &event.envelope)?;
+                let prior = match session
+                    .existing_message(&session.bus().join(&destination), &event.envelope)
+                {
+                    // This row is comparison-only. An unavailable or foreign
+                    // record provides no evidence and is never written.
+                    Ok(None) | Err(_) if suppressed => continue,
+                    result => result?,
+                };
                 let different = prior.as_ref().is_some_and(|p| differs(p, &event.envelope));
                 if different {
                     next.health.content_differences = next
@@ -627,11 +633,6 @@ impl Progress {
                         .content_differences
                         .checked_add(1)
                         .ok_or(Error::Checkpoint)?;
-                }
-                // Below the mark only compare existing records. Never backfill
-                // a missing destination or queue this observation for retry.
-                if suppressed && prior.is_none() {
-                    continue;
                 }
                 next.dates
                     .entry(room.name.clone())

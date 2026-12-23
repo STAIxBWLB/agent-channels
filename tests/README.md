@@ -958,8 +958,11 @@ and its hash returns to the ring. The cumulative `content_differences`
 count in CLI health and status includes observations that differ from
 the first record beyond `captured_at`, including altered text, expansion
 and estimate changes. After eviction, a row below the high-water mark
-still contributes to this count if its envelope exists. Missing older
-rows stay suppressed. This count does not indicate which version is
+is compared once against its own readable, matching envelope. Missing,
+unreadable, linked or foreign files for these suppressed rows are skipped
+without blocking collection. The saved plan includes the count, so retry
+does not repeat the comparison. Rows still recognized by the ring are
+not compared. This count does not indicate which version is
 correct. Message content stays out of diagnostics and the bus heartbeat
 keeps its existing fields.
 
