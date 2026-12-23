@@ -50,7 +50,7 @@ fn restart_replays_each_tick_once_and_the_reader_imports_one_message() {
         assert_eq!((health.cycles, health.messages), (2, 1));
         assert!(!health.send_enabled);
         redacted(&json!(health));
-        assert_eq!(fs::read(root.join(MESSAGE)).unwrap(), original);
+        assert!(fs::read(root.join(MESSAGE)).unwrap() == original);
     }
     let status = read(&root, "bus/status/relay.json");
     assert_eq!(status["send_enabled"], false);
@@ -186,6 +186,13 @@ fn a_pending_next_day_id_does_not_resurrect_a_suppressed_older_row() {
     scan["rows"] = json!([old, later]);
     recording(&root, &data);
     run(&root, Once).unwrap();
+    let at = data["ticks"][1]["at_ms"].as_u64().unwrap();
+    data["ticks"][1]["checks_ms"] = json!([at, at, at, at + 5000]);
+    recording(&root, &data);
+    assert_eq!(run(&root, Run).unwrap_err(), Error::Expired);
+    assert!(run(&root, Status).unwrap().pending);
+    data["ticks"][1]["checks_ms"] = json!([]);
+    recording(&root, &data);
     let day = root.join("bus/messages/alpha/2026-01-11");
     symlink(root.join("local"), &day).unwrap();
     assert_eq!(run(&root, Run).unwrap_err(), Error::Isolation);
@@ -231,7 +238,7 @@ fn late_expansion_after_eviction_preserves_the_original_preview() {
 }
 
 #[test]
-fn failed_expansion_after_eviction_preserves_the_verified_expansion() {
+fn failed_expansion_after_eviction_preserves_the_first_expansion() {
     check_recapture(Recapture::FailedExpansion);
 }
 
@@ -240,7 +247,15 @@ fn estimated_flag_change_after_eviction_preserves_the_first_envelope() {
     check_recapture(Recapture::Estimated);
 }
 
+#[test]
+fn canonical_drift_and_altered_text_keep_the_first_file() {
+    check_recapture(Recapture::Drift);
+    check_recapture(Recapture::Altered);
+}
+
 enum Recapture {
+    Drift,
+    Altered,
     Same,
     LateExpansion,
     FailedExpansion,
@@ -281,6 +296,7 @@ fn check_recapture(case: Recapture) {
             scan["rows"] = json!([old, row]);
             if n == 4 {
                 match case {
+                    Recapture::Drift => scan["rows"][1]["text"] = json!("  SYNTHETIC_BODY  "),
                     Recapture::LateExpansion => {
                         scan["rows"][1]["expanded"] = json!("SYNTHETIC_BODY expanded")
                     }
@@ -305,27 +321,28 @@ fn check_recapture(case: Recapture) {
             .contains(&json!(hash))
     };
     assert!(!retained());
-    let mut altered = read(&root, MESSAGE);
-    if matches!(case, Recapture::Estimated) {
-        altered["message"]["sender"] = json!("foreign-sender");
+    let original = if matches!(case, Recapture::Altered) {
+        let mut altered = read(&root, MESSAGE);
+        altered["message"]["text"] = json!("PRIVATE_OTHER_CONTENT");
+        let bytes = serde_json::to_vec_pretty(&altered).unwrap();
+        fs::write(root.join(MESSAGE), &bytes).unwrap();
+        bytes
     } else {
-        altered["message"]["text"] = json!("OTHER_CONTENT");
-    }
-    let mut bytes = serde_json::to_vec(&altered).unwrap();
-    bytes.push(b'\n');
-    fs::write(root.join(MESSAGE), &bytes).unwrap();
-    assert_eq!(run(&root, Run).unwrap_err(), Error::Conflict);
-    assert_eq!(fs::read(root.join(MESSAGE)).unwrap(), bytes);
-    fs::write(root.join(MESSAGE), &first).unwrap();
+        first
+    };
     let done = run(&root, Run).unwrap();
     assert_eq!((done.cycles, done.messages), (5, 200));
     assert!(retained() && !done.pending);
-    let restarted = run(&root, Run).unwrap();
-    assert_eq!(
-        (restarted.cycles, restarted.messages, restarted.pending),
-        (5, 200, false)
-    );
-    assert_eq!(fs::read(root.join(MESSAGE)).unwrap(), first);
+    let expected = u64::from(!matches!(case, Recapture::Same));
+    for health in [done, run(&root, Run).unwrap(), run(&root, Status).unwrap()] {
+        assert_eq!(
+            (health.cycles, health.messages, health.pending),
+            (5, 200, false)
+        );
+        assert_eq!(json!(health)["content_differences"], expected);
+        redacted(&json!(health));
+    }
+    assert!(fs::read(root.join(MESSAGE)).unwrap() == original);
 }
 
 #[test]
@@ -576,9 +593,21 @@ fn priority_orders_preflight_and_publication_with_stable_ties() {
     let link = root.join("bus/messages/beta");
     symlink(root.join("local"), &link).unwrap();
     assert_eq!(run(&root, Once).unwrap_err(), Error::Isolation);
-    assert!(root.join("bus/messages/zeta/2026-01-10").is_dir());
+    assert!(!run(&root, Status).unwrap().pending);
+    assert!(!root.join("bus/messages/zeta").exists());
     assert!(!root.join(MESSAGE).exists());
     fs::remove_file(link).unwrap();
+    // Three observations, the batch, the registry and one message.
+    let at = data["ticks"][0]["at_ms"].as_u64().unwrap();
+    let mut checks = vec![at; 9];
+    checks.push(at + 5000);
+    data["ticks"][0]["checks_ms"] = json!(checks);
+    recording(&root, &data);
+    assert_eq!(run(&root, Once).unwrap_err(), Error::Expired);
+    assert!(root.join("bus/messages/zeta/2026-01-10").is_dir());
+    assert!(!root.join(MESSAGE).exists());
+    data["ticks"][0]["checks_ms"] = json!([]);
+    recording(&root, &data);
     assert_eq!(run(&root, Once).unwrap().messages, 3);
 }
 
@@ -695,26 +724,22 @@ fn interrupted_publication_pins_the_batch_and_retries_without_a_second_message()
     let mut changed = data.clone();
     changed["ticks"][0]["scans"][0]["rows"][0]["text"] = json!("PRIVATE_CHANGED");
     recording(&root, &changed);
-    assert_eq!(run(&root, Run).unwrap_err(), Error::Conflict);
-    assert_eq!(read(&root, "local/progress.json"), checkpoint);
-    recording(&root, &data);
     run(&root, Pause).unwrap();
     assert!(run(&root, Run).unwrap().pending);
     run(&root, Resume).unwrap();
     let done = run(&root, Run).unwrap();
     assert_eq!((done.messages, done.cycles), (1, 1));
     assert!(!done.pending);
-    assert_eq!(fs::read(root.join(MESSAGE)).unwrap(), original);
+    assert!(fs::read(root.join(MESSAGE)).unwrap() == original);
     assert_eq!(
         fs::read_dir(root.join(MESSAGE).parent().unwrap())
             .unwrap()
             .count(),
         1
     );
-    assert_eq!(
-        read(&root, "local/dedupe.json")["retry"]["Fixture A"],
-        json!([])
-    );
+    let mirror = read(&root, "local/dedupe.json");
+    assert_eq!(mirror["retry"], json!({}));
+    assert_eq!(mirror, checkpoint[2]["pending"]["next"]["dedupe"]);
 }
 
 #[test]
@@ -740,6 +765,151 @@ fn paused_once_recovers_only_a_manual_intent() {
 }
 
 #[test]
+fn pending_gap_and_messages_survive_a_shortened_scan() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    data["ticks"].as_array_mut().unwrap().truncate(1);
+    let tick = &mut data["ticks"][0];
+    let at = tick["at_ms"].as_u64().unwrap();
+    let row = tick["scans"][0]["rows"][0].clone();
+    tick["scans"][0]["rows"] = json!(vec![row; 101]);
+    tick["checks_ms"] = json!([at, at, at, at + 5000]);
+    recording(&root, &data);
+    assert_eq!(run(&root, Run).unwrap_err(), Error::Expired);
+    assert!(run(&root, Status).unwrap().pending);
+    let saved = read(&root, "local/progress.json");
+    assert_eq!(saved[2]["pending"]["gaps"]["alpha"], true);
+    assert_eq!(
+        saved[2]["pending"]["messages"].as_array().unwrap().len(),
+        100
+    );
+    data["ticks"][0]["checks_ms"] = json!([]);
+    data["ticks"][0]["scans"][0]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    recording(&root, &data);
+    let done = run(&root, Run).unwrap();
+    assert_eq!((done.truncated, done.messages, done.cycles), (1, 100, 1));
+    assert_eq!(
+        read(&root, "bus/status/relay.json")["truncated_last_cycle"],
+        1
+    );
+    assert_eq!(run(&root, Status).unwrap().truncated, 1);
+}
+
+#[test]
+fn replay_after_each_publication_boundary_never_replans() {
+    // Expire before registry, message, mirror, heartbeat and final checkpoint.
+    for samples in [3, 5, 7, 9, 11] {
+        let (_tmp, root) = setup();
+        let mut data = read(&root, INPUT);
+        data["ticks"].as_array_mut().unwrap().truncate(1);
+        let at = data["ticks"][0]["at_ms"].as_u64().unwrap();
+        let mut checks = vec![at; samples];
+        checks.push(at + 5000);
+        data["ticks"][0]["checks_ms"] = json!(checks);
+        recording(&root, &data);
+        assert_eq!(run(&root, Once).unwrap_err(), Error::Expired);
+        assert!(run(&root, Status).unwrap().pending);
+        data["ticks"][0]["checks_ms"] = json!([]);
+        data["ticks"][0]["scans"][0]["rows"] = json!([]);
+        recording(&root, &data);
+        for _ in 0..2 {
+            let h = run(&root, Run).unwrap();
+            assert_eq!((h.cycles, h.messages, h.pending), (1, 1, false));
+            assert!(root.join(MESSAGE).exists());
+            assert_eq!(
+                fs::read_dir(root.join(MESSAGE).parent().unwrap())
+                    .unwrap()
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn interrupted_between_messages_keeps_the_original_second_row() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    data["ticks"].as_array_mut().unwrap().truncate(1);
+    let tick = &mut data["ticks"][0];
+    let at = tick["at_ms"].as_u64().unwrap();
+    let row = tick["scans"][0]["rows"][0].clone();
+    tick["scans"][0]["rows"] = json!([row, row]);
+    let mut checks = vec![at; 7];
+    checks.push(at + 5000);
+    tick["checks_ms"] = json!(checks);
+    recording(&root, &data);
+    assert_eq!(run(&root, Once).unwrap_err(), Error::Expired);
+    let first = fs::read(root.join(MESSAGE)).unwrap();
+    let second = root.join("bus/messages/alpha/2026-01-10/114000-7e9b4bcb.json");
+    assert!(!second.exists());
+    data["ticks"][0]["checks_ms"] = json!([]);
+    data["ticks"][0]["scans"][0]["rows"][1]["text"] = json!("PRIVATE_CHANGED");
+    recording(&root, &data);
+    assert_eq!(run(&root, Once).unwrap().messages, 2);
+    assert!(fs::read(root.join(MESSAGE)).unwrap() == first);
+    assert!(
+        serde_json::from_slice::<Value>(&fs::read(&second).unwrap()).unwrap()["message"]["text"]
+            == row["text"]
+    );
+    assert_eq!(run(&root, Run).unwrap().messages, 2);
+}
+
+#[test]
+fn obstruction_before_and_after_intent_never_overwrites_foreign_bytes() {
+    for pending in [false, true] {
+        let (_tmp, root) = setup();
+        let mut data = read(&root, INPUT);
+        data["ticks"].as_array_mut().unwrap().truncate(1);
+        recording(&root, &data);
+        run(&root, Resume).unwrap();
+        if pending {
+            let at = data["ticks"][0]["at_ms"].as_u64().unwrap();
+            data["ticks"][0]["checks_ms"] = json!([at, at, at, at + 5000]);
+            recording(&root, &data);
+            assert_eq!(run(&root, Once).unwrap_err(), Error::Expired);
+            data["ticks"][0]["checks_ms"] = json!([]);
+            recording(&root, &data);
+        }
+        let dest = root.join(MESSAGE);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let reference: Value = serde_json::from_slice(include_bytes!(
+            "../../../tests/fixtures/io/kakao/bus/messages/alpha/2026-01-10/114000-2a53a97b.json"
+        ))
+        .unwrap();
+        let mut cases = vec![("invalid".to_owned(), Error::UnreadableMessage)];
+        for (field, replacement) in [
+            ("id", format!("sha256:2a53a97b{}", "f".repeat(56))),
+            ("sent_at", "2026-01-10T11:40:01+09:00".into()),
+            ("chat", "different".into()),
+            ("room_slug", "different".into()),
+        ] {
+            let mut foreign = reference.clone();
+            foreign["message"][field] = json!(replacement);
+            cases.push((foreign.to_string(), Error::MessageIdentity));
+        }
+        for (bytes, expected) in cases {
+            fs::write(&dest, &bytes).unwrap();
+            let err = run(&root, Once).unwrap_err();
+            assert_eq!(err, expected);
+            assert!(!err.advice().is_empty());
+            assert_eq!(run(&root, Status).unwrap().pending, pending);
+            assert!(fs::read_to_string(&dest).unwrap() == bytes);
+            fs::remove_file(&dest).unwrap();
+        }
+        symlink(root.join(INPUT), &dest).unwrap();
+        assert_eq!(run(&root, Once).unwrap_err(), Error::Isolation);
+        assert_eq!(run(&root, Status).unwrap().pending, pending);
+        fs::remove_file(&dest).unwrap();
+        let h = run(&root, Once).unwrap();
+        assert_eq!((h.messages, h.pending), (1, false));
+    }
+}
+
+#[test]
 fn a_failed_destination_is_retryable_and_never_writes_through_a_link() {
     let (_tmp, root) = setup();
     let other = tempfile::tempdir().unwrap();
@@ -748,7 +918,7 @@ fn a_failed_destination_is_retryable_and_never_writes_through_a_link() {
     symlink(other.path(), &link).unwrap();
     assert_eq!(run(&root, Once).unwrap_err(), Error::Isolation);
     assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
-    assert!(run(&root, Status).unwrap().pending);
+    assert!(!run(&root, Status).unwrap().pending);
     fs::remove_file(link).unwrap();
     let health = run(&root, Once).unwrap();
     assert!(!health.pending);

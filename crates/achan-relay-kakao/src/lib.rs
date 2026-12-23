@@ -39,6 +39,8 @@ pub enum Error {
     Binding,
     Storage,
     Conflict,
+    UnreadableMessage,
+    MessageIdentity,
     NonCanonical,
     MissingDirectory,
     Marker,
@@ -105,6 +107,14 @@ impl Error {
             Storage => (
                 "storage",
                 "Local storage failed. Check space and permissions, then retry the same recording.",
+            ),
+            UnreadableMessage => (
+                "unreadable_message",
+                "Unreadable message destination. Restore a readable message file or move the obstruction aside before retrying.",
+            ),
+            MessageIdentity => (
+                "message_identity",
+                "Message identity mismatch. Verify the room, full ID and sent time, then restore the correct destination before retrying.",
             ),
             Conflict => (
                 "conflict",

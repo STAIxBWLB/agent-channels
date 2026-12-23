@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use unicode_normalization::UnicodeNormalization;
 
-const WINDOW: usize = 100;
+pub(crate) const WINDOW: usize = 100;
 const HISTORY: usize = 200;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -29,7 +29,6 @@ pub(crate) struct Event {
     pub day: String,
     pub name: String,
     pub envelope: Value,
-    pub expanded_from: Option<String>,
     pub sent_at: String,
 }
 
@@ -162,7 +161,6 @@ pub(crate) fn normalize(
             name: format!("{}-{}.json", sent.format("%H%M%S"), &hash[..8]),
             hash,
             envelope,
-            expanded_from: whole.map(|_| row.text.clone()),
             sent_at: row.sent_at.clone(),
         });
     }

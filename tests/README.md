@@ -919,35 +919,47 @@ local time or `{"mode":"interval","seconds":60}`. Preflight retries
 back off from one minute to fifteen. Room, schedule or binding changes
 require a separate fixture.
 
-Each read uses the newest 100 rows. Repeated bubbles get occurrence
-numbers within each day in the window. The same legacy message ID on
-a later, exact date can publish again in that day's directory. A shifted
-estimated date alone cannot establish a new occurrence. After ring
-eviction a recapture keeps the first immutable envelope and adds no
-message. An earlier valid `captured_at` and a changed boolean
-`sent_at_estimated` are allowed. The room, sender, message ID, sent time
-and other fields must still match.
+### Commit and recover a recorded cycle
 
-Expansion uses the preview ID. A late expansion preserves a previously
-filed matching preview marked `text_truncated`. If the expansion came
-first and a later attempt fails, the relay verifies the preview and
-the stored envelope together against a digest in `local/progress.json`.
-It retains these digests at the room's high-water time until that time
-advances. A missing proof (including an older checkpoint) or altered
-content returns `conflict` and leaves the original file untouched.
+Each scan uses the newest 100 rows. Repeated bubbles get occurrence
+numbers within each day in the window. Expansion keeps the preview ID.
+An exact later date can file that ID again in a separate directory.
+An estimated date shift alone cannot establish another occurrence.
+The checkpoint keeps 200 recent hashes per room, their filing dates,
+high-water times and retry exceptions. A completed scan remembers IDs
+suppressed below the mark. The legacy `local/dedupe.json` mirror keeps
+its original format.
 
-A clipped window or missing overlap can raise `truncated_last_cycle`.
-The checkpoint keeps
-200 recent hashes per room, high-water timestamps and retry exceptions.
-A completed scan also remembers IDs suppressed below the high-water
-mark. A later estimate above the mark cannot republish a retained ID.
-`local/progress.json` tracks filed days separately from the legacy
-`local/dedupe.json` mirror. It pins the batch and prior retry list
-before publication and commits progress last. Replaying a pending ID
-cannot grant a retry to an older row with the same hash. After an
-interrupted publication, restore the original recording, verify the
-target and retry the same tick. The batch fingerprint must match exactly.
-All temporary files are staged in their destination directories.
+Under the session lock, the relay checks the observations and all
+destinations before saving a batch. A link, unreadable message or
+conflicting identity stops the attempt before it can leave a pending
+batch. The private v2 `local/progress.json` checkpoint contains message
+bodies while a batch is pending. Keep it with the isolated fixture.
+Use a fresh fixture for this version of the unreleased role.
+
+The checkpoint pins the envelopes, relative destinations, gap flag
+for each managed room and complete success state before publication.
+The relay then writes the registry, immutable messages, dedupe mirror
+and heartbeat. The final atomic checkpoint commits the success state.
+Temporary files stay in their destination directories.
+
+For recovery, keep the same tick, schedule and room bindings. Supply
+fresh, valid observations and retry the interrupted action. The relay
+rechecks the session, targets and clock before writing. It publishes
+the saved batch even if rows have changed or disappeared. Removing a
+clipped row cannot hide the original gap in `truncated_last_cycle`.
+If a destination becomes obstructed after the checkpoint, preserve
+the obstruction separately, restore the correct destination and retry.
+A paused schedule keeps sending heartbeats locally until resumed.
+
+A readable envelope at the destination with matching full ID, room
+name, slug and sent time is already filed. Its first bytes stay intact
+and its hash returns to the ring. The cumulative `content_differences`
+count in CLI health and status includes observations that differ from
+the first record beyond `captured_at`, including altered text, expansion
+and estimate changes. This count does not indicate which version is
+correct. Message content stays out of diagnostics and the bus heartbeat
+keeps its existing fields.
 
 The [cycle tests](../crates/achan-relay-kakao/tests/cycles.rs) use the
 unchanged portable reader and cover lock contention, backoff, pause,

@@ -36,6 +36,7 @@ pub struct Health {
     pub last_cycle_finished: Option<String>,
     pub cycles: u64,
     pub messages: u64,
+    pub content_differences: u64,
     pub failed_rooms: usize,
     pub truncated: usize,
     pub schedule_due: bool,
@@ -91,14 +92,9 @@ fn time(ms: u64) -> Result<String> {
 }
 
 impl Runtime {
-    fn managed_rooms(&self) -> Vec<(usize, &Room)> {
-        let mut rooms: Vec<_> = self
-            .rooms
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.managed)
-            .collect();
-        rooms.sort_by_key(|(_, room)| match room.priority.as_str() {
+    fn managed_rooms(&self) -> Vec<&Room> {
+        let mut rooms: Vec<_> = self.rooms.iter().filter(|r| r.managed).collect();
+        rooms.sort_by_key(|room| match room.priority.as_str() {
             "high" => 0,
             "medium" => 1,
             _ => 2,
@@ -227,7 +223,7 @@ fn preflight(
     let mut selection = Selection(Vec::new());
     let mut first = None;
     let mut failed = Vec::new();
-    for (_, room) in config.managed_rooms() {
+    for room in config.managed_rooms() {
         let mut observe = || {
             let scan = tick.scan(room)?;
             let target = Target {
@@ -255,20 +251,96 @@ fn preflight(
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Publication {
+    destination: String,
+    envelope: Value,
+    existing: bool,
+    different: bool,
+}
+
+fn differs(first: &Value, observed: &Value) -> bool {
+    let mut normalized = first.clone();
+    normalized["message"]["captured_at"] = observed["message"]["captured_at"].clone();
+    normalized != *observed
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Intent {
     at_ms: u64,
     manual: bool,
-    digest: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    prior_retry: BTreeMap<String, Vec<String>>,
+    gaps: BTreeMap<String, bool>,
+    messages: Vec<Publication>,
+    next: Box<Progress>,
 }
 
-// Commit the retry set and the exact batch identity together BEFORE any
-// output. A single atomic replacement after publication advances the claim,
-// ring, watermarks and heartbeat. Restart replays only that same batch.
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+impl Intent {
+    // A checksum detects damage, not authority. Reconstruct every allowed
+    // relative destination from the pinned identity and the bound registry.
+    fn validate(&self, config: &Runtime, key: &str) -> Result<()> {
+        let captured = time(self.at_ms)?;
+        if self.next.pending.is_some()
+            || self.next.config != key
+            || self.next.health.send_enabled
+            || self.next.health.pending
+            || self.next.last_tick_ms != self.at_ms
+            || self.next.health.last_cycle_finished.as_deref() != Some(captured.as_str())
+            || self.next.blocked.is_some()
+            || !self.next.failures.is_empty()
+            || self.gaps.len() != config.managed_rooms().len()
+            || config
+                .rooms
+                .iter()
+                .any(|r| r.managed && !self.gaps.contains_key(&r.slug))
+            || self.next.health.truncated != self.gaps.values().filter(|v| **v).count()
+            || self.messages.len() > self.gaps.len() * messages::WINDOW
+        {
+            return Err(Error::Checkpoint);
+        }
+        let mut destinations = BTreeSet::new();
+        for item in &self.messages {
+            let msg = &item.envelope["message"];
+            if item.envelope["schema"] != "kakao-msg/v1"
+                || item.envelope["provider"] != "kakao"
+                || item.envelope["kind"] != "message"
+                || msg["captured_at"] != captured
+            {
+                return Err(Error::Checkpoint);
+            }
+            let room = config
+                .rooms
+                .iter()
+                .find(|r| r.managed && msg["room_slug"] == r.slug && msg["chat"] == r.name)
+                .ok_or(Error::Checkpoint)?;
+            let hash = msg["id"]
+                .as_str()
+                .and_then(|id| id.strip_prefix("sha256:"))
+                .filter(|s| {
+                    s.len() == 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+                .ok_or(Error::Checkpoint)?;
+            let sent = crate::bus::timestamp(msg["sent_at"].as_str().ok_or(Error::Checkpoint)?)
+                .map_err(|_| Error::Checkpoint)?;
+            let expected = format!(
+                "messages/{}/{}-{}.json",
+                room.slug,
+                sent.format("%Y-%m-%d/%H%M%S"),
+                &hash[..8]
+            );
+            if item.destination != expected || !destinations.insert(&item.destination) {
+                return Err(Error::Checkpoint);
+            }
+        }
+        Ok(())
+    }
+}
+
+// The committed cursor stays in place until all pinned publications finish.
+#[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(deny_unknown_fields)]
 struct Progress {
     config: String,
@@ -286,10 +358,6 @@ struct Progress {
     // Kept out of the legacy dedupe mirror. At most one day per retained ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     dates: BTreeMap<String, BTreeMap<String, String>>,
-    // The ID authenticates neither the expansion nor its original preview bytes.
-    // Only rows at the watermark can be recaptured after ring eviction.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    expansions: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Progress {
@@ -312,7 +380,7 @@ impl Progress {
         };
         let (version, checksum, state): (String, String, Self) =
             serde_json::from_slice(&bytes).map_err(|_| Error::Checkpoint)?;
-        if version != "achan-relay-progress/v1"
+        if version != "achan-relay-progress/v2"
             || digest(&state)? != checksum
             || state.health.send_enabled
             || state.health.failed_rooms > config.rooms.len()
@@ -332,10 +400,13 @@ impl Progress {
         if state.config != key {
             return Err(Error::Conflict);
         }
+        if let Some(intent) = &state.pending {
+            intent.validate(config, &key)?;
+        }
         Ok(state)
     }
     fn save(&self, session: &Session, guard: &mut impl FnMut() -> Result<()>) -> Result<()> {
-        let bytes = encode(&("achan-relay-progress/v1", digest(self)?, self))?;
+        let bytes = encode(&("achan-relay-progress/v2", digest(self)?, self))?;
         session.put(&session.local().join("progress.json"), &bytes, false, guard)
     }
     fn update_failures(
@@ -355,7 +426,7 @@ impl Progress {
                 .iter()
                 .any(|room| room.managed && &room.slug == slug)
         });
-        for (_, room) in config.managed_rooms() {
+        for room in config.managed_rooms() {
             let slug = &room.slug;
             if manual && !tick.scans.iter().any(|scan| &scan.slug == slug) {
                 continue;
@@ -455,107 +526,133 @@ impl Relay<'_> {
                 return Err(reason);
             }
         };
-        let captured = time(at)?;
-        // Stage suppressed IDs with the completed cycle only. A pending
-        // replay must still normalize against the original ring.
-        let mut next = state.clone();
-        if let Some(intent) = &state.pending {
-            // Pending hashes are dateless. Replaying with those exceptions
-            // could admit older rows absent from the original batch.
-            next.dedupe.retry.clone_from(&intent.prior_retry);
-        }
-        let mut batch = Vec::new();
-        let mut truncated = 0;
-        // Preserve the config-order fingerprint of existing pending batches.
-        let mut ranges = vec![0..0; self.config.rooms.len()];
-        for (index, room) in self.config.managed_rooms() {
-            let rows = &tick.scan(room)?.rows;
-            let (events, gap) = messages::normalize(
-                &room.name,
-                &room.slug,
-                &captured,
-                rows,
-                &mut next.dedupe,
-                state.dates.get(&room.name),
-            )?;
-            truncated += usize::from(gap);
-            let start = batch.len();
-            batch.extend(events.into_iter().map(|event| (room, event)));
-            ranges[index] = start..batch.len();
-        }
-        let fingerprint = digest(
-            &ranges
-                .into_iter()
-                .flatten()
-                .map(|i| &batch[i].1.envelope)
-                .collect::<Vec<_>>(),
-        )?;
         let mut guard = || selection.check(clock);
-        if let Some(pending) = &state.pending {
-            if pending.at_ms != at || pending.digest != fingerprint {
-                return Err(Error::Conflict);
-            }
-            // Clear the pinned retries only as each publication succeeds.
-            next.dedupe.retry.clone_from(&state.dedupe.retry);
-        } else {
-            let mut intent = state.clone();
-            intent.pending = Some(Intent {
-                at_ms: at,
-                manual,
-                digest: fingerprint,
-                prior_retry: state.dedupe.retry.clone(),
-            });
-            intent.health.pending = true;
-            for (room, event) in &batch {
-                messages::record(&mut intent.dedupe, &room.name, event, false)?;
-            }
-            intent.save(session, &mut guard)?;
+        if state.pending.is_none() {
+            let mut pinned = state.clone();
+            let intent = pinned.plan(self.config, tick, manual, session)?;
+            pinned.pending = Some(intent);
+            pinned.health.pending = true;
+            pinned.save(session, &mut guard)?;
+            *state = pinned;
         }
 
-        let rooms = json!({"updated_at":captured,"rooms":self.config.rooms});
+        // The recording still supplies the target and clock checks above.
+        // Never derive publications, gaps or dedupe state from it again.
+        let intent = state.pending.as_ref().ok_or(Error::Checkpoint)?;
+        let mut next = (*intent.next).clone();
+        let rooms = json!({"updated_at":time(at)?,"rooms":self.config.rooms});
         session.put(
             &session.bus().join("rooms/rooms.json"),
             &encode(&rooms)?,
             false,
             &mut guard,
         )?;
-        let mut added = 0;
-        for (room, event) in &batch {
-            let path = session
-                .bus()
-                .join("messages")
-                .join(&room.slug)
-                .join(&event.day)
-                .join(&event.name);
-            let filed =
-                session.put_message(&path, event, state.expansions.get(&room.name), &mut guard)?;
-            let previous = next.dedupe.high_water.get(&room.name).cloned();
-            messages::record(&mut next.dedupe, &room.name, event, true)?;
-            let mark = &next.dedupe.high_water[&room.name];
-            if previous.as_ref() != Some(mark) {
-                next.expansions.remove(&room.name);
-            }
-            if filed {
-                added += 1;
-                if mark == &event.sent_at
-                    && let Some(preview) = &event.expanded_from
-                {
-                    next.expansions
-                        .entry(room.name.clone())
-                        .or_default()
-                        .insert(digest(&(preview, &event.envelope))?);
+        for item in &intent.messages {
+            let path = session.bus().join(&item.destination);
+            if let Some(prior) = session.existing_message(&path, &item.envelope)? {
+                // Exact bytes from a partial publication are already counted
+                // by the saved plan. A different first capture wins as well.
+                if !item.existing && prior != item.envelope {
+                    next.health.messages = next
+                        .health
+                        .messages
+                        .checked_sub(1)
+                        .ok_or(Error::Checkpoint)?;
                 }
+                if !item.different && differs(&prior, &item.envelope) {
+                    next.health.content_differences = next
+                        .health
+                        .content_differences
+                        .checked_add(1)
+                        .ok_or(Error::Checkpoint)?;
+                }
+            } else {
+                session.put(&path, &encode(&item.envelope)?, true, &mut guard)?;
             }
-            next.dates
-                .entry(room.name.clone())
-                .or_default()
-                .entry(event.hash.clone())
-                .and_modify(|day| {
-                    if *day < event.day {
-                        day.clone_from(&event.day);
-                    }
-                })
-                .or_insert_with(|| event.day.clone());
+        }
+        session.put(
+            &session.local().join("dedupe.json"),
+            &encode(&next.dedupe)?,
+            false,
+            &mut guard,
+        )?;
+        // Pause and heartbeat controls may have advanced during recovery.
+        next.claims.paused = state.claims.paused;
+        next.last_tick_ms = next.last_tick_ms.max(state.last_tick_ms);
+        next.heartbeat(schedule, next.last_tick_ms)?;
+        next.finish(session, &mut guard)?;
+        *state = next;
+        Ok(state.health.clone())
+    }
+}
+
+impl Progress {
+    fn plan(
+        &mut self,
+        config: &Runtime,
+        tick: &Tick,
+        manual: bool,
+        session: &Session,
+    ) -> Result<Intent> {
+        session.verify_binding()?;
+        session.check_output(&session.bus().join("rooms/rooms.json"))?;
+        session.check_output(&session.bus().join("status/relay.json"))?;
+        session.check_output(&session.local().join("dedupe.json"))?;
+        let at = tick.at_ms;
+        let captured = time(at)?;
+        let mut next = self.clone();
+        let mut gaps = BTreeMap::new();
+        let mut messages = Vec::new();
+        for room in config.managed_rooms() {
+            let (events, gap) = messages::normalize(
+                &room.name,
+                &room.slug,
+                &captured,
+                &tick.scan(room)?.rows,
+                &mut next.dedupe,
+                self.dates.get(&room.name),
+            )?;
+            gaps.insert(room.slug.clone(), gap);
+            for event in events {
+                let destination = format!("messages/{}/{}/{}", room.slug, event.day, event.name);
+                let prior =
+                    session.existing_message(&session.bus().join(&destination), &event.envelope)?;
+                let different = prior.as_ref().is_some_and(|p| differs(p, &event.envelope));
+                if different {
+                    next.health.content_differences = next
+                        .health
+                        .content_differences
+                        .checked_add(1)
+                        .ok_or(Error::Checkpoint)?;
+                }
+                if prior.is_none() {
+                    next.health.messages = next
+                        .health
+                        .messages
+                        .checked_add(1)
+                        .ok_or(Error::Checkpoint)?;
+                }
+                messages::record(&mut self.dedupe, &room.name, &event, false)?;
+                messages::record(&mut next.dedupe, &room.name, &event, true)?;
+                next.dates
+                    .entry(room.name.clone())
+                    .or_default()
+                    .entry(event.hash)
+                    .and_modify(|day| {
+                        if *day < event.day {
+                            day.clone_from(&event.day);
+                        }
+                    })
+                    .or_insert(event.day);
+                messages.push(Publication {
+                    destination,
+                    existing: prior.is_some(),
+                    different,
+                    // Store only the planned recording, never an untrusted
+                    // bus payload. Existing identities always win on disk.
+                    envelope: event.envelope,
+                });
+            }
         }
         for (room, dates) in &mut next.dates {
             dates.retain(|hash, _| {
@@ -565,31 +662,24 @@ impl Relay<'_> {
                     .is_some_and(|ring| ring.contains(hash))
             });
         }
-        // The intent, not the derived dedupe mirror, governs recovery.
-        session.put(
-            &session.local().join("dedupe.json"),
-            &encode(&next.dedupe)?,
-            false,
-            &mut guard,
-        )?;
-        next.pending = None;
-        next.claims.claim(schedule, at, manual)?;
-        next.last_tick_ms = next.last_tick_ms.max(at);
+        next.claims.claim(&config.schedule, at, manual)?;
+        next.last_tick_ms = at;
         next.health.ready = true;
         next.blocked = None;
-        next.update_failures(self.config, tick, manual, &[])?;
-        next.health.truncated = truncated;
+        next.update_failures(config, tick, manual, &[])?;
+        next.health.truncated = gaps.values().filter(|v| **v).count();
         next.health.last_cycle_finished = Some(captured);
         next.health.cycles = next.health.cycles.checked_add(1).ok_or(Error::Checkpoint)?;
-        next.health.messages = next
-            .health
-            .messages
-            .checked_add(added)
-            .ok_or(Error::Checkpoint)?;
-        next.heartbeat(schedule, next.last_tick_ms)?;
-        next.finish(session, &mut guard)?;
-        *state = next;
-        Ok(state.health.clone())
+        next.heartbeat(&config.schedule, at)?;
+        let intent = Intent {
+            at_ms: at,
+            manual,
+            messages,
+            gaps,
+            next: Box::new(next),
+        };
+        intent.validate(config, &self.config)?;
+        Ok(intent)
     }
 }
 
@@ -685,8 +775,7 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
             return Err(e);
         }
     }
-    // Old checkpoints saved only the failure count. Do not turn an
-    // exhausted recording into successful collection after a restart.
+    // Do not turn an exhausted recording into a success after restart.
     if !state.claims.paused && (state.blocked.is_some() || state.health.failed_rooms > 0) {
         return Err(state.blocked.unwrap_or(Error::Driver));
     }

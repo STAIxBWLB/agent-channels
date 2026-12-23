@@ -110,12 +110,34 @@ mod macos {
         assert_eq!(action(&root, "status", 0)["paused"], true);
         let manual = action(&root, "once", 0);
         assert_eq!(manual["messages"], 1);
+        assert_eq!(manual["content_differences"], 0);
         assert_eq!(manual["paused"], true);
         assert_eq!(action(&root, "resume", 0)["paused"], false);
         action(&root, "run", 0);
         assert!(root.join("bus/status/relay.json").is_file());
         let text = invoke(&root, &["relay", "kakao", "status"], 0);
         assert!(text.contains("Messages") && text.contains("Send enabled"));
+        assert!(text.contains("Content differences"));
+    }
+
+    #[test]
+    fn status_counts_content_differences_without_disclosing_the_record() {
+        let (_tmp, root) = isolated();
+        action(&root, "resume", 0);
+        let path = root.join("bus/messages/alpha/2026-01-10/114000-2a53a97b.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut prior: Value = serde_json::from_slice(include_bytes!(
+            "../fixtures/io/kakao/bus/messages/alpha/2026-01-10/114000-2a53a97b.json"
+        ))
+        .unwrap();
+        prior["message"]["text"] = Value::from("PRIVATE_DIFFERENCE");
+        let bytes = serde_json::to_vec_pretty(&prior).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let health = action(&root, "once", 0);
+        assert_eq!(health["messages"], 0);
+        assert_eq!(health["content_differences"], 1);
+        assert_eq!(action(&root, "status", 0)["content_differences"], 1);
+        assert!(fs::read(path).unwrap() == bytes);
     }
 
     #[test]

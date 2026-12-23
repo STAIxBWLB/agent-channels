@@ -43,6 +43,7 @@ pub fn run(root: &Path, action: &Action, report: &mut Report) -> (Value, bool) {
                 ("Ready", "ready"),
                 ("Cycles", "cycles"),
                 ("Messages", "messages"),
+                ("Content differences", "content_differences"),
                 ("Failed rooms", "failed_rooms"),
                 ("Truncated", "truncated"),
                 ("Send enabled", "send_enabled"),

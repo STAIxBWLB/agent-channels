@@ -54,7 +54,7 @@ pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(data))
 }
 
-fn ensure_parent(base: &Path, parent: &Path) -> Result<()> {
+fn check_parent(base: &Path, parent: &Path, create: bool) -> Result<()> {
     let mut dir = base.to_path_buf();
     for part in parent
         .strip_prefix(base)
@@ -68,6 +68,9 @@ fn ensure_parent(base: &Path, parent: &Path) -> Result<()> {
         match child.symlink_metadata() {
             Ok(m) if m.is_dir() => (),
             Err(e) if e.kind() == ErrorKind::NotFound => {
+                if !create {
+                    return Ok(());
+                }
                 fs::create_dir(&child)?;
                 File::open(&dir)?.sync_all()?;
             }
@@ -80,67 +83,42 @@ fn ensure_parent(base: &Path, parent: &Path) -> Result<()> {
 }
 
 impl Session {
-    // Identical bytes belong to this tick (including a resumed publication).
-    // Compare against the original preview if expansion arrived later.
-    pub(crate) fn put_message(
+    // Inspect without creating a directory or following an intermediate link.
+    pub(crate) fn check_output(&self, path: &Path) -> Result<()> {
+        let base = if path.starts_with(self.local()) {
+            self.local()
+        } else {
+            self.bus()
+        };
+        check_parent(base, path.parent().ok_or(Error::Isolation)?, false)?;
+        file_meta(path)?;
+        Ok(())
+    }
+
+    pub(crate) fn existing_message(
         &self,
         path: &Path,
-        event: &crate::messages::Event,
-        expansions: Option<&std::collections::BTreeSet<String>>,
-        guard: &mut impl FnMut() -> Result<()>,
-    ) -> Result<bool> {
-        let envelope = &event.envelope;
-        match self.put(path, &encode(envelope)?, true, guard) {
-            Ok(()) => return Ok(true),
-            Err(Error::Conflict) => (),
-            Err(e) => return Err(e),
-        }
-        self.verify_binding()?;
-        ensure_parent(self.bus(), path.parent().ok_or(Error::Isolation)?)?;
-        let bytes = read(path)?.ok_or(Error::Conflict)?;
-        let prior: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| Error::Conflict)?;
-        let time = |value: &serde_json::Value| {
-            crate::bus::timestamp(value.as_str().ok_or(Error::Conflict)?)
-                .map_err(|_| Error::Conflict)
+        envelope: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>> {
+        let unreadable = |err| match err {
+            Error::Isolation => err,
+            _ => Error::UnreadableMessage,
         };
-        let first = &prior["message"]["captured_at"];
-        let captured = time(first)?;
-        if captured < time(&envelope["message"]["sent_at"])?
-            || captured >= time(&envelope["message"]["captured_at"])?
-        {
-            return Err(Error::Conflict);
+        self.check_output(path).map_err(unreadable)?;
+        let Some(bytes) = read(path).map_err(unreadable)? else {
+            return Ok(None);
+        };
+        let prior: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| Error::UnreadableMessage)?;
+        if !prior["message"].is_object() {
+            return Err(Error::UnreadableMessage);
         }
-        let mut expected = envelope.clone();
-        expected["message"]["captured_at"] = first.clone();
-        let estimated = prior["message"]["sent_at_estimated"]
-            .as_bool()
-            .ok_or(Error::Conflict)?;
-        expected["message"]["sent_at_estimated"] = estimated.into();
-        if prior["message"]["text_truncated"] == true
-            && let Some(preview) = &event.expanded_from
-        {
-            expected["message"]["text"] = preview.clone().into();
-            expected["message"]["text_truncated"] = true.into();
-        } else if expected["message"]["text_truncated"] == true
-            && prior["message"].get("text_truncated").is_none()
-        {
-            // The preview-based ID alone cannot distinguish a genuine
-            // expansion from arbitrary replacement text.
-            let proof = digest(&(&expected["message"]["text"], &prior))?;
-            if !expansions.is_some_and(|saved| saved.contains(&proof)) {
-                return Err(Error::Conflict);
+        for field in ["id", "chat", "room_slug", "sent_at"] {
+            if prior["message"][field] != envelope["message"][field] {
+                return Err(Error::MessageIdentity);
             }
-            expected["message"]
-                .as_object_mut()
-                .ok_or(Error::Conflict)?
-                .remove("text_truncated");
-            expected["message"]["text"] = prior["message"]["text"].clone();
         }
-        if encode(&expected)? != bytes {
-            return Err(Error::Conflict);
-        }
-        Ok(false)
+        Ok(Some(prior))
     }
 
     pub(crate) fn put(
@@ -158,7 +136,7 @@ impl Session {
             self.bus()
         };
         let parent = path.parent().ok_or(Error::Isolation)?;
-        ensure_parent(base, parent)?;
+        check_parent(base, parent, true)?;
         if file_meta(path)?.is_some() {
             if exact(path, bytes)? {
                 return Ok(());
@@ -171,7 +149,7 @@ impl Session {
         temp.write_all(bytes)?;
         temp.as_file().sync_all()?;
         self.verify_binding()?;
-        ensure_parent(base, parent)?;
+        check_parent(base, parent, true)?;
         file_meta(path)?;
         guard()?;
         if immutable {
