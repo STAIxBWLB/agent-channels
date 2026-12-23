@@ -65,17 +65,23 @@ journal without it is refused.
 - An accepted copy raises the record before anything stops. A refused copy never
   changes it.
 - An error at that point that can be repeated (contention, storage or a service call)
-  is returned, and nothing was stopped or written. A takeover does so for every error.
+  is returned, and nothing was stopped. At most new proof was written. A takeover does so for every error.
   A rollback carries any other error, such as a link in place of the relay's state,
   past the stop. It is returned once both relays are stopped with sending off.
 - A completion or an attempt that the gate saw right before or after a start is recorded
   before the command reports success, and may not be gone again.
-- What the send evidence proves is kept from the takeover's own preview on, even if
-  another check refuses the copies at that point. From a refused checkpoint, or one that
-  was not compared, only attempts and matching completion files of recorded sends count.
-  Its own send ids and statuses are not recorded, so the right one can still replace it.
+- Each check takes one reading of the old checkpoint, the completion files and the
+  attempts, and reads each of these files once. It decides, counts and records with that
+  reading alone. A damaged file marks the reading and does not hide the others.
+- Attempts, and matching completion files of recorded sends, are proof whatever the
+  checkpoint says. A command saves new proof before anything can refuse the copies. A
+  first takeover has no journal yet, so its proof is saved with the first record.
+- The checkpoint's own send ids and statuses are recorded only when the same reading was
+  accepted. A refused checkpoint, or one that was not compared, adds nothing, so the
+  right one can still replace it.
 - Send evidence that was damaged or lost before the stop ends in a hold, even if it
-  looks right after the stop.
+  looks right after the stop. The decision is saved before the first stop and survives
+  an interruption. Only a new rollback from `held` judges the evidence again.
 - Every retry passes the gate again. If the new relay moved on after an export, it
   is exported again.
 - After any attempt to start a relay, every error stops both, forces sending off and
@@ -180,6 +186,9 @@ The release smoke test runs it on the packaged bytes.
   counters, a link put in place of a relay directory, or an invented full history.
   [#96](https://github.com/STAIxBWLB/agent-channels/issues/96) must be settled before
   stage 3, the collection cutover.
+- The relay settings, the new relay's state and ledger, and the bus manifest are not part
+  of the one reading per check. A change of these files in the middle of a check is not
+  covered. This also belongs to #96.
 - The old relay's checkpoint is a synthetic format, `achan-relay-checkpoint/v1`. A
   real export must be mapped to it and compared before stage 3.
 - The fake manager models loading, respawn, a busy driver and startup settings. It

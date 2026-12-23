@@ -131,11 +131,10 @@ fn observe(root: &Path) -> Result<Observation> {
         return Err(Error::IdentityUnavailable);
     }
     let marker = root.join(".achan-relay");
-    if marker
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_symlink() || m.is_file() && m.nlink() != 1)
-    {
-        return Err(Error::Isolation);
+    match marker.symlink_metadata() {
+        Ok(m) if m.is_symlink() || m.is_file() && m.nlink() != 1 => return Err(Error::Isolation),
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(Error::Storage),
+        _ => {}
     }
     match exact(&marker, MARKER) {
         Ok(true) => {}
