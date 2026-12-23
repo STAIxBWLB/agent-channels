@@ -7,12 +7,15 @@ use achan_core::io::{
 };
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
 pub(crate) struct Bound {
     root: PathBuf,
     program: RefCell<Option<Program>>,
+    // One command uses one binding per account and operation throughout.
+    pinned: RefCell<BTreeMap<[String; 3], String>>,
 }
 
 impl Bound {
@@ -21,6 +24,7 @@ impl Bound {
             // An unusable root is refused by the reader before any lookup.
             root: root.canonicalize().unwrap_or_else(|_| root.to_owned()),
             program: RefCell::default(),
+            pinned: RefCell::default(),
         }
     }
 
@@ -35,6 +39,15 @@ impl Bound {
             plan.account(),
             plan.operation(),
         )?;
+        let key = [plan.provider(), plan.account(), plan.operation()].map(str::to_owned);
+        let mut pinned = self.pinned.borrow_mut();
+        if pinned
+            .entry(key)
+            .or_insert_with(|| program.identity().to_owned())
+            != program.identity()
+        {
+            return Err(Error::BindingChanged);
+        }
         self.program.replace(Some(program));
         Ok(())
     }

@@ -37,15 +37,16 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
         Query::Read(provider, operation, source, _) => {
             return recorded(
                 read::read(root, provider, operation, source, &transport),
+                bound,
                 report,
             );
         }
         Query::Collect(channel, _) => {
-            return recorded(read::collect(root, channel, &transport), report);
+            return recorded(read::collect(root, channel, &transport), bound, report);
         }
-        Query::Stage(handle) => return recorded(read::stage(root, handle), report),
+        Query::Stage(handle) => return recorded(read::stage(root, handle), false, report),
         Query::Compare(key, _) => {
-            return recorded(read::compare_source(root, key, &transport), report);
+            return recorded(read::compare_source(root, key, &transport), bound, report);
         }
         Query::Kakao(action) => return offline(root, action, report),
         Query::List => None,
@@ -141,7 +142,7 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
     (value, false)
 }
 
-fn recorded(result: read::Result<read::Report>, report: &mut Report) -> (Value, bool) {
+fn recorded(result: read::Result<read::Report>, bound: bool, report: &mut Report) -> (Value, bool) {
     use read::Error::*;
     let (value, failed, reason) = match result {
         Ok(summary) => (json!(summary), !summary.ok, summary.error),
@@ -209,6 +210,12 @@ fn recorded(result: read::Result<read::Report>, report: &mut Report) -> (Value, 
             Some(SessionExpired) => "Check the recorded session status.",
             Some(Disabled | NotDeclared | MissingConfig | Excluded | Delegated | Unsupported) => {
                 "Check the provider capabilities and managed sources."
+            }
+            Some(Timeout | OutputLimit | Runner) if bound => {
+                "Check the bound program. Each page allows 5 seconds, 1 MiB of output, exit code 0 and nothing on stderr."
+            }
+            Some(BindingChanged) => {
+                "The binding changed during the read, so nothing from this source was saved. Check operator/transports.json, then retry."
             }
             Some(Timeout | OutputLimit | Runner) => {
                 "Check the recorded page size and helper limits."

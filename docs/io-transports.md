@@ -41,8 +41,9 @@ resource grant are still checked, before each page and before results are saved.
   refused. The path is never searched for provider tools.
 - `os` and `arch` must match the running `achan` build. Unix only.
 - Telegram requires `"helper": "telegram-helper/v1"`. Others require null.
-- The program must be a native executable or start with `#!/`. The launcher would
-  otherwise pass it to a shell.
+- The program must be a script whose first line is exactly `#!/bin/sh`. Everything
+  else, native executables included, is refused before launch, because the system
+  can hand a file it cannot start to a shell. A live kind needs its own launch path.
 - Kakao, write, send and notification rows make the whole file invalid, even when
   disabled.
 
@@ -51,9 +52,11 @@ resource grant are still checked, before each page and before results are saved.
 | `unbound` | No enabled row, or the program is missing |
 | `unsupported_runtime` | Kind, platform, protocol, helper or program format does not match |
 | `program_digest` | The program differs from its recorded SHA-256 |
+| `binding_changed` | The binding was replaced during the command |
 
 A malformed file reports `invalid`, and an unreadable or linked one `unsafe`. All are refused with zero launches when found before a call. If a binding
-is withdrawn while its program runs, the result is discarded.
+is withdrawn or replaced while its program runs, even by another valid one, the
+result is discarded. One command keeps the binding it first resolved.
 
 ## Program contract
 
@@ -72,6 +75,8 @@ The digest pins the program file only. For a script it does not cover the
 interpreter, modules or anything else the script starts. The launched copy lives
 in a private temporary directory, which another process of the same user could
 still alter before launch. A child that leaves the process group is not stopped.
+If `achan` itself is killed or interrupted, the program can keep running in its own
+process group, and its private copy can stay in the temporary directory.
 A bound program is not sandboxed. Bind only programs you have reviewed.
 
 ## Checks

@@ -18,7 +18,7 @@ pub(super) fn save(path: impl AsRef<Path>, doc: &Value) {
     fs::write(path, serde_json::to_vec(doc).unwrap()).unwrap();
 }
 
-fn recordings() -> PathBuf {
+pub(super) fn recordings() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/io/read")
 }
 

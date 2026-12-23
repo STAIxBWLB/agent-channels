@@ -2,7 +2,7 @@
 //! provider commands and leave a marker file whenever they are launched.
 #![cfg(unix)]
 use super::{
-    read::{case, cases, command, isolated, load, manual, page, report, run, save},
+    read::{case, cases, command, isolated, load, manual, page, recordings, report, run, save},
     *,
 };
 use achan_core::io::{Effect, Provider};
@@ -425,4 +425,108 @@ fn a_bound_collection_replays_without_duplicates() {
     let first = snapshot(f.root());
     assert_eq!(run(f.root(), &collect, 0)["sources"][0]["added"], 0);
     assert_eq!(snapshot(f.root()), first);
+}
+
+#[test]
+fn files_the_system_cannot_start_never_reach_a_shell() {
+    let f = Fixture::new(&case("drive.download"));
+    let effect = format!("\necho launch >> '{}'\n", f.logged("launches").display());
+    let long = format!("#!/{}", "x".repeat(4096));
+    for header in [
+        &b"\x7fELF"[..],
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        long.as_bytes(),
+        b"#!/bin/sh -x",
+        b"#!/bin/sh ",
+        b"#!/usr/bin/env sh",
+        b"",
+    ] {
+        let program = [header, effect.as_bytes()].concat();
+        fs::write(f.root().join(PROGRAM), &program).unwrap();
+        f.bind(&[f.binding(&program)]);
+        f.refused(&f.args(), "unsupported_runtime");
+    }
+    assert_eq!(f.launches(), 0);
+}
+
+#[test]
+fn a_valid_replacement_during_a_read_discards_its_result() {
+    let f = Fixture::new(&case("drive.download"));
+    let collect = ["collect", "all", "--bound"];
+    let mut first = load(f.logged("page"));
+    first["next"] = json!("1");
+    first["complete"] = json!(false);
+    save(f.logged("first"), &first);
+    // The replacement is a complete, valid binding for the same operation.
+    let program = f.root().join(PROGRAM);
+    let binding = f.root().join(FILE);
+    f.program(&format!("/bin/cat '{}'\n# new", f.logged("page").display()));
+    fs::copy(&program, f.logged("new-program")).unwrap();
+    fs::copy(&binding, f.logged("new-binding")).unwrap();
+    // Replace it after the only page, then between two pages.
+    for page in ["page", "first"] {
+        f.program(&format!(
+            "/bin/cp '{}' '{}'\n/bin/cp '{}' '{}'\n/bin/cat '{}'",
+            f.logged("new-program").display(),
+            program.display(),
+            f.logged("new-binding").display(),
+            binding.display(),
+            f.logged(page).display()
+        ));
+        let launches = f.launches();
+        let result = run(f.root(), &collect, 1);
+        assert_eq!(result["error"], "binding_changed", "{page}");
+        assert_eq!(result["launches"], 1);
+        assert_eq!(f.launches(), launches + 1);
+        assert_eq!(result["sources"][0]["handles"], json!([]));
+    }
+    // The next call accepts the replacement as its own binding.
+    assert_eq!(run(f.root(), &collect, 0)["sources"][0]["added"], 1);
+}
+
+#[test]
+fn bound_failures_name_the_program_and_its_limits() {
+    let f = Fixture::new(&case("drive.download"));
+    for body in [
+        "exit 1",
+        "/bin/dd if=/dev/zero bs=1048577 count=1 2>/dev/null",
+        "/bin/sleep 60",
+    ] {
+        f.program(body);
+        let out = achan(f.root()).args(f.args()).output().unwrap();
+        let text = check(out, 1);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(text.contains("Check the bound program"), "{body}");
+        assert!(text.contains("5 seconds"), "{body}");
+        assert!(!text.contains("recorded page"), "{body}");
+    }
+}
+
+#[test]
+fn a_bound_comparison_checks_the_reference_without_writing() {
+    let case = case("drive.download");
+    let f = Fixture::new(&case);
+    let key = f.source["key"].as_str().unwrap();
+    let args = ["compare", "--source", key, "--bound"];
+    let proof = load(recordings().join("proof/drive.json"));
+    let mut reference = json!({"proof":proof,"envelopes":case["envelopes"]});
+    let file = f.root().join("references").join(format!("{key}.json"));
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    save(&file, &reference);
+    let before = snapshot(f.root());
+    let result = run(f.root(), &args, 0);
+    assert_eq!(result["launches"], 1);
+    assert_eq!(result["sources"][0]["handles"], proof["handles"]);
+    assert_eq!(result["sources"][0]["added"], 0);
+    assert_eq!(snapshot(f.root()), before);
+    assert_eq!(f.launches(), 1);
+
+    reference["proof"]["handles"][0] = json!("PRIVATE_TAMPERED");
+    save(&file, &reference);
+    let before = snapshot(f.root());
+    let result = run(f.root(), &args, 1);
+    assert_eq!(result["error"], "mismatch");
+    assert_eq!(result["launches"], 1);
+    assert_eq!(snapshot(f.root()), before);
 }

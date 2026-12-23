@@ -8,7 +8,7 @@ use crate::{
     signature::read_once,
     workspace::{check_path, single},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -37,7 +37,7 @@ struct Bindings {
     transports: Vec<Binding>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
     provider: String,
@@ -49,7 +49,7 @@ struct Binding {
     runtime: Runtime,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Runtime {
     // Only "fixture" exists. A live kind needs its own acceptance first.
@@ -89,9 +89,15 @@ impl Runtime {
 #[derive(Debug)]
 pub struct Program {
     dir: tempfile::TempDir,
+    identity: String,
 }
 
 impl Program {
+    /// Digest of the complete binding row, including the program's SHA-256.
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+
     pub fn path(&self) -> PathBuf {
         self.dir.path().join("transport")
     }
@@ -106,17 +112,10 @@ fn present(path: &Path) -> Result<()> {
     }
 }
 
-// The platform launcher hands a file without a known header to a shell.
-fn executable(bytes: &[u8]) -> bool {
-    [
-        &b"#!/"[..],
-        b"\x7fELF",
-        b"\xcf\xfa\xed\xfe",
-        b"\xca\xfe\xba\xbe",
-    ]
-    .iter()
-    .any(|magic| bytes.starts_with(magic))
-}
+// Process launch can hand a file the system refuses to start to /bin/sh.
+// Fixtures are therefore plain sh scripts, checked by their whole first line.
+// A live kind needs its own launch path.
+const HEADER: &[u8] = b"#!/bin/sh\n";
 
 /// Resolve the only enabled binding for this exact provider, account and
 /// operation. Nothing is launched here, and every refusal precedes a launch.
@@ -152,15 +151,15 @@ pub fn resolve(root: &Path, provider: &str, account: &str, operation: &str) -> R
     if format!("{:x}", Sha256::digest(&bytes)) != binding.sha256 {
         return Err(Refusal::Digest);
     }
-    if !executable(&bytes) {
+    if !bytes.starts_with(HEADER) {
         return Err(Refusal::Runtime);
     }
-    snapshot(&bytes)
+    snapshot(&bytes, compare::digest(binding))
 }
 
-fn snapshot(bytes: &[u8]) -> Result<Program> {
+fn snapshot(bytes: &[u8], identity: String) -> Result<Program> {
     let dir = tempfile::tempdir().map_err(|_| Refusal::Unsafe)?;
-    let program = Program { dir };
+    let program = Program { dir, identity };
     fs::write(program.path(), bytes).map_err(|_| Refusal::Unsafe)?;
     #[cfg(unix)]
     {

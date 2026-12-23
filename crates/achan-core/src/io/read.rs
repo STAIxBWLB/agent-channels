@@ -50,6 +50,7 @@ pub enum Error {
     Unbound,
     UnsupportedRuntime,
     ProgramDigest,
+    BindingChanged,
 }
 
 impl From<transport::Refusal> for Error {
