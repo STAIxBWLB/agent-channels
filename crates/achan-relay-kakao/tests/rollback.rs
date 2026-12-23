@@ -3417,7 +3417,8 @@ fn pinned() -> Rehearsal {
 
 #[test]
 fn gate_holds_for_another_pinned_batch_at_the_same_counters() {
-    let changes: [(&str, fn(&mut Progress)); 3] = [
+    type Change = fn(&mut Progress);
+    let changes: [(&str, Change); 3] = [
         ("messages", |s| s.health.messages += 1),
         ("batch", |s| {
             let intent = s.pending.as_mut().unwrap();
