@@ -15,6 +15,7 @@ pub use workspace::{Report, Workspace};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Config,
+    MissingWorkspaceConfig,
     NonAsciiPath(&'static str),
     DropPath {
         channel: String,
@@ -39,10 +40,10 @@ pub enum Error {
 }
 
 impl Error {
-    /// Only a missing workspace root or config file is a configuration error.
+    /// Distinguish a missing workspace root or config file from other I/O failures.
     pub fn workspace_access(error: std::io::Error) -> Self {
         match error.kind() {
-            std::io::ErrorKind::NotFound => Self::Config,
+            std::io::ErrorKind::NotFound => Self::MissingWorkspaceConfig,
             _ => Self::Io,
         }
     }

@@ -55,7 +55,10 @@ impl From<crate::Error> for Error {
     fn from(error: crate::Error) -> Self {
         use crate::Error as Intake;
         match error {
-            Intake::Config | Intake::NonAsciiPath(_) | Intake::DropPath { .. } => InvalidConfig,
+            Intake::Config
+            | Intake::MissingWorkspaceConfig
+            | Intake::NonAsciiPath(_)
+            | Intake::DropPath { .. } => InvalidConfig,
             Intake::Io | Intake::DropPathIo { .. } => Storage,
             Intake::Input => InvalidInput,
             Intake::Channel => InvalidChannel,
