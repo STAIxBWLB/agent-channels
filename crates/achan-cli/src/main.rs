@@ -473,6 +473,7 @@ fn drop_field(channel: &str, index: usize) -> String {
 
 fn reason(error: Error) -> String {
     match error {
+        Error::MissingWorkspaceConfig => "workspace.config.yaml not found, run from the workspace root or pass --workspace",
         Error::Config => "invalid workspace configuration, check workspace.config.yaml",
         Error::NonAsciiPath(field) => {
             return format!(
@@ -673,7 +674,7 @@ fn main() -> ExitCode {
             },
         );
     }
-    let workspace = || Workspace::load(&args.workspace);
+    let workspace = || read_workspace(&args.workspace);
     let (result, failed) = match cmd {
         #[cfg(all(feature = "relay", target_os = "macos"))]
         Some(Command::Relay {
@@ -779,6 +780,7 @@ fn main() -> ExitCode {
                                 "Invalid channel drop path. With owner_requests enabled, {rule}."
                             )
                         }
+                        Error::MissingWorkspaceConfig => reason(Error::Config),
                         other => reason(other),
                     };
                     (code, message)

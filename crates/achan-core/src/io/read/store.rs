@@ -968,9 +968,10 @@ pub fn stage(root: &Path, handle: &str) -> Result<Report> {
         .map_err(|e| {
             recheck.unwrap_or(match e {
                 crate::Error::Io => Error::Storage,
-                crate::Error::Input | crate::Error::Config | crate::Error::Channel => {
-                    Error::Invalid
-                }
+                crate::Error::Input
+                | crate::Error::Config
+                | crate::Error::MissingWorkspaceConfig
+                | crate::Error::Channel => Error::Invalid,
                 crate::Error::Manifest | crate::Error::Receipt | crate::Error::Cursor => {
                     Error::Digest
                 }

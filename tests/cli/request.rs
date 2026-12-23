@@ -321,10 +321,13 @@ fn status_requires_verified_exact_content_and_shares_intake_replay_history() {
 }
 
 #[test]
-fn missing_workspace_or_config_points_to_the_config_for_all_commands() {
+fn workspace_config_diagnostics_preserve_request_refusals() {
     let dir = tempfile::tempdir().unwrap();
-    let expected = "invalid workspace configuration, check workspace.config.yaml";
-    for root in ["missing", "."] {
+    let config = dir.path().join("workspace.config.yaml");
+    let missing =
+        "workspace.config.yaml not found, run from the workspace root or pass --workspace";
+    let invalid = "invalid workspace configuration, check workspace.config.yaml";
+    let verify = |root: &str, expected: &str| {
         let run = |args: &[&str]| {
             achan(dir.path())
                 .args(["--workspace", root])
@@ -332,27 +335,44 @@ fn missing_workspace_or_config_points_to_the_config_for_all_commands() {
                 .output()
                 .unwrap()
         };
+        for action in ["intake", "status"] {
+            let out = run(&["request", action, FILE, "--json"]);
+            assert!(out.stderr.is_empty());
+            assert_eq!(
+                check(out, 1),
+                concat!(
+                    r#"{"error":"invalid workspace configuration, check workspace.config.yaml","ok":false,"reason":"configuration"}"#,
+                    "\n"
+                )
+            );
+        }
         for (args, code) in [
             (&["doctor", "--json"][..], 1),
+            (&["doctor", "--receipts", "--json"], 1),
             (&["status", "--json"], 0),
             (&["status", "--channels", "--json"], 0),
-            (&["request", "intake", FILE, "--json"], 1),
-            (&["request", "status", FILE, "--json"], 1),
         ] {
             let text = check(run(args), code);
             let result: Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(result["ok"], false);
-            assert_eq!(result["error"], expected);
-            if args[0] == "request" {
-                assert_eq!(result["reason"], "configuration");
-            }
+            assert_eq!(result, json!({"ok":false, "error":expected}));
         }
         let out = run(&["drop", "import", SECRET, "--channel", "incoming"]);
         let message = String::from_utf8_lossy(&out.stderr);
-        assert!(message.contains("invalid workspace configuration"));
-        assert!(message.contains("workspace.config.yaml"));
+        assert_eq!(
+            message.split_whitespace().collect::<Vec<_>>().join(" "),
+            format!("achan: command failed: {expected}")
+        );
         assert!(check(out, 1).is_empty());
-        assert!(snapshot(dir.path()).is_empty());
+    };
+    verify("private-missing-root", missing);
+    verify(".", missing);
+    assert!(snapshot(dir.path()).is_empty());
+    fs::create_dir(&config).unwrap();
+    verify(".", invalid);
+    fs::remove_dir(&config).unwrap();
+    for contents in ["inbox: [", "inbox: {root: inbox, channels: {}}"] {
+        fs::write(&config, contents).unwrap();
+        verify(".", invalid);
     }
 }
 

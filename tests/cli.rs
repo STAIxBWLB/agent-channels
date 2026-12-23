@@ -1000,7 +1000,7 @@ fn historical_receipt_diagnostics_count_each_row_without_disclosure() {
     let before = snapshot(root);
     assert_eq!(
         diagnose(1),
-        json!({"ok":false, "error":"invalid workspace configuration, check workspace.config.yaml"})
+        json!({"ok":false, "error":"workspace.config.yaml not found, run from the workspace root or pass --workspace"})
     );
     assert_eq!(before, snapshot(root));
 }

@@ -132,7 +132,8 @@ impl Provider {
 impl Config {
     pub fn load(root: &Path) -> Result<Self> {
         let root = root.canonicalize().map_err(Error::workspace_access)?;
-        let mut main = document(&root.join("workspace.config.yaml"))?.ok_or(Error::Config)?;
+        let mut main =
+            document(&root.join("workspace.config.yaml"))?.ok_or(Error::MissingWorkspaceConfig)?;
         let (providers, io) = section(&root, &mut main, "io", "providers")?;
         let (inbox_channels, inbox) = section(&root, &mut main, "inbox", "channels")?;
         let (managed, channels) = section(&root, &mut main, "channels", "managed")?;
