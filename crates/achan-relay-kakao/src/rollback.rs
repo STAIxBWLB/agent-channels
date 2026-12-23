@@ -437,13 +437,18 @@ impl ServiceManager for FakeManager {
     fn status(&self, role: Role) -> Result<Status> {
         let mut services = Services::load(&self.root)?;
         let service = services.role(role);
+        // A running achan reads its switch again for every request.
+        let queue = role == Role::Achan
+            && service.running
+            && match self.root.queue_on() {
+                Err(Error::Storage) => return Err(Error::Storage),
+                on => on.unwrap_or(true),
+            };
         Ok(Status {
             loaded: service.loaded,
             running: service.running,
             driver_active: service.driver_active,
-            // A running achan reads the switch again for every request.
-            sending: service.sending
-                || role == Role::Achan && service.running && self.root.queue_on().unwrap_or(true),
+            sending: service.sending || queue,
             always_respawns: service.respawn == Respawn::Always,
             trusted: self.trusted(service)?,
         })
@@ -1219,7 +1224,11 @@ impl Gate {
             self.locks = Some([lock("relay/local")?, lock("relay/bus")?]);
         }
         // Damaged or older state is held later. It is not rewritten here.
-        let ready = self.relay_ready();
+        // A failed read must not hide the operator's pause.
+        let ready = match self.relay_ready() {
+            Err(Stop::Fail(error)) => return Err(error),
+            ready => ready,
+        };
         // Under the locks no operator can change the pause any more. Read it
         // before the gate sets its own. A later resume is a new choice.
         if self.journal.resumed
@@ -1238,6 +1247,10 @@ impl Gate {
                     let done = execute(&self.root.relay(), Some(&session), RelayAction::Pause);
                     self.locks = Some(session.release());
                     return done.map(|_| ());
+                }
+                Err((error @ (Error::Busy | Error::Storage), locks)) => {
+                    self.locks = Some(locks);
+                    return Err(error);
                 }
                 Err((_, locks)) => locks,
             });
@@ -1623,10 +1636,16 @@ fn takeover_checked(
         Phase::TakingOver => {}
         _ => return Err(Error::Conflict),
     }
-    // What is accepted now must not go back while the services stop.
-    match gate.compare(Role::Achan) {
-        // An unreadable attempt is held below, once both have stopped.
-        Ok((_, evidence)) => drop(gate.raise(&evidence)),
+    // What is accepted now must not go back while the services stop. Without
+    // a record of it nothing is stopped.
+    let seen = gate.compare(Role::Achan).and_then(|(_, evidence)| {
+        let raised = gate.raise(&evidence);
+        raised.map_err(because("send_evidence"))
+    });
+    match seen {
+        Ok(()) => {}
+        Err(Stop::Fail(error)) => return Err(error),
+        // Damage is held below, once both have stopped.
         // No journal without a record.
         Err(_) if gate.journal.record.is_none() => return Err(Error::Blocked),
         Err(_) => {}

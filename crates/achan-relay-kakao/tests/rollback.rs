@@ -2558,6 +2558,7 @@ fn gate_repeats_a_takeover_after_a_failed_read() {
         SERVICES,
         "programs/achan",
         "relay/bus/outbox/done/maybe.json",
+        PROGRESS,
     ] {
         let (mut r, _) = Command::Second.story();
         set(
@@ -2578,4 +2579,50 @@ fn gate_repeats_a_takeover_after_a_failed_read() {
         let found = takeover(&r.root, &mut r.manager).unwrap();
         assert_eq!(found.phase, Phase::Active, "{file}");
     }
+}
+
+#[test]
+fn gate_loses_nothing_to_a_failed_read_before_or_during_a_stop() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path, bits| {
+        fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+    };
+    // The operator's pause is behind an unreadable file when the locks are taken.
+    let (mut r, _) = Command::Rollback.story();
+    run(&r.path("relay"), RelayAction::Pause).unwrap();
+    let path = r.path(PROGRESS);
+    let result = rollback_checked(&r.root, &mut r.manager, &mut |step| {
+        match step {
+            "journal" => mode(&path, 0o000),
+            // Readable again before the copies are compared.
+            "sending_off" => mode(&path, 0o600),
+            _ => {}
+        }
+        Ok(())
+    });
+    mode(&path, 0o600);
+    assert_eq!(result.err(), Some(Error::Storage));
+    assert_eq!(r.preview().phase, Phase::RollingBack);
+    rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(get(&r.path(CHECKPOINT))["claims"]["paused"], json!(true));
+
+    // Evidence that cannot be recorded stops nothing.
+    let (mut r, _) = Command::Second.story();
+    assert!(takeover_checked(&r.root, &mut r.manager, &mut stop_at("requests_held")).is_err());
+    let before = tree(&r.root);
+    mode(&r.path(CHECKPOINT), 0o000);
+    assert_eq!(
+        takeover(&r.root, &mut r.manager).err(),
+        Some(Error::Storage)
+    );
+    mode(&r.path(CHECKPOINT), 0o600);
+    assert_eq!(tree(&r.root), before);
+
+    // A running copy whose switch cannot be read is not held for it.
+    let (mut r, _) = Command::Collect.story();
+    set(&r.path(SWITCH), &json!({"enabled":false}));
+    mode(&r.path(SWITCH), 0o000);
+    assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Storage));
+    mode(&r.path(SWITCH), 0o600);
+    assert_eq!(r.preview().phase, Phase::Active);
 }
