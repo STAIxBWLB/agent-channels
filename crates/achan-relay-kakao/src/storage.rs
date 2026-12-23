@@ -80,6 +80,43 @@ fn ensure_parent(base: &Path, parent: &Path) -> Result<()> {
 }
 
 impl Session {
+    // Identical bytes belong to this tick (including a resumed publication).
+    // After ring eviction only captured_at may differ from a prior tick.
+    pub(crate) fn put_message(
+        &self,
+        path: &Path,
+        envelope: &serde_json::Value,
+        guard: &mut impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        match self.put(path, &encode(envelope)?, true, guard) {
+            Ok(()) => return Ok(true),
+            Err(Error::Conflict) => (),
+            Err(e) => return Err(e),
+        }
+        self.verify_binding()?;
+        ensure_parent(self.bus(), path.parent().ok_or(Error::Isolation)?)?;
+        let bytes = read(path)?.ok_or(Error::Conflict)?;
+        let prior: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Conflict)?;
+        let time = |value: &serde_json::Value| {
+            crate::bus::timestamp(value.as_str().ok_or(Error::Conflict)?)
+                .map_err(|_| Error::Conflict)
+        };
+        let first = &prior["message"]["captured_at"];
+        let captured = time(first)?;
+        if captured < time(&envelope["message"]["sent_at"])?
+            || captured >= time(&envelope["message"]["captured_at"])?
+        {
+            return Err(Error::Conflict);
+        }
+        let mut expected = envelope.clone();
+        expected["message"]["captured_at"] = first.clone();
+        if encode(&expected)? != bytes {
+            return Err(Error::Conflict);
+        }
+        Ok(false)
+    }
+
     pub(crate) fn put(
         &self,
         path: &Path,

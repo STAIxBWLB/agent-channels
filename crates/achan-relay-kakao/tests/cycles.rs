@@ -129,6 +129,123 @@ fn a_mark_suppressed_undated_message_is_not_filed_once_above_the_mark() {
 }
 
 #[test]
+fn exact_recurrence_on_a_later_day_keeps_the_legacy_id() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    let tick = &mut data["ticks"][1];
+    let at = tick["at_ms"].as_u64().unwrap() + 86_400_000;
+    tick["at_ms"] = json!(at);
+    let scan = &mut tick["scans"][0];
+    scan["observation"]["observed_ms"] = json!(at - 100);
+    let mut later_row = scan["rows"][0].clone();
+    later_row["sent_at"] = json!("2026-01-11T11:40:00+09:00");
+    scan["rows"].as_array_mut().unwrap().push(later_row);
+    recording(&root, &data);
+    assert_eq!(run(&root, Once).unwrap().messages, 1);
+    assert_eq!(run(&root, Run).unwrap().messages, 2);
+    let later = MESSAGE.replace("01-10", "01-11");
+    assert_eq!(
+        read(&root, MESSAGE)["message"]["id"],
+        read(&root, &later)["message"]["id"]
+    );
+}
+
+#[test]
+fn evicted_bubble_is_reobserved_without_replacing_the_first_capture() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    let tick = data["ticks"][0].clone();
+    let row = tick["scans"][0]["rows"][0].clone();
+    data["ticks"] = json!([]);
+    for n in 0..5 {
+        let mut frame = tick.clone();
+        let at = tick["at_ms"].as_u64().unwrap() + 60_000 * n;
+        frame["at_ms"] = json!(at);
+        let scan = &mut frame["scans"][0];
+        scan["observation"]["observed_ms"] = json!(at - 100);
+        if n == 1 || n == 2 {
+            let count = if n == 1 { 100 } else { 99 };
+            scan["rows"] = Value::Array(
+                (0..count)
+                    .map(|i| {
+                        let mut other = row.clone();
+                        other["text"] = json!(format!("fixture-{n}-{i}"));
+                        other
+                    })
+                    .collect(),
+            );
+        } else if n >= 3 {
+            let mut old = row.clone();
+            old["sent_at"] = json!("2026-01-10T11:39:00+09:00");
+            scan["rows"] = json!([old, row]);
+        }
+        data["ticks"].as_array_mut().unwrap().push(frame);
+    }
+    recording(&root, &data);
+    run(&root, Once).unwrap();
+    let first = fs::read(root.join(MESSAGE)).unwrap();
+    let mut altered = read(&root, MESSAGE);
+    altered["message"]["text"] = json!("OTHER_CONTENT");
+    let mut bytes = serde_json::to_vec(&altered).unwrap();
+    bytes.push(b'\n');
+    fs::write(root.join(MESSAGE), &bytes).unwrap();
+    assert_eq!(run(&root, Run).unwrap_err(), Error::Conflict);
+    assert_eq!(fs::read(root.join(MESSAGE)).unwrap(), bytes);
+    fs::write(root.join(MESSAGE), &first).unwrap();
+    let done = run(&root, Run).unwrap();
+    assert_eq!((done.cycles, done.messages), (5, 200));
+    assert_eq!(fs::read(root.join(MESSAGE)).unwrap(), first);
+}
+
+#[test]
+fn final_preflight_error_survives_restart_until_a_fresh_success() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    let good = data["ticks"].as_array_mut().unwrap().pop().unwrap();
+    data["ticks"][0]["scans"][0]["observation"]["protected_dialog"] = json!(true);
+    recording(&root, &data);
+    assert_eq!(run(&root, Run).unwrap_err(), Error::Protected);
+    assert!(!run(&root, Status).unwrap().ready);
+    assert_eq!(run(&root, Run).unwrap_err(), Error::Protected);
+    data["ticks"].as_array_mut().unwrap().push(good);
+    recording(&root, &data);
+    assert!(run(&root, Run).unwrap().ready);
+    assert!(run(&root, Run).unwrap().ready);
+}
+
+#[test]
+fn heartbeat_counts_only_consecutive_failures_per_room() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    let mut beta = data["rooms"][0].clone();
+    for key in ["name", "slug", "chat_id"] {
+        beta[key] = json!("beta");
+    }
+    data["rooms"].as_array_mut().unwrap().push(beta);
+    for (i, tick) in data["ticks"].as_array_mut().unwrap().iter_mut().enumerate() {
+        let mut scan = tick["scans"][0].clone();
+        scan["slug"] = json!("beta");
+        scan["observation"]["title"] = json!("beta");
+        scan["observation"]["id"] = json!("beta");
+        scan["observation"]["protected_dialog"] = json!(true);
+        tick["scans"][0]["observation"]["protected_dialog"] = json!(i == 0);
+        tick["scans"].as_array_mut().unwrap().push(scan);
+    }
+    recording(&root, &data);
+    for expected in [
+        json!([{"slug":"alpha","count":1},{"slug":"beta","count":1}]),
+        json!([{"slug":"beta","count":2}]),
+    ] {
+        assert_eq!(run(&root, Once).unwrap_err(), Error::Protected);
+        assert_eq!(
+            read(&root, "bus/status/relay.json")["rooms_failing"],
+            expected
+        );
+        redacted(&json!(run(&root, Status).unwrap()));
+    }
+}
+
+#[test]
 fn pause_keeps_the_heartbeat_current_until_a_new_tick_after_resume() {
     let (_tmp, root) = setup();
     let mut input = read(&root, INPUT);

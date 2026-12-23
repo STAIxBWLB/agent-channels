@@ -9,7 +9,11 @@ use crate::{
 use chrono::{DateTime, FixedOffset, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelayAction {
@@ -219,10 +223,10 @@ fn preflight(
     tick: &Tick,
     clock: &mut impl Clock,
     driver: &mut impl Driver,
-) -> std::result::Result<Selection, (Error, usize)> {
+) -> std::result::Result<Selection, (Error, Vec<String>)> {
     let mut selection = Selection(Vec::new());
     let mut first = None;
-    let mut count = 0;
+    let mut failed = Vec::new();
     for (_, room) in config.managed_rooms() {
         let mut observe = || {
             let scan = tick.scan(room)?;
@@ -241,12 +245,12 @@ fn preflight(
             Ok(pair) => selection.0.push(pair),
             Err(reason) => {
                 first.get_or_insert(reason);
-                count += 1;
+                failed.push(room.slug.clone());
             }
         }
     }
     match first {
-        Some(reason) => Err((reason, count)),
+        Some(reason) => Err((reason, failed)),
         None => Ok(selection),
     }
 }
@@ -271,6 +275,13 @@ struct Progress {
     health: Health,
     dedupe: RelayState,
     pending: Option<Intent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocked: Option<Error>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    failures: BTreeMap<String, u32>,
+    // Kept out of the legacy dedupe mirror. At most one day per retained ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dates: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Progress {
@@ -297,6 +308,10 @@ impl Progress {
             || digest(&state)? != checksum
             || state.health.send_enabled
             || state.health.failed_rooms > config.rooms.len()
+            || state.failures.iter().any(|(slug, count)| {
+                *count == 0 || !config.rooms.iter().any(|r| r.managed && &r.slug == slug)
+            })
+            || (!state.failures.is_empty() && state.failures.len() != state.health.failed_rooms)
             || state.health.truncated > config.rooms.len()
             || state
                 .health
@@ -330,10 +345,15 @@ impl Progress {
     }
     fn finish(&self, session: &Session, guard: &mut impl FnMut() -> Result<()>) -> Result<()> {
         let h = &self.health;
+        let failing: Vec<_> = self
+            .failures
+            .iter()
+            .map(|(slug, count)| json!({"slug":slug, "count":count}))
+            .collect();
         let status = json!({"state":h.state,"heartbeat_at":h.heartbeat_at,
             "last_cycle_finished":h.last_cycle_finished, "schedule_due":h.schedule_due,
             "kakao":{"ready":h.ready},"send_enabled":false,
-            "rooms_failing":vec![json!({"error":"blocked"});h.failed_rooms],
+            "rooms_failing":failing,
             "truncated_last_cycle":h.truncated});
         session.put(
             &session.bus().join("status/relay.json"),
@@ -378,7 +398,20 @@ impl Relay<'_> {
                         blocked.claims.blocked(at)?;
                     }
                     blocked.last_tick_ms = at;
-                    blocked.health.failed_rooms = failed;
+                    blocked.blocked = Some(reason);
+                    blocked.failures = failed
+                        .into_iter()
+                        .map(|slug| {
+                            let count = state
+                                .failures
+                                .get(&slug)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_add(1);
+                            (slug, count)
+                        })
+                        .collect();
+                    blocked.health.failed_rooms = blocked.failures.len();
                     blocked.health.ready = false;
                     blocked.heartbeat(schedule, at)?;
                     blocked.finish(session, &mut || Ok(()))?;
@@ -397,8 +430,14 @@ impl Relay<'_> {
         let mut ranges = vec![0..0; self.config.rooms.len()];
         for (index, room) in self.config.managed_rooms() {
             let rows = &tick.scan(room)?.rows;
-            let (events, gap) =
-                messages::normalize(&room.name, &room.slug, &captured, rows, &mut next.dedupe)?;
+            let (events, gap) = messages::normalize(
+                &room.name,
+                &room.slug,
+                &captured,
+                rows,
+                &mut next.dedupe,
+                state.dates.get(&room.name),
+            )?;
             truncated += usize::from(gap);
             let start = batch.len();
             batch.extend(events.into_iter().map(|event| (room, event)));
@@ -437,6 +476,7 @@ impl Relay<'_> {
             false,
             &mut guard,
         )?;
+        let mut added = 0;
         for (room, event) in &batch {
             let path = session
                 .bus()
@@ -444,8 +484,22 @@ impl Relay<'_> {
                 .join(&room.slug)
                 .join(&event.day)
                 .join(&event.name);
-            session.put(&path, &encode(&event.envelope)?, true, &mut guard)?;
+            if session.put_message(&path, &event.envelope, &mut guard)? {
+                added += 1;
+            }
             messages::record(&mut next.dedupe, &room.name, event, true)?;
+            next.dates
+                .entry(room.name.clone())
+                .or_default()
+                .insert(event.hash.clone(), event.day.clone());
+        }
+        for (room, dates) in &mut next.dates {
+            dates.retain(|hash, _| {
+                next.dedupe
+                    .rings
+                    .get(room)
+                    .is_some_and(|ring| ring.contains(hash))
+            });
         }
         // The intent, not the derived dedupe mirror, governs recovery.
         session.put(
@@ -458,6 +512,8 @@ impl Relay<'_> {
         next.claims.claim(schedule, at, manual)?;
         next.last_tick_ms = next.last_tick_ms.max(at);
         next.health.ready = true;
+        next.blocked = None;
+        next.failures.clear();
         next.health.failed_rooms = 0;
         next.health.truncated = truncated;
         next.health.last_cycle_finished = Some(captured);
@@ -465,7 +521,7 @@ impl Relay<'_> {
         next.health.messages = next
             .health
             .messages
-            .checked_add(batch.len() as u64)
+            .checked_add(added)
             .ok_or(Error::Checkpoint)?;
         next.heartbeat(schedule, next.last_tick_ms)?;
         next.finish(session, &mut guard)?;
@@ -542,7 +598,6 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
     if state.last_tick_ms == 0 && state.pending.is_none() {
         state.save(&session, &mut || Ok(()))?;
     }
-    let mut blocked = None;
     let retry = pending.filter(|_| !state.claims.paused || action == Once);
     let ticks = config.ticks[start..]
         .iter()
@@ -559,21 +614,18 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
         if action == Once {
             return result;
         }
-        match result {
-            Ok(h) if h.ready => blocked = None,
-            Ok(_) => (),
-            Err(e)
-                if state.pending.is_none()
-                    && state.last_tick_ms == tick.at_ms
-                    && state.health.failed_rooms > 0 =>
-            {
-                blocked = Some(e)
-            }
-            Err(e) => return Err(e),
+        if let Err(e) = result
+            && (state.pending.is_some()
+                || state.last_tick_ms != tick.at_ms
+                || state.blocked != Some(e))
+        {
+            return Err(e);
         }
     }
-    match blocked {
-        Some(e) => Err(e),
-        None => Ok(state.health),
+    // Old checkpoints saved only the failure count. Do not turn an
+    // exhausted recording into successful collection after a restart.
+    if !state.claims.paused && state.health.failed_rooms > 0 {
+        return Err(state.blocked.unwrap_or(Error::Driver));
     }
+    Ok(state.health)
 }

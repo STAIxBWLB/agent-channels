@@ -24,7 +24,7 @@ impl<F: FnMut() -> Result<u64>> Clock for F {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Error {
     Invalid,
     Driver,

@@ -82,6 +82,20 @@ mod macos {
     }
 
     #[test]
+    fn exhausted_run_repeats_the_last_unresolved_preflight_error() {
+        let (_tmp, root) = isolated();
+        let file = root.join("local/runtime.json");
+        let mut data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        data["ticks"].as_array_mut().unwrap().truncate(1);
+        data["ticks"][0]["scans"][0]["observation"]["protected_dialog"] = Value::Bool(true);
+        fs::write(file, data.to_string()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(action(&root, "run", 1)["error"], "protected");
+        }
+        assert_eq!(action(&root, "status", 0)["failed_rooms"], 1);
+    }
+
+    #[test]
     fn explicit_relay_commands_use_only_the_marked_fixture() {
         let (_tmp, root) = isolated();
         let before = snapshot(&root);

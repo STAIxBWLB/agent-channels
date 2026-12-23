@@ -896,7 +896,11 @@ batch can be retried with `once`. Recover a pending scheduled batch with
 `run` (after `resume` if paused) before manual collection. The lock
 serializes controls and collection. Preflight and publication process
 managed rooms from high to medium to low priority, in configuration
-order within each priority.
+order within each priority. The heartbeat lists each failing room by
+`slug` and consecutive `count` in `rooms_failing`. A clean read resets
+that room. CLI health reports only the number of failing rooms. If the
+last preflight failed, another unpaused `run` reports the failure until
+a fresh eligible observation succeeds. Use `status` to inspect progress.
 Append later synthetic ticks to exercise more cycles. Send permission in
 the room registry is preserved independently. Sending, file Save and
 operator HTTP access are unavailable.
@@ -912,7 +916,12 @@ back off from one minute to fifteen. Room, schedule or binding changes
 require a separate fixture.
 
 Each read uses the newest 100 rows. Repeated bubbles get occurrence
-numbers within the window. Expansion uses the preview ID and a failed
+numbers within each day in the window. The same legacy message ID on
+a later, exact date can publish again in that day's directory. A shifted
+estimated date alone cannot establish a new occurrence. After ring
+eviction, an existing envelope with only an earlier valid `captured_at`
+is preserved without counting another message. Other byte differences
+still block publication. Expansion uses the preview ID and a failed
 expansion retains the preview with `text_truncated`. A clipped window or
 missing overlap can raise `truncated_last_cycle`. The checkpoint keeps
 200 recent hashes per room, high-water timestamps and retry exceptions.

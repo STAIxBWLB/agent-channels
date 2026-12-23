@@ -66,6 +66,7 @@ pub(crate) fn normalize(
     captured_at: &str,
     rows: &[Row],
     state: &mut RelayState,
+    dates: Option<&BTreeMap<String, String>>,
 ) -> Result<(Vec<Event>, bool)> {
     let captured = timestamp(captured_at)?;
     let mark = state
@@ -100,7 +101,12 @@ pub(crate) fn normalize(
             return Err(Error::Invalid);
         }
         let n = occurrences
-            .entry((time.clone(), sender.clone(), preview.clone()))
+            .entry((
+                sent.date_naive(),
+                time.clone(),
+                sender.clone(),
+                preview.clone(),
+            ))
             .or_insert(0);
         *n += 1;
         let suffix = if *n == 1 {
@@ -110,7 +116,15 @@ pub(crate) fn normalize(
         };
         let key = format!("{room}|{time}{suffix}|{sender}|{preview}");
         let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
-        let seen = contains(state.rings.get(room), &hash);
+        // The legacy hash has no date. Only an exact later day proves a
+        // new occurrence. Estimated dates can shift between observations.
+        let day = sent.date_naive().to_string();
+        let later = !row.sent_at_estimated
+            && dates.and_then(|d| d.get(&hash)).map_or_else(
+                || mark.is_some_and(|m| sent.date_naive() > m.date_naive()),
+                |prior| &day > prior,
+            );
+        let seen = contains(state.rings.get(room), &hash) && !later;
         let retry = contains(state.retry.get(room), &hash);
         let old = mark.is_some_and(|water| sent < water) && !retry;
         if i < start {
@@ -119,7 +133,7 @@ pub(crate) fn normalize(
         }
         // The ID has no date. A dated hit on its own cannot prove overlap.
         overlap |= old || (seen && row.sent_at_estimated);
-        if !ids.insert(hash.clone()) {
+        if !ids.insert((day.clone(), hash.clone())) {
             return Err(Error::Conflict);
         }
         if seen {
@@ -142,7 +156,7 @@ pub(crate) fn normalize(
             envelope["message"]["text_truncated"] = json!(true);
         }
         events.push(Event {
-            day: sent.format("%Y-%m-%d").to_string(),
+            day,
             name: format!("{}-{}.json", sent.format("%H%M%S"), &hash[..8]),
             hash,
             envelope,
@@ -183,9 +197,7 @@ pub(crate) fn record(
         }
         &mut state.rings
     } else {
-        if contains(state.rings.get(room), &event.hash) {
-            return Err(Error::Conflict);
-        }
+        // A later day's intent can share an ID with an earlier success.
         &mut state.retry
     };
     remember(history, room, event.hash.clone());
@@ -215,7 +227,7 @@ mod tests {
     }
 
     fn read(rows: &[Row], state: &RelayState) -> (Vec<Event>, bool) {
-        normalize(ROOM, "alpha", NOW, rows, &mut state.clone()).unwrap()
+        normalize(ROOM, "alpha", NOW, rows, &mut state.clone(), None).unwrap()
     }
 
     #[test]
@@ -347,11 +359,11 @@ mod tests {
             ..row()
         };
         let (events, _) =
-            normalize(ROOM, "alpha", NOW, &[old.clone(), oldest], &mut state).unwrap();
+            normalize(ROOM, "alpha", NOW, &[old.clone(), oldest], &mut state, None).unwrap();
         assert!(events.is_empty());
         assert_eq!(state.rings[ROOM].len(), HISTORY);
         assert_eq!(state.rings[ROOM][0], initial[0].hash);
-        let (other, _) = normalize("Fixture B", "beta", NOW, &[old], &mut state).unwrap();
+        let (other, _) = normalize("Fixture B", "beta", NOW, &[old], &mut state, None).unwrap();
         assert_eq!(other.len(), 1);
         assert_ne!(other[0].hash, initial[0].hash);
     }
@@ -378,7 +390,7 @@ mod tests {
         let mut bad = row();
         bad.sent_at = "2026-01-10T11:45:03+09:00".into();
         assert!(matches!(
-            normalize(ROOM, "alpha", NOW, &[bad], &mut state),
+            normalize(ROOM, "alpha", NOW, &[bad], &mut state, None),
             Err(Error::Invalid)
         ));
         let mut a = row();
@@ -386,7 +398,7 @@ mod tests {
         a.sender.push_str("|detail");
         b.text = format!("detail|{}", b.text);
         assert!(matches!(
-            normalize(ROOM, "alpha", NOW, &[a, b], &mut state),
+            normalize(ROOM, "alpha", NOW, &[a, b], &mut state, None),
             Err(Error::Conflict)
         ));
     }
