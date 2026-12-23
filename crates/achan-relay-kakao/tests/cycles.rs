@@ -746,7 +746,7 @@ fn no_daily_claim_or_pin_if_freshness_is_lost_before_install() {
     }
 }
 
-fn interrupt_publication(root: &Path, action: crate::RelayAction) -> Value {
+pub(crate) fn interrupt_publication(root: &Path, action: crate::RelayAction) -> Value {
     let mut data = read(root, INPUT);
     let tick = &mut data["ticks"][0];
     let at = tick["at_ms"].as_u64().unwrap();
@@ -1260,4 +1260,33 @@ fn relay_files_on_two_days_stay_ambiguous_for_the_reader() {
     let result = collect_files(&root);
     assert_eq!(result["captures"]["ambiguous"], 2);
     assert_eq!(result["captures"]["linked"], 0);
+}
+
+#[test]
+fn relay_timeout_keeps_other_rooms_capture_in_the_same_tick() {
+    let (_tmp, root) = setup();
+    let mut input = read(&root, INPUT);
+    input["ticks"].as_array_mut().unwrap().truncate(1);
+    input["rooms"].as_array_mut().unwrap().push(json!({
+        "slug":"beta","chat_id":"beta-id","name":"Beta","priority":"low",
+        "managed":true,"send_allowed":false
+    }));
+    let files: Value =
+        serde_json::from_slice(include_bytes!("../../../tests/fixtures/relay/file.json")).unwrap();
+    let scans = input["ticks"][0]["scans"].as_array_mut().unwrap();
+    scans[0]["rows"][0]["file_name"] = json!("sample.txt");
+    scans[0]["files"] = json!([files[0]]);
+    let mut beta = scans[0].clone();
+    beta["slug"] = json!("beta");
+    beta["observation"]["title"] = json!("Beta");
+    beta["observation"]["id"] = json!("beta-id");
+    let mut saved = confirmed_file(&files[0]["sent_at"]);
+    saved["message_id"] =
+        json!("sha256:23c9bfd3ec6bfb71c04e7e10a874f62d101558feafc1f24bcf7a6973904cfb03");
+    beta["files"] = json!([saved]);
+    scans.push(beta);
+    recording(&root, &input);
+    assert_eq!(run(&root, Once).unwrap().pending_files, 1);
+    assert_eq!(run(&root, Status).unwrap().pending_files, 1);
+    assert_eq!(read(&root, "bus/media/captured.jsonl")["room_slug"], "beta");
 }

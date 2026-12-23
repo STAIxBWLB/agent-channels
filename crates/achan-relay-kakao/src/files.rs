@@ -155,6 +155,7 @@ impl Capture {
 struct Pending {
     slug: String,
     proof: String,
+    stopped_at: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -166,7 +167,6 @@ struct Claims {
     // of reconstructing occurrence keys from ambiguous public fields.
     manifest_sha: Option<String>,
     publishing: Option<(String, String)>,
-    stopped_at: Option<u64>,
 }
 
 fn manifest_sha(bytes: &[u8]) -> Option<String> {
@@ -181,7 +181,6 @@ impl Claims {
             return Err(Error::Checkpoint);
         }
         self.manifest_sha = Some(sha);
-        self.stopped_at = None;
         Ok(())
     }
 
@@ -254,7 +253,11 @@ pub(crate) fn capture(
         // No row reached the bus. Keep the original claim for confirmation.
         claims.save(session, guard)?;
     }
-    if claims.stopped_at == Some(at) {
+    if claims
+        .pending
+        .values()
+        .any(|p| p.slug == slug && p.stopped_at == Some(at))
+    {
         return Ok(());
     }
     for file in files {
@@ -291,14 +294,20 @@ pub(crate) fn capture(
                 Pending {
                     slug: slug.into(),
                     proof,
+                    stopped_at: (file.outcome != SaveOutcome::Confirmed).then_some(at),
                 },
             );
-            claims.stopped_at = (file.outcome != SaveOutcome::Confirmed).then_some(at);
             claims.save(session, guard)?;
+            if file.outcome != SaveOutcome::Confirmed {
+                return Ok(());
+            }
             guard()?;
-        }
-        if file.outcome != SaveOutcome::Confirmed {
-            claims.stopped_at = Some(at);
+        } else if file.outcome != SaveOutcome::Confirmed {
+            claims
+                .pending
+                .get_mut(&key)
+                .ok_or(Error::Checkpoint)?
+                .stopped_at = Some(at);
             return claims.save(session, guard);
         }
         bytes.extend(encode(&row)?);
@@ -415,14 +424,13 @@ mod tests {
                 )
                 .unwrap();
         }
-        apply(&session, AT + 1, &second).unwrap();
         let manifest = session.bus().join("media/captured.jsonl");
         assert!(!manifest.exists());
         capture(
             &session,
             "beta",
             "Fixture A",
-            AT + 1,
+            AT,
             &Limits::default(),
             std::slice::from_ref(&second),
             &mut || Ok(()),
@@ -430,6 +438,10 @@ mod tests {
         .unwrap();
         assert_eq!(fs::read_to_string(&manifest).unwrap().lines().count(), 1);
         file.operation = Operation::Confirm;
+        apply(&session, AT, &file).unwrap();
+        assert_eq!(pending(&session).unwrap(), 1);
+        apply(&session, AT + 1, &second).unwrap();
+        assert_eq!(fs::read_to_string(&manifest).unwrap().lines().count(), 1);
         apply(&session, AT + 2, &file).unwrap();
         apply(&session, AT + 3, &second).unwrap();
         assert_eq!(fs::read_to_string(&manifest).unwrap().lines().count(), 3);

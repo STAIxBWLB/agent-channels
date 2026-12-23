@@ -98,7 +98,7 @@ impl Operator<'_> {
                 match &action {
                     Register { slug, .. } | Settings { slug, .. } => {
                         if state.pending.is_some() {
-                            return Err(Error::Busy);
+                            return Err(Error::PublicationPending);
                         }
                         if matches!(action, Register { .. })
                             && state.file_ledger
@@ -336,6 +336,33 @@ mod tests {
         let rooms: Value =
             serde_json::from_slice(&fs::read(root.join("bus/rooms/rooms.json")).unwrap()).unwrap();
         assert_eq!(rooms["rooms"], c["rooms"]);
+    }
+
+    #[test]
+    fn relay_room_changes_report_unfinished_publication() {
+        let (_tmp, root) = fixture();
+        let config = crate::cycles::interrupt_publication(&root, RelayAction::Once);
+        fs::write(root.join("local/runtime.json"), config.to_string()).unwrap();
+        let session = Session::acquire(&root).unwrap();
+        let op = Operator {
+            root: &root,
+            session: &session,
+        };
+        let info = op.dispatch(Action::Status {}).unwrap();
+        let revision = info["revision"].as_str().unwrap().to_owned();
+        for action in [
+            Action::Register {
+                slug: "beta".into(),
+                revision: revision.clone(),
+            },
+            Action::Settings {
+                slug: "alpha".into(),
+                priority: "low".into(),
+                revision,
+            },
+        ] {
+            assert_eq!(op.dispatch(action), Err(Error::PublicationPending));
+        }
     }
 
     #[test]

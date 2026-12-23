@@ -32,6 +32,7 @@ pub enum Error {
     Forbidden,
     OperatorToken,
     FileConfirmation,
+    PublicationPending,
     StaleRevision,
     Helper,
     Permission,
@@ -72,6 +73,10 @@ impl Error {
             Driver => (
                 "driver",
                 "No observation available. Check the recording for a fresh scan of each managed room.",
+            ),
+            PublicationPending => (
+                "publication_pending",
+                "Room changes blocked by unfinished publication. Recover the pinned batch with Once for manual work or Resume and Run for scheduled work, then refresh status and retry.",
             ),
             FileConfirmation => (
                 "file_confirmation",
