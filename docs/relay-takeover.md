@@ -36,62 +36,85 @@ Owners are roles. Assign a person to each before starting, and record it private
 
 Each stage needs its own approval. Finishing one does not start the next.
 
+## The ownership gate
+
+One gate decides every change of owner, for takeover, collection and rollback. Its
+record holds the newest evidence seen so far: tick, cycle, the newest message time
+per room, and digests of messages, claims, failures, file claims and rooms. The
+record lives across rounds, only rises and is never cleared.
+
+- No owner starts or collects on evidence behind the record. This comes before every
+  other rule. Equal counters with different evidence cannot be ordered, so they hold.
+- A pause or a heartbeat is not evidence.
+- An accepted copy raises the record before anything stops. A refused copy never
+  changes it.
+- Every retry passes the gate again. If the new relay moved on after an export, it
+  is exported again.
+- After any attempt to start a relay, every error stops both, forces sending off and
+  records a hold. The first error is reported, even if the cleanup fails too.
+
 ## Takeover sequence
 
-1. Preview. Continue only with no blockers.
-2. Force sending off in the old relay's local setting.
-3. Unload and stop the old relay. Check that it is not loaded, running or driving
-   the device.
+1. Preview. Continue only with no blockers. Record the accepted evidence.
+2. Unload and stop both relays, then force sending off, even if a stop fails. Check
+   that neither relay is loaded, running or driving the device.
+3. Take the new relay's own locks, so none of its writers is still in flight.
 4. Move pending v1 requests to the hold.
-5. Preview again, then pin the old relay's final checkpoint.
-6. Import it as paused state. Refuse a damaged, incompatible or changed checkpoint.
-7. Start the new relay paused, then check health and controls.
-8. Collect only after a separate approval.
+5. Compare both copies with the record, because the old relay may have worked since
+   the preview. Evidence that does not fit ends in `held`.
+6. Import the old checkpoint as paused state. If the new relay's kept state is newer
+   and the checkpoint has not moved, continue on that state instead.
+7. Start the new relay paused, then check sending, both services and the evidence
+   again.
+8. Collect only after a separate approval. A collection on evidence behind the
+   record stops both relays and holds.
 
 ## Rollback sequence
 
-1. Force sending off, then pause, unload and stop the new relay. Check that both
-   relays are quiet.
-2. Take the relay's own locks, so no collection or send is still in flight. If they
-   are busy, stop here with both relays stopped, and repeat later.
-3. Move pending v1 requests to the hold.
-4. Translate the new state onto the pinned checkpoint. Keep unknown fields, old send
-   markers and file claims.
-5. If translation is not exact, stop here in `held`.
-6. Check that the old checkpoint is present, compatible and not older than the export.
-7. Check with both stopped that sending is off. Start the old relay.
-8. Check both the setting and the running relay. If either allows sending, stop it,
-   force sending off and stay in `held`.
-9. Move requests that arrived during the restart to the hold.
+1. Record the newest accepted evidence, then stop and unload both relays, force
+   sending off and take the relay's own locks, as above.
+2. Move pending v1 requests to the hold.
+3. Compare both copies with the record. If the new relay moved on, translate its
+   state onto the old checkpoint. Keep unknown fields, old send markers and file
+   claims. If translation is not exact, stop here in `held`.
+4. Check with both stopped that sending is off. Start the old relay.
+5. Check the setting, the running relay and its checkpoint. If sending is allowed or
+   the evidence is behind the record, stop it and stay in `held`.
+6. Move requests that arrived during the restart to the hold.
 
 An interrupted takeover can be repeated or rolled back. An interrupted rollback can
-be repeated. If the new relay never collected, the old relay gets its own pause
-setting back. Otherwise it gets the newest one.
+be repeated. A busy lock or a storage error before a start is not a hold: both relays
+stay stopped with sending off, and the same command can be repeated. If the new relay
+never collected, the old relay gets its own pause setting back. Otherwise it gets the
+newest one.
 
 ### Leaving a hold
 
 | Reason | Reconcile |
 | --- | --- |
+| `forward_state` | The new state is missing, damaged or behind the record. Restore the newest `progress.json` and `file-claims.json` with their bus |
+| `older_checkpoint` | The old checkpoint is behind the record. Restore the newest one |
+| `checkpoint_changed` | Both copies moved on since they last agreed. Find the second writer and restore the last agreed checkpoint |
 | `unfinished_publication` | The new relay pinned a batch it did not finish. Decide who completes it before changing owner |
 | `room_changes` | Rooms were registered or changed in the new relay. Apply them to the old configuration by hand |
-| `checkpoint_changed` | The old checkpoint changed after it was pinned. Find the writer and restore the pinned bytes |
-| `older_forward_state` | The new state is behind the pinned checkpoint. Find the newer state |
-| `forward_state` | The new state is missing, damaged or older than the last recorded collection. Restore the newest `progress.json` and `file-claims.json` with their bus |
-| `older_checkpoint` | The old checkpoint is behind the last export. Restore the exported one |
 | `incompatible_protocol`, `room_mapping`, `relay_config` | The checkpoint and the relay settings no longer match. Restore the ones used for the takeover |
-| `sending_on` | Sending was on right after the restart. Find the writer of the setting and block it first |
 | `file_evidence`, `checkpoint` | Evidence is damaged or missing. Restore verified files together with their bus |
+| `sending_on` | Sending was on right after a start. Find the writer of the setting and block it first |
+| `start_failed` | A start, or a check after it, failed. Check both services and the setting |
 
 The preview keeps showing the reason until then. Run the rollback again after
-reconciling. There is no override.
+reconciling. It is the only way out of a hold, and there is no override.
 
 ## Preview blockers
 
 `dual_ownership`, `respawn`, `untrusted_program`, `service_definitions`,
 `send_setting`, `send_evidence`, `relay_config`, `relay_marker`, `relay_binding`,
-`relay_state_present`, `unfinished_rollback`,
-`checkpoint`, `incompatible_protocol`, `room_mapping` and `file_evidence`. After a
-hold, the reasons above are listed too. The output has only the phase, counts, compatibility and these names.
+`relay_state_present`, `unfinished_rollback` and the evidence reasons above. After a
+hold, its saved reason is listed too. The output has only the phase, counts,
+compatibility and these names.
+
+`send_evidence` means a completion file does not match its request. That send stays
+uncertain until a person has checked it.
 
 Unknown top-level and room fields are kept. An unknown field inside claims, counts,
 dedupe or file evidence is refused, because it could change their meaning.
@@ -120,10 +143,10 @@ The release smoke test runs it on the packaged bytes.
   sending on. The check after startup finds that and stops the relay, but cannot
   undo a send made in between. Moving requests to the hold first keeps that window
   small. A live plan must also block writes to the setting.
-- The journal records the new relay's state after the import and after each rehearsed
-  collection. If an older valid state is put back after a run made any other way, or
-  after a crash before that record, the rollback cannot tell. A live plan must record
-  the state after every run.
+- The record knows what the gate has seen. If a relay runs outside the rehearsal and
+  its state is then replaced by an older copy that is still at the record, the gate
+  cannot tell. After a rehearsed collection that was interrupted, the finish time
+  published on the bus reveals such a loss. A live plan must record every run.
 - The package check sees programs found through `PATH`. It cannot see a call to an
   absolute path.
 - A synced folder cannot decide which of two machines owns the device. The rehearsal

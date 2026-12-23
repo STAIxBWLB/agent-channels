@@ -621,7 +621,7 @@ impl Evidence {
     }
 
     fn newer_rooms(&self, found: &Self) -> bool {
-        found.revision > self.revision && found.revision.is_some()
+        found.revision > Some(self.revision.unwrap_or_default())
     }
 
     fn behind(&self, found: &Self) -> bool {
@@ -693,7 +693,7 @@ struct Journal {
     resumed: bool,
 }
 
-const REASONS: [&str; 16] = [
+const REASONS: [&str; 15] = [
     "checkpoint",
     "checkpoint_changed",
     "file_evidence",
@@ -707,7 +707,6 @@ const REASONS: [&str; 16] = [
     "room_mapping",
     "sending_on",
     "start_failed",
-    "stop_failed",
     "unfinished_publication",
     "unfinished_rollback",
 ];

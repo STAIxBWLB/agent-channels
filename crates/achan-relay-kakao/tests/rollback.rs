@@ -1157,6 +1157,15 @@ impl Rehearsal {
         set(&path, &doc);
     }
 
+    /// Change achan's state as achan would, with a valid digest.
+    fn reseal(&self, change: impl FnOnce(&mut Progress)) {
+        let path = self.path(PROGRESS);
+        let mut state: Progress = serde_json::from_value(get(&path)[2].clone()).unwrap();
+        change(&mut state);
+        let digest = digest(&state).unwrap();
+        set(&path, &json!(["achan-relay-progress/v2", digest, state]));
+    }
+
     /// An ordinary Resume and Run, outside the rehearsal.
     fn advance(&self) -> bool {
         self.add_tick(9);
@@ -1443,6 +1452,45 @@ fn gate_names_the_evidence_that_went_back() {
     set(&r.path(CHECKPOINT), &doc);
     r.blocked("older_checkpoint");
 
+    // The same holds for failures and schedule claims.
+    let (mut r, _) = Command::Second.story();
+    takeover(&r.root, &mut r.manager).unwrap();
+    rollback(&r.root, &mut r.manager).unwrap();
+    r.edit(CHECKPOINT, "/failures", json!({"alpha":1}));
+    r.blocked("older_checkpoint");
+
+    // More cycles do not make up for an older tick.
+    let record = r.record().unwrap();
+    let older = Evidence {
+        tick: record.tick - 1,
+        cycles: record.cycles + 1,
+        ..record.clone()
+    };
+    assert!(record.reached(&record) && !record.reached(&older));
+
+    // What rollback accepted must not go back while the services stop.
+    let (mut r, _) = Command::Rollback.story();
+    let copy = r.relay_copy();
+    assert!(r.advance());
+    let files = PROGRESS_FILES.map(|path| r.path(path));
+    let mut swap = |step: &str| {
+        if step == "journal" {
+            fs::write(&files[0], copy[0].as_ref().unwrap()).unwrap();
+        }
+        Ok(())
+    };
+    rollback_checked(&r.root, &mut r.manager, &mut swap).unwrap();
+    held(&mut r, "forward_state");
+
+    // Changed rooms need a newer revision, also right after an import.
+    let (mut r, _) = Command::Collect.story();
+    r.reseal(|state| state.overrides = serde_json::from_value(json!({"alpha":"low"})).unwrap());
+    assert_eq!(
+        collect(&r.root, &mut r.manager).err(),
+        Some(Error::Checkpoint)
+    );
+    held(&mut r, "forward_state");
+
     // A newer counter with an older message mark is behind as well.
     let (r, _) = Command::Second.story();
     r.edit(
@@ -1572,6 +1620,7 @@ impl ServiceManager for Failing {
             // The evidence is gone right after a start that succeeded.
             "evidence" if role == Role::Achan => fs::remove_file(root.join(PROGRESS)).unwrap(),
             "evidence" => fs::remove_file(root.join(CHECKPOINT)).unwrap(),
+            "older" => drop(fs::copy(root.join("older.json"), root.join(CHECKPOINT)).unwrap()),
             _ => {}
         }
         Ok(())
@@ -1588,13 +1637,19 @@ fn gate_stops_both_and_holds_after_any_failed_start() {
             ("status", Error::Driver),
             ("setting", Error::Checkpoint),
             ("evidence", Error::Checkpoint),
+            ("older", Error::Checkpoint),
         ] {
+            if (role, at) == (Role::Achan, "older") {
+                continue;
+            }
             let (mut r, _) = if role == Role::Achan {
                 Command::First.story()
             } else {
                 Command::Rollback.story()
             };
             r.request("late");
+            // Before the export, the old checkpoint is behind the record.
+            fs::copy(r.path(CHECKPOINT), r.path("older.json")).unwrap();
             let mut manager = Failing {
                 inner: FakeManager::open(&r.root).unwrap(),
                 at,
@@ -1739,4 +1794,92 @@ fn gate_done_file_must_match_its_request() {
     set(&done, &json!({"schema":"kakao-send/v1","id":"maybe"}));
     assert_eq!(r.preview().sends_uncertain, 0);
     assert!(r.preview().compatible);
+}
+
+#[test]
+fn gate_keeps_the_room_revision_through_an_import() {
+    let (mut r, _) = Command::Collect.story();
+    // Rooms were changed and changed back.
+    r.reseal(|state| state.revision = Some(3));
+    collect(&r.root, &mut r.manager).unwrap();
+    rollback(&r.root, &mut r.manager).unwrap();
+    r.edit(CHECKPOINT, "/counts/cycles", json!(9));
+    let found = takeover(&r.root, &mut r.manager).unwrap();
+    assert_eq!(found.phase, Phase::Active);
+    let state = &get(&r.path(PROGRESS))[2];
+    assert_eq!(
+        (&state["revision"], &state["health"]["cycles"]),
+        (&json!(3), &json!(9))
+    );
+}
+
+#[test]
+fn gate_refuses_an_import_beside_an_unknown_ledger() {
+    let (r, _) = Command::Second.story();
+    assert!(!r.path(LEDGER).exists());
+    fs::write(r.path(LEDGER), b"[]").unwrap();
+    r.blocked("file_evidence");
+}
+
+#[test]
+fn gate_records_a_collection_before_and_after_it_runs() {
+    // Before: work from an ordinary run is accepted, then the process dies.
+    let (mut r, _) = Command::Collect.story();
+    assert!(r.advance());
+    assert!(collect_checked(&r.root, &mut r.manager, &mut stop_at("checked")).is_err());
+    let cycles = get(&r.path(PROGRESS))[2]["health"]["cycles"].clone();
+    assert_eq!(json!(r.record().unwrap().cycles), cycles);
+
+    // After: a recovery that failed again changed the same pinned batch.
+    let (mut r, _) = Command::Collect.story();
+    let runtime = get(&r.path("relay/local/runtime.json"));
+    let at = runtime["ticks"][1]["at_ms"].as_u64().unwrap();
+    r.edit(
+        "relay/local/runtime.json",
+        "/ticks/1/checks_ms",
+        json!([at, at, at, at + 5000]),
+    );
+    assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Expired));
+    let pinned = fs::read(r.path(PROGRESS)).unwrap();
+    let before = r.record().unwrap();
+    assert!(before.pending);
+    let again = Rehearsal {
+        _dir: tempfile::tempdir().unwrap(),
+        root: r.root.clone(),
+        manager: FakeManager::open(&r.root).unwrap(),
+    };
+    let _ = collect_checked(&r.root, &mut r.manager, &mut |step| {
+        if step == "ran" {
+            fs::write(again.path(PROGRESS), &pinned).unwrap();
+            again.reseal(|state| state.health.messages += 1);
+        }
+        Ok(())
+    });
+    let after = r.record().unwrap();
+    assert!(after.pending && after.work != before.work);
+    rollback(&r.root, &mut r.manager).unwrap();
+    r.blocked("unfinished_publication");
+}
+
+#[test]
+fn gate_turns_sending_off_again_before_the_old_relay_starts() {
+    let (mut r, _) = Command::Rollback.story();
+    let setting = r.path(CONFIG);
+    let found = rollback_checked(&r.root, &mut r.manager, &mut |step| {
+        if step == "exported" {
+            set(&setting, &json!({"send_enabled":true}));
+        }
+        Ok(())
+    });
+    assert_eq!(found.unwrap().phase, Phase::RolledBack);
+    r.sending_off();
+}
+
+#[test]
+fn gate_does_not_hold_for_contention_or_storage() {
+    for error in [Error::Busy, Error::Storage] {
+        assert!(matches!(because("checkpoint")(error), Stop::Fail(e) if e == error));
+    }
+    let held = because("checkpoint")(Error::Checkpoint);
+    assert!(matches!(held, Stop::Hold("checkpoint")));
 }
