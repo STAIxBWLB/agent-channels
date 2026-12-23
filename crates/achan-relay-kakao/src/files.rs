@@ -40,7 +40,7 @@ impl Limits {
             remaining = remaining
                 .checked_sub(file.size_bytes)
                 .ok_or(Error::Invalid)?;
-            if !ids.insert(&file.message_id) {
+            if !ids.insert((&file.message_id, &file.sent_at)) {
                 return Err(Error::Invalid);
             }
         }
@@ -151,40 +151,40 @@ impl Capture {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum Pending {
-    Scoped { slug: String, proof: String },
-    // Older ledgers hashed the slug into the key. Keep all rooms held until
-    // the original proof is reconciled, without changing its checksum.
-    Legacy(String),
-}
-
-impl Pending {
-    fn holds(&self, room: &str) -> bool {
-        match self {
-            Self::Scoped { slug, .. } => slug == room,
-            Self::Legacy(_) => true,
-        }
-    }
-
-    fn matches(&self, room: &str, expected: &str) -> bool {
-        self.holds(room)
-            && match self {
-                Self::Scoped { proof, .. } | Self::Legacy(proof) => proof == expected,
-            }
-    }
+#[serde(deny_unknown_fields)]
+struct Pending {
+    slug: String,
+    proof: String,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Claims {
-    // The consumer can identify only one capture per (slug, message ID).
     pending: BTreeMap<String, Pending>,
-    completed: BTreeMap<String, (String, String)>,
+    completed: BTreeMap<String, String>,
+    // v1 records omit sent_at. Verify the entire ordered manifest instead
+    // of reconstructing occurrence keys from ambiguous public fields.
+    manifest_sha: Option<String>,
+    publishing: Option<(String, String)>,
     stopped_at: Option<u64>,
 }
 
+fn manifest_sha(bytes: &[u8]) -> Option<String> {
+    (!bytes.is_empty()).then(|| format!("{:x}", Sha256::digest(bytes)))
+}
+
 impl Claims {
+    fn commit_row(&mut self) -> Result<()> {
+        let (key, sha) = self.publishing.take().ok_or(Error::Checkpoint)?;
+        let pending = self.pending.remove(&key).ok_or(Error::Checkpoint)?;
+        if self.completed.insert(key, pending.proof).is_some() {
+            return Err(Error::Checkpoint);
+        }
+        self.manifest_sha = Some(sha);
+        self.stopped_at = None;
+        Ok(())
+    }
+
     fn load(session: &Session) -> Result<Self> {
         match session.output(&session.local().join("file-claims.json"))? {
             Some(bytes) => {
@@ -239,44 +239,27 @@ pub(crate) fn capture(
     }
     limits.check(files, at)?;
     let mut claims = Claims::load(session)?;
-    if claims.stopped_at == Some(at) {
-        return Ok(());
-    }
     let manifest = session.bus().join("media/captured.jsonl");
     let mut bytes = session.output(&manifest)?.unwrap_or_default();
-    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-        return Err(Error::Conflict);
-    }
-    let mut published = BTreeMap::new();
-    for line in bytes.split_inclusive(|&b| b == b'\n') {
-        let row: Value = serde_json::from_slice(line).map_err(|_| Error::Conflict)?;
-        let room = row["room_slug"].as_str().ok_or(Error::Conflict)?;
-        let id = row["message_id"].as_str().ok_or(Error::Conflict)?;
-        if row["schema"] != "kakao-file/v1"
-            || published
-                .insert(digest(&(room, id))?, digest(&row)?)
-                .is_some()
+    let observed = manifest_sha(&bytes);
+    if observed != claims.manifest_sha {
+        // Only the exact write pinned before a crash can advance the ledger.
+        if observed.is_none() || claims.publishing.as_ref().map(|(_, sha)| sha) != observed.as_ref()
         {
             return Err(Error::Conflict);
         }
+        claims.commit_row()?;
+        claims.save(session, guard)?;
+    } else if claims.publishing.take().is_some() {
+        // No row reached the bus. Keep the original claim for confirmation.
+        claims.save(session, guard)?;
     }
-    if claims
-        .completed
-        .iter()
-        .any(|(k, (record, _))| published.get(k) != Some(record))
-    {
-        return Err(Error::Conflict);
+    if claims.stopped_at == Some(at) {
+        return Ok(());
     }
     for file in files {
         guard()?;
-        let key = digest(&(slug, &file.message_id))?;
-        if file.operation == Operation::Save
-            && !published.contains_key(&key)
-            && claims.pending.values().any(|claim| claim.holds(slug))
-        {
-            continue;
-        }
-        let row = file.record(session, slug, chat, at)?;
+        let key = digest(&(slug, &file.message_id, &file.sent_at))?;
         let proof = digest(&(
             chat,
             &file.sent_at,
@@ -284,54 +267,48 @@ pub(crate) fn capture(
             file.size_bytes,
             &file.sha256,
         ))?;
-        if let Some(prior) = published.get(&key) {
-            if let Some((_, saved)) = claims.completed.get(&key) {
-                if saved != &proof {
-                    return Err(Error::Conflict);
-                }
-                continue;
-            }
-            // A crash may leave the manifest one publication ahead.
-            if !claims
-                .pending
-                .get(&key)
-                .is_some_and(|p| p.matches(slug, &proof))
-                || prior != &digest(&row)?
-            {
+        if let Some(saved) = claims.completed.get(&key) {
+            if saved != &proof {
                 return Err(Error::Conflict);
             }
-        } else {
-            match claims.pending.get(&key) {
-                Some(saved) if !saved.matches(slug, &proof) => return Err(Error::Conflict),
-                Some(_) if file.operation == Operation::Save => return Err(Error::Conflict),
-                Some(_) => {}
-                None if file.operation == Operation::Confirm => return Err(Error::Conflict),
-                None => {
-                    claims.pending.insert(
-                        key.clone(),
-                        Pending::Scoped {
-                            slug: slug.into(),
-                            proof: proof.clone(),
-                        },
-                    );
-                    claims.stopped_at = (file.outcome != SaveOutcome::Confirmed).then_some(at);
-                    claims.save(session, guard)?;
-                    guard()?;
-                }
-            }
-            if file.outcome != SaveOutcome::Confirmed {
-                claims.stopped_at = Some(at);
-                return claims.save(session, guard);
-            }
-            bytes.extend(encode(&row)?);
-            if bytes.len() > 8 * 1024 * 1024 {
-                return Err(Error::Invalid);
-            }
-            session.put(&manifest, &bytes, false, guard)?;
+            file.record(session, slug, chat, at)?;
+            continue;
         }
-        claims.pending.remove(&key);
-        claims.completed.insert(key, (digest(&row)?, proof));
-        claims.stopped_at = None;
+        let existing = claims.pending.get(&key);
+        if existing.is_some_and(|p| p.slug != slug || p.proof != proof) {
+            return Err(Error::Conflict);
+        }
+        if file.operation == Operation::Save && claims.pending.values().any(|p| p.slug == slug) {
+            continue;
+        }
+        let row = file.record(session, slug, chat, at)?;
+        if existing.is_none() {
+            if file.operation == Operation::Confirm {
+                return Err(Error::Conflict);
+            }
+            claims.pending.insert(
+                key.clone(),
+                Pending {
+                    slug: slug.into(),
+                    proof,
+                },
+            );
+            claims.stopped_at = (file.outcome != SaveOutcome::Confirmed).then_some(at);
+            claims.save(session, guard)?;
+            guard()?;
+        }
+        if file.outcome != SaveOutcome::Confirmed {
+            claims.stopped_at = Some(at);
+            return claims.save(session, guard);
+        }
+        bytes.extend(encode(&row)?);
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err(Error::Invalid);
+        }
+        claims.publishing = Some((key, manifest_sha(&bytes).ok_or(Error::Invalid)?));
+        claims.save(session, guard)?;
+        session.put(&manifest, &bytes, false, guard)?;
+        claims.commit_row()?;
         claims.save(session, guard)?;
     }
     Ok(())
@@ -386,35 +363,28 @@ mod tests {
     }
 
     #[test]
-    fn relay_legacy_pending_proof_requires_confirmation() {
-        let (_tmp, session, mut file) = fixture();
-        let key = digest(&("alpha", &file.message_id)).unwrap();
-        let proof = digest(&(
-            "Fixture A",
-            &file.sent_at,
-            &file.name,
-            file.size_bytes,
-            &file.sha256,
-        ))
-        .unwrap();
-        #[derive(Serialize)]
-        struct OldLedger {
-            pending: BTreeMap<String, String>,
-            completed: BTreeMap<String, (String, String)>,
-            stopped_at: Option<u64>,
-        }
-        let old = OldLedger {
-            pending: BTreeMap::from([(key, proof)]),
-            completed: BTreeMap::new(),
-            stopped_at: Some(AT),
-        };
-        let bytes = encode(&(digest(&old).unwrap(), old)).unwrap();
-        fs::write(session.local().join("file-claims.json"), bytes).unwrap();
-        apply(&session, AT + 1, &file).unwrap();
-        assert_eq!(pending(&session).unwrap(), 1);
-        file.operation = Operation::Confirm;
-        apply(&session, AT + 2, &file).unwrap();
-        assert_eq!(pending(&session).unwrap(), 0);
+    fn relay_file_batch_distinguishes_occurrences_but_rejects_duplicate_and_foreign_rows() {
+        let (_tmp, session, file) = fixture();
+        let mut later = file.clone();
+        later.sent_at = "2026-01-10T11:41:00+09:00".into();
+        let limits = Limits::default();
+        limits.check(&[file.clone(), later], AT).unwrap();
+        assert_eq!(
+            limits.check(&[file.clone(), file.clone()], AT),
+            Err(Error::Invalid)
+        );
+        apply(&session, AT, &file).unwrap();
+        let mut changed = file.clone();
+        changed.content = Some("xyz".into());
+        changed.sha256 = format!("{:x}", Sha256::digest(b"xyz"));
+        assert_eq!(apply(&session, AT + 1, &changed), Err(Error::Conflict));
+        let path = session.bus().join("media/captured.jsonl");
+        let original = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(apply(&session, AT + 2, &file), Err(Error::Conflict));
+        let extra = original.replace("alpha", "other");
+        fs::write(&path, format!("{original}{extra}")).unwrap();
+        assert_eq!(apply(&session, AT + 2, &file), Err(Error::Conflict));
     }
 
     #[test]
@@ -482,6 +452,10 @@ mod tests {
             apply(&session, AT, &held).unwrap();
             drop(session);
             let session = Session::acquire(&root).unwrap();
+            let mut changed = file.clone();
+            changed.sha256 = format!("{:x}", Sha256::digest(b"xyz"));
+            changed.content = Some("xyz".into());
+            assert_eq!(apply(&session, AT + 1, &changed), Err(Error::Conflict));
             apply(&session, AT + 1, &file).unwrap();
             let path = session.bus().join("media/captured.jsonl");
             assert!(!path.exists());

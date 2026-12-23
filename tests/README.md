@@ -1011,11 +1011,19 @@ timestamp and attachment must agree. Neither a name nor a path is
 sufficient. A local claim in `local/file-claims.json` precedes Save.
 Timeout, incomplete Save, uncertain outcome, lost focus or a protected
 dialog stops further saves in that tick. Later ticks skip new saves in
-the affected room until confirmation. Other rooms may continue. A legacy
-claim without a room holds all rooms. Registration waits for all claims
-to clear. A later `confirm` must prove
-the same identity, size and SHA-256. Never discard claims to retry.
+the affected room until confirmation. Other rooms may continue. Registration
+waits for all claims to clear. A later `confirm` must prove the same
+identity, size and SHA-256. Never discard claims to retry.
 Keep the recording, checkpoint, claims and bus together across restarts.
+
+The local ledger distinguishes occurrences by room slug, full message
+ID and `sent_at`. The public v1 manifest retains one row per occurrence
+without adding a date. Its ordered bytes must match either the last
+commit or the exact pending append. A restart can finish that append
+without adding another row. When two days share an ID the portable
+reader holds both records as ambiguous. The relay also records a later
+estimate after eviction. The portable reader still keys messages by
+day and ID and can refuse conflicting same-day envelopes.
 
 ### Local operator fixture
 

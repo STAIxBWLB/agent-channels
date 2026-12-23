@@ -1136,21 +1136,7 @@ fn relay_file_confirmation_after_restart_links_only_verified_bytes() {
     fs::write(&ledger, original).unwrap();
     assert_eq!(run(&root, Run).unwrap().pending_files, 0);
     assert_eq!(fs::read_to_string(manifest).unwrap().lines().count(), 1);
-    fs::write(root.join(".achan-kakao"), b"achan-kakao/v1\n").unwrap();
-    fs::write(
-        root.join("workspace.config.yaml"),
-        include_bytes!("../../../tests/fixtures/io/kakao/workspace.config.yaml"),
-    )
-    .unwrap();
-    let mut config: Value = serde_json::from_slice(include_bytes!(
-        "../../../tests/fixtures/io/kakao/kakao.json"
-    ))
-    .unwrap();
-    config["registry"].as_array_mut().unwrap().truncate(1);
-    fs::write(root.join("kakao.json"), config.to_string()).unwrap();
-    fs::create_dir(root.join("intake")).unwrap();
-    fs::write(root.join("intake/sample.txt"), b"abc").unwrap();
-    let result = json!(kakao::collect(&root, false).unwrap());
+    let result = collect_files(&root);
     assert_eq!(result["captures"]["linked"], 1);
     redacted(&result);
 }
@@ -1188,6 +1174,11 @@ fn relay_later_estimate_refiles_only_after_two_hundred_other_hashes() {
         };
         ticks.push(tick);
     }
+    for i in [0, 5] {
+        let scan = &mut ticks[i]["scans"][0];
+        scan["rows"][0]["file_name"] = json!("sample.txt");
+        scan["files"] = json!([confirmed_file(&scan["rows"][0]["sent_at"])]);
+    }
     input["ticks"] = json!(ticks);
     recording(&root, &input);
     let destination = MESSAGE.replace("114000", "114100");
@@ -1196,8 +1187,77 @@ fn relay_later_estimate_refiles_only_after_two_hundred_other_hashes() {
         assert!(!root.join(&destination).exists());
     }
     assert_eq!(run(&root, Once).unwrap().messages, 202);
-    assert_eq!(
-        read(&root, MESSAGE)["message"]["id"],
-        read(&root, &destination)["message"]["id"]
-    );
+    check_recurring_files(&root, &destination);
+}
+
+fn collect_files(root: &Path) -> Value {
+    fs::write(root.join(".achan-kakao"), b"achan-kakao/v1\n").unwrap();
+    fs::write(
+        root.join("workspace.config.yaml"),
+        include_bytes!("../../../tests/fixtures/io/kakao/workspace.config.yaml"),
+    )
+    .unwrap();
+    let mut config: Value = serde_json::from_slice(include_bytes!(
+        "../../../tests/fixtures/io/kakao/kakao.json"
+    ))
+    .unwrap();
+    config["registry"].as_array_mut().unwrap().truncate(1);
+    config["now"] = read(root, "bus/status/relay.json")["heartbeat_at"].clone();
+    fs::write(root.join("kakao.json"), config.to_string()).unwrap();
+    fs::create_dir(root.join("intake")).unwrap();
+    fs::write(root.join("intake/sample.txt"), b"abc").unwrap();
+    json!(kakao::collect(root, false).unwrap())
+}
+
+fn confirmed_file(sent: &Value) -> Value {
+    let files: Value =
+        serde_json::from_slice(include_bytes!("../../../tests/fixtures/relay/file.json")).unwrap();
+    let mut file = files[1].clone();
+    file["operation"] = json!("save");
+    file["sent_at"] = sent.clone();
+    file
+}
+
+fn check_recurring_files(root: &Path, later: &str) {
+    let id = read(root, MESSAGE)["message"]["id"].clone();
+    assert_eq!(read(root, later)["message"]["id"], id);
+    let path = root.join("bus/media/captured.jsonl");
+    let manifest = fs::read_to_string(&path).unwrap();
+    assert_eq!(manifest.lines().count(), 2);
+    for line in manifest.lines() {
+        let record: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(record["message_id"], id);
+        assert_eq!(record["schema"], "kakao-file/v1");
+        assert!(record.get("sent_at").is_none());
+    }
+    let restarted = run(root, Run).unwrap();
+    assert_eq!(restarted.pending_files, 0);
+    assert_eq!(fs::read_to_string(path).unwrap(), manifest);
+}
+
+#[test]
+fn relay_files_on_two_days_stay_ambiguous_for_the_reader() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    for i in 0..2 {
+        let tick = &mut data["ticks"][i];
+        let at = tick["at_ms"].as_u64().unwrap() + i as u64 * 86_400_000;
+        tick["at_ms"] = json!(at);
+        let scan = &mut tick["scans"][0];
+        scan["observation"]["observed_ms"] = json!(at - 100);
+        let row = &mut scan["rows"][0];
+        row["file_name"] = json!("sample.txt");
+        if i == 1 {
+            row["sent_at"] = json!("2026-01-11T11:40:00+09:00");
+        }
+        let file = confirmed_file(&row["sent_at"]);
+        scan["files"] = json!([file]);
+    }
+    recording(&root, &data);
+    assert_eq!(run(&root, Once).unwrap().messages, 1);
+    assert_eq!(run(&root, Once).unwrap().messages, 2);
+    check_recurring_files(&root, &MESSAGE.replace("01-10", "01-11"));
+    let result = collect_files(&root);
+    assert_eq!(result["captures"]["ambiguous"], 2);
+    assert_eq!(result["captures"]["linked"], 0);
 }
