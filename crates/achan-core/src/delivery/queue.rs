@@ -13,7 +13,7 @@ pub fn valid_id(id: &str) -> bool {
     })
 }
 
-pub(super) fn prepared_id(path: &Path) -> Result<String> {
+pub(super) fn prepared_id(path: &Path, mismatch: DeliveryError) -> Result<String> {
     if !present(path)? {
         return Ok(Uuid::new_v4().to_string());
     }
@@ -22,7 +22,7 @@ pub(super) fn prepared_id(path: &Path) -> Result<String> {
         .as_str()
         .filter(|id| valid_id(id))
         .map(str::to_owned)
-        .ok_or(Changed)
+        .ok_or(mismatch)
 }
 
 #[derive(Serialize, Deserialize)]
