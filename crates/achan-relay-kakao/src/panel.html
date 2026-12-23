@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Kakao collection · Fixture console</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: auto; padding: 2rem 1rem; max-width: 48rem; font: 1rem/1.5 system-ui; color: #183036; background: #f2f6f5 }
+  h1, h2, p { margin: 0 0 .75rem }
+  h2 { font-size: 1.15rem }
+  section { margin: 1rem 0; border: 1px solid #cad8d6; border-radius: .75rem; background: white; padding: 1rem }
+  .row { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem }
+  input, select, button { min-height: 2.75rem; max-width: 100%; padding: .5rem .75rem; font: inherit; border-radius: .4rem; border: 1px solid #728886; background: white; color: inherit }
+  button { cursor: pointer; background: #075d55; color: white; border-color: transparent; font-weight: 600 }
+  button:disabled { cursor: default; background: #536864 }
+  :focus-visible { outline: 3px solid #b95204; outline-offset: 2px }
+  .room { padding: .85rem 0; border-top: 1px solid #dae4e2 }
+  .room strong, input { flex: 1 1 12rem; overflow-wrap: anywhere }
+  #notice, #registered { overflow-wrap: anywhere; font-weight: 600; color: #075d55 }
+</style>
+<body>
+<main>
+  <h1>Kakao collection</h1>
+  <p>Local synthetic replay only. Sending is disabled.</p>
+  <div class="row">
+    <label for="token">Fixture token</label>
+    <input id="token" type="password" autocomplete="off" required>
+    <button id="refresh">Refresh status</button>
+  </div>
+  <p id="notice" role="status">Enter your token and refresh to start.</p>
+  <div id="controls" hidden>
+    <section>
+      <h2>Collection</h2>
+      <p id="health"></p>
+      <div class="row">
+        <button id="toggle"></button>
+        <button id="once">Collect once</button>
+        <button id="run">Run scheduled cycles</button>
+        <button id="scan">Scan rooms</button>
+      </div>
+    </section>
+    <section>
+      <h2>Rooms</h2>
+      <p id="registered" role="status"></p>
+      <div id="rooms"></div>
+    </section>
+  </div>
+</main>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const token = byId('token');
+let revision = null;
+let busy = false;
+let scanned = new Set();
+
+function render(data) {
+  const {paused, cycles, messages, pending} = data.health;
+  byId('health').textContent = [
+    paused ? 'Paused' : 'Active', 'Cycles ' + cycles, 'Messages ' + messages,
+    data.health.pending_files ? data.health.pending_files + ' files on hold' : pending ? 'Recovery pending' : 'No pending recovery', 'Revision ' + data.revision.slice(0, 10)
+  ].join(' · ');
+  byId('toggle').textContent = paused ? 'Resume' : 'Pause';
+  byId('toggle').onclick = () => request(paused ? 'resume' : 'pause');
+  if (data.scanned) scanned = new Set(data.scanned);
+  if (data.registered) {
+    scanned.delete(data.registered);
+    byId('registered').textContent = 'Registered ' + data.registered;
+  }
+  const list = byId('rooms');
+  list.replaceChildren();
+  for (const room of data.rooms) {
+    const row = document.createElement('div');
+    row.className = 'row room';
+    const title = document.createElement('strong');
+    title.textContent = room.name + ' (' + room.slug + ')';
+    row.append(title);
+    const button = document.createElement('button');
+    if (room.managed) {
+      const priority = document.createElement('select');
+      priority.setAttribute('aria-label', 'Priority for ' + room.slug);
+      for (const value of ['high', 'medium', 'low']) priority.add(new Option(value, value));
+      priority.value = room.priority;
+      row.append(priority);
+      button.textContent = 'Save priority';
+      button.onclick = () => request('settings', {slug: room.slug, priority: priority.value});
+    } else if (scanned.has(room.slug)) {
+      button.textContent = 'Register';
+      button.onclick = () => request('register', {slug: room.slug});
+    } else {
+      row.append('Unmanaged');
+      list.append(row);
+      continue;
+    }
+    button.setAttribute('aria-label', button.textContent + ' for ' + room.slug);
+    row.append(button);
+    list.append(row);
+  }
+  byId('controls').hidden = false;
+}
+
+// One request at a time. A lost reply requires an explicit status refresh.
+async function request(action, fields = {}) {
+  if (busy || !token.reportValidity()) return;
+  const body = {action, ...fields};
+  if (action !== 'status' && action !== 'scan') {
+    if (revision === null) return;
+    body.revision = revision;
+  }
+  busy = true;
+  token.readOnly = true;
+  const controls = byId('controls');
+  controls.inert = true;
+  byId('refresh').disabled = true;
+  byId('notice').textContent = 'Waiting for the relay...';
+  let failure = 'Result unavailable. Refresh status before continuing.';
+  try {
+    const response = await fetch('/api', {
+      method: 'POST', mode: 'same-origin', redirect: 'error', cache: 'no-store',
+      credentials: 'omit',
+      headers: {'Content-Type': 'application/json', Authorization: 'Bearer ' + token.value},
+      body: JSON.stringify(body)
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      if (typeof data.advice === 'string' && data.advice) failure = data.advice;
+      throw new Error();
+    }
+    if (!/^[a-f0-9]{64}$/.test(data.revision)) throw new Error();
+    revision = data.revision;
+    render(data);
+    byId('notice').textContent = action === 'scan'
+      ? 'Scanned rooms: ' + scanned.size : 'Status updated.';
+  } catch {
+    revision = null;
+    controls.hidden = true;
+    scanned.clear();
+    byId('notice').textContent = failure;
+  } finally {
+    controls.inert = false;
+    byId('refresh').disabled = false;
+    token.readOnly = false;
+    busy = false;
+  }
+}
+
+token.oninput = () => {
+  revision = null;
+  scanned.clear();
+  byId('registered').textContent = '';
+  byId('controls').hidden = true;
+  byId('notice').textContent = 'Refresh status to continue.';
+};
+byId('refresh').onclick = () => request('status');
+byId('once').onclick = () => request('once');
+byId('run').onclick = () => request('run');
+byId('scan').onclick = () => request('scan');
+</script>
+</body>
+</html>

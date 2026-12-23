@@ -906,8 +906,8 @@ number of failing rooms. If the
 last preflight failed, another unpaused `run` reports the failure until
 a fresh eligible observation succeeds. Use `status` to inspect progress.
 Append later synthetic ticks to exercise more cycles. Send permission in
-the room registry is preserved independently. Sending, file Save and
-operator HTTP access are unavailable.
+the room registry is preserved independently. Only synthetic file outcomes are replayed. Native input, sending and
+test sends remain unavailable.
 
 The recording is bounded to 8 MiB, 32 rooms and 512 increasing Unix
 millisecond ticks. A tick supplies a scan per managed room. Its optional
@@ -926,7 +926,11 @@ no gap, even without overlap. Display labels with narrow spaces and
 mixed-case AM/PM retain the same ID. Repeated bubbles get occurrence
 numbers within each day in the window. Expansion keeps the preview ID.
 An exact later date can file that ID again in a separate directory.
-An estimated date shift alone cannot establish another occurrence.
+While the hash is remembered, changing an estimated timestamp alone
+does not create a second filing. After 200 other hashes evict it, a
+later estimate above the high-water mark can file the same ID again at
+a new destination. This deliberate exception favors a duplicate over
+losing a message.
 The checkpoint keeps 200 recent hashes per room, their filing dates,
 high-water times and retry exceptions. A completed scan remembers IDs
 suppressed below the mark. The legacy `local/dedupe.json` mirror keeps
@@ -984,6 +988,75 @@ restart, expired observations and interrupted writes. On macOS also run
 `cargo test --locked --offline -p achan-cli --features relay --test cli relay:: -- --test-threads=2`.
 Physical remounts, a real helper and the dedicated Mac still need
 separate operational verification.
+
+### File confirmation replay
+
+A message row can name one attachment in `file_name`. Its immutable
+envelope records the name and a null path. The optional `files` array
+on that room's scan records the outcome of each synthetic operation.
+For the two ticks in `runtime.json`, set the first row's `file_name` to
+`sample.txt` in both scans. Use the first object in [file.json](fixtures/relay/file.json)
+as the only entry in the first scan's `files`, then the second object in
+the second scan. Run `once`, restart and inspect `status`. Expect
+`pending_files: 1` and no manifest. Run the remaining tick with `run`.
+Expect one `kakao-file/v1` entry in `bus/media/captured.jsonl`. Zero
+pending files omits the count. The reader verifies its own separate
+`intake/sample.txt` containing exactly the three bytes `abc`.
+
+The optional runtime `file_limits` object has `max_files` and `max_bytes`
+per room scan. Defaults are 8 files and 1 MiB, with ceilings of 32 and
+4 MiB. The driver records UTF-8 fixture content only for a confirmed
+result. The manifest carries metadata only. A full message ID, room,
+timestamp and attachment must agree. Neither a name nor a path is
+sufficient. A local claim in `local/file-claims.json` precedes Save.
+Timeout, incomplete Save, uncertain outcome, lost focus or a protected
+dialog stops further saves in that tick. Later ticks skip new saves in
+the affected room until confirmation. Other rooms may continue. Registration
+waits for all claims to clear. A later `confirm` must prove the same
+identity, size and SHA-256. Never discard claims to retry.
+Keep the recording, checkpoint, claims and bus together across restarts.
+
+The local ledger distinguishes occurrences by room slug, full message
+ID and `sent_at`. The public v1 manifest retains one row per occurrence
+without adding a date. Its ordered bytes must match either the last
+commit or the exact pending append. A restart can finish that append
+without adding another row. When two days share an ID the portable
+reader holds both records as ambiguous. The relay also records a later
+estimate after eviction. The portable reader still keys messages by
+day and ID and can refuse conflicting same-day envelopes.
+
+### Local operator fixture
+
+In the marked fixture above, before consuming the ticks, start the
+panel explicitly on macOS. Use a fresh synthetic token only. For example,
+from the repository root in a private terminal, run
+
+```sh
+(umask 077 && printf 'fixture-%s\n' "$(openssl rand -hex 16)" > "$copy/local/operator.token")
+target/debug/achan --workspace "$copy" relay kakao panel 8765
+```
+
+Open `http://127.0.0.1:8765/` and enter the value from the local token
+file. The panel holds the exclusive session until interrupted or after
+128 connections. It never opens a browser or starts a background worker.
+The page contains no room data. Every API operation requires the bearer
+token. Requests use `POST /api` with JSON and a maximum body of 1024 bytes.
+The service accepts only its loopback Host and rejects foreign origins.
+
+Refresh status, then scan the next tick. To rehearse registration,
+include a second uniquely identified room with `managed: false` and a
+matching recorded observation. Registration rechecks the selection.
+Change a managed room's priority, pause, collect once, resume and replay
+the schedule. Each action runs under the same lock as collection. Room
+changes are held during publication recovery. Registration and priority
+overrides persist in local progress. The original recording, unknown
+settings, slugs and independent send permissions remain intact. The
+next collection publishes the effective rooms. Stale revisions are
+refused. Refresh after a lost reply before deciding on another action.
+
+Run `bun test crates/achan-relay-kakao/tests/panel.test.js` for delayed
+UI responses and the relay crate tests for loopback requests, conflicts
+and interrupted file confirmation.
 
 ## Offline Kakao relay copy
 

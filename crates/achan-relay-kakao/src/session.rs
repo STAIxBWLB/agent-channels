@@ -166,6 +166,7 @@ fn existing(root: &Path, observed: &Observation) -> Result<Existing> {
                 "snapshot.sha256",
                 "pending.json",
                 "progress.json",
+                "file-claims.json",
             ]
             .iter()
             .any(|file| !absent(&local.join(file)))

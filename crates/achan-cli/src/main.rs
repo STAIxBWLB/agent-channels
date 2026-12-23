@@ -294,7 +294,10 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         } else if topic == "stage" {
             (" <handle>", " <handle> --json")
         } else if topic == "relay kakao" {
-            (" <doctor|status|once|run|pause|resume>", " status --json")
+            (
+                " <doctor|status|once|run|pause|resume|panel>",
+                " status --json",
+            )
         } else if topic == "manifest" {
             ("", " --json")
         } else if topic == "status" {
@@ -375,6 +378,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 "  doctor, status              Inspect local relay health",
                 "  once, run                   Collect once or replay the recorded schedule",
                 "  pause, resume               Change collection state",
+                "  panel <port>                Serve the local fixture panel on 127.0.0.1",
                 "  The fixture driver cannot send messages or control a device.",
             ]);
         }

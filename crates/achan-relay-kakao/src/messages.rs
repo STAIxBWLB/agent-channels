@@ -22,6 +22,7 @@ pub(crate) struct Row {
     pub preview: bool,
     pub expanded: Option<String>,
     pub time_raw: Option<String>,
+    pub file_name: Option<String>,
 }
 
 pub(crate) struct Event {
@@ -154,6 +155,19 @@ pub(crate) fn normalize(
                 "sent_at":row.sent_at,"sent_at_estimated":row.sent_at_estimated,
                 "captured_at":captured_at,"engine":"maru-kakao-driver","attachments":[]}
         });
+        if let Some(name) = &row.file_name {
+            if name.is_empty()
+                || name.len() > 255
+                || name.starts_with('.')
+                || name.ends_with('.')
+                || name.trim() != name
+                || name.contains(['/', '\\', ':'])
+                || name.chars().any(char::is_control)
+            {
+                return Err(Error::Invalid);
+            }
+            envelope["message"]["attachments"] = json!([{"type":"file","name":name,"path":null}]);
+        }
         if row.preview && whole.is_none() {
             envelope["message"]["text_truncated"] = json!(true);
         }

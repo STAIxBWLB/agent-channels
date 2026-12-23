@@ -4,6 +4,7 @@
 mod bus;
 mod cycle;
 mod driver;
+mod files;
 mod messages;
 mod schedule;
 mod session;
@@ -29,6 +30,10 @@ pub enum Error {
     Invalid,
     Driver,
     Forbidden,
+    OperatorToken,
+    FileConfirmation,
+    PublicationPending,
+    StaleRevision,
     Helper,
     Permission,
     Protected,
@@ -68,6 +73,22 @@ impl Error {
             Driver => (
                 "driver",
                 "No observation available. Check the recording for a fresh scan of each managed room.",
+            ),
+            PublicationPending => (
+                "publication_pending",
+                "Room changes blocked by unfinished publication. Recover the pinned batch with Once for manual work or Resume and Run for scheduled work, then refresh status and retry.",
+            ),
+            FileConfirmation => (
+                "file_confirmation",
+                "File confirmation pending. Reconcile held files before registering a room.",
+            ),
+            StaleRevision => (
+                "stale_revision",
+                "Relay state changed. Refresh status before submitting another action.",
+            ),
+            OperatorToken => (
+                "operator_token",
+                "Missing or invalid operator token. Configure a synthetic fixture token before starting the panel.",
             ),
             Forbidden => (
                 "forbidden",

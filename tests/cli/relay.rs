@@ -96,6 +96,15 @@ mod macos {
     }
 
     #[test]
+    fn panel_requires_local_fixture_credentials_before_binding() {
+        let (_tmp, root) = isolated();
+        let text = invoke(&root, &["relay", "kakao", "panel", "8765", "--json"], 1);
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(reply["error"], "operator_token");
+        assert!(!root.join("local/progress.json").exists());
+    }
+
+    #[test]
     fn explicit_relay_commands_use_only_the_marked_fixture() {
         let (_tmp, root) = isolated();
         let before = snapshot(&root);
