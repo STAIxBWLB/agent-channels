@@ -243,6 +243,12 @@ pub(crate) fn import(
         .save(session, guard)
 }
 
+/// The one written form, so equal ledgers compare equal.
+pub(crate) fn normal(claims: &Value) -> Result<Value> {
+    let claims = Claims::deserialize(claims).map_err(|_| Error::Checkpoint)?;
+    Ok(json!(claims))
+}
+
 pub(crate) fn export(bytes: &[u8]) -> Result<Value> {
     let (checksum, claims): (String, Claims) =
         serde_json::from_slice(bytes).map_err(|_| Error::Checkpoint)?;

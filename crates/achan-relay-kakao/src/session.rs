@@ -222,16 +222,32 @@ fn existing_or(root: &Path, observed: &Observation, import: bool) -> Result<Exis
     Ok(Existing::Current)
 }
 
-fn lock(path: &Path, expected: Identity) -> Result<File> {
+/// A helper forked by another thread can hold a copy of the descriptor until
+/// it execs. Closing ours would then keep the lock, so release it explicitly.
+pub(crate) struct Lock(pub(crate) File);
+
+impl Lock {
+    pub(crate) fn acquire(dir: File) -> Result<Self> {
+        dir.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => Error::Busy,
+            TryLockError::Error(_) => Error::Storage,
+        })?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(path: &Path, expected: Identity) -> Result<Lock> {
     let dir = File::open(path)?;
     if identity(&dir.metadata()?) != expected {
         return Err(Error::Binding);
     }
-    dir.try_lock().map_err(|e| match e {
-        TryLockError::WouldBlock => Error::Busy,
-        TryLockError::Error(_) => Error::Storage,
-    })?;
-    Ok(dir)
+    Lock::acquire(dir)
 }
 
 pub struct Session {
@@ -239,17 +255,7 @@ pub struct Session {
     local: PathBuf,
     bus: PathBuf,
     ids: Observation,
-    pub(crate) locks: [File; 2],
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        // A concurrent verifier can briefly inherit these descriptors
-        // between fork and exec. Release our locks at the session boundary.
-        for file in &self.locks {
-            let _ = file.unlock();
-        }
-    }
+    pub(crate) locks: [Lock; 2],
 }
 
 impl Session {
@@ -390,8 +396,7 @@ mod tests {
         let ids = inspect(&root).unwrap();
         let legacy = serde_json::to_vec(&("achan-relay-binding/v1", ids.runtime)).unwrap();
         fs::write(&file, &legacy).unwrap();
-        let bus = File::open(root.join("bus")).unwrap();
-        bus.try_lock().unwrap();
+        let bus = Lock::acquire(File::open(root.join("bus")).unwrap()).unwrap();
         Session::inspect_only(&root).unwrap();
         assert_eq!(Session::acquire(&root).err(), Some(Error::Busy));
         assert_eq!(fs::read(&file).unwrap(), legacy);
@@ -482,10 +487,9 @@ mod tests {
         assert!(matches!(Session::acquire(&root), Err(Error::Busy)));
         assert_eq!(fs::read_dir(session.bus()).unwrap().count(), 0);
         drop(session);
-        let bus = File::open(root.join("bus")).unwrap();
-        bus.try_lock().unwrap();
+        let bus = Lock::acquire(File::open(root.join("bus")).unwrap()).unwrap();
         assert!(matches!(Session::acquire(&root), Err(Error::Busy)));
-        File::open(root.join("local")).unwrap().try_lock().unwrap();
+        drop(Lock::acquire(File::open(root.join("local")).unwrap()).unwrap());
         drop(bus);
         Session::acquire(&root).unwrap().verify_binding().unwrap();
     }

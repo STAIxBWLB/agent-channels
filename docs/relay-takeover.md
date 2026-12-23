@@ -73,7 +73,8 @@ setting back. Otherwise it gets the newest one.
 | `room_changes` | Rooms were registered or changed in the new relay. Apply them to the old configuration by hand |
 | `checkpoint_changed` | The old checkpoint changed after it was pinned. Find the writer and restore the pinned bytes |
 | `older_forward_state` | The new state is behind the pinned checkpoint. Find the newer state |
-| `forward_state`, `file_evidence`, `checkpoint` | Evidence is damaged or missing. Restore verified files together with their bus |
+| `forward_state` | The new state is missing, damaged or older than the last recorded collection. Restore the newest `progress.json` and `file-claims.json` with their bus |
+| `file_evidence`, `checkpoint` | Evidence is damaged or missing. Restore verified files together with their bus |
 
 Run the rollback again after reconciling. There is no override.
 
@@ -111,6 +112,10 @@ The release smoke test runs it on the packaged bytes.
   sending on. The check after startup finds that and stops the relay, but cannot
   undo a send made in between. Moving requests to the hold first keeps that window
   small. A live plan must also block writes to the setting.
+- The journal records the new relay's state after the import and after each rehearsed
+  collection. If an older valid state is put back after a run made any other way, or
+  after a crash before that record, the rollback cannot tell. A live plan must record
+  the state after every run.
 - The package check sees programs found through `PATH`. It cannot see a call to an
   absolute path.
 - A synced folder cannot decide which of two machines owns the device. The rehearsal

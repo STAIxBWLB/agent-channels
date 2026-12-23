@@ -558,6 +558,130 @@ fn config_key(relay: &Path) -> String {
     Runtime::load(relay).unwrap().key().unwrap()
 }
 
+/// A failed rollback that must leave everything stopped and unchanged.
+fn lost(r: &mut Rehearsal, reason: &str) {
+    r.edit(CONFIG, "/send_enabled", json!(true));
+    r.request("late");
+    let checkpoint = fs::read(r.path(CHECKPOINT)).unwrap();
+    for _ in 0..2 {
+        let found = rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(found.phase, Phase::Held, "{reason}");
+        assert!(!found.compatible);
+        assert!(found.blockers.contains(&"forward_state"), "{found:?}");
+        for role in [Role::Legacy, Role::Achan] {
+            assert!(r.manager.status(role).unwrap().quiet(), "{reason}");
+        }
+        r.sending_off();
+        assert_eq!(fs::read(r.path(CHECKPOINT)).unwrap(), checkpoint);
+    }
+    r.manager.poll().unwrap();
+    assert_eq!(r.manager.sends(), 0);
+}
+
+#[test]
+fn rollback_holds_when_the_newer_state_is_missing_or_replaced() {
+    let progress = "relay/local/progress.json";
+    for collected in [true, false] {
+        let mut r = Rehearsal::new();
+        takeover(&r.root, &mut r.manager).unwrap();
+        if collected {
+            collect(&r.root, &r.manager).unwrap();
+        }
+        fs::remove_file(r.path(progress)).unwrap();
+        lost(&mut r, "missing");
+    }
+
+    // The state an earlier round retired is put back.
+    let mut r = Rehearsal::new();
+    takeover(&r.root, &mut r.manager).unwrap();
+    rollback(&r.root, &mut r.manager).unwrap();
+    let old = fs::read(r.path(progress)).unwrap();
+    takeover(&r.root, &mut r.manager).unwrap();
+    collect(&r.root, &r.manager).unwrap();
+    let newest = fs::read(r.path(progress)).unwrap();
+    fs::write(r.path(progress), old).unwrap();
+    lost(&mut r, "earlier round");
+    // Restoring the newest state is enough to leave the hold.
+    fs::write(r.path(progress), newest).unwrap();
+    let found = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(found.phase, Phase::RolledBack);
+    assert_eq!(hashes(&get(&r.path(CHECKPOINT))).len(), 2);
+
+    // The state this round imported is put back.
+    let mut r = Rehearsal::new();
+    takeover(&r.root, &mut r.manager).unwrap();
+    let old = fs::read(r.path(progress)).unwrap();
+    collect(&r.root, &r.manager).unwrap();
+    fs::write(r.path(progress), old).unwrap();
+    lost(&mut r, "same round");
+}
+
+#[test]
+fn rollback_second_round_trip_survives_an_interruption_at_every_step() {
+    fn stop_at(stop: &str) -> impl FnMut(&str) -> Result<()> + '_ {
+        move |step| {
+            if step == stop {
+                Err(Error::Storage)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let second = || {
+        let mut r = Rehearsal::new();
+        takeover(&r.root, &mut r.manager).unwrap();
+        rollback(&r.root, &mut r.manager).unwrap();
+        r.request("late");
+        r
+    };
+    // Ten pairs cover all eight takeover and all ten rollback steps.
+    for (first, last) in TAKEOVER.into_iter().cycle().zip(ROLLBACK) {
+        let mut r = second();
+        assert!(takeover_checked(&r.root, &mut r.manager, &mut stop_at(first)).is_err());
+        r.one_writer();
+        if first != "active" {
+            takeover(&r.root, &mut r.manager).unwrap();
+        }
+        collect(&r.root, &r.manager).unwrap();
+        assert!(rollback_checked(&r.root, &mut r.manager, &mut stop_at(last)).is_err());
+        r.one_writer();
+        if last != "rolled_back" {
+            rollback(&r.root, &mut r.manager).unwrap();
+        }
+        assert_eq!(r.preview().phase, Phase::RolledBack, "{first} {last}");
+        let rolled = get(&r.path(CHECKPOINT));
+        assert_eq!(hashes(&rolled).len(), 2, "{first} {last}");
+        assert_eq!(rolled["counts"]["cycles"], 2, "{first} {last}");
+        r.manager.poll().unwrap();
+        assert_eq!(r.manager.sends(), 0);
+        assert_eq!(r.held(), ["late.json"]);
+        r.sending_off();
+    }
+    // Turning back at once must also work, with or without a new import.
+    for first in TAKEOVER {
+        let mut r = second();
+        let before = get(&r.path(CHECKPOINT));
+        assert!(takeover_checked(&r.root, &mut r.manager, &mut stop_at(first)).is_err());
+        let found = rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(found.phase, Phase::RolledBack, "{first}");
+        assert_eq!(get(&r.path(CHECKPOINT)), before, "{first}");
+        // The next round is not blocked by what this one left behind.
+        assert!(r.preview().compatible, "{first}: {:?}", r.preview());
+        assert_eq!(r.manager.sends(), 0);
+    }
+}
+
+#[test]
+fn rollback_lock_is_released_while_a_copied_descriptor_is_open() {
+    let r = Rehearsal::new();
+    let held = lock(&r.root).unwrap();
+    assert_eq!(lock(&r.root).err(), Some(Error::Busy));
+    let copy = held.0.try_clone().unwrap();
+    drop(held);
+    assert!(lock(&r.root).is_ok());
+    drop(copy);
+}
+
 #[test]
 fn rollback_repeated_after_the_restart_keeps_what_the_old_relay_did_since() {
     let mut r = Rehearsal::new();
@@ -674,6 +798,19 @@ fn rollback_carries_file_claims_and_never_repeats_a_save() {
     set(&runtime, &doc);
     takeover(&r.root, &mut r.manager).unwrap();
     assert_eq!(collect(&r.root, &r.manager).unwrap().pending_files, 1);
+    // An older ledger would forget the uncertain Save.
+    let ledger = r.path("relay/local/file-claims.json");
+    let newest = fs::read(&ledger).unwrap();
+    let mut old = get(&ledger);
+    old[1]["pending"] = json!({});
+    let value: Value = old[1].clone();
+    fs::write(&ledger, old.to_string()).unwrap();
+    assert!(files::export(&fs::read(&ledger).unwrap()).is_err());
+    let session = Session::acquire(&r.path("relay")).unwrap();
+    files::import(&session, &value, &mut || Ok(())).unwrap();
+    drop(session);
+    lost(&mut r, "older ledger");
+    fs::write(&ledger, newest).unwrap();
     rollback(&r.root, &mut r.manager).unwrap();
     let claims = get(&r.path(CHECKPOINT))["file_claims"].clone();
     assert_eq!(claims["pending"].as_object().unwrap().len(), 1);
@@ -724,7 +861,7 @@ fn rollback_steps_are_serialized_and_stay_in_the_marked_root() {
     let held = File::open(&r.root).unwrap();
     held.try_lock().unwrap();
     assert_eq!(takeover(&r.root, &mut r.manager).err(), Some(Error::Busy));
-    drop(held);
+    held.unlock().unwrap();
     assert_eq!(
         rollback(&r.root, &mut r.manager).err(),
         Some(Error::Conflict)

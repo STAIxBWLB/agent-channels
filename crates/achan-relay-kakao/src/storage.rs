@@ -185,9 +185,9 @@ impl Session {
     fn parent(&self, path: &Path, create: bool) -> Result<Option<File>> {
         let parent = path.parent().ok_or(Error::Isolation)?;
         let (base, lock) = if parent.starts_with(self.local()) {
-            (self.local(), &self.locks[0])
+            (self.local(), &self.locks[0].0)
         } else {
-            (self.bus(), &self.locks[1])
+            (self.bus(), &self.locks[1].0)
         };
         let mut dir = lock.try_clone()?;
         for part in parent

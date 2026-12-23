@@ -2,6 +2,7 @@
 //! Every step can be repeated after an interruption. Sending is forced off
 //! first and no step here can turn it on again.
 use super::*;
+use crate::session::Lock;
 use serde_json::Map;
 use sha2::{Digest, Sha256};
 use std::{
@@ -381,6 +382,47 @@ pub enum Phase {
     RolledBack,
 }
 
+/// The newest relay state this round is known to have reached. Pause and
+/// heartbeat changes are left out, because they carry no evidence.
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Floor {
+    tick: u64,
+    cycles: u64,
+    content: String,
+}
+
+impl Floor {
+    fn new(state: &Progress, files: Option<&Value>) -> Result<Self> {
+        let mut claims = state.claims.clone();
+        claims.paused = false;
+        Ok(Self {
+            tick: state.last_tick_ms,
+            cycles: state.health.cycles,
+            content: digest(&(
+                claims,
+                &state.dedupe,
+                &state.dates,
+                &state.failures,
+                &state.failure_cycles,
+                &state.pending,
+                &state.overrides,
+                state.health.messages,
+                state.health.content_differences,
+                files,
+            ))?,
+        })
+    }
+
+    // Evidence changes only together with the tick or the cycle count.
+    fn reached(&self, state: &Self) -> bool {
+        state.tick >= self.tick
+            && state.cycles >= self.cycles
+            && ((state.tick, state.cycles) != (self.tick, self.cycles)
+                || state.content == self.content)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
@@ -391,6 +433,11 @@ struct Journal {
     /// The import pauses the new owner. Its pause counts only after a run.
     collected: bool,
     imported: Option<(String, Checkpoint)>,
+    /// This round's import finished, so a missing relay state is a loss.
+    written: bool,
+    /// This round's export finished, so the old checkpoint is the newest.
+    exported: bool,
+    floor: Option<Floor>,
     /// Digest of the relay state that a finished rollback already exported.
     retired: Option<String>,
 }
@@ -403,6 +450,9 @@ impl Journal {
             paused: true,
             collected: false,
             imported: None,
+            written: false,
+            exported: false,
+            floor: None,
             retired: None,
         });
         if journal.schema != "achan-takeover/v1" {
@@ -416,10 +466,17 @@ impl Journal {
         store(&root.join(JOURNAL), self)
     }
 
-    // Whether the relay holds state that the old checkpoint does not have.
-    fn forward(&self, root: &Path) -> Result<bool> {
+    // Whether relay state is present that no finished rollback exported. It
+    // cannot tell whether this round lost its state. See must_export.
+    fn unretired(&self, root: &Path) -> Result<bool> {
         Ok(read(&root.join("relay/local/progress.json"))?
             .is_some_and(|bytes| self.retired.as_ref() != Some(&sha(&bytes))))
+    }
+
+    // Decided by what this round did. Before the import finished, achan never
+    // started, so only state from another hand needs a look.
+    fn must_export(&self, root: &Path) -> Result<bool> {
+        Ok(!self.exported && (self.written || self.unretired(root)?))
     }
 }
 
@@ -498,14 +555,9 @@ fn marked(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn lock(root: &Path) -> Result<File> {
+fn lock(root: &Path) -> Result<Lock> {
     marked(root)?;
-    let dir = File::open(root)?;
-    dir.try_lock().map_err(|e| match e {
-        fs::TryLockError::WouldBlock => Error::Busy,
-        fs::TryLockError::Error(_) => Error::Storage,
-    })?;
-    Ok(dir)
+    Lock::acquire(File::open(root)?)
 }
 
 fn requests(dir: &Path) -> Result<Vec<String>> {
@@ -652,7 +704,7 @@ pub fn preview(root: &Path, manager: &impl ServiceManager) -> Result<Preview> {
         block("relay_binding");
     }
     let before = matches!(journal.phase, Phase::Legacy | Phase::RolledBack);
-    if before && journal.forward(root)? {
+    if before && journal.unretired(root)? {
         block("relay_state_present");
     }
     let mut result = Preview {
@@ -708,8 +760,8 @@ pub fn preview(root: &Path, manager: &impl ServiceManager) -> Result<Preview> {
     Ok(result)
 }
 
-fn import(root: &Path, journal: &Journal) -> Result<()> {
-    let (_, saved) = journal.imported.as_ref().ok_or(Error::Checkpoint)?;
+fn import(root: &Path, journal: &mut Journal) -> Result<()> {
+    let (_, saved) = journal.imported.clone().ok_or(Error::Checkpoint)?;
     let relay = root.join("relay");
     let session = Session::acquire_import(&relay)?;
     let config = Runtime::load(&relay)?;
@@ -717,12 +769,17 @@ fn import(root: &Path, journal: &Journal) -> Result<()> {
     let state = saved.progress(&config, pending)?;
     let bytes = encode(&("achan-relay-progress/v2", digest(&state)?, &state))?;
     let current = session.output(&relay.join("local/progress.json"))?;
-    if current.as_ref() == Some(&bytes) {
-        return Ok(());
+    let same = current.as_ref() == Some(&bytes);
+    if journal.written {
+        // Finished before. Anything else now is a loss or another hand.
+        return if same { Ok(()) } else { Err(Error::Conflict) };
     }
-    if current.is_some_and(|b| journal.retired.as_ref() != Some(&sha(&b))) {
+    if !same && current.is_some_and(|b| journal.retired.as_ref() != Some(&sha(&b))) {
         return Err(Error::Conflict);
     }
+    let claims = saved.file_claims.as_ref().map(files::normal).transpose()?;
+    journal.floor = Some(Floor::new(&state, claims.as_ref())?);
+    journal.enter(root, Phase::TakingOver)?;
     let mut guard = || Ok(());
     if let Some(claims) = &saved.file_claims {
         files::import(&session, claims, &mut guard)?;
@@ -734,7 +791,9 @@ fn import(root: &Path, journal: &Journal) -> Result<()> {
         &mut guard,
     )?;
     // The state is last. Without it the relay refuses to start.
-    state.save(&session, &mut guard)
+    state.save(&session, &mut guard)?;
+    journal.written = true;
+    journal.enter(root, Phase::TakingOver)
 }
 
 /// Move ownership to a paused achan relay. Never starts a collection.
@@ -756,6 +815,9 @@ fn takeover_checked(
             }
             journal.imported = None;
             journal.collected = false;
+            journal.written = false;
+            journal.exported = false;
+            journal.floor = None;
             journal.enter(root, Phase::TakingOver)?;
         }
         Phase::TakingOver => {}
@@ -790,7 +852,7 @@ fn takeover_checked(
         }
     }
     step("checkpoint_pinned")?;
-    import(root, &journal)?;
+    import(root, &mut journal)?;
     step("imported")?;
     manager.start(Role::Achan)?;
     step("achan_started")?;
@@ -816,7 +878,15 @@ pub fn collect(root: &Path, manager: &impl ServiceManager) -> Result<Health> {
     }
     let relay = root.join("relay");
     run(&relay, RelayAction::Resume)?;
-    run(&relay, RelayAction::Run)
+    let result = run(&relay, RelayAction::Run);
+    // A failed run can also have saved new state.
+    if let Ok(state) = forward(root)
+        && let Ok(claims) = ledger(root, &state)
+    {
+        journal.floor = Some(Floor::new(&state, claims.as_ref())?);
+        journal.enter(root, Phase::Active)?;
+    }
+    result
 }
 
 fn forward(root: &Path) -> Result<Progress> {
@@ -825,9 +895,20 @@ fn forward(root: &Path) -> Result<Progress> {
     Progress::load(&relay, &mut config)
 }
 
+fn ledger(root: &Path, state: &Progress) -> Result<Option<Value>> {
+    if !state.file_ledger {
+        return Ok(None);
+    }
+    let bytes = read(&root.join("relay/local/file-claims.json"))?.ok_or(Error::Checkpoint)?;
+    files::export(&bytes).map(Some)
+}
+
 // Everything that has no exact old form blocks the export.
 fn translate(root: &Path, journal: &Journal) -> std::result::Result<Checkpoint, &'static str> {
     let (pinned, base) = journal.imported.as_ref().ok_or("checkpoint")?;
+    if !matches!(read(&root.join("relay/local/progress.json")), Ok(Some(_))) {
+        return Err("forward_state");
+    }
     let state = forward(root).map_err(|_| "forward_state")?;
     if state.pending.is_some() {
         return Err("unfinished_publication");
@@ -842,18 +923,16 @@ fn translate(root: &Path, journal: &Journal) -> std::result::Result<Checkpoint, 
     if older || state.last_tick_ms < base.last_tick_ms {
         return Err("older_forward_state");
     }
-    let claims = if state.file_ledger {
-        let bytes = read(&root.join("relay/local/file-claims.json"))
-            .ok()
-            .flatten()
-            .ok_or("file_evidence")?;
-        Some(files::export(&bytes).map_err(|_| "file_evidence")?)
-    } else {
-        None
-    };
+    let claims = ledger(root, &state).map_err(|_| "file_evidence")?;
     manifest(root)
         .and_then(|bytes| files::inspect(claims.as_ref(), &bytes))
         .map_err(|_| "file_evidence")?;
+    // A readable state can still be an older one put back.
+    let found = Floor::new(&state, claims.as_ref()).map_err(|_| "forward_state")?;
+    let known = journal.floor.as_ref().ok_or("forward_state")?;
+    if !known.reached(&found) || !journal.written && *known != found {
+        return Err("forward_state");
+    }
     let next = base.advanced(&state, journal.paused, claims);
     // Someone else's change to the old checkpoint is never overwritten.
     let (current, hash) = Checkpoint::load(root).map_err(|_| "checkpoint")?;
@@ -900,12 +979,13 @@ fn rollback_checked(
     step("both_stopped")?;
     hold(root)?;
     step("requests_held")?;
-    if journal.forward(root)? {
+    if journal.must_export(root)? {
         match translate(root, &journal) {
             Ok(next) => {
                 store(&root.join(CHECKPOINT), &next)?;
                 // From here the old checkpoint is the newest state. A repeat
                 // must not compare it with this export once it advances.
+                journal.exported = true;
                 journal.retired =
                     read(&relay.join("local/progress.json"))?.map(|bytes| sha(&bytes));
                 journal.enter(root, Phase::RollingBack)?;
