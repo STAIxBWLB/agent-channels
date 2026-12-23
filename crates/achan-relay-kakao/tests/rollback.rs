@@ -1739,6 +1739,12 @@ fn gate_repeats_a_takeover_that_met_a_busy_writer() {
     let before = tree(&r.root);
     assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Busy));
     assert_eq!(tree(&r.root), before);
+    // A running copy that can send does not get away with it.
+    obstruct(&r.root, "running copy", Role::Achan);
+    let result = collect(&r.root, &mut r.manager);
+    assert_eq!(result.err(), Some(Error::Forbidden));
+    r.blocked("sending_on");
+    assert!(r.manager.status(Role::Achan).unwrap().quiet());
     drop(bus);
 }
 
@@ -2152,13 +2158,14 @@ enum When {
     Retry,
 }
 
-const BLOCKERS: [(&str, &str); 12] = [
+const BLOCKERS: [(&str, &str); 13] = [
     ("respawn", "respawn"),
     ("legacy program", "untrusted_program"),
     ("achan program", "untrusted_program"),
     ("both loaded", "dual_ownership"),
     ("completion", "send_evidence"),
     ("attempt", "send_evidence"),
+    ("unreadable attempt", "send_evidence"),
     ("config", "relay_config"),
     ("marker", "relay_marker"),
     ("binding", "relay_binding"),
@@ -2202,6 +2209,7 @@ fn obstruct(root: &Path, blocker: &str, owner: Role) {
             }
         }),
         "completion" => set(&root.join(DONE).join("maybe.json"), &json!({"id":"other"})),
+        "unreadable attempt" => fs::write(root.join(ATTEMPT), [0xff]).unwrap(),
         "attempt" => fs::remove_file(root.join(ATTEMPT)).unwrap(),
         "config" => fs::write(root.join("relay/local/runtime.json"), b"{}").unwrap(),
         "marker" => fs::remove_file(root.join("relay/.achan-relay")).unwrap(),
@@ -2267,6 +2275,10 @@ fn every_blocker(command: Command, moments: &[(When, &str)]) {
                 continue;
             }
             assert_eq!(found.phase, Phase::Held, "{context}: {result:?}");
+            if command == Command::Rollback && *when == When::Retry {
+                let now = fs::read(r.path(CHECKPOINT)).unwrap();
+                assert_eq!(now, start[&r.path(CHECKPOINT)], "{context}");
+            }
             assert!(found.blockers.contains(&reason), "{context}: {found:?}");
             for role in [Role::Legacy, Role::Achan] {
                 assert!(r.manager.status(role).unwrap().quiet(), "{context}");
@@ -2306,7 +2318,7 @@ fn gate_rollback_meets_every_blocker() {
             (When::Before, "verified_off"),
             (When::After, "legacy_started"),
             (When::After, "late_requests_held"),
-            (When::Retry, "exported"),
+            (When::Retry, "requests_held"),
         ],
     );
 }

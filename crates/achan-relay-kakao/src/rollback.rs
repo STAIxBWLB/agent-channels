@@ -939,10 +939,6 @@ impl Gate {
 
     /// Only for evidence the gate accepted.
     fn raise(&mut self, found: &Evidence) -> Result<()> {
-        for (id, now) in self.root.attempts()? {
-            let known = self.journal.attempts.entry(id).or_insert(now.clone());
-            known.resolved |= now.resolved && now.marker == known.marker;
-        }
         let known = self.journal.record.take();
         let (revision, sends) = known.map_or((None, None), |r| (r.revision, r.sends));
         self.journal.record = Some(Evidence {
@@ -950,6 +946,10 @@ impl Gate {
             sends: found.sends.clone().or(sends),
             ..found.clone()
         });
+        for (id, now) in self.root.attempts()? {
+            let known = self.journal.attempts.entry(id).or_insert(now.clone());
+            known.resolved |= now.resolved && now.marker == known.marker;
+        }
         Ok(())
     }
 
@@ -1539,7 +1539,8 @@ fn takeover_checked(
     }
     // What is accepted now must not go back while the services stop.
     match gate.compare(Role::Achan) {
-        Ok((_, evidence)) => gate.raise(&evidence)?,
+        // An unreadable attempt is held below, once both have stopped.
+        Ok((_, evidence)) => drop(gate.raise(&evidence)),
         // No journal without a record.
         Err(_) if gate.journal.record.is_none() => return Err(Error::Blocked),
         Err(_) => {}
@@ -1654,7 +1655,8 @@ fn rollback_checked(
     }
     gate.journal.reason = None;
     if let Ok((_, evidence)) = gate.compare(Role::Legacy) {
-        gate.raise(&evidence)?;
+        // As above, the check after the stop decides about the attempts.
+        let _ = gate.raise(&evidence);
     }
     gate.enter(Phase::RollingBack)?;
     step("journal")?;
