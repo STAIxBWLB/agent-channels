@@ -1,13 +1,12 @@
 //! A single synthetic observation exercises the on-disk handoff. This
 //! publisher only seeds an empty fixture or completes the same recording.
-use crate::{Driver, Error, Result, Session, Target};
+use crate::{Driver, Error, Result, Session, Target, storage::empty};
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -200,7 +199,7 @@ impl Session {
         let pin = self.local().join("snapshot.sha256");
         let digest = format!("{:x}\n", intent.finalize()).into_bytes();
         if self.missing(&pin, &digest)? {
-            if fs::read_dir(self.bus())?.next().is_some() {
+            if !empty(&self.opened()?.bus)? {
                 return Err(Error::Conflict);
             }
             pending.insert(0, (pin, digest));

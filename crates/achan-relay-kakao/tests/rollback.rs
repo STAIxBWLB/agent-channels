@@ -1,6 +1,6 @@
 //! The whole rehearsal on synthetic data. No process, service or device.
 use super::*;
-use std::os::unix::fs::symlink;
+use std::{fs, os::unix::fs::symlink};
 
 const RUNTIME: &[u8] = include_bytes!("../../../tests/fixtures/relay/runtime.json");
 const DEDUPE: &[u8] = include_bytes!("../../../tests/fixtures/relay/dedupe.json");
@@ -9,6 +9,7 @@ const ENVELOPE: &[u8] = include_bytes!(
     "../../../tests/fixtures/io/kakao/bus/messages/alpha/2026-01-10/114000-2a53a97b.json"
 );
 const MESSAGE: &str = "relay/bus/messages/alpha/2026-01-10/114000-2a53a97b.json";
+const SETTINGS: &str = "relay/local/runtime.json";
 const FIRST: u64 = 1_768_013_101_000;
 const TAKEOVER: [&str; 9] = [
     "journal",
@@ -61,6 +62,15 @@ fn stop_at(stop: &str) -> impl FnMut(&str) -> Result<()> + '_ {
             Ok(())
         }
     }
+}
+
+/// What the relay's own loaders read.
+fn loaded(relay: &Path) -> (Runtime, Progress) {
+    Opened::at(relay).unwrap().load().unwrap()
+}
+
+fn evidence(state: &Progress, claims: Option<&Value>, config: &Runtime) -> Evidence {
+    Evidence::new(state, claims, config).unwrap()
 }
 
 struct Rehearsal {
@@ -575,7 +585,7 @@ fn rollback_holds_state_without_an_exact_old_form() {
     doc[2]["overrides"] = json!({"alpha":"low"});
     doc[2]["revision"] = json!(1);
     let relay = r.path("relay");
-    let mut config = Runtime::load(&relay).unwrap();
+    let (mut config, _) = loaded(&relay);
     let mut state: Progress = serde_json::from_value(doc[2].clone()).unwrap();
     config.rooms[0].priority = "low".into();
     state.config = config_key(&r.path("relay"));
@@ -588,7 +598,7 @@ fn rollback_holds_state_without_an_exact_old_form() {
 
 // Overrides are applied after the key is taken from the unchanged recording.
 fn config_key(relay: &Path) -> String {
-    Runtime::load(relay).unwrap().key().unwrap()
+    loaded(relay).0.key().unwrap()
 }
 
 /// A failed rollback that must leave everything stopped and unchanged.
@@ -1025,18 +1035,47 @@ fn rollback_carries_file_claims_and_never_repeats_a_save() {
     doc["ticks"].as_array_mut().unwrap().push(third);
     set(&runtime, &doc);
     takeover(&r.root, &mut r.manager).unwrap();
-    // A confirmation whose published line is gone again is not recorded.
+    // A confirmation whose published line is gone again is not recorded, and
+    // neither is one whose manifest can no longer be evidence at all.
     let before = tree(&r.root);
+    for damage in ["missing", "oversized", "link"] {
+        let result = collect_checked(&r.root, &mut r.manager, &mut |step| {
+            if step == "ran" {
+                fs::remove_file(&manifest).unwrap();
+                match damage {
+                    "oversized" => {
+                        let file = fs::File::create(&manifest).unwrap();
+                        file.set_len(8 * 1024 * 1024 + 1).unwrap();
+                    }
+                    "link" => symlink("elsewhere", &manifest).unwrap(),
+                    _ => {}
+                }
+            }
+            Ok(())
+        });
+        assert_eq!(result.err(), Some(Error::Checkpoint), "{damage}");
+        assert_eq!(r.preview().phase, Phase::Held, "{damage}");
+        r.blocked("file_evidence");
+        for role in [Role::Legacy, Role::Achan] {
+            assert!(r.manager.status(role).unwrap().quiet(), "{damage}");
+        }
+        let _ = fs::remove_file(&manifest);
+        r.rewind(&before);
+    }
+    // A read that can be repeated is no evidence.
+    let mode = |bits| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(bits)).unwrap();
+    };
     let result = collect_checked(&r.root, &mut r.manager, &mut |step| {
         if step == "ran" {
-            fs::remove_file(&manifest).unwrap();
+            mode(0o000);
         }
         Ok(())
     });
-    assert_eq!(result.err(), Some(Error::Checkpoint));
-    assert_eq!(r.preview().phase, Phase::Held);
-    r.blocked("file_evidence");
-    assert!(r.manager.status(Role::Achan).unwrap().quiet());
+    mode(0o600);
+    assert_eq!(result.err(), Some(Error::Storage));
+    assert_eq!(r.preview().phase, Phase::Active);
     r.rewind(&before);
     assert_eq!(collect(&r.root, &mut r.manager).unwrap().pending_files, 0);
     let once = fs::read(&manifest).unwrap();
@@ -1246,7 +1285,7 @@ impl Rehearsal {
     fn legacy_works(&self) {
         let mut doc = get(&self.path(CHECKPOINT));
         let ring = doc["dedupe"]["rings"]["Fixture A"].as_array_mut().unwrap();
-        ring.push(json!("f".repeat(64)));
+        ring.insert(0, json!("f".repeat(64)));
         doc["counts"]["cycles"] = json!(doc["counts"]["cycles"].as_u64().unwrap() + 1);
         doc["counts"]["messages"] = json!(doc["counts"]["messages"].as_u64().unwrap() + 1);
         doc["dedupe"]["high_water"]["Fixture A"] = json!("2026-01-10T11:45:35+09:00");
@@ -1298,24 +1337,21 @@ impl Rehearsal {
         let after = self.record();
         if let Some(before) = before {
             let after = after.as_ref().unwrap();
-            assert!(
-                before.reached(after) || before.pending && !before.behind(after),
-                "the record fell: {context}"
-            );
+            assert!(before.reached(after), "the record fell: {context}");
         }
         let running =
             [Role::Legacy, Role::Achan].map(|role| self.manager.status(role).unwrap().running);
-        let mut config = Runtime::load(&self.path("relay")).unwrap();
+        let config = Runtime::parse(fs::read(self.path(SETTINGS)).ok()).unwrap();
         let used = if running[0] {
             let (saved, _) = Checkpoint::load(&Root::open(&self.root).unwrap()).unwrap();
             Evidence::of(&saved, &config).unwrap()
         } else if running[1] {
-            let state = Progress::load(&self.path("relay"), &mut config).unwrap();
+            let (config, state) = loaded(&self.path("relay"));
             let claims = self.path(LEDGER);
             let claims = state
                 .file_ledger
                 .then(|| files::export(&fs::read(claims).unwrap()).unwrap());
-            Evidence::new(&state, claims.as_ref()).unwrap()
+            evidence(&state, claims.as_ref(), &config)
         } else {
             let found = self.preview();
             assert_eq!(found.phase, Phase::Held, "{context}: {found:?}");
@@ -1920,36 +1956,6 @@ fn gate_records_a_collection_before_and_after_it_runs() {
     assert!(collect_checked(&r.root, &mut r.manager, &mut stop_at("checked")).is_err());
     let cycles = get(&r.path(PROGRESS))[2]["health"]["cycles"].clone();
     assert_eq!(json!(r.record().unwrap().cycles), cycles);
-
-    // After: a recovery that failed again changed the same pinned batch.
-    let (mut r, _) = Command::Collect.story();
-    let runtime = get(&r.path("relay/local/runtime.json"));
-    let at = runtime["ticks"][1]["at_ms"].as_u64().unwrap();
-    r.edit(
-        "relay/local/runtime.json",
-        "/ticks/1/checks_ms",
-        json!([at, at, at, at + 5000]),
-    );
-    assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Expired));
-    let pinned = fs::read(r.path(PROGRESS)).unwrap();
-    let before = r.record().unwrap();
-    assert!(before.pending);
-    let again = Rehearsal {
-        _dir: tempfile::tempdir().unwrap(),
-        root: r.root.clone(),
-        manager: FakeManager::open(&r.root).unwrap(),
-    };
-    let _ = collect_checked(&r.root, &mut r.manager, &mut |step| {
-        if step == "ran" {
-            fs::write(again.path(PROGRESS), &pinned).unwrap();
-            again.reseal(|state| state.health.messages += 1);
-        }
-        Ok(())
-    });
-    let after = r.record().unwrap();
-    assert!(after.pending && after.work != before.work);
-    rollback(&r.root, &mut r.manager).unwrap();
-    r.blocked("unfinished_publication");
 }
 
 #[test]
@@ -1993,7 +1999,8 @@ fn gate_refuses_a_newer_cycle_that_lost_known_work() {
     let retry = json!({"Fixture A":["b".repeat(64)]});
     let ring = |r: &Rehearsal, hash: &str| {
         let mut rings = get(&r.path(CHECKPOINT))["dedupe"]["rings"].clone();
-        rings["Fixture A"].as_array_mut().unwrap().push(json!(hash));
+        let ring = rings["Fixture A"].as_array_mut().unwrap();
+        ring.insert(0, json!(hash));
         rings
     };
     type Edit<'a> = (&'a str, Value);
@@ -2200,9 +2207,8 @@ fn gate_settles_the_journal_without_a_new_transfer() {
         assert!(journal.planned.is_none());
         let synced = journal.synced.unwrap();
         assert_eq!(synced.old, sha(&fs::read(r.path(CHECKPOINT)).unwrap()));
-        let mut config = Runtime::load(&r.path("relay")).unwrap();
-        let state = Progress::load(&r.path("relay"), &mut config).unwrap();
-        assert!(synced.relay.same(&Evidence::new(&state, None).unwrap()));
+        let (config, state) = loaded(&r.path("relay"));
+        assert!(synced.relay.same(&evidence(&state, None, &config)));
     };
     // The export was written, but its result was not recorded.
     let (mut r, _) = Command::Rollback.story();
@@ -3259,6 +3265,8 @@ fn gate_decides_and_records_from_one_reading() {
 
     // One preview reads each file exactly once and writes nothing.
     let r = story();
+    fs::create_dir_all(r.path("relay/bus/media")).unwrap();
+    fs::write(r.path(MANIFEST), b"").unwrap();
     let before = tree(&r.root);
     let count = std::rc::Rc::new(std::cell::RefCell::new(BTreeMap::new()));
     let reads = count.clone();
@@ -3273,6 +3281,19 @@ fn gate_decides_and_records_from_one_reading() {
         let name = Path::new(file).file_name().unwrap().to_str().unwrap();
         assert_eq!(count.borrow().get(name), Some(&1), "{file}");
     }
+    // The binding and the markers are identities, not evidence.
+    for file in [SETTINGS, PROGRESS, MANIFEST, PUBLISHED] {
+        let name = Path::new(file).file_name().unwrap().to_str().unwrap();
+        assert_eq!(count.borrow().get(name), Some(&1), "{file}");
+    }
+    let repeated: Vec<_> = count.take().into_iter().filter(|(_, n)| *n > 1).collect();
+    // Service definitions and the send switches are not evidence either.
+    assert!(
+        repeated.iter().all(|(name, _)| {
+            ["services.json", "queue.json", "config.json"].contains(&name.as_str())
+        }),
+        "{repeated:?}"
+    );
     assert_eq!(tree(&r.root), before);
 
     // Whatever happens to a file later, in either direction, the decision
@@ -3319,7 +3340,10 @@ fn gate_tells_an_unreadable_relay_marker_from_a_missing_one() {
     let marker = r.path("relay/.achan-relay");
     let every = |expected: Error| {
         assert_eq!(Session::inspect_only(&relay), Err(expected));
-        assert_eq!(Session::inspect_import(&relay), Err(expected));
+        assert_eq!(
+            Session::inspect_import(&relay, &Opened::at(&relay).unwrap()),
+            Err(expected)
+        );
         assert_eq!(Session::acquire(&relay).err(), Some(expected));
     };
     let bytes = fs::read(&marker).unwrap();
@@ -3332,4 +3356,639 @@ fn gate_tells_an_unreadable_relay_marker_from_a_missing_one() {
     every(Error::Marker);
     fs::write(&marker, bytes).unwrap();
     assert!(Session::acquire(&relay).is_ok());
+}
+
+/// A new relay whose files changed after a reading is judged by the reading.
+#[test]
+fn gate_judges_the_relay_by_one_reading() {
+    for (file, reason) in [
+        (SETTINGS, "relay_config"),
+        (PROGRESS, "forward_state"),
+        (MANIFEST, "file_evidence"),
+        (PUBLISHED, "forward_state"),
+    ] {
+        for damaged_first in [false, true] {
+            let (r, _) = Command::Rollback.story();
+            let path = r.path(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let right = fs::read(&path).unwrap_or_default();
+            // For the published status, a later cycle than the state knows.
+            let wrong = br#"{"last_cycle_finished":"2030-01-01T00:00:00+09:00"}"#;
+            let both = [&right[..], &wrong[..]];
+            fs::write(&path, both[usize::from(damaged_first)]).unwrap();
+            let mut gate = Gate::open(&r.root, &r.manager, true).unwrap();
+            let seen = gate.take().unwrap();
+            fs::write(&path, both[usize::from(!damaged_first)]).unwrap();
+            let found = gate.look(&r.manager, &seen).unwrap();
+            assert_eq!(
+                found.blockers.contains(&reason),
+                damaged_first,
+                "{file}: {found:?}"
+            );
+            assert_eq!(gate.relay_ready(&seen).is_err(), damaged_first, "{file}");
+        }
+    }
+}
+
+/// Achan pinned a batch with one Save, and its first run failed.
+fn pinned() -> Rehearsal {
+    let (mut r, _) = Command::Collect.story();
+    let mut envelope = get(&r.path(MESSAGE));
+    envelope["message"]["attachments"] = json!([{"type":"file","name":"sample.txt","path":null}]);
+    set(&r.path(MESSAGE), &envelope);
+    let files: Value = serde_json::from_slice(FILES).unwrap();
+    let mut doc = get(&r.path(SETTINGS));
+    let tick = &mut doc["ticks"][1];
+    let at = tick["at_ms"].as_u64().unwrap();
+    tick["scans"][0]["files"] = json!([files[0]]);
+    let mut row = tick["scans"][0]["rows"][0].clone();
+    row["text"] = json!("SYNTHETIC_PINNED");
+    row["sent_at"] = json!("2026-01-10T11:45:50+09:00");
+    tick["scans"][0]["rows"].as_array_mut().unwrap().push(row);
+    // The clock runs out after the batch is saved, before it is published.
+    tick["checks_ms"] = json!([at, at, at, at, at, at + 5000]);
+    set(&r.path(SETTINGS), &doc);
+    assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Expired));
+    let (_, state) = loaded(&r.path("relay"));
+    assert!(state.pending.is_some() && state.file_ledger);
+    assert_eq!(r.preview().phase, Phase::Active);
+    r
+}
+
+#[test]
+fn gate_holds_for_another_pinned_batch_at_the_same_counters() {
+    let changes: [(&str, fn(&mut Progress)); 3] = [
+        ("messages", |s| s.health.messages += 1),
+        ("batch", |s| {
+            let intent = s.pending.as_mut().unwrap();
+            assert!(intent.messages.pop().is_some());
+        }),
+        ("batch files", |s| s.pending.as_mut().unwrap().files.clear()),
+    ];
+    for (name, change) in changes {
+        for during in [true, false] {
+            let mut r = pinned();
+            let before = r.record().unwrap();
+            let other = Rehearsal {
+                _dir: tempfile::tempdir().unwrap(),
+                root: r.root.clone(),
+                manager: FakeManager::open(&r.root).unwrap(),
+            };
+            let saved = fs::read(r.path(PROGRESS)).unwrap();
+            if !during {
+                other.reseal(change);
+            }
+            let result = collect_checked(&r.root, &mut r.manager, &mut |step| {
+                if step == "ran" && during {
+                    fs::write(other.path(PROGRESS), &saved).unwrap();
+                    other.reseal(change);
+                }
+                Ok(())
+            });
+            assert!(result.is_err(), "{name} {during}");
+            assert_eq!(r.preview().phase, Phase::Held, "{name} {during}");
+            r.blocked("forward_state");
+            for role in [Role::Legacy, Role::Achan] {
+                assert!(r.manager.status(role).unwrap().quiet(), "{name} {during}");
+            }
+            // Nothing of it was recorded, so the right batch is enough.
+            let after = r.record().unwrap();
+            assert!(after.reached(&before) && before.reached(&after), "{name}");
+        }
+    }
+}
+
+#[test]
+fn gate_lets_only_the_pinned_saves_move_on() {
+    let r = pinned();
+    let (config, state) = loaded(&r.path("relay"));
+    let files: Value = serde_json::from_slice(FILES).unwrap();
+    let file = &files[0];
+    let key = digest(&("alpha", &file["message_id"], &file["sent_at"])).unwrap();
+    let proof = digest(&(
+        "Fixture A",
+        &file["sent_at"],
+        &file["name"],
+        &file["size_bytes"],
+        &file["sha256"],
+    ))
+    .unwrap();
+    let (known, stray) = ("a".repeat(64), "b".repeat(64));
+    let claims = |pending: &[(&str, &str)], completed: &[(&str, &str)]| {
+        let mut value = json!({"pending":{},"completed":{},"manifest_sha":null,"publishing":null});
+        for (key, proof) in pending {
+            value["pending"][key] = json!({"slug":"alpha","proof":proof,"stopped_at":FIRST});
+        }
+        for (key, proof) in completed {
+            value["completed"][key] = json!(proof);
+        }
+        evidence(&state, Some(&value), &config)
+    };
+    let (key, proof) = (key.as_str(), proof.as_str());
+    let old = (known.as_str(), "p");
+    let start = claims(&[old], &[]);
+    let open = claims(&[old, (key, proof)], &[]);
+    let done = claims(&[old], &[(key, proof)]);
+    for (name, from, to, kept) in [
+        ("same", &start, &start, true),
+        ("listed", &start, &open, true),
+        ("listed and confirmed", &start, &done, true),
+        ("confirmed", &open, &done, true),
+        ("reopened", &done, &open, false),
+        ("listed is lost", &open, &start, false),
+        (
+            "known is lost",
+            &start,
+            &claims(&[(key, proof)], &[]),
+            false,
+        ),
+        ("known is confirmed", &start, &claims(&[], &[old]), false),
+        (
+            "other proof",
+            &start,
+            &claims(&[old, (key, "q")], &[]),
+            false,
+        ),
+        (
+            "unlisted",
+            &start,
+            &claims(&[old, (&stray, proof)], &[]),
+            false,
+        ),
+    ] {
+        assert_eq!(from.reached(to), kept, "{name}");
+    }
+}
+
+#[test]
+fn gate_lets_an_entry_leave_only_by_the_rule_of_its_list() {
+    let config = Runtime::parse(Some(RUNTIME.to_vec())).unwrap();
+    let hash = |n: usize| format!("{n:064x}");
+    let of = |range: std::ops::Range<usize>| range.map(hash).collect::<Vec<_>>();
+    let new = |n: usize| of(1000..1000 + n);
+    let state = |cycles, rings: &[String], retry: &[String]| {
+        let mut state = Progress::default();
+        state.health.cycles = cycles;
+        state
+            .dedupe
+            .rings
+            .insert("Fixture A".into(), rings.to_vec());
+        state
+            .dedupe
+            .retry
+            .insert("Fixture A".into(), retry.to_vec());
+        state
+    };
+    type Lists = (Vec<String>, Vec<String>);
+    let cases: Vec<(&str, Lists, Lists, bool)> = vec![
+        // The finding: a full retry list says nothing about the other list.
+        ("full retry", (of(0..3), vec![]), (vec![], new(200)), false),
+        ("empty", (vec![], vec![]), (vec![], vec![]), true),
+        (
+            "added",
+            (of(0..3), vec![]),
+            ([new(2), of(0..3)].concat(), vec![]),
+            true,
+        ),
+        (
+            "dropped",
+            (of(0..3), vec![]),
+            ([new(2), of(0..2)].concat(), vec![]),
+            false,
+        ),
+        (
+            "reordered",
+            (of(0..3), vec![]),
+            (vec![hash(1), hash(0), hash(2)], vec![]),
+            false,
+        ),
+        (
+            "added behind",
+            (of(0..3), vec![]),
+            ([of(0..3), new(1)].concat(), vec![]),
+            false,
+        ),
+        (
+            "199 entries",
+            (of(0..200), vec![]),
+            ([new(9), of(0..190)].concat(), vec![]),
+            false,
+        ),
+        (
+            "cut",
+            (of(0..200), vec![]),
+            ([new(9), of(0..191)].concat(), vec![]),
+            true,
+        ),
+        (
+            "full and unchanged",
+            (of(0..200), of(300..500)),
+            (of(0..200), of(300..500)),
+            true,
+        ),
+        (
+            "turned over",
+            (of(0..200), vec![]),
+            (new(200), vec![]),
+            true,
+        ),
+        (
+            "an evicted entry is back",
+            (of(0..200), vec![]),
+            ([vec![hash(199)], new(9), of(0..190)].concat(), vec![]),
+            true,
+        ),
+        (
+            "retry is remembered",
+            (vec![], of(0..3)),
+            (vec![hash(1)], vec![hash(0), hash(2)]),
+            true,
+        ),
+        (
+            "retry is lost",
+            (vec![], of(0..3)),
+            (new(1), vec![hash(0), hash(2)]),
+            false,
+        ),
+        (
+            "retry lost beside a partial turnover",
+            (of(0..200), of(300..303)),
+            ([new(9), of(0..191)].concat(), of(300..302)),
+            false,
+        ),
+        (
+            "retry cut",
+            (vec![], of(0..200)),
+            (vec![], [new(9), of(0..191)].concat()),
+            true,
+        ),
+        (
+            "retry cut, then shorter by successes",
+            (vec![], of(0..200)),
+            (new(9), of(0..191)),
+            true,
+        ),
+        (
+            "retry after a turnover",
+            (of(0..200), of(300..303)),
+            (new(200), vec![]),
+            true,
+        ),
+        (
+            "in both lists",
+            (of(0..3), of(0..3)),
+            (of(0..3), vec![hash(0)]),
+            true,
+        ),
+        (
+            "in both lists, succeeded and cut",
+            (of(0..200), vec![hash(199), hash(300)]),
+            ([new(9), of(0..191)].concat(), vec![hash(300)]),
+            true,
+        ),
+    ];
+    for (name, before, after, kept) in cases {
+        let before = evidence(&state(1, &before.0, &before.1), None, &config);
+        let after = evidence(&state(2, &after.0, &after.1), None, &config);
+        assert_eq!(before.reached(&after), kept, "{name}");
+    }
+
+    // A pinned batch cuts the end of the retry list. Finishing restores it.
+    let mut open = state(1, &of(0..3), &[new(9), of(300..491)].concat());
+    let batch = loaded(&pinned().path("relay")).1.pending;
+    open.pending = batch;
+    let open = evidence(&open, None, &config);
+    let list = |retry: &[String]| {
+        let ring = [new(9), of(0..3)].concat();
+        evidence(&state(2, &ring, retry), None, &config)
+    };
+    assert!(open.reached(&list(&of(300..500))));
+    let mut lost = of(300..500);
+    lost.remove(5);
+    // Below the most entries the list can have held.
+    assert!(!open.reached(&list(&lost[..100])));
+}
+
+#[test]
+fn gate_refuses_a_list_no_relay_writes() {
+    let hash = |n: usize| format!("{n:064x}");
+    let long: Vec<_> = (0..HISTORY + 1).map(hash).collect();
+    let twice = vec![hash(1), hash(2), hash(1)];
+    for list in [long, twice] {
+        for kind in ["rings", "retry"] {
+            let (r, _) = Command::Second.story();
+            r.edit(
+                CHECKPOINT,
+                &format!("/dedupe/{kind}/Fixture A"),
+                json!(list),
+            );
+            r.edit(CHECKPOINT, "/counts/cycles", json!(20));
+            r.blocked("checkpoint");
+
+            let (mut r, _) = Command::Rollback.story();
+            r.reseal(|state| {
+                let lists = match kind {
+                    "rings" => &mut state.dedupe.rings,
+                    _ => &mut state.dedupe.retry,
+                };
+                lists.insert("Fixture A".into(), list.clone());
+                state.health.cycles += 1;
+            });
+            // The ordinary start does not judge it.
+            assert!(run(&r.path("relay"), RelayAction::Status).is_ok());
+            let held = rollback(&r.root, &mut r.manager).unwrap();
+            assert_eq!(held.phase, Phase::Held, "{kind}");
+            r.blocked("forward_state");
+        }
+    }
+}
+
+/// What the operator does with the new relay while the command is down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Choice {
+    Nothing,
+    Pause,
+    Resume,
+    ResumePause,
+    ResumeRunPause,
+}
+
+impl Choice {
+    /// Returns the last choice, if the relay could take it.
+    fn make(self, r: &Rehearsal) -> Option<bool> {
+        let relay = r.path("relay");
+        let act = |action| run(&relay, action).is_ok();
+        let done = match self {
+            Self::Nothing => false,
+            Self::Pause => act(RelayAction::Pause),
+            Self::Resume => act(RelayAction::Resume),
+            Self::ResumePause => act(RelayAction::Resume) && act(RelayAction::Pause),
+            Self::ResumeRunPause => r.advance() && act(RelayAction::Pause),
+        };
+        done.then_some(self != Self::Resume)
+    }
+}
+
+/// The old relay gets the last pause or resume the operator chose.
+fn every_choice(command: Command) {
+    use Choice::*;
+    for started in [false, true] {
+        let mut r = command.story().0;
+        // The old relay's own setting is the newest choice until an import.
+        if matches!(command, Command::First | Command::Second) {
+            r.edit(CHECKPOINT, "/claims/paused", json!(started));
+        } else if started && command == Command::Rollback {
+            run(&r.path("relay"), RelayAction::Pause).unwrap();
+        } else if started {
+            r = Rehearsal::new();
+            r.edit(CHECKPOINT, "/claims/paused", json!(true));
+            takeover(&r.root, &mut r.manager).unwrap();
+        }
+        let start = tree(&r.root);
+        for step in command.steps() {
+            // The other choices do not depend on where the story started.
+            let choices = [Nothing, Resume, Pause, ResumePause, ResumeRunPause];
+            for choice in choices.into_iter().take(if started { 2 } else { 5 }) {
+                let context = format!("{command:?} {started} {step} {choice:?}");
+                r.rewind(&start);
+                let stopped = command.run(&mut r, &mut stop_at(step));
+                assert_eq!(stopped.err(), Some(Error::Storage), "{context}");
+                let made = choice.make(&r);
+                // Before the import, the old relay went on last.
+                let early = matches!(command, Command::First | Command::Second)
+                    && TAKEOVER[..5].contains(step);
+                // A collection resumes the relay on request.
+                let resumed = command == Command::Collect && *step != "checked";
+                let last = match made {
+                    Some(paused) if !early => paused,
+                    _ => started && !resumed,
+                };
+                match command {
+                    // Repeated, it would resume again.
+                    Command::Collect => {}
+                    _ if matches!(*step, "active" | "rolled_back") => {}
+                    _ => drop(command.run(&mut r, &mut |_| Ok(()))),
+                }
+                if r.preview().phase == Phase::RolledBack && *step == "rolled_back" {
+                    takeover(&r.root, &mut r.manager).unwrap();
+                }
+                if r.preview().phase == Phase::Active {
+                    rollback(&r.root, &mut r.manager).unwrap();
+                }
+                let phase = r.preview().phase;
+                if early && choice == ResumeRunPause && made.is_some() && phase == Phase::Held {
+                    // Both relays worked. No pause decides that.
+                    continue;
+                }
+                assert_eq!(phase, Phase::RolledBack, "{context}: {:?}", r.preview());
+                let saved = get(&r.path(CHECKPOINT))["claims"]["paused"].clone();
+                assert_eq!(saved, json!(last), "{context}");
+                r.one_writer();
+                r.sending_off();
+            }
+        }
+    }
+}
+
+#[test]
+fn gate_takeover_keeps_the_last_choice_at_any_step() {
+    every_choice(Command::First);
+}
+
+#[test]
+fn gate_collect_keeps_the_last_choice_at_any_step() {
+    every_choice(Command::Collect);
+}
+
+#[test]
+fn gate_rollback_keeps_the_last_choice_at_any_step() {
+    every_choice(Command::Rollback);
+}
+
+#[test]
+fn gate_second_takeover_keeps_the_last_choice_at_any_step() {
+    every_choice(Command::Second);
+}
+
+/// A choice counts once. A later one by the old relay is newer.
+#[test]
+fn gate_uses_an_old_choice_only_once() {
+    let mut r = Rehearsal::new();
+    takeover(&r.root, &mut r.manager).unwrap();
+    run(&r.path("relay"), RelayAction::Pause).unwrap();
+    rollback(&r.root, &mut r.manager).unwrap();
+    let paused = |r: &Rehearsal| get(&r.path(CHECKPOINT))["claims"]["paused"].clone();
+    assert_eq!(paused(&r), json!(true));
+    // The operator resumes the old relay, which then goes down for good.
+    r.edit(CHECKPOINT, "/claims/paused", json!(false));
+    for _ in 0..2 {
+        takeover(&r.root, &mut r.manager).unwrap();
+        rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(paused(&r), json!(false));
+    }
+
+    // Paused by hand after the export, but the old relay went on after that.
+    let (mut r, _) = Command::Rollback.story();
+    assert!(rollback_checked(&r.root, &mut r.manager, &mut stop_at("verified_off")).is_err());
+    run(&r.path("relay"), RelayAction::Pause).unwrap();
+    r.edit(CHECKPOINT, "/counts/cycles", json!(9));
+    rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(paused(&r), json!(false));
+    takeover(&r.root, &mut r.manager).unwrap();
+    rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(paused(&r), json!(false));
+}
+
+#[test]
+fn gate_marks_only_its_own_pause_and_never_as_evidence() {
+    let marker = |r: &Rehearsal| get(&r.path(PROGRESS))[2].get("paused_by_gate").cloned();
+    let mut r = pinned();
+    let known = |r: &Rehearsal| {
+        let (config, state) = loaded(&r.path("relay"));
+        evidence(&state, None, &config)
+    };
+    let before = known(&r);
+    assert_eq!(marker(&r), None);
+    rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(marker(&r), Some(json!(true)));
+    assert!(before.same(&known(&r)));
+    for action in [RelayAction::Pause, RelayAction::Resume] {
+        let (mut r, _) = Command::Collect.story();
+        assert_eq!(marker(&r), Some(json!(true)));
+        let relay = r.path("relay");
+        // A manual run under the gate's pause. Its batch never has the marker.
+        run(&relay, RelayAction::Once).unwrap();
+        assert_eq!(marker(&r), Some(json!(true)));
+        run(&relay, action).unwrap();
+        assert_eq!(marker(&r), None);
+        rollback(&r.root, &mut r.manager).unwrap();
+    }
+}
+
+#[test]
+fn gate_holds_and_still_returns_the_error_from_before_the_stop() {
+    let (mut r, _) = Command::Rollback.story();
+    let (path, copy) = (r.path(PROGRESS), r.path("copy"));
+    let done = r.path(DONE).join("maybe.json");
+    set(&done, &json!({"schema":"kakao-send/v1","id":"other"}));
+    fs::rename(&path, &copy).unwrap();
+    symlink(&copy, &path).unwrap();
+    let result = rollback_checked(&r.root, &mut r.manager, &mut |step| {
+        if step == "journal" {
+            fs::remove_file(&path).unwrap();
+            fs::rename(&copy, &path).unwrap();
+            fs::remove_file(&done).unwrap();
+        }
+        Ok(())
+    });
+    assert_eq!(result.err(), Some(Error::Isolation));
+    assert_eq!(r.preview().phase, Phase::Held);
+    r.blocked("send_evidence");
+    for role in [Role::Legacy, Role::Achan] {
+        assert!(r.manager.status(role).unwrap().quiet());
+    }
+    let found = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(found.phase, Phase::RolledBack);
+}
+
+/// Puts a link to a valid and newer copy in place of `local`.
+fn exchange(local: &Path, away: &Path, decoy: &Path) {
+    fs::create_dir(decoy).unwrap();
+    for entry in fs::read_dir(local).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            fs::copy(&path, decoy.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let path = decoy.join("progress.json");
+    if path.exists() {
+        let mut state: Progress = serde_json::from_value(get(&path)[2].clone()).unwrap();
+        state.health.cycles += 50;
+        let digest = digest(&state).unwrap();
+        set(&path, &json!(["achan-relay-progress/v2", digest, state]));
+    }
+    fs::rename(local, away).unwrap();
+    symlink(decoy, local).unwrap();
+}
+
+/// The exchange happens between two reads of one check.
+#[test]
+fn gate_reads_state_only_through_the_opened_directory() {
+    let (r, _) = Command::Rollback.story();
+    let (_, state) = loaded(&r.path("relay"));
+    // The state does not use this ledger. It only gives the test its moment.
+    fs::write(r.path(LEDGER), b"{}").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let base = outside.path().canonicalize().unwrap();
+    let local = r.path("relay/local");
+    let mut gate = Gate::open(&r.root, &r.manager, true).unwrap();
+    after_read("file-claims.json", move || {
+        exchange(&local, &base.join("away"), &base.join("local"));
+    });
+    let seen = gate.take().unwrap();
+    let Ok((_, found)) = gate.compare(Role::Legacy, &seen) else {
+        panic!("refused");
+    };
+    assert!(r.path("relay/local").is_symlink());
+    assert_eq!(found.cycles, state.health.cycles);
+}
+
+/// `relay/local` leads to a valid and newer copy outside the root, either from
+/// one step on or when the command is repeated. Nothing is read from there.
+fn every_exchange(command: Command) {
+    let (mut r, _) = command.story();
+    let start = tree(&r.root);
+    for step in command.steps() {
+        for repeated in [false, true] {
+            let context = format!("{command:?} {step} {repeated}");
+            r.rewind(&start);
+            let outside = tempfile::tempdir().unwrap();
+            let decoy = outside.path().canonicalize().unwrap().join("local");
+            let (local, away) = (r.path(LOCAL), outside.path().join("away"));
+            let exchange = || {
+                exchange(&local, &away, &decoy);
+                tree(&decoy)
+            };
+            let mut saved = None;
+            let result = command.run(&mut r, &mut |now| {
+                if now == *step {
+                    if repeated {
+                        return Err(Error::Storage);
+                    }
+                    saved = Some(exchange());
+                }
+                Ok(())
+            });
+            if repeated {
+                saved = Some(exchange());
+                let before = tree(&r.root.join("legacy"));
+                let refused = command.run(&mut r, &mut |_| Ok(())).err();
+                assert_eq!(refused, Some(Error::Isolation), "{context}");
+                assert_eq!(tree(&r.root.join("legacy")), before, "{context}");
+            } else {
+                // Only after the last look at the relay can it still succeed.
+                let last = ["active", "recorded", "rolled_back"].contains(step);
+                assert_eq!(result.is_ok(), last, "{context}: {:?}", result.err());
+            }
+            assert_eq!(tree(&decoy), saved.unwrap(), "{context}");
+            fs::remove_file(&local).unwrap();
+            fs::rename(&away, &local).unwrap();
+            r.one_writer();
+            r.manager.poll().unwrap();
+            assert_eq!(r.manager.sends(), 0, "{context}");
+            assert!(r.record().unwrap().cycles < 50, "{context}");
+            // With the right directory back, the rehearsal can go on.
+            if r.preview().phase != Phase::RolledBack {
+                let found = rollback(&r.root, &mut r.manager).unwrap();
+                assert_eq!(found.phase, Phase::RolledBack, "{context}: {found:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn gate_never_reads_an_exchanged_directory() {
+    for command in [Command::Second, Command::Collect, Command::Rollback] {
+        every_exchange(command);
+    }
 }

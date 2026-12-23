@@ -121,6 +121,20 @@ impl Capture {
         }
         Ok(())
     }
+
+    /// The one key and proof of a Save. The chat is the room's own name.
+    pub(crate) fn claim(&self, slug: &str, chat: &str) -> Result<(String, String)> {
+        let key = digest(&(slug, &self.message_id, &self.sent_at))?;
+        let proof = digest(&(
+            chat,
+            &self.sent_at,
+            &self.name,
+            self.size_bytes,
+            &self.sha256,
+        ))?;
+        Ok((key, proof))
+    }
+
     fn record(&self, session: &Session, slug: &str, chat: &str, at: u64) -> Result<Value> {
         let hash = self
             .message_id
@@ -316,14 +330,7 @@ pub(crate) fn capture(
     }
     for file in files {
         guard()?;
-        let key = digest(&(slug, &file.message_id, &file.sent_at))?;
-        let proof = digest(&(
-            chat,
-            &file.sent_at,
-            &file.name,
-            file.size_bytes,
-            &file.sha256,
-        ))?;
+        let (key, proof) = file.claim(slug, chat)?;
         if let Some(saved) = claims.completed.get(&key) {
             if saved != &proof {
                 return Err(Error::Conflict);

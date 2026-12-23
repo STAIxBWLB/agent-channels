@@ -5,14 +5,14 @@ use crate::{
     files::{self, Capture, Limits},
     messages::{self, Row},
     schedule::{Claims, Schedule},
-    storage::{digest, encode, read},
+    session::Opened,
+    storage::{digest, empty, encode, fetch},
 };
 use chrono::{DateTime, FixedOffset, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::Path,
 };
 
@@ -129,8 +129,10 @@ impl Runtime {
         rooms
     }
 
-    fn load(root: &Path) -> Result<Self> {
-        let bytes = read(&root.join("local/runtime.json"))?.ok_or(Error::Recording)?;
+    /// The one loader. It only sees bytes, so every caller decides which open
+    /// directory they come from.
+    fn parse(bytes: Option<Vec<u8>>) -> Result<Self> {
+        let bytes = bytes.ok_or(Error::Recording)?;
         let config: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Recording)?;
         if !bytes.trim_ascii_start().starts_with(b"{")
             || config.schema != "achan-relay-runtime/v1"
@@ -311,6 +313,7 @@ impl Intent {
     fn validate(&self, config: &Runtime, key: &str) -> Result<()> {
         let captured = time(self.at_ms)?;
         if self.next.pending.is_some()
+            || self.next.paused_by_gate
             || self.next.config != key
             || self.next.health.send_enabled
             || self.next.health.pending
@@ -384,6 +387,10 @@ struct Progress {
     health: Health,
     dedupe: RelayState,
     pending: Option<Intent>,
+    /// The takeover gate set this pause, not the operator. It is no evidence.
+    /// Any ordinary pause or resume removes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    paused_by_gate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocked: Option<Error>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -396,16 +403,20 @@ struct Progress {
 }
 
 impl Progress {
-    fn load(root: &Path, config: &mut Runtime) -> Result<Self> {
+    /// The one loader. `file` returns a file of the local directory and
+    /// `vacant` tells whether the bus is empty. Both are only asked for what
+    /// this state needs.
+    fn parse(
+        file: impl Fn(&str) -> Result<Option<Vec<u8>>>,
+        vacant: impl Fn() -> Result<bool>,
+        config: &mut Runtime,
+    ) -> Result<Self> {
         let key = config.key()?;
-        let local = root.join("local");
-        if read(&local.join("snapshot.sha256"))?.is_some() {
+        if file("snapshot.sha256")?.is_some() {
             return Err(Error::Conflict);
         }
-        let Some(bytes) = read(&local.join("progress.json"))? else {
-            if fs::read_dir(root.join("bus"))?.next().is_some()
-                || read(&local.join("dedupe.json"))?.is_some()
-            {
+        let Some(bytes) = file("progress.json")? else {
+            if !vacant()? || file("dedupe.json")?.is_some() {
                 return Err(Error::Checkpoint);
             }
             return Ok(Self {
@@ -415,7 +426,7 @@ impl Progress {
         };
         let (version, checksum, state): (String, String, Self) =
             serde_json::from_slice(&bytes).map_err(|_| Error::Checkpoint)?;
-        if state.file_ledger && read(&local.join("file-claims.json"))?.is_none() {
+        if state.file_ledger && file("file-claims.json")?.is_none() {
             return Err(Error::Checkpoint);
         }
         for (slug, priority) in &state.overrides {
@@ -465,6 +476,30 @@ impl Progress {
         }
         Ok(state)
     }
+
+    /// Pause or resume, in one save with who asked for it.
+    fn set_pause(
+        &mut self,
+        config: &Runtime,
+        session: &Session,
+        paused: bool,
+        by_gate: bool,
+    ) -> Result<()> {
+        self.claims.paused = paused;
+        self.paused_by_gate = by_gate;
+        self.heartbeat(&config.schedule, self.latest(config))?;
+        self.save(session, &mut || Ok(()))?;
+        self.finish(session, &mut || Ok(()))
+    }
+
+    fn latest(&self, config: &Runtime) -> u64 {
+        if self.last_tick_ms == 0 {
+            config.ticks[0].at_ms
+        } else {
+            self.last_tick_ms
+        }
+    }
+
     fn save(&self, session: &Session, guard: &mut impl FnMut() -> Result<()>) -> Result<()> {
         let bytes = encode(&("achan-relay-progress/v2", digest(self)?, self))?;
         session.put(&session.local().join("progress.json"), &bytes, false, guard)
@@ -663,6 +698,7 @@ impl Relay<'_> {
         )?;
         // Pause and heartbeat controls may have advanced during recovery.
         next.claims.paused = state.claims.paused;
+        next.paused_by_gate = state.paused_by_gate;
         next.last_tick_ms = next.last_tick_ms.max(state.last_tick_ms);
         next.heartbeat(schedule, next.last_tick_ms)?;
         next.finish(session, &mut guard)?;
@@ -686,6 +722,8 @@ impl Progress {
         let at = tick.at_ms;
         let captured = time(at)?;
         let mut next = self.clone();
+        // Not part of the batch. It is carried over when the batch finishes.
+        next.paused_by_gate = false;
         let mut gaps = BTreeMap::new();
         let mut messages = Vec::new();
         let mut files = BTreeMap::new();
@@ -810,14 +848,23 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
 }
 
 fn execute(root: &Path, session: Option<&Session>, action: RelayAction) -> Result<Health> {
-    let mut config = Runtime::load(root)?;
-    let state = Progress::load(root, &mut config)?;
-    apply(&config, state, session, action)
+    let dirs = session.map_or_else(|| Opened::at(root), Session::opened)?;
+    let (config, mut state) = dirs.load()?;
+    apply(&config, &mut state, session, action)
+}
+
+impl Opened {
+    fn load(&self) -> Result<(Runtime, Progress)> {
+        let file = |name: &str| fetch(&self.local, name.as_ref());
+        let mut config = Runtime::parse(file("runtime.json")?)?;
+        let state = Progress::parse(file, || empty(&self.bus), &mut config)?;
+        Ok((config, state))
+    }
 }
 
 fn apply(
     config: &Runtime,
-    mut state: Progress,
+    state: &mut Progress,
     session: Option<&Session>,
     action: RelayAction,
 ) -> Result<Health> {
@@ -839,12 +886,7 @@ fn apply(
                 .ok_or(Error::Conflict)
         })
         .transpose()?;
-    let initial = if state.last_tick_ms == 0 {
-        config.ticks[0].at_ms
-    } else {
-        state.last_tick_ms
-    };
-    state.heartbeat(&config.schedule, initial)?;
+    state.heartbeat(&config.schedule, state.latest(config))?;
     let Some(session) = session else {
         if action == Doctor {
             let tick = pending
@@ -854,14 +896,11 @@ fn apply(
                 .map_err(|(reason, _)| reason)?;
             state.health.ready = true;
         }
-        return Ok(state.health);
+        return Ok(state.health.clone());
     };
     if matches!(action, Pause | Resume) {
-        state.claims.paused = action == Pause;
-        state.heartbeat(&config.schedule, initial)?;
-        state.save(session, &mut || Ok(()))?;
-        state.finish(session, &mut || Ok(()))?;
-        return Ok(state.health);
+        state.set_pause(config, session, action == Pause, false)?;
+        return Ok(state.health.clone());
     }
     // Never replace an unfinished scheduled batch with a manual one.
     if action == Once && state.pending.as_ref().is_some_and(|p| !p.manual) {
@@ -886,7 +925,7 @@ fn apply(
             session,
             config,
             tick,
-            state: &mut state,
+            state: &mut *state,
             manual: action == Once,
         }
         .cycle(&mut tick.clock(), &mut Frames(config, tick));
@@ -905,5 +944,5 @@ fn apply(
     if !state.claims.paused && (state.blocked.is_some() || state.health.failed_rooms > 0) {
         return Err(state.blocked.unwrap_or(Error::Driver));
     }
-    Ok(state.health)
+    Ok(state.health.clone())
 }

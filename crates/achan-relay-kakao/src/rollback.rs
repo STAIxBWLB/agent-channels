@@ -5,8 +5,8 @@
 use super::*;
 use crate::{
     messages::HISTORY,
-    session::Lock,
-    storage::{descend, discard, fetch, listing, names, place, relocate, same},
+    session::{Lock, Opened},
+    storage::{descend, discard, empty, fetch, listing, names, place, relocate, same},
 };
 use achan_core::delivery::queue::{QUEUE, Status as Sent, completion, valid_id};
 use serde_json::Map;
@@ -28,12 +28,31 @@ const DONE: &str = "relay/bus/outbox/done";
 const PROGRESS: &str = "relay/local/progress.json";
 const LEDGER: &str = "relay/local/file-claims.json";
 const RUNNING: &str = "relay/local/incumbent.running";
+const LOCAL: &str = "relay/local";
+const BUS: &str = "relay/bus";
+const MANIFEST: &str = "relay/bus/media/captured.jsonl";
+const PUBLISHED: &str = "relay/bus/status/relay.json";
+
+/// The relay's part of a reading, in this order. Achan publishes before it
+/// saves its state, so a cycle that ends in between cannot look lost.
+const RELAY_FILES: [&str; 7] = [
+    PUBLISHED,
+    PROGRESS,
+    LEDGER,
+    MANIFEST,
+    "relay/local/runtime.json",
+    "relay/local/snapshot.sha256",
+    "relay/local/dedupe.json",
+];
 
 /// The opened rehearsal. Everything below it is reached one component at a
 /// time without following links, and written through exclusive staging files.
 struct Root {
     path: PathBuf,
     dir: File,
+    /// The relay's own directories. They are opened once with the root, and
+    /// everything below them is reached through these.
+    relay: Opened,
 }
 
 impl Root {
@@ -46,19 +65,27 @@ impl Root {
         if path.canonicalize().map_err(|_| Error::MissingDirectory)? != path {
             return Err(Error::NonCanonical);
         }
-        let root = Self {
-            path: path.to_owned(),
-            dir: File::open(path)?,
-        };
-        if let Some(dir) = expected
-            && !same(dir, &root.dir)?
+        let dir = File::open(path)?;
+        if let Some(expected) = expected
+            && !same(expected, &dir)?
         {
             return Err(Error::Isolation);
         }
+        let below =
+            |path: &str| descend(dir.try_clone()?, Path::new(path), false)?.ok_or(Error::Isolation);
+        let root = Self {
+            path: path.to_owned(),
+            relay: Opened {
+                root: below("relay")?,
+                local: below(LOCAL)?,
+                bus: below(BUS)?,
+            },
+            dir,
+        };
         if root.read(".achan-rehearsal")?.as_deref() != Some(MARKER) {
             return Err(Error::Marker);
         }
-        for dir in ["legacy/held", "programs", "relay/local", "relay/bus"] {
+        for dir in ["legacy/held", "programs"] {
             root.folder(dir, false)?.ok_or(Error::Isolation)?;
         }
         Ok(root)
@@ -73,12 +100,26 @@ impl Root {
         Self::open_as(&self.path, Some(&self.dir)).map(|_| ())
     }
 
-    fn relay(&self) -> PathBuf {
+    /// Only to compare where it leads. Its content is read through `relay`.
+    fn relay_path(&self) -> PathBuf {
         self.path.join("relay")
     }
 
+    fn relay_locks(&self) -> Result<[Lock; 2]> {
+        Ok([
+            Lock::acquire(self.relay.local.try_clone()?)?,
+            Lock::acquire(self.relay.bus.try_clone()?)?,
+        ])
+    }
+
     fn folder(&self, path: &str, create: bool) -> Result<Option<File>> {
-        descend(self.dir.try_clone()?, Path::new(path), create)
+        let path = Path::new(path);
+        for (name, dir) in [(LOCAL, &self.relay.local), (BUS, &self.relay.bus)] {
+            if let Ok(rest) = path.strip_prefix(name) {
+                return descend(dir.try_clone()?, rest, create);
+            }
+        }
+        descend(self.dir.try_clone()?, path, create)
     }
 
     fn names(&self, path: &str) -> Result<Vec<String>> {
@@ -166,12 +207,6 @@ impl Root {
         Ok(())
     }
 
-    fn manifest(&self) -> Result<Vec<u8>> {
-        Ok(self
-            .read("relay/bus/media/captured.jsonl")?
-            .unwrap_or_default())
-    }
-
     // Another program may replace a request at any moment. Take each entry
     // out of the runnable queue first, then record the bytes that were taken.
     fn hold(&self, taken: &mut impl FnMut() -> Result<()>) -> Result<()> {
@@ -212,6 +247,8 @@ impl Root {
     fn reading(&self, mut ids: BTreeSet<String>) -> Result<Reading> {
         let mut seen = Reading {
             checkpoint: lasting(Checkpoint::load(self))?,
+            relay: RELAY_FILES.map(|path| (path, self.read(path))).into(),
+            vacant: empty(&self.relay.bus)?,
             ..Reading::default()
         };
         if let Some((saved, _)) = &seen.checkpoint {
@@ -251,13 +288,18 @@ fn lasting<T>(result: Result<T>) -> Result<Option<T>> {
     }
 }
 
-/// One reading of the old checkpoint and all send evidence. A check decides,
-/// counts and records with this alone. What is damaged is left out and does
+/// One reading of both copies and all send evidence. A check decides, counts
+/// and records with this alone. What is damaged is left out and does
 /// not hide the rest.
 #[derive(Default)]
 struct Reading {
     /// The checkpoint and its digest, if it is sound.
     checkpoint: Option<(Checkpoint, String)>,
+    /// The relay's files. A failed read stays with its file until a check
+    /// needs it, so it does not hide what the other files prove.
+    relay: BTreeMap<&'static str, Result<Option<Vec<u8>>>>,
+    /// The relay's bus is empty.
+    vacant: bool,
     /// Known v1 sends with a completion file that matches.
     completed: BTreeSet<String>,
     /// Verified attempts by request, resolved only by a result that matches.
@@ -268,6 +310,30 @@ struct Reading {
 }
 
 impl Reading {
+    fn file(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        self.relay.get(path).cloned().unwrap_or(Err(Error::Storage))
+    }
+
+    fn hashes(&self) -> Result<[Option<String>; 2]> {
+        let hash = |path| Ok::<_, Error>(self.file(path)?.map(|bytes| sha(&bytes)));
+        Ok([hash(PROGRESS)?, hash(LEDGER)?])
+    }
+
+    fn manifest(&self) -> Result<Vec<u8>> {
+        Ok(self.file(MANIFEST)?.unwrap_or_default())
+    }
+
+    fn config(&self) -> Checked<Runtime> {
+        self.file("relay/local/runtime.json")
+            .and_then(Runtime::parse)
+            .map_err(because("relay_config"))
+    }
+
+    fn state(&self, config: &mut Runtime) -> Checked<Progress> {
+        let file = |name: &str| self.file(&format!("{LOCAL}/{name}"));
+        Progress::parse(file, || Ok(self.vacant), config).map_err(because("forward_state"))
+    }
+
     fn list(&mut self, root: &Root, path: &str) -> Result<Option<(File, Vec<String>)>> {
         let Some(found) = lasting(root.folder(path, false))? else {
             self.damaged = true;
@@ -561,10 +627,9 @@ impl ServiceManager for FakeManager {
             Role::Achan => {
                 // Exclusive startup: both directory locks, the exact binding
                 // and an imported state that is still paused.
-                let relay = self.root.relay();
-                let session = Session::acquire(&relay)?;
-                let mut config = Runtime::load(&relay)?;
-                let state = Progress::load(&relay, &mut config)?;
+                let session = Session::acquire(&self.root.relay_path())?;
+                session.owns(&self.root.relay)?;
+                let (_, state) = session.opened()?.load()?;
                 session.verify_binding()?;
                 if !state.claims.paused {
                     return Err(Error::Blocked);
@@ -673,6 +738,7 @@ impl Checkpoint {
             ..Progress::default()
         };
         state.claims.paused = true;
+        state.paused_by_gate = true;
         state
             .claims
             .scheduled(&config.schedule, self.last_tick_ms)
@@ -716,6 +782,14 @@ pub enum Phase {
     RolledBack,
 }
 
+/// A pinned batch and the Saves it lists, by key with their proof.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    sha: String,
+    files: BTreeMap<String, String>,
+}
+
 /// What one copy knows. Pause and heartbeat changes are left out, because
 /// they carry no evidence.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -723,13 +797,16 @@ pub enum Phase {
 struct Evidence {
     tick: u64,
     cycles: u64,
-    pending: bool,
+    /// The batch that was pinned and is not finished.
+    batch: Option<Batch>,
     /// Known messages and the newest message time per room.
     dedupe: RelayState,
     /// Every Save, with its proof and whether it was confirmed.
     saves: BTreeMap<String, (String, bool)>,
-    /// Messages, cursor and file claims. Only a collection changes them.
-    work: String,
+    /// Message state. Only a collection changes it.
+    messages: String,
+    /// The file claims. An unfinished batch may still move them on.
+    files: String,
     /// Schedule claims and failures.
     control: String,
     /// The old checkpoint has no room revision, so it cannot be compared.
@@ -738,23 +815,36 @@ struct Evidence {
 }
 
 impl Evidence {
-    fn new(state: &Progress, files: Option<&Value>) -> Result<Self> {
+    fn new(state: &Progress, files: Option<&Value>, config: &Runtime) -> Result<Self> {
+        bounded(&state.dedupe)?;
         let mut claims = state.claims.clone();
         claims.paused = false;
+        let batch = state.pending.as_ref().map(|intent| {
+            let mut files = BTreeMap::new();
+            for room in &config.rooms {
+                for file in intent.files.get(&room.slug).into_iter().flatten() {
+                    let (key, proof) = file.claim(&room.slug, &room.name)?;
+                    files.insert(key, proof);
+                }
+            }
+            Ok::<_, Error>(Batch {
+                sha: digest(intent)?,
+                files,
+            })
+        });
         Ok(Self {
             tick: state.last_tick_ms,
             cycles: state.health.cycles,
-            pending: state.pending.is_some(),
+            batch: batch.transpose()?,
             dedupe: state.dedupe.clone(),
             saves: files.map(files::saves).transpose()?.unwrap_or_default(),
-            work: digest(&(
+            messages: digest(&(
                 &state.dedupe,
                 &state.dates,
-                &state.pending,
                 state.health.messages,
                 state.health.content_differences,
-                files,
             ))?,
+            files: digest(&files)?,
             control: digest(&(claims, &state.failures, &state.failure_cycles))?,
             revision: Some(state.revision.unwrap_or_default()),
             rooms: digest(&state.overrides)?,
@@ -765,7 +855,7 @@ impl Evidence {
         let claims = saved.file_claims.as_ref().map(files::normal).transpose()?;
         Ok(Self {
             revision: None,
-            ..Self::new(&saved.progress(config, 0)?, claims.as_ref())?
+            ..Self::new(&saved.progress(config, 0)?, claims.as_ref(), config)?
         })
     }
 
@@ -786,19 +876,12 @@ impl Evidence {
             || self.lost(found)
     }
 
-    // Counters alone do not prove that a newer copy kept what was known. Only
-    // a full history may drop a message, and only its outcome closes a claim.
+    // Counters alone do not prove that a newer copy kept what was known. A
+    // message leaves only by the rule of its own list, and only its outcome
+    // closes a claim.
     fn lost(&self, found: &Self) -> bool {
-        let known = |room: &String, hash: &String| {
-            [&found.dedupe.rings, &found.dedupe.retry]
-                .iter()
-                .filter_map(|lists| lists.get(room))
-                .any(|list| list.len() >= HISTORY || list.contains(hash))
-        };
-        let messages = self.dedupe.rings.iter().chain(&self.dedupe.retry);
-        messages
-            .flat_map(|(room, list)| list.iter().map(move |hash| (room, hash)))
-            .any(|(room, hash)| !known(room, hash))
+        let mut rooms = self.dedupe.rings.keys().chain(self.dedupe.retry.keys());
+        rooms.any(|room| !self.kept(found, room))
             || self.saves.iter().any(|(key, (proof, done))| {
                 !found
                     .saves
@@ -807,24 +890,85 @@ impl Evidence {
             })
     }
 
+    /// Both relays add to a list only at its front, never reorder it and cut
+    /// it at its end. What is left of a recorded list therefore ends the
+    /// found one, and only a full list may have dropped the rest.
+    fn kept(&self, found: &Self, room: &str) -> bool {
+        fn of<'a>(lists: &'a BTreeMap<String, Vec<String>>, room: &str) -> &'a [String] {
+            lists.get(room).map_or(&[], Vec::as_slice)
+        }
+        let (old, new) = (of(&self.dedupe.rings, room), of(&found.dedupe.rings, room));
+        if new.len() == HISTORY {
+            // Nothing recorded is left at the end, so any number of messages
+            // may have passed. A missing retry proves nothing then.
+            if !(1..=old.len()).any(|n| new.ends_with(&old[..n])) {
+                return true;
+            }
+        } else if !new.ends_with(old) {
+            return false;
+        }
+        // Success takes an entry out of any place. A message the record
+        // already remembered can have succeeded and been cut since.
+        let (before, now) = (of(&self.dedupe.retry, room), of(&found.dedupe.retry, room));
+        let open = |list: &[String]| -> Vec<String> {
+            let known = |hash| new.contains(hash) || old.contains(hash);
+            list.iter().filter(|h| !known(h)).cloned().collect()
+        };
+        let (left, open) = (open(before), open(now));
+        // The most entries this list can have held since the record. Later
+        // successes may have shortened a list that was full.
+        let passed = |hash: &&String| !old.contains(hash) || before.contains(hash);
+        let most = now.len() + new.iter().filter(passed).count();
+        most >= HISTORY
+            || open.ends_with(&left)
+            // A pinned batch adds its messages and may cut the end. When it
+            // finishes, the list from before it is back.
+            || self.batch.is_some() && open.windows(left.len()).any(|part| part == left)
+    }
+
     // Changed evidence needs a counter that moved with it. Equal counters
     // with different content cannot be ordered. A pinned batch is newer than
-    // the same cycle without one.
+    // the same cycle without one. While it stays pinned, only its own Saves
+    // may move on.
     fn reached(&self, found: &Self) -> bool {
-        let cycle = found.cycles > self.cycles || found.pending && !self.pending;
+        let cycle = found.cycles > self.cycles || found.batch.is_some() && self.batch.is_none();
+        let work = found.batch == self.batch
+            && found.messages == self.messages
+            && (found.files == self.files || self.only_pinned_saves(found));
         !self.behind(found)
-            && (cycle || found.work == self.work)
+            && (cycle || work)
             && (cycle || found.tick > self.tick || found.control == self.control)
             && (self.newer_rooms(found) || found.rooms == self.rooms)
     }
 
+    /// Every Save that is new or newly confirmed belongs to the pinned batch.
+    fn only_pinned_saves(&self, found: &Self) -> bool {
+        self.batch.as_ref().is_some_and(|batch| {
+            found.saves.iter().all(|(key, save)| {
+                self.saves.get(key) == Some(save) || batch.files.get(key) == Some(&save.0)
+            })
+        })
+    }
+
     // The same evidence, whatever a pause or a heartbeat rewrote.
     fn same(&self, found: &Self) -> bool {
-        (found.cycles, found.pending) == (self.cycles, self.pending)
-            && found.work == self.work
+        found.cycles == self.cycles
+            && found.batch == self.batch
+            && found.messages == self.messages
+            && found.files == self.files
             && found.control == self.control
             && found.rooms == self.rooms
     }
+}
+
+/// No relay writes a longer list or the same message twice into one.
+fn bounded(dedupe: &RelayState) -> Result<()> {
+    for list in dedupe.rings.values().chain(dedupe.retry.values()) {
+        if list.len() > HISTORY || list.iter().collect::<BTreeSet<_>>().len() < list.len() {
+            return Err(Error::Checkpoint);
+        }
+    }
+    Ok(())
 }
 
 /// Both copies when they last agreed. Only achan rewrites its own file for a
@@ -871,13 +1015,10 @@ struct Journal {
     /// Old v1 sends seen so far and whether they are done. None may leave this
     /// list or open again, whoever owns the bus.
     sends: BTreeMap<String, bool>,
-    /// The pause setting to restore, taken from the newest owner.
+    /// Whether the operator last chose a pause. The gate's own never counts.
     paused: bool,
-    /// The operator's pause was read after the last run. A pause found from
-    /// here on is the gate's own.
-    pause_read: bool,
-    /// Achan ran since the last transfer, so its pause and the status it
-    /// published are its own.
+    /// Achan ran since the last transfer, so the status it published is its
+    /// own.
     resumed: bool,
 }
 
@@ -954,6 +1095,7 @@ struct Old {
 }
 
 struct Current {
+    config: Runtime,
     state: Progress,
     claims: Option<Value>,
     evidence: Evidence,
@@ -981,6 +1123,18 @@ enum Need {
     Export(Box<Old>, Box<Current>),
 }
 
+// Achan publishes a finished cycle before it saves its state. A newer one on
+// the bus means that state was lost. The bus can only veto.
+fn published_after(state: &Progress, seen: &Reading) -> Result<bool> {
+    let at = |s: &str| crate::bus::timestamp(s).ok();
+    let shown = seen
+        .file(PUBLISHED)?
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|status| status["last_cycle_finished"].as_str().and_then(at));
+    let saved = state.health.last_cycle_finished.as_deref().and_then(at);
+    Ok(shown.is_some() && shown > saved)
+}
+
 struct Gate {
     root: Root,
     journal: Journal,
@@ -999,7 +1153,7 @@ impl Gate {
             return Err(Error::Checkpoint);
         }
         let journal = saved.unwrap_or(Journal {
-            schema: "achan-takeover/v2".into(),
+            schema: "achan-takeover/v3".into(),
             phase: Phase::Legacy,
             reason: None,
             record: None,
@@ -1008,10 +1162,9 @@ impl Gate {
             attempts: BTreeMap::new(),
             sends: BTreeMap::new(),
             paused: true,
-            pause_read: false,
             resumed: false,
         });
-        if journal.schema != "achan-takeover/v2" {
+        if journal.schema != "achan-takeover/v3" {
             return Err(Error::Checkpoint);
         }
         Ok(Self {
@@ -1110,13 +1263,10 @@ impl Gate {
         });
     }
 
-    fn config(&self) -> Checked<Runtime> {
-        Runtime::load(&self.root.relay()).map_err(because("relay_config"))
-    }
-
     // The published manifest must match the claims of the copy to be used.
-    fn files(&self, claims: Option<&Value>) -> Checked<()> {
-        files::inspect(claims, &self.root.manifest()?)
+    fn files(&self, claims: Option<&Value>, seen: &Reading) -> Checked<()> {
+        seen.manifest()
+            .and_then(|manifest| files::inspect(claims, &manifest))
             .map(|_| ())
             .map_err(because("file_evidence"))
     }
@@ -1131,12 +1281,7 @@ impl Gate {
             return Err(Stop::Hold("room_mapping"));
         }
         let evidence = Evidence::of(&saved, config).map_err(because("checkpoint"))?;
-        let journal = &self.journal;
-        let same = journal.synced.as_ref().is_some_and(|s| s.old == sha)
-            || journal
-                .planned
-                .as_ref()
-                .is_some_and(|p| p.old.contains(&sha));
+        let same = self.agreed_on(&sha);
         Ok(Old {
             saved,
             sha,
@@ -1145,14 +1290,20 @@ impl Gate {
         })
     }
 
-    fn relay_files(&self) -> Result<[Option<String>; 2]> {
-        let hash = |path| Ok::<_, Error>(self.root.read(path)?.map(|bytes| sha(&bytes)));
-        Ok([hash(PROGRESS)?, hash(LEDGER)?])
+    /// Whether these are the old checkpoint's bytes of the last agreement, or
+    /// of the transfer that was planned since.
+    fn agreed_on(&self, old: &String) -> bool {
+        let journal = &self.journal;
+        journal.synced.as_ref().is_some_and(|s| s.old == *old)
+            || journal
+                .planned
+                .as_ref()
+                .is_some_and(|p| p.old.contains(old))
     }
 
-    fn relay(&self, config: &mut Runtime) -> Checked<Relay> {
+    fn relay(&self, seen: &Reading) -> Checked<Relay> {
         let journal = &self.journal;
-        let found = self.relay_files()?;
+        let found = seen.hashes()?;
         if journal.synced.is_none() && journal.planned.is_none() {
             return match found {
                 [None, None] => Ok(Relay::Absent),
@@ -1168,18 +1319,20 @@ impl Gate {
         if found[0].is_none() {
             return Err(Stop::Hold("forward_state"));
         }
-        let state = Progress::load(&self.root.relay(), config).map_err(because("forward_state"))?;
+        let mut config = seen.config()?;
+        let state = seen.state(&mut config)?;
         let claims = if state.file_ledger {
-            let bytes = self.root.read(LEDGER)?;
+            let bytes = seen.file(LEDGER)?;
             let claims = files::export(&bytes.ok_or(Stop::Hold("file_evidence"))?);
             Some(claims.map_err(because("file_evidence"))?)
         } else {
             None
         };
-        if journal.resumed && state.pending.is_none() && self.published_after(&state)? {
+        if journal.resumed && state.pending.is_none() && published_after(&state, seen)? {
             return Err(Stop::Hold("forward_state"));
         }
-        let evidence = Evidence::new(&state, claims.as_ref())?;
+        let evidence =
+            Evidence::new(&state, claims.as_ref(), &config).map_err(because("forward_state"))?;
         let same = journal
             .synced
             .as_ref()
@@ -1189,6 +1342,7 @@ impl Gate {
                 .as_ref()
                 .is_some_and(|p| p.relay.same(&evidence));
         Ok(Relay::Found(Box::new(Current {
+            config,
             state,
             claims,
             evidence,
@@ -1196,38 +1350,22 @@ impl Gate {
         })))
     }
 
-    // Achan publishes a finished cycle before it saves its state. A newer one
-    // on the bus means that state was lost. The bus can only veto.
-    fn published_after(&self, state: &Progress) -> Result<bool> {
-        let at = |s: &str| crate::bus::timestamp(s).ok();
-        let status: Option<Value> =
-            self.root
-                .load("relay/bus/status/relay.json")
-                .or_else(|e| match e {
-                    Error::Checkpoint => Ok(None),
-                    e => Err(e),
-                })?;
-        let shown = status.and_then(|v| v["last_cycle_finished"].as_str().and_then(at));
-        let saved = state.health.last_cycle_finished.as_deref().and_then(at);
-        Ok(shown.is_some() && shown > saved)
-    }
-
     // Achan may run or continue on its own state.
-    fn relay_ready(&self) -> Checked<Box<Current>> {
-        let Relay::Found(relay) = self.relay(&mut self.config()?)? else {
+    fn relay_ready(&self, seen: &Reading) -> Checked<Box<Current>> {
+        let Relay::Found(relay) = self.relay(seen)? else {
             return Err(Stop::Hold("forward_state"));
         };
         if !self.reached(&relay.evidence) {
             return Err(Stop::Hold("forward_state"));
         }
-        self.published(&relay)?;
+        self.published(&relay, seen)?;
         Ok(relay)
     }
 
     // An unfinished publication is achan's own to complete.
-    fn published(&self, relay: &Current) -> Checked<()> {
+    fn published(&self, relay: &Current, seen: &Reading) -> Checked<()> {
         if relay.state.pending.is_none() {
-            self.files(relay.claims.as_ref())?;
+            self.files(relay.claims.as_ref(), seen)?;
         }
         Ok(())
     }
@@ -1277,35 +1415,42 @@ impl Gate {
     }
 
     /// The check after the stop, unless a hold was already decided. An error
-    /// from before the stop comes first. What is accepted here is saved.
+    /// from before the stop comes first. What is accepted here is saved. The
+    /// transfer uses the same reading.
     fn settled(
         &mut self,
         manager: &impl ServiceManager,
         to: Role,
         accepted: Result<()>,
-    ) -> Checked<Need> {
+    ) -> Checked<(Need, Reading)> {
         accepted?;
         let seen = self.take()?;
         self.clear(manager, to, &seen)?;
         let (need, evidence) = self.compare(to, &seen)?;
         self.raise(&evidence);
         self.claim(&seen);
+        // The old relay worked since the last agreement, so its own pause
+        // setting is the newest choice.
+        if let Some((saved, sha)) = &seen.checkpoint
+            && !self.agreed_on(sha)
+        {
+            self.journal.paused = saved.claims.paused;
+        }
         self.save()?;
-        Ok(need)
+        Ok((need, seen))
     }
 
     /// The only decision about which evidence the next owner gets. The record
     /// comes first. Who changed what since the last transfer comes second.
     fn compare(&self, to: Role, seen: &Reading) -> Checked<(Need, Evidence)> {
-        let mut config = self.config()?;
-        let old = self.old(&config, seen)?;
+        let old = self.old(&seen.config()?, seen)?;
         let old_reached = self.reached(&old.evidence);
-        let relay = match self.relay(&mut config)? {
+        let relay = match self.relay(seen)? {
             Relay::Found(relay) => relay,
             Relay::Absent | Relay::Unfinished if !old_reached => {
                 return Err(Stop::Hold("older_checkpoint"));
             }
-            Relay::Absent | Relay::Unfinished => return self.use_old(to, old, None),
+            Relay::Absent | Relay::Unfinished => return self.use_old(to, old, None, seen),
         };
         let relay_reached = self.reached(&relay.evidence);
         // If both look like the last transfer, the last owner lost its state.
@@ -1321,20 +1466,19 @@ impl Gate {
         }
         // A pause is not evidence, but the operator's last choice still counts.
         let pause = to == Role::Legacy
-            && self.journal.resumed
             && old.same
             && relay_reached
             && self.journal.paused != old.saved.claims.paused;
         if relay.same && old_reached && !pause {
             if to == Role::Achan && old.same && relay_reached {
-                self.relay_ready()?;
+                self.relay_ready(seen)?;
                 return Ok(settle(old.sha, relay.evidence));
             }
-            return self.use_old(to, old, Some(relay.evidence));
+            return self.use_old(to, old, Some(relay.evidence), seen);
         }
         if to == Role::Achan {
             // The relay moved on from this same checkpoint. Achan continues.
-            self.relay_ready()?;
+            self.relay_ready(seen)?;
             return Ok(settle(old.sha, relay.evidence));
         }
         if relay.state.pending.is_some() {
@@ -1343,20 +1487,26 @@ impl Gate {
         if !relay.state.overrides.is_empty() {
             return Err(Stop::Hold("room_changes"));
         }
-        self.files(relay.claims.as_ref())?;
+        self.files(relay.claims.as_ref(), seen)?;
         let evidence = relay.evidence.clone();
         Ok((Need::Export(Box::new(old), relay), evidence))
     }
 
-    fn use_old(&self, to: Role, old: Old, relay: Option<Evidence>) -> Checked<(Need, Evidence)> {
-        self.files(old.saved.file_claims.as_ref())?;
+    fn use_old(
+        &self,
+        to: Role,
+        old: Old,
+        relay: Option<Evidence>,
+        seen: &Reading,
+    ) -> Checked<(Need, Evidence)> {
+        self.files(old.saved.file_claims.as_ref(), seen)?;
         let evidence = old.evidence.clone();
         if to == Role::Legacy {
             let need = relay.map_or(Need::Nothing, |relay| settle(old.sha, relay).0);
             return Ok((need, evidence));
         }
         // A ledger the checkpoint does not know would be left behind.
-        if old.saved.file_claims.is_none() && self.relay_files()?[1].is_some() {
+        if old.saved.file_claims.is_none() && seen.hashes()?[1].is_some() {
             return Err(Stop::Hold("file_evidence"));
         }
         Ok((Need::Import(Box::new(old)), evidence))
@@ -1381,61 +1531,63 @@ impl Gate {
     // achan under the same locks that every session needs, and keep them.
     fn own(&mut self) -> Result<()> {
         if self.locks.is_none() {
-            let lock = |path| {
-                let dir = self.root.folder(path, false)?.ok_or(Error::Isolation)?;
-                Lock::acquire(dir)
-            };
-            self.locks = Some([lock("relay/local")?, lock("relay/bus")?]);
+            self.locks = Some(self.root.relay_locks()?);
         }
-        // Damaged or older state is held later. It is not rewritten here.
-        // A failed read must not hide the operator's pause.
-        let ready = match self.relay_ready() {
+        let seen = self.take()?;
+        let mut relay = match self.relay_ready(&seen) {
+            Ok(relay) => relay,
+            // A failed read must not hide the operator's pause.
             Err(Stop::Fail(error)) => return Err(error),
-            ready => ready,
+            // Damaged or older state is held later. It is not rewritten here.
+            Err(Stop::Hold(_)) => return Ok(()),
         };
-        // Under the locks no operator can change the pause any more. Read it
-        // before the gate sets its own. A later resume is a new choice.
-        if self.journal.resumed
-            && let Ok(relay) = &ready
-            && (!self.journal.pause_read || !relay.state.claims.paused)
-        {
-            self.journal.paused = relay.state.claims.paused;
-            self.journal.pause_read = true;
-            self.save()?;
+        let paused = relay.state.claims.paused;
+        if paused && relay.state.paused_by_gate {
+            return Ok(());
         }
-        if ready.is_ok_and(|relay| !relay.state.claims.paused)
-            && let Some(locks) = self.locks.take()
-        {
-            self.locks = Some(match Session::adopt(&self.root.relay(), locks, false) {
-                Ok(session) => {
-                    let done = execute(&self.root.relay(), Some(&session), RelayAction::Pause);
-                    self.locks = Some(session.release());
-                    return done.map(|_| ());
-                }
-                Err((error @ (Error::Busy | Error::Storage), locks)) => {
-                    self.locks = Some(locks);
-                    return Err(error);
-                }
-                Err((_, locks)) => locks,
-            });
-        }
-        Ok(())
+        // Under the locks no operator can change this any more. It is saved
+        // before the gate's pause takes its place, and counts only once.
+        self.journal.paused = paused;
+        self.save()?;
+        let Some(locks) = self.locks.take() else {
+            return Err(Error::Busy);
+        };
+        let (path, dir) = (self.root.relay_path(), &self.root.relay.root);
+        let (done, locks) = match Session::adopt(&path, dir, locks, false) {
+            Ok(session) => {
+                let (state, config) = (&mut relay.state, &relay.config);
+                let done = state.set_pause(config, &session, true, true);
+                (done, session.release())
+            }
+            Err((error @ (Error::Busy | Error::Storage), locks)) => (Err(error), locks),
+            Err((_, locks)) => (Ok(()), locks),
+        };
+        self.locks = Some(locks);
+        done
     }
 
-    fn transfer(&mut self, need: Need, step: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
+    fn transfer(
+        &mut self,
+        (need, seen): (Need, Reading),
+        step: &mut impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
         match need {
             Need::Nothing => Ok(()),
             Need::Settle(now) => self.agreed(now.old, now.relay),
-            Need::Import(old) => self.import(&old, step),
+            Need::Import(old) => self.import(&old, &seen, step),
             Need::Export(old, relay) => self.export(&old, &relay, step),
         }
     }
 
-    fn import(&mut self, old: &Old, step: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
-        let relay = self.root.relay();
-        let config = Runtime::load(&relay)?;
+    fn import(
+        &mut self,
+        old: &Old,
+        seen: &Reading,
+        step: &mut impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        let config = seen.config()?;
         let saved = &old.saved;
-        let pending = files::inspect(saved.file_claims.as_ref(), &self.root.manifest()?)?;
+        let pending = files::inspect(saved.file_claims.as_ref(), &seen.manifest()?)?;
         let mut state = saved.progress(&config, pending)?;
         // The revision belongs to achan alone and must not fall.
         state.revision = self
@@ -1445,15 +1597,14 @@ impl Gate {
             .and_then(|r| r.revision)
             .filter(|r| *r > 0);
         let claims = saved.file_claims.as_ref().map(files::normal).transpose()?;
-        let evidence = Evidence::new(&state, claims.as_ref())?;
-        let before = self.relay_files()?;
+        let evidence = Evidence::new(&state, claims.as_ref(), &config)?;
+        let before = seen.hashes()?;
         let ledger = saved.file_claims.as_ref().map(files::sealed).transpose()?;
         let progress = encode(&("achan-relay-progress/v2", digest(&state)?, &state))?;
         let after = [
             Some(sha(&progress)),
             ledger.map_or(before[1].clone(), |bytes| Some(sha(&bytes))),
         ];
-        self.journal.paused = saved.claims.paused;
         self.journal.resumed = false;
         self.journal.planned = Some(Plan {
             old: [old.sha.clone(), old.sha.clone()],
@@ -1463,13 +1614,14 @@ impl Gate {
         self.save()?;
         step("import_planned")?;
         let locks = self.locks.take().ok_or(Error::Busy)?;
-        let session = match Session::adopt(&relay, locks, true) {
-            Ok(session) => session,
-            Err((error, locks)) => {
-                self.locks = Some(locks);
-                return Err(error);
-            }
-        };
+        let session =
+            match Session::adopt(&self.root.relay_path(), &self.root.relay.root, locks, true) {
+                Ok(session) => session,
+                Err((error, locks)) => {
+                    self.locks = Some(locks);
+                    return Err(error);
+                }
+            };
         let mut write = || {
             let mut guard = || Ok(());
             if let Some(claims) = &saved.file_claims {
@@ -1583,13 +1735,13 @@ impl Gate {
     ) -> Checked<Evidence> {
         self.clear(manager, role, seen)?;
         match role {
-            Role::Achan => self.relay_ready().map(|relay| relay.evidence),
+            Role::Achan => self.relay_ready(seen).map(|relay| relay.evidence),
             Role::Legacy => {
-                let old = self.old(&self.config()?, seen)?;
+                let old = self.old(&seen.config()?, seen)?;
                 if !self.reached(&old.evidence) {
                     return Err(Stop::Hold("older_checkpoint"));
                 }
-                self.files(old.saved.file_claims.as_ref())?;
+                self.files(old.saved.file_claims.as_ref(), seen)?;
                 Ok(old.evidence)
             }
         }
@@ -1686,15 +1838,15 @@ impl Gate {
         if sending {
             found.insert(0, "sending_on");
         }
-        match Session::inspect_import(&self.root.relay()) {
+        match Session::inspect_import(&self.root.relay_path(), &self.root.relay) {
             Ok(()) => {}
             Err(Error::Marker) => found.push("relay_marker"),
             Err(error) => add(&mut found, "relay_binding", Err(error))?,
         }
-        if self.root.read("relay/local/snapshot.sha256")?.is_some() {
+        if seen.file("relay/local/snapshot.sha256")?.is_some() {
             found.push("relay_state_present");
         }
-        match self.config() {
+        match seen.config() {
             Err(Stop::Hold(reason)) => found.push(reason),
             Err(fail) => return Err(fail),
             Ok(_) => {}
@@ -1778,7 +1930,10 @@ impl Gate {
             result.retries = saved.dedupe.retry.values().map(Vec::len).sum();
             result.failed_rooms = saved.failures.len();
             result.unknown_fields = saved.extra.len();
-            if let Ok(pending) = files::inspect(saved.file_claims.as_ref(), &root.manifest()?) {
+            let pending = seen
+                .manifest()
+                .and_then(|manifest| files::inspect(saved.file_claims.as_ref(), &manifest));
+            if let Some(pending) = lasting(pending)? {
                 result.files_pending = pending;
             }
         }
@@ -1858,7 +2013,10 @@ fn takeover_checked(
     step("requests_held")?;
     // The old relay may have worked since the preview. Read its final state.
     if let Some(reason) = gate.journal.reason.clone() {
-        return gate.stay_held(manager, &reason);
+        let held = gate.stay_held(manager, &reason);
+        // An error from before the stop still comes first.
+        accepted?;
+        return held;
     }
     let need = match gate.settled(manager, Role::Achan, accepted) {
         Ok(need) => need,
@@ -1894,49 +2052,43 @@ fn collect_checked(
     if !active || !achan.running {
         return Err(Error::Blocked);
     }
-    let lock = |path| {
-        let dir = gate.root.folder(path, false)?.ok_or(Error::Isolation)?;
-        Lock::acquire(dir)
-    };
-    let locks = [lock("relay/local")?, lock("relay/bus")?];
+    let locks = gate.root.relay_locks()?;
     let seen = gate.take()?;
     let ready = gate
         .verify(manager, Role::Achan, &seen)
         .and_then(|evidence| {
-            let session = Session::adopt(&gate.root.relay(), locks, false)
+            let relay = gate.relay_ready(&seen)?;
+            let (path, dir) = (gate.root.relay_path(), &gate.root.relay.root);
+            let session = Session::adopt(&path, dir, locks, false)
                 .map_err(|(error, _)| because("forward_state")(error))?;
             gate.raise(&evidence);
-            Ok(session)
+            Ok((session, relay))
         });
-    let session = match ready {
+    let (session, mut relay) = match ready {
         Ok(ready) => ready,
         // Contention or a failed read changes nothing. Older evidence must
         // not stay under a running owner.
         Err(Stop::Fail(error)) if repeatable(&error) => return Err(error),
         Err(stop) => return gate.guarded(manager, Err(stop)),
     };
-    gate.journal.resumed = true;
-    gate.journal.pause_read = false;
     gate.save()?;
     step("checked")?;
-    execute(&gate.root.relay(), Some(&session), RelayAction::Resume)?;
+    let (config, state) = (&relay.config, &mut relay.state);
+    apply(config, state, Some(&session), RelayAction::Resume)?;
     step("resumed")?;
-    let result = execute(&gate.root.relay(), Some(&session), RelayAction::Run);
+    // Only now can a cycle be published that is achan's own.
+    gate.journal.resumed = true;
+    gate.save()?;
+    let result = apply(config, state, Some(&session), RelayAction::Run);
     step("ran")?;
-    // A failed run can also have saved new state. A recovery that fails again
-    // may have added file claims to the same pinned batch.
+    // A failed run can also have saved new state.
     let found = gate.take().map_err(Stop::from).and_then(|seen| {
         gate.clear(manager, Role::Achan, &seen)?;
-        gate.relay(&mut gate.config()?)
+        Ok((gate.relay(&seen)?, seen))
     });
     let seen = match found {
-        Ok(Relay::Found(found))
-            if gate.reached(&found.evidence)
-                || gate.journal.record.as_ref().is_some_and(|record| {
-                    record.pending && found.evidence.pending && !record.behind(&found.evidence)
-                }) =>
-        {
-            gate.published(&found).and_then(|()| {
+        Ok((Relay::Found(found), seen)) if gate.reached(&found.evidence) => {
+            gate.published(&found, &seen).and_then(|()| {
                 gate.raise(&found.evidence);
                 Ok(gate.save()?)
             })
@@ -1945,7 +2097,7 @@ fn collect_checked(
         Err(stop) => Err(stop),
     };
     let seen = match seen {
-        Err(Stop::Fail(error)) => Err(error),
+        Err(Stop::Fail(error)) if repeatable(&error) => Err(error),
         seen => gate.guarded(manager, seen),
     };
     // The run's own error comes first.
@@ -1978,7 +2130,10 @@ fn rollback_checked(
     gate.root.hold(&mut || Ok(()))?;
     step("requests_held")?;
     if let Some(reason) = gate.journal.reason.clone() {
-        return gate.stay_held(manager, &reason);
+        let held = gate.stay_held(manager, &reason);
+        // An error from before the stop still comes first.
+        accepted?;
+        return held;
     }
     match gate.settled(manager, Role::Legacy, accepted) {
         Ok(need) => gate.transfer(need, step)?,
