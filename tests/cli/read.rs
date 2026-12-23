@@ -719,6 +719,8 @@ fn blocked_history_cleanup_is_reported_without_failing_intake() {
     for (name, cause, advice) in [
         ("PRIVATE_NOTE".to_owned(), "unsafe", "unknown files"),
         ("f".repeat(64), "mismatch", "Do not restore a backup"),
+        // The name matches its bytes, but they are not a receipt page.
+        (hash(b"synthetic"), "mismatch", "If all match, move aside"),
     ] {
         let unknown = history.join(&name);
         fs::write(&unknown, "synthetic").unwrap();

@@ -242,8 +242,9 @@ impl Pages {
         }
         for hash in &pages {
             let path = self.dir.join(hash);
+            // Still an unreferenced file, whatever changed it since the check.
             if sha(&compare::read(&path)?) != *hash {
-                return Err(Error::Digest);
+                return Err(Error::Mismatch);
             }
             fs::remove_file(path).map_err(|_| Error::Storage)?;
         }
