@@ -46,15 +46,25 @@ journal without it is refused.
 
 - No owner starts or collects on evidence behind the record. This comes before every
   other rule. Equal counters with different evidence cannot be ordered, so they hold.
-- A higher cycle does not excuse lost work. A known message may only leave a full
-  history of 200. A Save must stay listed, and a confirmed one may not open again.
-  Otherwise the copy counts as behind the record.
+- A higher cycle does not excuse lost work. A Save must stay listed, and a confirmed one
+  may not open again. Otherwise the copy counts as behind the record.
+- Remembered messages and retries are two lists of at most 200, newest first. An entry
+  may leave only by the rule of its own list: the oldest ones when that list was full,
+  and a retry also after its success. A full list says nothing about the other one. If
+  the remembered list turned over completely, a missing retry proves nothing. A list
+  that is too long or names a message twice is damaged evidence.
+- While a batch stays pinned at the same cycle, the batch and the message state must stay
+  equal. Only Saves that this batch lists, with the same proof, may be added or
+  confirmed. Anything else holds as `forward_state`.
 - The same holds for every v1 send in the old checkpoint, whichever relay owns the bus.
   A matching completion file counts as done and is remembered. A send that is lost or
   open again blocks as `send_evidence`.
 - Sending has two switches: the old relay's setting and the new relay's verified queue
   (`local/queue.json`). Both are forced off, and either one blocks as `sending_on`.
-- A pause or a heartbeat is not evidence.
+- A pause or a heartbeat is not evidence. The gate marks its own pause in the new
+  relay's state. An ordinary pause or resume removes that marker, so the last one the
+  operator chose is known at every step. Without the marker the state is written as
+  before. Releases up to 0.1.2 refuse state that holds it.
 - An in-flight attempt of the verified queue is recorded with its fingerprint. Its
   marker may leave only after a matching result was seen.
 - One list of conditions decides whether a relay may start or collect: both services
@@ -65,18 +75,23 @@ journal without it is refused.
 - An accepted copy raises the record before anything stops. A refused copy never
   changes it.
 - An error at that point that can be repeated (contention, storage or a service call)
-  is returned, and nothing was stopped. At most new proof was written. A takeover does so for every error.
+  is returned, and nothing was stopped. At most new proof was written.
+  A takeover does so for every error.
   A rollback carries any other error, such as a link in place of the relay's state,
   past the stop. It is returned once both relays are stopped with sending off.
 - A completion or an attempt that the gate saw right before or after a start is recorded
   before the command reports success, and may not be gone again.
-- Each check takes one reading of the old checkpoint, the completion files and the
-  attempts, and reads each of these files once. It decides, counts and records with that
-  reading alone. A damaged file marks the reading and does not hide the others. A marker
-  without a valid request id and fingerprint is damage. It is never recorded.
+- Each check takes one reading of the old checkpoint, the completion files, the
+  attempts, the relay's settings, state and ledger, and the bus manifest and status. It
+  reads each of these files once, and decides, counts and records with that reading
+  alone. A damaged file marks the reading and does not hide the others. A marker without
+  a valid request id and fingerprint is damage. It is never recorded.
 - Attempts, and matching completion files of recorded sends, are proof whatever the
   checkpoint says. A command saves new proof before anything can refuse the copies. A
   first takeover has no journal yet. Its own preview gives it the first record.
+- The directories of the relay are opened once per command. Settings, state and evidence
+  are read only through them. The path is compared with them, and a directory that was
+  exchanged is refused.
 - The checkpoint's own send ids and statuses are recorded only when the same reading was
   accepted. A refused checkpoint, or one that was not compared, adds nothing, so the
   right one can still replace it. A checkpoint beside damaged or lost sends is refused.
@@ -106,8 +121,8 @@ journal without it is refused.
 8. Collect only after a separate approval. A collection on evidence behind the
    record, or by a running relay that can send, stops both relays and holds. So does
    a run that leaves older or damaged state or ends beside a blocker, and a finished
-   batch whose manifest does not match the file claims (`file_evidence`). If the state
-   cannot be read after the run, the collection returns that error.
+   batch whose manifest does not match the file claims or is no plain file of a normal
+   size (`file_evidence`). A failed read that can be repeated is returned as an error.
 
 ## Rollback sequence
 
@@ -127,10 +142,17 @@ An interrupted takeover can be repeated or rolled back. An interrupted rollback 
 be repeated. A busy lock or a storage error after the stop and before a start is not a
 hold: both relays stay stopped with sending off, and the same command can be repeated.
 An unreadable relay marker is such an error. Only a missing or wrong one is
-`relay_marker`. If the new relay
-never collected, the old relay gets its own pause setting back. Otherwise it gets the
-newest one, also after a hold. It is read under the new relay's locks, before the gate
-sets its own pause. If it cannot be read, the rollback holds.
+`relay_marker`.
+
+The old relay gets the last pause or resume that the operator chose, also after a hold.
+The new relay's choice is read under its own locks and saved before the gate sets its own
+pause. If the old checkpoint changed since the last agreement, its own setting is the
+newest choice. A collection resumes the new relay, which counts as a resume. If the new
+relay's state cannot be read, the rollback returns the error. If it is damaged, the
+rollback holds.
+
+A rollback that met both a hold and an error that cannot be repeated ends in `held` and
+still returns that error.
 
 ### Leaving a hold
 
@@ -183,15 +205,15 @@ The release smoke test runs it on the packaged bytes.
 
 ## Limits of the rehearsal
 
-- The gate covers interruption at any step, retries, restored older copies, work by
-  the other relay and a sender left on. It does not cover evidence edited on purpose
-  or a directory exchanged while a command runs: a replaced pinned batch at equal
-  counters, a link put in place of a relay directory, or an invented full history.
-  [#96](https://github.com/STAIxBWLB/agent-channels/issues/96) must be settled before
-  stage 3, the collection cutover.
-- The relay settings, the new relay's state and ledger, and the bus manifest are not part
-  of the one reading per check. A change of these files in the middle of a check is not
-  covered. This also belongs to #96.
+- The gate covers interruption at any step, retries, restored older copies, work by the
+  other relay, a sender left on, a replaced pinned batch and an exchanged relay
+  directory. It does not cover an invented history that follows every rule, such as a full
+  list of unknown messages under a newer cycle.
+- After a full list turned over, an old message that is seen again can look like the rest
+  of the record. A retry that is missing then holds, although it may have succeeded.
+- One reading opens its files one after another. Before the relays are stopped, another
+  program can change a file between two of them. The check after the stop runs under the
+  relay's locks.
 - The old relay's checkpoint is a synthetic format, `achan-relay-checkpoint/v1`. A
   real export must be mapped to it and compared before stage 3.
 - The fake manager models loading, respawn, a busy driver and startup settings. It
