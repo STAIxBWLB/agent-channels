@@ -2375,47 +2375,58 @@ fn gate_never_starts_an_owner_on_older_evidence() {
 }
 
 #[test]
-fn gate_keeps_the_operators_pause_through_a_hold() {
-    for paused in [false, true] {
+fn gate_keeps_the_operators_pause_with_and_without_a_hold() {
+    for (paused, hold) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut r = Rehearsal::new();
         takeover(&r.root, &mut r.manager).unwrap();
         collect(&r.root, &mut r.manager).unwrap();
         if paused {
             run(&r.path("relay"), RelayAction::Pause).unwrap();
         }
-        let program = fs::read(r.path("programs/achan")).unwrap();
-        fs::write(r.path("programs/achan"), b"other").unwrap();
-        assert!(collect(&r.root, &mut r.manager).is_err());
-        // This hold comes after the rollback has paused achan itself.
-        assert_eq!(
-            rollback(&r.root, &mut r.manager).unwrap().phase,
-            Phase::Held
-        );
-        fs::write(r.path("programs/achan"), program).unwrap();
+        if hold {
+            let program = fs::read(r.path("programs/achan")).unwrap();
+            fs::write(r.path("programs/achan"), b"other").unwrap();
+            assert!(collect(&r.root, &mut r.manager).is_err());
+            // This hold comes after the rollback has paused achan itself.
+            assert_eq!(
+                rollback(&r.root, &mut r.manager).unwrap().phase,
+                Phase::Held
+            );
+            fs::write(r.path("programs/achan"), program).unwrap();
+        }
         let found = rollback(&r.root, &mut r.manager).unwrap();
         assert_eq!(found.phase, Phase::RolledBack);
         let saved = get(&r.path(CHECKPOINT));
-        assert_eq!(saved["claims"]["paused"], json!(paused));
+        assert_eq!(saved["claims"]["paused"], json!(paused), "{hold}");
     }
 }
 
 #[test]
 fn gate_reports_a_collection_it_could_not_record() {
     use std::os::unix::fs::PermissionsExt;
-    // The state from before the run is back, although the run published.
-    let (mut r, _) = Command::Collect.story();
-    let path = r.path(PROGRESS);
-    let older = fs::read(&path).unwrap();
-    let result = collect_checked(&r.root, &mut r.manager, &mut |step| {
-        if step == "ran" {
-            fs::write(&path, &older).unwrap();
-        }
-        Ok(())
-    });
-    assert_eq!(result.err(), Some(Error::Checkpoint));
-    assert_eq!(r.preview().phase, Phase::Held);
-    r.blocked("forward_state");
-    assert!(r.manager.status(Role::Achan).unwrap().quiet());
+    // Either the state from before the run is back, although the run published,
+    // or the new state lost messages.
+    for lost in [false, true] {
+        let (mut r, _) = Command::Collect.story();
+        let older = fs::read(r.path(PROGRESS)).unwrap();
+        let again = Rehearsal {
+            _dir: tempfile::tempdir().unwrap(),
+            root: r.root.clone(),
+            manager: FakeManager::open(&r.root).unwrap(),
+        };
+        let result = collect_checked(&r.root, &mut r.manager, &mut |step| {
+            if step == "ran" && lost {
+                again.reseal(|state| state.dedupe.rings.clear());
+            } else if step == "ran" {
+                fs::write(again.path(PROGRESS), &older).unwrap();
+            }
+            Ok(())
+        });
+        assert_eq!(result.err(), Some(Error::Checkpoint), "{lost}");
+        assert_eq!(r.preview().phase, Phase::Held, "{lost}");
+        r.blocked("forward_state");
+        assert!(r.manager.status(Role::Achan).unwrap().quiet());
+    }
 
     // A failed read is no evidence. It is returned, and nothing is held.
     let (mut r, _) = Command::Collect.story();
