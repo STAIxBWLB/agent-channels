@@ -81,6 +81,15 @@ struct Pages {
 #[cfg(test)]
 thread_local! { static PAGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+fn matches_name(path: &Path, hash: &str) -> Result<bool> {
+    match compare::read(path) {
+        Ok(bytes) => Ok(sha(&bytes) == hash),
+        // No page is this large, so an oversized file is a replacement.
+        Err(compare::Failure::InvalidPage) => Ok(false),
+        Err(failure) => Err(failure.into()),
+    }
+}
+
 // NamedTempFile::new_in in compare::publish_bytes uses tempfile's
 // default prefix and six random ASCII alphanumerics. Fail closed on drift.
 fn stale_temp(name: &str, metadata: &std::fs::Metadata, locked_at: SystemTime) -> bool {
@@ -243,7 +252,7 @@ impl Pages {
         for hash in &pages {
             let path = self.dir.join(hash);
             // Still an unreferenced file, whatever changed it since the check.
-            if sha(&compare::read(&path)?) != *hash {
+            if !matches_name(&path, hash)? {
                 return Err(Error::Mismatch);
             }
             fs::remove_file(path).map_err(|_| Error::Storage)?;
@@ -880,7 +889,8 @@ impl Batch {
                 Ok(saved) if saved == bytes => {
                     state.pages.prune(previous.as_deref(), root, locked_at)
                 }
-                Ok(_) => Err(Error::Stale),
+                // An oversized file is a replacement too.
+                Ok(_) | Err(compare::Failure::InvalidPage) => Err(Error::Stale),
                 Err(failure) => Err(failure.into()),
             };
             match pruned {
@@ -1263,7 +1273,12 @@ mod history_tests {
 
     #[test]
     fn read_unconfirmed_checkpoint_skips_cleanup_and_reports_it() {
-        for (replace, cause) in [(true, Error::Stale), (false, Error::Storage)] {
+        let oversized = vec![b' '; compare::LIMIT as usize + 1];
+        for (replacement, cause) in [
+            (Some(b"{}".as_slice()), Error::Stale),
+            (Some(oversized.as_slice()), Error::Stale),
+            (None, Error::Storage),
+        ] {
             let tmp = fixture_for("tasks.list");
             let root = tmp.path();
             let (session, scope) = large_history(root);
@@ -1273,8 +1288,8 @@ mod history_tests {
             change_task_status(root, "completed");
             let report = execute_checked(root, Mode::Managed("all"), &Replay(root), |step| {
                 if step == "checkpoint" {
-                    if replace {
-                        fs::write(&checkpoint, b"{}").unwrap();
+                    if let Some(bytes) = replacement {
+                        fs::write(&checkpoint, bytes).unwrap();
                     } else {
                         fs::remove_file(&checkpoint).unwrap();
                     }
@@ -1286,6 +1301,21 @@ mod history_tests {
             assert_eq!(report.sources[0].cleanup, Some(cause));
             assert!(old.exists());
         }
+    }
+
+    #[test]
+    fn read_replaced_history_file_no_longer_matches_its_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap().join("page");
+        let hash = sha(b"synthetic");
+        fs::write(&path, b"synthetic").unwrap();
+        assert_eq!(matches_name(&path, &hash), Ok(true));
+        for bytes in [b"other".to_vec(), vec![b' '; compare::LIMIT as usize + 1]] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(matches_name(&path, &hash), Ok(false));
+        }
+        fs::remove_file(&path).unwrap();
+        assert_eq!(matches_name(&path, &hash), Err(Error::Storage));
     }
 
     #[test]

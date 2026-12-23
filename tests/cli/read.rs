@@ -716,14 +716,19 @@ fn blocked_history_cleanup_is_reported_without_failing_intake() {
     let grown = blank.replace(&sum(""), &sum(&hash(blank.as_bytes())));
     let history = file.with_extension("history");
     fs::create_dir(&history).unwrap();
-    for (name, cause, advice) in [
-        ("PRIVATE_NOTE".to_owned(), "unsafe", "unknown files"),
-        ("f".repeat(64), "mismatch", "Do not restore a backup"),
-        // The name matches its bytes, but they are not a receipt page.
-        (hash(b"synthetic"), "mismatch", "If all match, move aside"),
+    let other = "synthetic";
+    // A valid page, but not in the encoding that the collector writes.
+    let spaced = r#"{ "leaf": {} }"#;
+    let added = "If all match, move aside any file that this tool did not write";
+    for (name, bytes, cause, advice) in [
+        ("PRIVATE_NOTE".to_owned(), other, "unsafe", "unknown files"),
+        ("f".repeat(64), other, "mismatch", "Do not restore a backup"),
+        // These names match their bytes.
+        (hash(other.as_bytes()), other, "mismatch", added),
+        (hash(spaced.as_bytes()), spaced, "mismatch", added),
     ] {
         let unknown = history.join(&name);
-        fs::write(&unknown, "synthetic").unwrap();
+        fs::write(&unknown, bytes).unwrap();
         fs::write(&file, &grown).unwrap();
         let blocked = run(root, COLLECT, 0);
         assert_eq!(blocked["sources"][0]["cleanup"], cause);

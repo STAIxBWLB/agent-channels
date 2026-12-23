@@ -171,7 +171,7 @@ fn recorded(result: read::Result<read::Report>, report: &mut Report) -> (Value, 
                     "Another program changed this source's checkpoint. Stop it before collecting again."
                 }
                 "mismatch" => {
-                    "Current history is intact. Do not restore a backup. Move aside history files whose SHA-256 differs from their name. If all match, move aside the file that is not a receipt page."
+                    "Current history is intact. Do not restore a backup. Move aside history files whose SHA-256 differs from their name. If all match, move aside any file that this tool did not write."
                 }
                 _ => {
                     "Keep the saved checkpoint. Restore only the damaged history pages from a backup."
