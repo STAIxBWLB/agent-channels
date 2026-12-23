@@ -348,6 +348,54 @@ answers (exit 0). The ID is consumed before inspection, even when counts
 are unavailable. JSON and human answers omit item text, IDs, channel names,
 paths and timestamps.
 
+## Shadow classification report
+
+With a [source build](#standalone-from-source), compare labels from an
+external decision tool with the routing recorded in receipts.
+
+```sh
+achan --workspace samples classify report \
+  --since 2027-01-04T00:00:00Z --until 2027-01-11T00:00:00Z --json
+```
+
+The external tool appends one object per line to `shadow-labels.jsonl` in the
+inbox state directory (default `_state/`). `achan` only reads this file. All
+four fields are required, and any other field refuses the report. The file must
+be a regular file without links, at most 64 MiB.
+Do not use its name for `paths.receipts` or `paths.cursors`.
+
+```json
+{"schema":"inbox-shadow-label/v1","item_id":"sample-item","label":"info","at":"2027-01-04T09:00:00+09:00"}
+```
+
+The labels are `action`, `schedule`, `info` and `noise`. Any other value counts
+as outside the set and never as agreement. The reference is the
+`classification` on the latest `route`, `close` or `reject` receipt for the
+item before `--until`. The period includes `--since` and excludes `--until`.
+A label must be earlier than that receipt. The external tool must not copy its
+label from the route proposal, because agreement would then mean nothing.
+
+| Count | Meaning |
+| --- | --- |
+| `labels.<label>` | Compared items with that `shadow` label, that `reference`, or both (`agreed`) |
+| `compared`, `agreed` | Items with one earlier label, and those where it equals the reference |
+| `outside_shadow`, `outside_reference` | Compared items with a value outside the four labels |
+| `unlabelled` | Routed items without a label |
+| `late` | Routed items whose labels are all at or after the receipt |
+| `conflicting` | Routed items whose earlier labels disagree |
+| `unrouted` | Items labelled in the period without a reference before its end |
+| `undated` | Reference receipts without a valid `ts`, over the whole log |
+
+The report never contains item IDs, item text, paths or other label values.
+It never changes routing, delivery or inbox state.
+
+`live` is `false` until an owner record names the report. After reviewing the
+counts, sign an [owner request](#signed-owner-requests) whose content is
+`classify live ` followed by the report `id`, and record it with
+`request intake`. The report must cover at least seven days, have ended and
+have a compared item. If a count changes, the `id` changes and `live` returns
+to `false`. No command uses `live` yet.
+
 ## Offline OCR on macOS
 
 Build with Xcode Command Line Tools (including Swift) for macOS 13 or later.

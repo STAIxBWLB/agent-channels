@@ -61,7 +61,7 @@ pub struct Workspace {
     pub(crate) pending: PathBuf,
     pub(crate) state: PathBuf,
     pub(crate) receipts: PathBuf,
-    cursors: PathBuf,
+    pub(crate) cursors: PathBuf,
     terminal: [PathBuf; 4],
     pub(crate) manifest: String,
     pub(crate) raw: String,
@@ -85,7 +85,7 @@ fn relative(path: &Path) -> bool {
 }
 
 // Owner-request drop and queue paths must be ASCII for this comparison.
-fn overlaps(left: &Path, right: &Path) -> bool {
+pub(crate) fn overlaps(left: &Path, right: &Path) -> bool {
     left.components()
         .zip(right.components())
         .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
@@ -103,7 +103,7 @@ pub(crate) fn check_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn log(path: &Path, kind: Log) -> Result<Ledger> {
+pub(crate) fn log(path: &Path, kind: Log) -> Result<Ledger> {
     match fs::read(path) {
         Ok(bytes) => Ledger::parse(&bytes, kind),
         Err(e) if e.kind() == ErrorKind::NotFound => Ledger::parse(&[], kind),

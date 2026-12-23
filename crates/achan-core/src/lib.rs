@@ -1,4 +1,5 @@
 //! Local intake only. Errors intentionally carry no paths, payloads or parser text.
+mod classify;
 mod codec;
 pub mod delivery;
 mod import;
@@ -7,6 +8,7 @@ mod request;
 mod signature;
 mod workspace;
 
+pub use classify::{ClassifyCounts, ClassifyError, ClassifyReport, LabelCounts};
 pub use codec::{Ledger, Log, Manifest};
 pub use import::{Drop, Outcome};
 pub use request::{RequestError, RequestStatus};
