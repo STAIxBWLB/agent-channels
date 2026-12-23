@@ -15,6 +15,9 @@ relay = ["dep:achan-relay-kakao"]
 [target.'cfg(target_os = "macos")'.dependencies]
 achan-relay-kakao = { path = "../achan-relay-kakao", optional = true, features = ["fixture"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [dependencies]
 achan-sanitize = { path = "../achan-sanitize" }
 achan-ocr = { path = "../achan-ocr" }

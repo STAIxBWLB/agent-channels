@@ -1,5 +1,9 @@
-//! One recorded page per invocation. No workspace paths, accounts or page
-//! tokens on the command line, and no provider executable or login fallback.
+//! One page per invocation. No workspace paths, accounts or page tokens on the
+//! command line, and no login fallback. The default replays a recording. Only
+//! an explicit flag selects the executable bound in the marked copy.
+#[path = "bound.rs"]
+mod bound;
+
 use achan_core::io::{
     Effect, Provider,
     read::{Error, ReadPlan, Result, Runner},
@@ -112,6 +116,39 @@ impl Runner for Fake {
             }
             result
         })
+    }
+}
+
+pub(crate) enum Transport {
+    Recorded,
+    Bound(bound::Bound),
+}
+
+impl Transport {
+    pub(crate) fn select(root: &std::path::Path, bound: bool) -> Self {
+        if bound {
+            Self::Bound(bound::Bound::new(root))
+        } else {
+            Self::Recorded
+        }
+    }
+}
+
+impl Runner for Transport {
+    fn recorded(&self) -> bool {
+        matches!(self, Self::Recorded)
+    }
+    fn ready(&self, plan: &ReadPlan) -> Result<()> {
+        match self {
+            Self::Recorded => Ok(()),
+            Self::Bound(b) => b.ready(plan),
+        }
+    }
+    fn run(&self, plan: &ReadPlan) -> Result<Vec<u8>> {
+        match self {
+            Self::Recorded => Fake.run(plan),
+            Self::Bound(b) => b.run(plan),
+        }
     }
 }
 

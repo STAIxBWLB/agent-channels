@@ -24,6 +24,8 @@ mod read;
 mod relay;
 #[path = "cli/request.rs"]
 mod request;
+#[path = "cli/transport.rs"]
+mod transport;
 
 #[path = "cli/delivery.rs"]
 mod delivery;

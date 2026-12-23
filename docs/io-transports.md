@@ -1,0 +1,90 @@
+# Opt-in read transports
+
+Status: fixture programs only. No live provider has been contacted or verified
+through this path. A live runtime kind does not exist yet and needs its own
+acceptance under #48.
+
+By default `achan` starts no provider program. `io read`, `collect` and
+`compare --source` replay recorded pages. Adding `--bound` selects the program
+named in `operator/transports.json`, inside the same marked `.achan-read` copy. A
+binding never replaces a grant. Capabilities, scopes, exclusions and the exact
+resource grant are still checked, before each page and before results are saved.
+
+## Binding
+
+```json
+{
+  "schema": "achan-transports/v1",
+  "transports": [{
+    "provider": "gws",
+    "account": "sample",
+    "operation": "drive.download",
+    "enabled": true,
+    "program": "fixture",
+    "sha256": "<SHA-256 of operator/transports/fixture>",
+    "runtime": {
+      "kind": "fixture",
+      "os": "macos",
+      "arch": "aarch64",
+      "protocol": "achan-transport/v1",
+      "helper": null
+    }
+  }]
+}
+```
+
+- Each row covers one provider, account and operation, and never implies another.
+  Exactly one enabled row may match.
+- The file sits with the operator's delivery policy, outside the inbox and request
+  directories. Links are refused. It is limited to 1 MiB.
+- `program` is a file name directly inside `operator/transports/`. Links are
+  refused. The path is never searched for provider tools.
+- `os` and `arch` must match the running `achan` build. Unix only.
+- Telegram requires `"helper": "telegram-helper/v1"`. Others require null.
+- The program must be a script whose first line is exactly `#!/bin/sh`. Everything
+  else, native executables included, is refused before launch, because the system
+  can hand a file it cannot start to a shell. A live kind needs its own launch path.
+- Kakao, write, send and notification rows make the whole file invalid, even when
+  disabled.
+
+| Error | Meaning |
+| --- | --- |
+| `unbound` | No enabled row, or the program is missing |
+| `unsupported_runtime` | Kind, platform, protocol, helper or program format does not match |
+| `program_digest` | The program differs from its recorded SHA-256 |
+| `binding_changed` | The binding was replaced during the command |
+
+A malformed file reports `invalid`, and an unreadable or linked one `unsafe`. All are refused with zero launches when found before a call. If a binding
+is withdrawn or replaced while its program runs, even by another valid one, the
+result is discarded. One command keeps the binding it first resolved.
+
+## Program contract
+
+Each page is one launch of a private copy of the verified bytes, with the single
+argument `--achan-transport-v1` and an empty environment. One JSON line on stdin
+holds `schema`, `provider`, `account`, `operation`, `resource`, `team`, `token`,
+`since` and `until`. The program writes one `achan-read-page/v1` document to
+stdout. The page must repeat the requested identity and token.
+
+A call is limited to five seconds, 1 MiB of output and 8 KiB of diagnostics. Any
+stderr output fails the call and is never shown. Exit codes 20, 21 and 22 mean
+resource denied, session expired and invalid request. There is no retry and no
+login. When the program exits or times out, its process group is stopped.
+
+The digest pins the program file only. For a script it does not cover the
+interpreter, modules or anything else the script starts. The launched copy lives
+in a private temporary directory, which another process of the same user could
+still alter before launch. A child that leaves the process group is not stopped.
+If `achan` itself is killed or interrupted, the program can keep running in its own
+process group, and its private copy can stay in the temporary directory.
+A bound program is not sandboxed. Bind only programs you have reviewed.
+
+## Checks
+
+```sh
+cargo test --locked --offline -p achan-cli --test cli transport:: -- --test-threads=2
+```
+
+The tests write their own shell programs in temporary directories. They cover
+every GWS, Microsoft and Telegram read and import operation, and use no network,
+credentials or installed provider tools.

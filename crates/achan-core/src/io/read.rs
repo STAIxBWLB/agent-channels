@@ -7,7 +7,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-use super::{Provider, compare};
+use super::{Provider, compare, transport};
 use crate::{Workspace, workspace::check_path};
 use chrono::{DateTime, Days, SecondsFormat};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -47,6 +47,23 @@ pub enum Error {
     #[serde(rename = "digest")]
     DownloadDigest,
     Mismatch,
+    Unbound,
+    UnsupportedRuntime,
+    ProgramDigest,
+    BindingChanged,
+}
+
+impl From<transport::Refusal> for Error {
+    fn from(reason: transport::Refusal) -> Self {
+        use transport::Refusal;
+        match reason {
+            Refusal::Invalid => Self::Invalid,
+            Refusal::Unsafe => Self::Unsafe,
+            Refusal::Unbound => Self::Unbound,
+            Refusal::Runtime => Self::UnsupportedRuntime,
+            Refusal::Digest => Self::ProgramDigest,
+        }
+    }
 }
 
 impl From<compare::Failure> for Error {
@@ -163,6 +180,8 @@ pub struct ReadPlan<'a> {
     source: &'a Source,
     token: &'a str,
     input: &'a [u8],
+    since: &'a str,
+    until: &'a str,
 }
 impl ReadPlan<'_> {
     pub fn provider(&self) -> &str {
@@ -180,8 +199,30 @@ impl ReadPlan<'_> {
     pub fn input(&self) -> &[u8] {
         self.input
     }
+    pub fn account(&self) -> &str {
+        &self.source.account
+    }
+    /// The complete typed request for a bound executable. Accounts, resources
+    /// and page tokens travel on stdin only.
+    pub fn request(&self) -> Vec<u8> {
+        let request = json!({
+            "schema": transport::PROTOCOL, "provider": self.source.provider,
+            "account": self.source.account, "operation": self.source.operation,
+            "resource": self.source.resource, "team": self.source.team,
+            "token": self.token, "since": self.since, "until": self.until,
+        });
+        format!("{request}\n").into_bytes()
+    }
 }
 pub trait Runner {
+    /// Whether each page comes from the recording in this copy.
+    fn recorded(&self) -> bool {
+        true
+    }
+    /// Refuse an unusable transport before any launch. Repeated for each page.
+    fn ready(&self, _: &ReadPlan<'_>) -> Result<()> {
+        Ok(())
+    }
     fn run(&self, plan: &ReadPlan<'_>) -> Result<Vec<u8>>;
 }
 
@@ -202,6 +243,16 @@ struct Session {
 }
 
 impl Session {
+    fn plan<'a>(&'a self, source: &'a Source, token: &'a str, input: &'a [u8]) -> ReadPlan<'a> {
+        ReadPlan {
+            source,
+            token,
+            input,
+            since: &self.start,
+            until: &self.recording.now,
+        }
+    }
+
     fn open(root: &Path) -> Result<Self> {
         if !root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             return Err(Error::Unsafe);
@@ -339,27 +390,29 @@ fn fetch(
         if !segment(&token) || seen.len() >= 16 || !seen.insert(token.clone()) {
             return Err(Error::Incomplete);
         }
-        let path = session
-            .root
-            .join("pages")
-            .join(&source.key)
-            .join(format!("{token}.json"));
-        check_path(&path).map_err(|_| Error::Unsafe)?;
-        if !path.try_exists().map_err(|_| Error::Storage)? {
-            return Err(Error::Incomplete);
-        }
-        let input = compare::read(&path)?;
+        let input = if runner.recorded() {
+            let path = session
+                .root
+                .join("pages")
+                .join(&source.key)
+                .join(format!("{token}.json"));
+            check_path(&path).map_err(|_| Error::Unsafe)?;
+            if !path.try_exists().map_err(|_| Error::Storage)? {
+                return Err(Error::Incomplete);
+            }
+            compare::read(&path)?
+        } else {
+            Vec::new()
+        };
         if input.len() > 1024 * 1024 {
             return Err(Error::OutputLimit);
         }
         // A grant can be revoked between recorded pages.
         session.authorize(source, managed)?;
+        let plan = session.plan(source, &token, &input);
+        runner.ready(&plan)?;
         *launches += 1;
-        let bytes = runner.run(&ReadPlan {
-            source,
-            token: &token,
-            input: &input,
-        })?;
+        let bytes = runner.run(&plan)?;
         if bytes.len() > 1024 * 1024 {
             return Err(Error::OutputLimit);
         }
@@ -467,7 +520,13 @@ fn execute_checked(
     if selected.is_empty() {
         return Err(Error::Invalid);
     }
-    let decisions: Vec<_> = selected.iter().map(|s| mode.check(&before, s)).collect();
+    let decisions: Vec<_> = selected
+        .iter()
+        .map(|s| {
+            mode.check(&before, s)?;
+            runner.ready(&before.plan(s, "0", &[]))
+        })
+        .collect();
     let any = decisions.iter().any(Result::is_ok);
     // Conservative cutoff even when acquisition waits for another writer.
     let locked_at = std::time::SystemTime::now();
@@ -494,6 +553,8 @@ fn execute_checked(
             let batch =
                 store::Batch::new(&session, source, rows, !matches!(mode, Mode::Compare(_)))?;
             mode.check(&session, source)?;
+            // A binding withdrawn during the read also withdraws its result.
+            runner.ready(&session.plan(source, "0", &[]))?;
             let result = match mode {
                 Mode::Compare(_) => batch.check(&session, source)?,
                 _ => batch.publish(&session, source, managed, locked_at, &step)?,

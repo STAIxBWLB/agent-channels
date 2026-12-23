@@ -17,6 +17,7 @@ dependencies = [
  "image",
  "jsonschema",
  "lopdf",
+ "rustix",
  "serde_json",
  "sha2",
  "staix-cli-output",

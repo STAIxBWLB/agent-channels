@@ -10,19 +10,19 @@ const CONFIG_FILE: &str = "workspace.config.yaml";
 const GRANTS: &str = "grants.json";
 const COLLECT: &[&str] = &["collect", "all"];
 
-fn load(path: impl AsRef<Path>) -> Value {
+pub(super) fn load(path: impl AsRef<Path>) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-fn save(path: impl AsRef<Path>, doc: &Value) {
+pub(super) fn save(path: impl AsRef<Path>, doc: &Value) {
     fs::write(path, serde_json::to_vec(doc).unwrap()).unwrap();
 }
 
-fn recordings() -> PathBuf {
+pub(super) fn recordings() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/io/read")
 }
 
-fn cases() -> Vec<Value> {
+pub(super) fn cases() -> Vec<Value> {
     let root = recordings();
     let mut cases = load(root.join("records/cases.json"))
         .as_array()
@@ -49,7 +49,7 @@ pub(super) fn case(operation: &str) -> Value {
         .unwrap()
 }
 
-fn page(root: &Path, source: &Value, token: &str) -> PathBuf {
+pub(super) fn page(root: &Path, source: &Value, token: &str) -> PathBuf {
     root.join("pages")
         .join(source["key"].as_str().unwrap())
         .join(format!("{token}.json"))
@@ -123,7 +123,7 @@ pub(super) fn isolated(cases: &[Value]) -> TempDir {
     dir
 }
 
-fn command(root: &Path, args: &[&str]) -> Command {
+pub(super) fn command(root: &Path, args: &[&str]) -> Command {
     let mut cmd = achan(root);
     cmd.env_clear()
         .env("LC_ALL", "C")
@@ -136,7 +136,7 @@ fn command(root: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-fn report(out: Output, code: i32) -> Value {
+pub(super) fn report(out: Output, code: i32) -> Value {
     for stream in [&out.stdout, &out.stderr] {
         let text = String::from_utf8_lossy(stream);
         for marker in [
@@ -163,7 +163,7 @@ pub(super) fn run(root: &Path, args: &[&str], code: i32) -> Value {
     report(command(root, args).output().unwrap(), code)
 }
 
-fn manual(source: &Value) -> [&str; 6] {
+pub(super) fn manual(source: &Value) -> [&str; 6] {
     [
         "io",
         "read",

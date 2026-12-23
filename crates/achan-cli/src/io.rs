@@ -11,10 +11,10 @@ use std::path::Path;
 
 pub enum Query<'a> {
     List,
-    Read(&'a str, &'a str, &'a str),
-    Collect(&'a str),
+    Read(&'a str, &'a str, &'a str, bool),
+    Collect(&'a str, bool),
     Stage(&'a str),
-    Compare(&'a str),
+    Compare(&'a str, bool),
     Kakao(&'a crate::KakaoAction),
     Describe(&'a str),
     Doctor(&'a str),
@@ -26,20 +26,27 @@ fn failure(report: &mut Report, code: &str, guidance: &str) -> (Value, bool) {
 }
 
 pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) {
-    report.header("achan", "IO", Some("offline"));
+    let bound = matches!(
+        query,
+        Query::Read(.., true) | Query::Collect(_, true) | Query::Compare(_, true)
+    );
+    let label = if bound { "bound fixture" } else { "offline" };
+    report.header("achan", "IO", Some(label));
+    let transport = runner::Transport::select(root, bound);
     let selected = match query {
-        Query::Read(provider, operation, source) => {
+        Query::Read(provider, operation, source, _) => {
             return recorded(
-                read::read(root, provider, operation, source, &runner::Fake),
+                read::read(root, provider, operation, source, &transport),
+                bound,
                 report,
             );
         }
-        Query::Collect(channel) => {
-            return recorded(read::collect(root, channel, &runner::Fake), report);
+        Query::Collect(channel, _) => {
+            return recorded(read::collect(root, channel, &transport), bound, report);
         }
-        Query::Stage(handle) => return recorded(read::stage(root, handle), report),
-        Query::Compare(key) => {
-            return recorded(read::compare_source(root, key, &runner::Fake), report);
+        Query::Stage(handle) => return recorded(read::stage(root, handle), false, report),
+        Query::Compare(key, _) => {
+            return recorded(read::compare_source(root, key, &transport), bound, report);
         }
         Query::Kakao(action) => return offline(root, action, report),
         Query::List => None,
@@ -135,7 +142,7 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
     (value, false)
 }
 
-fn recorded(result: read::Result<read::Report>, report: &mut Report) -> (Value, bool) {
+fn recorded(result: read::Result<read::Report>, bound: bool, report: &mut Report) -> (Value, bool) {
     use read::Error::*;
     let (value, failed, reason) = match result {
         Ok(summary) => (json!(summary), !summary.ok, summary.error),
@@ -204,8 +211,23 @@ fn recorded(result: read::Result<read::Report>, report: &mut Report) -> (Value, 
             Some(Disabled | NotDeclared | MissingConfig | Excluded | Delegated | Unsupported) => {
                 "Check the provider capabilities and managed sources."
             }
+            Some(Timeout | OutputLimit | Runner) if bound => {
+                "Check the bound program. Each page allows 5 seconds, 1 MiB of output, exit code 0 and nothing on stderr."
+            }
+            Some(BindingChanged) => {
+                "The binding changed during the read, so nothing from this source was saved. Check operator/transports.json, then retry."
+            }
             Some(Timeout | OutputLimit | Runner) => {
                 "Check the recorded page size and helper limits."
+            }
+            Some(Unbound) => {
+                "No enabled transport for this account and operation. Check operator/transports.json in the copy."
+            }
+            Some(UnsupportedRuntime) => {
+                "Unsupported transport runtime. Check its kind, platform, protocol, helper version and program format."
+            }
+            Some(ProgramDigest) => {
+                "The bound program changed. Verify it and its SHA-256 before retrying."
             }
             Some(DownloadDigest) => {
                 "Verify the provider download and its SHA-256, then retry with a corrected recording."
