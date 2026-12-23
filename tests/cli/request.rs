@@ -4,14 +4,14 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
 
-const NAMESPACE: &str = "achan-owner-request";
-const FILE: &str = "sample.json";
+pub(super) const NAMESPACE: &str = "achan-owner-request";
+pub(super) const FILE: &str = "sample.json";
 const LEDGER: &str = "inbox/_state/owner-requests.jsonl";
 const POLICY: &str =
     "  owner_requests:\n    identity: test-owner\n    allowed_signers: trust/allowed_signers\n";
 
-struct Fixture {
-    work: TempDir,
+pub(super) struct Fixture {
+    pub(super) work: TempDir,
     keys: TempDir,
 }
 
@@ -35,12 +35,16 @@ fn generate(dir: &Path, name: &str) {
     );
 }
 
+pub(super) fn fingerprint(content: &str) -> String {
+    format!("sha256:{:x}", Sha256::digest(content.as_bytes()))
+}
+
 fn document() -> Value {
     let created = Utc::now();
     timed_document(created, created + TimeDelta::minutes(10))
 }
 
-fn status_document(id: &str) -> Value {
+pub(super) fn status_document(id: &str) -> Value {
     let mut doc = document();
     doc["id"] = json!(id);
     doc["content"] = json!("status");
@@ -58,7 +62,7 @@ fn timed_document(created: DateTime<Utc>, expires: DateTime<Utc>) -> Value {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let work = fixture();
         let keys = tempfile::tempdir().unwrap();
         generate(keys.path(), "owner");
@@ -86,7 +90,7 @@ impl Fixture {
         self.work.path().join("inbox/requests").join(name)
     }
 
-    fn sign(&self, doc: &Value, key: &str, namespace: &str) {
+    pub(super) fn sign(&self, doc: &Value, key: &str, namespace: &str) {
         self.sign_bytes(&doc.to_string(), key, namespace);
     }
 
@@ -106,13 +110,13 @@ impl Fixture {
         );
     }
 
-    fn command(&self, name: &str) -> Command {
+    pub(super) fn command(&self, name: &str) -> Command {
         let mut cmd = achan(self.work.path());
         cmd.args(["request", "intake", name, "--json"]);
         cmd
     }
 
-    fn populate(&self) {
+    pub(super) fn populate(&self) {
         let root = self.work.path().join("inbox");
         let item = root.join("items/pending/PRIVATE_ITEM");
         fs::create_dir_all(item.join("raw")).unwrap();
