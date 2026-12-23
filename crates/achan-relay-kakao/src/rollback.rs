@@ -690,7 +690,6 @@ impl Evidence {
                 .any(|list| list.len() >= HISTORY || list.contains(hash))
         };
         let messages = self.dedupe.rings.iter().chain(&self.dedupe.retry);
-        let sends = self.sends.iter().flatten().filter(|(_, done)| !**done);
         messages
             .flat_map(|(room, list)| list.iter().map(move |hash| (room, hash)))
             .any(|(room, hash)| !known(room, hash))
@@ -700,10 +699,10 @@ impl Evidence {
                     .get(key)
                     .is_some_and(|(p, d)| p == proof && (*d || !done))
             })
-            || found
-                .sends
-                .as_ref()
-                .is_some_and(|all| sends.into_iter().any(|(id, _)| !all.contains_key(id)))
+            || found.sends.as_ref().is_some_and(|all| {
+                let mut sends = self.sends.iter().flatten();
+                sends.any(|(id, done)| !all.get(id).is_some_and(|d| *d || !done))
+            })
     }
 
     // Changed evidence needs a counter that moved with it. Equal counters
@@ -1278,7 +1277,7 @@ impl Gate {
 
     /// The only start. After it was tried, every error ends in a hold.
     fn start(&mut self, manager: &mut impl ServiceManager, role: Role) -> Result<()> {
-        if let Err(stop) = self.clear(manager, role) {
+        if let Err(stop) = self.ready(manager, role) {
             return match stop {
                 Stop::Fail(error) => Err(error),
                 hold => self.guarded(manager, Err(hold)),
@@ -1301,6 +1300,11 @@ impl Gate {
         if !manager.status(role)?.running {
             return Err(Error::Incumbent.into());
         }
+        self.ready(manager, role)
+    }
+
+    /// Nothing blocks this owner, and its own copy is not behind the record.
+    fn ready(&self, manager: &impl ServiceManager, role: Role) -> Checked<()> {
         self.clear(manager, role)?;
         match role {
             Role::Achan => self.relay_ready().map(|_| ()),
@@ -1325,9 +1329,20 @@ impl Gate {
         };
         // A failed cleanup never hides the first error.
         let _ = self.stop_services(manager);
+        self.keep_pause();
         self.journal.reason = Some(reason.into());
         let _ = self.enter(Phase::Held);
         Err(stop.into())
+    }
+
+    // After a run the pause is the operator's choice, until a rollback pauses
+    // achan itself. If it cannot be read, the old relay stays paused.
+    fn keep_pause(&mut self) {
+        if self.journal.phase == Phase::Active && self.journal.resumed {
+            self.journal.paused = self
+                .relay_ready()
+                .map_or(true, |relay| relay.state.claims.paused);
+        }
     }
 
     /// The owner runs. It is reported only if nothing blocks it by now.
@@ -1619,16 +1634,25 @@ fn collect_checked(
     step("ran")?;
     // A failed run can also have saved new state. A recovery that fails again
     // may have added file claims to the same pinned batch.
-    if let Ok(Relay::Found(found)) = gate.config().and_then(|mut c| gate.relay(&mut c))
-        && let Some(record) = &gate.journal.record
-        && (record.reached(&found.evidence)
-            || record.pending && found.evidence.pending && !record.behind(&found.evidence))
-    {
-        gate.raise(&found.evidence)?;
-        gate.save()?;
-    }
+    let found = gate.config().and_then(|mut c| gate.relay(&mut c));
+    let seen = match found {
+        Ok(Relay::Found(found))
+            if gate.reached(&found.evidence)
+                || gate.journal.record.as_ref().is_some_and(|record| {
+                    record.pending && found.evidence.pending && !record.behind(&found.evidence)
+                }) =>
+        {
+            gate.raise(&found.evidence).and_then(|()| gate.save())
+        }
+        Ok(_) => gate.guarded(manager, Err(Stop::Hold("forward_state"))),
+        Err(Stop::Fail(error)) => Err(error),
+        Err(hold) => gate.guarded(manager, Err(hold)),
+    };
+    // The run's own error comes first.
+    let health = result?;
+    seen?;
     step("recorded")?;
-    result
+    Ok(health)
 }
 
 /// Return to the old relay in collection-only mode. If its state cannot be
@@ -1643,16 +1667,10 @@ fn rollback_checked(
     step: &mut impl FnMut(&str) -> Result<()>,
 ) -> Result<Preview> {
     let mut gate = Gate::open(root, manager, true)?;
-    match gate.journal.phase {
-        Phase::Legacy | Phase::RolledBack => return Err(Error::Conflict),
-        // The import pauses achan. Its pause is a choice only after a run.
-        Phase::Active if gate.journal.resumed => {
-            gate.journal.paused = gate
-                .relay_ready()
-                .map_or(true, |relay| relay.state.claims.paused);
-        }
-        _ => {}
+    if matches!(gate.journal.phase, Phase::Legacy | Phase::RolledBack) {
+        return Err(Error::Conflict);
     }
+    gate.keep_pause();
     gate.journal.reason = None;
     if let Ok((_, evidence)) = gate.compare(Role::Legacy) {
         // As above, the check after the stop decides about the attempts.

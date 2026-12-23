@@ -47,8 +47,8 @@ journal without it is refused.
 - No owner starts or collects on evidence behind the record. This comes before every
   other rule. Equal counters with different evidence cannot be ordered, so they hold.
 - A higher cycle does not excuse lost work. A known message may only leave a full
-  history of 200. A Save must stay open or be confirmed, and an unfinished send must
-  still be listed. Otherwise the copy counts as behind the record.
+  history of 200. A Save or a v1 send must stay listed, and one that is done may not
+  open again. Otherwise the copy counts as behind the record.
 - A pause or a heartbeat is not evidence.
 - An in-flight attempt of the verified queue is recorded with its fingerprint. Its
   marker may leave only after a matching result was seen.
@@ -56,6 +56,7 @@ journal without it is refused.
   (ownership, respawn, program), sending, send evidence, relay settings, marker and
   binding. It is checked before a start, again after it, and before a collection. A
   relay that ends up beside a blocker is stopped and held with that reason.
+- The next owner's own copy is compared with the record again right before its start.
 - An accepted copy raises the record before anything stops. A refused copy never
   changes it.
 - Every retry passes the gate again. If the new relay moved on after an export, it
@@ -77,7 +78,9 @@ journal without it is refused.
 7. Start the new relay paused, then check sending, both services and the evidence
    again.
 8. Collect only after a separate approval. A collection on evidence behind the
-   record, or by a running relay that can send, stops both relays and holds.
+   record, or by a running relay that can send, stops both relays and holds. So does
+   a run that leaves older or damaged state. If the state cannot be read after the
+   run, the collection returns that error.
 
 ## Rollback sequence
 
@@ -96,7 +99,7 @@ An interrupted takeover can be repeated or rolled back. An interrupted rollback 
 be repeated. A busy lock or a storage error before a start is not a hold: both relays
 stay stopped with sending off, and the same command can be repeated. If the new relay
 never collected, the old relay gets its own pause setting back. Otherwise it gets the
-newest one.
+newest one, also after a hold. If that one cannot be read, the old relay stays paused.
 
 ### Leaving a hold
 

@@ -1933,7 +1933,7 @@ fn gate_refuses_a_newer_cycle_that_lost_known_work() {
         rings
     };
     type Edit<'a> = (&'a str, Value);
-    let cases: [(&str, Edit, Option<Value>, bool); 9] = [
+    let cases: [(&str, Edit, Option<Value>, bool); 11] = [
         (
             "save lost",
             ("/file_claims", claims("pending")),
@@ -1987,6 +1987,18 @@ fn gate_refuses_a_newer_cycle_that_lost_known_work() {
             ("/sends", json!({"maybe":"in_flight"})),
             Some(json!({"maybe":"done"})),
             true,
+        ),
+        (
+            "send reopened",
+            ("/sends", json!({"maybe":"done"})),
+            Some(json!({"maybe":"in_flight"})),
+            false,
+        ),
+        (
+            "done send lost",
+            ("/sends", json!({"maybe":"done"})),
+            Some(json!({})),
+            false,
         ),
     ];
     for (name, (pointer, first), then, kept) in cases {
@@ -2321,4 +2333,101 @@ fn gate_rollback_meets_every_blocker() {
             (When::Retry, "requests_held"),
         ],
     );
+}
+
+#[test]
+fn gate_never_starts_an_owner_on_older_evidence() {
+    for (command, file, at, reason) in [
+        (
+            Command::Rollback,
+            CHECKPOINT,
+            "verified_off",
+            "older_checkpoint",
+        ),
+        (Command::Second, PROGRESS, "imported", "forward_state"),
+    ] {
+        let (r, _) = command.story();
+        let older = fs::read(r.path(file)).unwrap();
+        let target = r.path(file);
+        let mut manager = Failing {
+            inner: FakeManager::open(&r.root).unwrap(),
+            at: "never",
+            role: Role::Achan,
+            started: false,
+        };
+        let mut step = |now: &str| {
+            if now == at {
+                assert_ne!(fs::read(&target).unwrap(), older, "{at}");
+                fs::write(&target, &older).unwrap();
+            }
+            Ok(())
+        };
+        let result = if command == Command::Rollback {
+            rollback_checked(&r.root, &mut manager, &mut step)
+        } else {
+            takeover_checked(&r.root, &mut manager, &mut step)
+        };
+        assert_eq!(result.err(), Some(Error::Checkpoint), "{at}");
+        assert!(!manager.started, "{at}");
+        assert_eq!(r.preview().phase, Phase::Held, "{at}");
+        r.blocked(reason);
+    }
+}
+
+#[test]
+fn gate_keeps_the_operators_pause_through_a_hold() {
+    for paused in [false, true] {
+        let mut r = Rehearsal::new();
+        takeover(&r.root, &mut r.manager).unwrap();
+        collect(&r.root, &mut r.manager).unwrap();
+        if paused {
+            run(&r.path("relay"), RelayAction::Pause).unwrap();
+        }
+        let program = fs::read(r.path("programs/achan")).unwrap();
+        fs::write(r.path("programs/achan"), b"other").unwrap();
+        assert!(collect(&r.root, &mut r.manager).is_err());
+        // This hold comes after the rollback has paused achan itself.
+        assert_eq!(
+            rollback(&r.root, &mut r.manager).unwrap().phase,
+            Phase::Held
+        );
+        fs::write(r.path("programs/achan"), program).unwrap();
+        let found = rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(found.phase, Phase::RolledBack);
+        let saved = get(&r.path(CHECKPOINT));
+        assert_eq!(saved["claims"]["paused"], json!(paused));
+    }
+}
+
+#[test]
+fn gate_reports_a_collection_it_could_not_record() {
+    use std::os::unix::fs::PermissionsExt;
+    // The state from before the run is back, although the run published.
+    let (mut r, _) = Command::Collect.story();
+    let path = r.path(PROGRESS);
+    let older = fs::read(&path).unwrap();
+    let result = collect_checked(&r.root, &mut r.manager, &mut |step| {
+        if step == "ran" {
+            fs::write(&path, &older).unwrap();
+        }
+        Ok(())
+    });
+    assert_eq!(result.err(), Some(Error::Checkpoint));
+    assert_eq!(r.preview().phase, Phase::Held);
+    r.blocked("forward_state");
+    assert!(r.manager.status(Role::Achan).unwrap().quiet());
+
+    // A failed read is no evidence. It is returned, and nothing is held.
+    let (mut r, _) = Command::Collect.story();
+    let path = r.path(PROGRESS);
+    let mode = |bits| fs::set_permissions(&path, fs::Permissions::from_mode(bits)).unwrap();
+    let result = collect_checked(&r.root, &mut r.manager, &mut |step| {
+        if step == "ran" {
+            mode(0o000);
+        }
+        Ok(())
+    });
+    mode(0o600);
+    assert_eq!(result.err(), Some(Error::Storage));
+    assert_eq!(r.preview().phase, Phase::Active);
 }
