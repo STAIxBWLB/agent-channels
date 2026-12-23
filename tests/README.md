@@ -534,8 +534,11 @@ color profiles are outside this policy. No URL is fetched.
 
 ### OOXML
 
-Most files saved by desktop Office applications are still refused. Broader
-desktop support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/issues/17).
+Supported desktop structures include Word glossary documents and their
+settings and styles, Excel worksheets with saved print settings and
+PowerPoint slide and notes layouts. See the [schema source and field
+decisions](../crates/achan-sanitize/src/package/SCHEMAS.md). Unlisted
+components still block stripping. Template formats are outside the CLI.
 
 - The [part table](../crates/achan-sanitize/src/package/parts.txt) defines the
   format, path pattern, relationship type, content type and XML root or image
@@ -543,8 +546,7 @@ desktop support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/
   filename a single nonempty basename. Every part must be reachable from
   `_rels/.rels`. Relationship files belong to reachable sources. Content
   types must agree with the part table. Orphans, bytes before or after the ZIP,
-  explicit directory entries, saved folder paths and unlisted binary parts
-  (including printer settings) prevent stripping. Local and central ZIP
+  explicit directory entries and unlisted binary parts prevent stripping. Local and central ZIP
   headers must agree on member names.
 - Fresh ZIP headers discard extra fields and comments. Each local or central
   header containing extra data counts once in `container_data`, as does each
@@ -560,7 +562,7 @@ desktop support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/
   can only be hyperlinks with parsed HTTP, HTTPS or mailto URIs.
 - The [namespace table](../crates/achan-sanitize/src/package/namespaces.txt)
   maps URIs to stable aliases. [Declaration-only URIs](../crates/achan-sanitize/src/package/declarations.txt)
-  from the [Open XML SDK namespace registry](https://github.com/dotnet/Open-XML-SDK/blob/main/data/namespaces.json)
+  from the [Open XML SDK namespace registry](https://github.com/dotnet/Open-XML-SDK/blob/v3.5.1/data/namespaces.json)
   permit unused Office declarations. Using their elements or attributes
   still blocks publication. XML comments, processing instructions and
   unknown namespaces are refused. Each section of the
@@ -568,7 +570,7 @@ desktop support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/
   lists accepted elements and their attributes under a specific part root.
   This includes settings, styles, themes, the workbook, presentation and
   properties. Add a synthetic test with each new table entry.
-- Body roots marked with a leading `*` use namespace checks and the review,
+- Body roots marked with a leading `*` use the shared `[*]` vocabulary and the review,
   identity and protection checks in [the walker](../crates/achan-sanitize/src/package/office.rs).
   Element rules use both namespace URI and local name. A DrawingML
   `moveTo` draws a path and passes. A WordprocessingML `moveTo` is a
@@ -588,8 +590,13 @@ desktop support is tracked in [#17](https://github.com/STAIxBWLB/agent-channels/
   XML bytes, including layout, compatibility settings, sheet and style
   references and the datastore binding of an empty bibliography, stay intact.
   Revision attributes in body parts (such as `w:rsidR`) can remain.
-  JPEG and PNG images, including thumbnails, must already pass inspection.
-  Metadata in them gives `embedded_metadata`.
+  Retained JPEG and PNG media must already pass inspection. Metadata in
+  them gives `embedded_metadata`. The writer drops package previews and
+  printer settings with their relationships, overrides and print references.
+  It reports `thumbnail`, `printer_settings`, `saved_folder_path`,
+  `revision_pointer`, `sheet_uid`, `chart_tracking_id`, `creation_id` and
+  `modification_id` separately. Each retained relationship reference must
+  have a matching ID in its source part's relationships.
 - Word may include a childless bibliography `Sources` with only `SelectedStyle`,
   `StyleName` and `Version` attributes. Item properties may contain just the
   datastore UUID and bibliography schema references. Populated stores, other
@@ -688,12 +695,12 @@ counts, marker absence in the copy and a clean second inspection.
 | XLSX | openpyxl 3.1.5 and XlsxWriter 3.2.9 | Bold, fills, borders, number format, alignment, differential formatting and a chart |
 | PPTX | python-pptx 1.0.2 and Apache POI 5.4.1 | Slide text, tables and speaker notes |
 
-`default_template_previews_and_printer_settings_block_publication` checks
-the three ordinary templates that still fail. The python-docx and POI slide
-previews contain padding after the JPEG. The python-pptx template includes
-EXIF and printer settings. The generators also save variants without these
-components to isolate the body and layout checks. The default openpyxl
-workbook includes an empty protection element and passes.
+`default_template_previews_and_printer_settings_are_removed` checks the
+three default packages. The [desktop tests](../crates/achan-sanitize/tests/desktop.rs)
+add glossary content, saved folders, printer settings, tracking IDs and
+sensitive insertions. To generate synthetic copies for a manual repair-prompt
+check, run `cargo test --locked --offline -p achan-sanitize --test desktop desktop_copies -- --ignored --test-threads=1`.
+It creates new files under `target/desktop-check/` and refuses overwrites.
 
 The PDF fixtures use pypdf 6.10.2, ReportLab 4.4.10 and Quartz. Tests
 compare original hashes and page content after reinspection. The latter

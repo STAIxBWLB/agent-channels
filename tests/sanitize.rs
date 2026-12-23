@@ -488,11 +488,6 @@ fn office_secondary_metadata_blocks_publication() {
             "embedded_metadata",
         ),
         ("png.pptx", png, "embedded_metadata"),
-        (
-            "thumbnail.docx",
-            docx("docProps/thumbnail.jpeg", &jpeg(true)),
-            "embedded_metadata",
-        ),
         ("custom.docx", custom, "unchecked"),
         ("embedded.docx", embedded, "unchecked"),
         (
@@ -673,29 +668,25 @@ fn unsupported_office_media_are_unchecked() {
 }
 
 #[test]
-fn thumbnail_uses_the_same_raster_policy() {
-    let deck = |bytes: &[u8]| office_parts("pptx", "", "", &[("docProps/thumbnail.jpeg", bytes)]);
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    fs::write(root.join("deck.pptx"), deck(&jpeg(false))).unwrap();
-    assert_eq!(run(root, &["inspect", "deck.pptx"], true)["clean"], true);
-    assert_eq!(
-        run(root, &["strip", "deck.pptx", "-o", "copy.pptx"], true)["clean"],
-        true
-    );
-    assert_refused(vec![
-        ("dirty.pptx", deck(&jpeg(true)), "embedded_metadata"),
-        (
-            "unknown.pptx",
-            office_parts(
-                "pptx",
-                "",
-                "",
-                &[("docProps/thumbnail.wmf", MARK.as_bytes())],
-            ),
-            "unchecked",
+fn thumbnails_are_removed_even_if_they_contain_metadata() {
+    for (ext, dirty) in [("pptx", false), ("pptx", true), ("docx", true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = format!("preview.{ext}");
+        let bytes = office_parts(ext, "", "", &[("docProps/thumbnail.jpeg", &jpeg(dirty))]);
+        fs::write(tmp.path().join(&name), bytes).unwrap();
+        let copy = round_trip(tmp.path(), &name, "thumbnail");
+        assert!(!copy.windows(9).any(|w| w == b"thumbnail"));
+    }
+    assert_refused(vec![(
+        "unknown.pptx",
+        office_parts(
+            "pptx",
+            "",
+            "",
+            &[("docProps/thumbnail.wmf", MARK.as_bytes())],
         ),
-    ]);
+        "unchecked",
+    )]);
 }
 
 #[test]
