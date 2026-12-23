@@ -1523,8 +1523,10 @@ fn gate_names_the_evidence_that_went_back() {
     // Both copies went on after the last transfer.
     let (mut r, _) = Command::Rollback.story();
     r.edit(CHECKPOINT, "/counts/cycles", json!(9));
-    let tick = get(&r.path(PROGRESS))[2]["last_tick_ms"].clone();
-    r.edit(CHECKPOINT, "/last_tick_ms", tick);
+    // It knows all of achan's messages, so only the double change stops it.
+    let state = get(&r.path(PROGRESS))[2].clone();
+    r.edit(CHECKPOINT, "/dedupe", state["dedupe"].clone());
+    r.edit(CHECKPOINT, "/last_tick_ms", state["last_tick_ms"].clone());
     r.edit(
         CHECKPOINT,
         "/dedupe/high_water/Fixture A",
@@ -1581,6 +1583,10 @@ impl ServiceManager for Failing {
         self.inner.root()
     }
 
+    fn dir(&self) -> &File {
+        self.inner.dir()
+    }
+
     fn status(&self, role: Role) -> Result<Status> {
         if self.started && self.hit("status", role) {
             return Err(Error::Driver);
@@ -1621,6 +1627,8 @@ impl ServiceManager for Failing {
             // The evidence is gone right after a start that succeeded.
             "evidence" if role == Role::Achan => fs::remove_file(root.join(PROGRESS)).unwrap(),
             "evidence" => fs::remove_file(root.join(CHECKPOINT)).unwrap(),
+            "done" => set(&root.join(DONE).join("maybe.json"), &json!({"id":"other"})),
+            "moved" => fs::rename(&root, root.with_extension("away")).unwrap(),
             "older" => drop(fs::copy(root.join("older.json"), root.join(CHECKPOINT)).unwrap()),
             _ => {}
         }
@@ -1638,6 +1646,7 @@ fn gate_stops_both_and_holds_after_any_failed_start() {
             ("status", Error::Driver),
             ("setting", Error::Checkpoint),
             ("evidence", Error::Checkpoint),
+            ("done", Error::Checkpoint),
             ("older", Error::Checkpoint),
         ] {
             if (role, at) == (Role::Achan, "older") {
@@ -1883,4 +1892,257 @@ fn gate_does_not_hold_for_contention_or_storage() {
     }
     let held = because("checkpoint")(Error::Checkpoint);
     assert!(matches!(held, Stop::Hold("checkpoint")));
+}
+
+#[test]
+fn gate_starts_no_owner_beside_a_damaged_completion() {
+    let damage = |r: &Rehearsal| {
+        set(
+            &r.path(DONE).join("maybe.json"),
+            &json!({"schema":"kakao-send/v1","id":"other"}),
+        );
+    };
+    let quiet = |r: &Rehearsal| {
+        for role in [Role::Legacy, Role::Achan] {
+            assert!(r.manager.status(role).unwrap().quiet());
+        }
+        assert_eq!(r.preview().phase, Phase::Held);
+        r.blocked("send_evidence");
+        r.sending_off();
+    };
+    // Present before a rollback, then after the takeover's own preview.
+    let (mut r, _) = Command::Rollback.story();
+    damage(&r);
+    rollback(&r.root, &mut r.manager).unwrap();
+    quiet(&r);
+    let done = r.path(DONE).join("maybe.json");
+    set(&done, &json!({"schema":"kakao-send/v1","id":"maybe"}));
+    let found = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!((found.phase, found.compatible), (Phase::RolledBack, true));
+
+    let mut r = Rehearsal::new();
+    let done = r.path(DONE).join("maybe.json");
+    let mut late = |step: &str| {
+        if step == "journal" {
+            set(&done, &json!({}));
+        }
+        Ok(())
+    };
+    takeover_checked(&r.root, &mut r.manager, &mut late).unwrap();
+    quiet(&r);
+}
+
+/// More cycles never excuse a copy that forgot something still open.
+#[test]
+fn gate_refuses_a_newer_cycle_that_lost_known_work() {
+    let key = "a".repeat(64);
+    let claims = |list: &str| {
+        let mut value = json!({"pending":{},"completed":{},"manifest_sha":null,"publishing":null});
+        value[list][&key] = match list {
+            "pending" => json!({"slug":"alpha","proof":"p","stopped_at":FIRST}),
+            _ => json!("p"),
+        };
+        value
+    };
+    let none = json!({"pending":{},"completed":{},"manifest_sha":null,"publishing":null});
+    let mut other = claims("pending");
+    other["pending"][&key]["proof"] = json!("q");
+    let retry = json!({"Fixture A":["b".repeat(64)]});
+    let ring = |r: &Rehearsal, hash: &str| {
+        let mut rings = get(&r.path(CHECKPOINT))["dedupe"]["rings"].clone();
+        rings["Fixture A"].as_array_mut().unwrap().push(json!(hash));
+        rings
+    };
+    type Edit<'a> = (&'a str, Value);
+    let cases: [(&str, Edit, Option<Value>, bool); 9] = [
+        (
+            "save lost",
+            ("/file_claims", claims("pending")),
+            Some(none.clone()),
+            false,
+        ),
+        (
+            "ledger lost",
+            ("/file_claims", claims("pending")),
+            Some(Value::Null),
+            false,
+        ),
+        (
+            "other proof",
+            ("/file_claims", claims("pending")),
+            Some(other),
+            false,
+        ),
+        (
+            "confirmed",
+            ("/file_claims", claims("pending")),
+            Some(claims("completed")),
+            true,
+        ),
+        (
+            "reopened",
+            ("/file_claims", claims("completed")),
+            Some(claims("pending")),
+            false,
+        ),
+        (
+            "retry lost",
+            ("/dedupe/retry", retry.clone()),
+            Some(json!({})),
+            false,
+        ),
+        (
+            "ring lost",
+            ("/dedupe/rings", Value::Null),
+            Some(json!({})),
+            false,
+        ),
+        (
+            "send lost",
+            ("/sends", json!({"maybe":"in_flight"})),
+            Some(json!({})),
+            false,
+        ),
+        (
+            "send done",
+            ("/sends", json!({"maybe":"in_flight"})),
+            Some(json!({"maybe":"done"})),
+            true,
+        ),
+    ];
+    for (name, (pointer, first), then, kept) in cases {
+        let mut r = Rehearsal::new();
+        if !first.is_null() {
+            r.edit(CHECKPOINT, pointer, first);
+        }
+        takeover(&r.root, &mut r.manager).unwrap();
+        if pointer == "/sends" {
+            // Achan's own state must not make the record forget them.
+            collect(&r.root, &mut r.manager).unwrap();
+        }
+        rollback(&r.root, &mut r.manager).unwrap();
+        let ledger = fs::read(r.path(LEDGER)).ok();
+        r.edit(CHECKPOINT, "/counts/cycles", json!(9));
+        r.edit(CHECKPOINT, pointer, then.unwrap());
+        let found = r.preview();
+        assert_eq!(found.compatible, kept, "{name}: {found:?}");
+        if !kept {
+            r.blocked("older_checkpoint");
+            let refused = takeover(&r.root, &mut r.manager).err();
+            assert_eq!(refused, Some(Error::Blocked), "{name}");
+            assert_eq!(fs::read(r.path(LEDGER)).ok(), ledger, "{name}");
+        }
+    }
+    // A retry that was filed moves to the ring. A full ring may drop it.
+    for full in [false, true] {
+        let mut r = Rehearsal::new();
+        r.edit(CHECKPOINT, "/dedupe/retry", retry.clone());
+        takeover(&r.root, &mut r.manager).unwrap();
+        rollback(&r.root, &mut r.manager).unwrap();
+        let rings = if full {
+            let all: Vec<_> = (0..HISTORY).map(|n| format!("{n:064x}")).collect();
+            json!({"Fixture A":all})
+        } else {
+            ring(&r, &"b".repeat(64))
+        };
+        r.edit(CHECKPOINT, "/dedupe/rings", rings);
+        r.edit(CHECKPOINT, "/dedupe/retry", json!({}));
+        r.edit(CHECKPOINT, "/counts/cycles", json!(9));
+        assert!(r.preview().compatible, "{full}: {:?}", r.preview());
+    }
+}
+
+#[test]
+fn gate_refuses_a_directory_exchanged_under_the_manager() {
+    let mut r = Rehearsal::new();
+    let other = Rehearsal::new();
+    let away = r.root.with_extension("away");
+    fs::rename(&r.root, &away).unwrap();
+    fs::rename(&other.root, &r.root).unwrap();
+    let before = (tree(&away), tree(&r.root));
+    let refused = Some(Error::Isolation);
+    assert_eq!(preview(&r.root, &r.manager).err(), refused);
+    assert_eq!(takeover(&r.root, &mut r.manager).err(), refused);
+    assert_eq!(collect(&r.root, &mut r.manager).err(), refused);
+    assert_eq!(rollback(&r.root, &mut r.manager).err(), refused);
+    assert_eq!((tree(&away), tree(&r.root)), before);
+    fs::rename(&r.root, &other.root).unwrap();
+    fs::rename(&away, &r.root).unwrap();
+
+    // Exchanged later, just before the start. Nothing starts in either.
+    let replaced = r.root.clone();
+    let result = takeover_checked(&r.root, &mut r.manager, &mut |step| {
+        if step == "imported" {
+            fs::rename(&replaced, &away).unwrap();
+            fs::rename(&other.root, &replaced).unwrap();
+        }
+        Ok(())
+    });
+    assert_eq!(result.err(), refused);
+    for role in [Role::Legacy, Role::Achan] {
+        assert!(r.manager.status(role).unwrap().quiet());
+    }
+    fs::rename(&r.root, &other.root).unwrap();
+    fs::rename(&away, &r.root).unwrap();
+    takeover(&r.root, &mut r.manager).unwrap();
+}
+
+#[test]
+fn gate_refuses_a_journal_without_its_record() {
+    for removed in [true, false] {
+        let (mut r, earlier) = Command::Second.story();
+        let mut doc = get(&r.path(JOURNAL));
+        if removed {
+            doc.as_object_mut().unwrap().remove("record");
+        } else {
+            doc["record"] = Value::Null;
+        }
+        set(&r.path(JOURNAL), &doc);
+        r.change(OlderCheckpoint, &earlier);
+        let before = tree(&r.root);
+        let refused = Some(Error::Checkpoint);
+        assert_eq!(preview(&r.root, &r.manager).err(), refused);
+        assert_eq!(takeover(&r.root, &mut r.manager).err(), refused);
+        assert_eq!(tree(&r.root), before);
+    }
+    // Active without a completed transfer is damaged as well.
+    let (mut r, _) = Command::Collect.story();
+    r.edit(JOURNAL, "/synced", Value::Null);
+    let result = collect(&r.root, &mut r.manager);
+    assert_eq!(result.err(), Some(Error::Checkpoint));
+}
+
+#[test]
+fn gate_stops_a_running_copy_that_can_send_before_a_collection() {
+    let (mut r, _) = Command::Collect.story();
+    r.edit(SERVICES, "/achan/sending", json!(true));
+    r.blocked("sending_on");
+    let state = fs::read(r.path(PROGRESS)).unwrap();
+    let result = collect(&r.root, &mut r.manager);
+    assert_eq!(result.err(), Some(Error::Forbidden));
+    assert_eq!(fs::read(r.path(PROGRESS)).unwrap(), state);
+    for role in [Role::Legacy, Role::Achan] {
+        assert!(r.manager.status(role).unwrap().quiet());
+    }
+    assert_eq!(r.preview().phase, Phase::Held);
+    r.blocked("sending_on");
+}
+
+#[test]
+fn gate_stops_an_owner_whose_directory_moved_while_it_started() {
+    let (r, _) = Command::First.story();
+    let mut manager = Failing {
+        inner: FakeManager::open(&r.root).unwrap(),
+        at: "moved",
+        role: Role::Achan,
+        started: false,
+    };
+    let result = takeover(&r.root, &mut manager);
+    assert_eq!(result.err(), Some(Error::MissingDirectory));
+    fs::rename(r.root.with_extension("away"), &r.root).unwrap();
+    for role in [Role::Legacy, Role::Achan] {
+        assert!(r.manager.status(role).unwrap().quiet());
+    }
+    r.blocked("start_failed");
+    r.sending_off();
 }

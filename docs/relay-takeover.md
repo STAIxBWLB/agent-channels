@@ -39,13 +39,18 @@ Each stage needs its own approval. Finishing one does not start the next.
 ## The ownership gate
 
 One gate decides every change of owner, for takeover, collection and rollback. Its
-record holds the newest evidence seen so far: tick, cycle, the newest message time
-per room, and digests of messages, claims, failures, file claims and rooms. The
-record lives across rounds, only rises and is never cleared.
+record holds the newest evidence seen so far: tick, cycle, known messages and the
+newest message time per room, every Save and v1 send with its state, and digests of
+the rest. The record lives across rounds, only rises and is never cleared. A saved
+journal without it is refused.
 
 - No owner starts or collects on evidence behind the record. This comes before every
   other rule. Equal counters with different evidence cannot be ordered, so they hold.
+- A higher cycle does not excuse lost work. A known message may only leave a full
+  history of 200. A Save must stay open or be confirmed, and an unfinished send must
+  still be listed. Otherwise the copy counts as behind the record.
 - A pause or a heartbeat is not evidence.
+- No relay starts while a completion file does not match its request.
 - An accepted copy raises the record before anything stops. A refused copy never
   changes it.
 - Every retry passes the gate again. If the new relay moved on after an export, it
@@ -67,7 +72,7 @@ record lives across rounds, only rises and is never cleared.
 7. Start the new relay paused, then check sending, both services and the evidence
    again.
 8. Collect only after a separate approval. A collection on evidence behind the
-   record stops both relays and holds.
+   record, or by a running relay that can send, stops both relays and holds.
 
 ## Rollback sequence
 
@@ -99,7 +104,8 @@ newest one.
 | `room_changes` | Rooms were registered or changed in the new relay. Apply them to the old configuration by hand |
 | `incompatible_protocol`, `room_mapping`, `relay_config` | The checkpoint and the relay settings no longer match. Restore the ones used for the takeover |
 | `file_evidence`, `checkpoint` | Evidence is damaged or missing. Restore verified files together with their bus |
-| `sending_on` | Sending was on right after a start. Find the writer of the setting and block it first |
+| `send_evidence` | A completion does not match its request. Check by hand whether it was sent, then restore the right file |
+| `sending_on` | Sending was on right after a start or before a collection. Find the writer of the setting and block it first |
 | `start_failed` | A start, or a check after it, failed. Check both services and the setting |
 
 The preview keeps showing the reason until then. Run the rollback again after
@@ -112,9 +118,6 @@ reconciling. It is the only way out of a hold, and there is no override.
 `relay_state_present`, `unfinished_rollback` and the evidence reasons above. After a
 hold, its saved reason is listed too. The output has only the phase, counts,
 compatibility and these names.
-
-`send_evidence` means a completion file does not match its request. That send stays
-uncertain until a person has checked it.
 
 Unknown top-level and room fields are kept. An unknown field inside claims, counts,
 dedupe or file evidence is refused, because it could change their meaning.

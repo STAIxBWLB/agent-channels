@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use unicode_normalization::UnicodeNormalization;
 
 pub(crate) const WINDOW: usize = 100;
-const HISTORY: usize = 200;
+pub(crate) const HISTORY: usize = 200;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -249,6 +249,16 @@ pub(crate) fn sealed(claims: &Value) -> Result<Vec<u8>> {
     encode(&(digest(&claims)?, &claims))
 }
 
+/// Every Save by key, with its proof and whether it was confirmed.
+pub(crate) fn saves(claims: &Value) -> Result<BTreeMap<String, (String, bool)>> {
+    let claims = Claims::deserialize(claims).map_err(|_| Error::Checkpoint)?;
+    let done = claims.completed.into_iter().map(|(k, p)| (k, (p, true)));
+    let open = claims.pending.into_iter();
+    Ok(done
+        .chain(open.map(|(k, p)| (k, (p.proof, false))))
+        .collect())
+}
+
 /// The one written form, so equal ledgers compare equal.
 pub(crate) fn normal(claims: &Value) -> Result<Value> {
     let claims = Claims::deserialize(claims).map_err(|_| Error::Checkpoint)?;

@@ -103,7 +103,7 @@ fn open_file(dir: &File, name: &OsStr) -> Result<File> {
     Ok(file)
 }
 
-fn same(a: &File, b: &File) -> Result<bool> {
+pub(crate) fn same(a: &File, b: &File) -> Result<bool> {
     let a = a.metadata()?;
     let b = b.metadata()?;
     Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))

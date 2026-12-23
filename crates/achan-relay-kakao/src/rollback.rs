@@ -4,8 +4,9 @@
 //! can be repeated after an interruption. No step here turns sending on.
 use super::*;
 use crate::{
+    messages::HISTORY,
     session::Lock,
-    storage::{descend, discard, fetch, names, place, relocate},
+    storage::{descend, discard, fetch, names, place, relocate, same},
 };
 use achan_core::delivery::queue::{QUEUE, Status as Sent, completion};
 use serde_json::Map;
@@ -35,6 +36,11 @@ struct Root {
 
 impl Root {
     fn open(path: &Path) -> Result<Self> {
+        Self::open_as(path, None)
+    }
+
+    /// The path may lead to another directory than the one a manager opened.
+    fn open_as(path: &Path, expected: Option<&File>) -> Result<Self> {
         if path.canonicalize().map_err(|_| Error::MissingDirectory)? != path {
             return Err(Error::NonCanonical);
         }
@@ -42,6 +48,11 @@ impl Root {
             path: path.to_owned(),
             dir: File::open(path)?,
         };
+        if let Some(dir) = expected
+            && !same(dir, &root.dir)?
+        {
+            return Err(Error::Isolation);
+        }
         if root.read(".achan-rehearsal")?.as_deref() != Some(MARKER) {
             return Err(Error::Marker);
         }
@@ -53,6 +64,11 @@ impl Root {
 
     fn lock(&self) -> Result<Lock> {
         Lock::acquire(self.dir.try_clone()?)
+    }
+
+    /// The relay itself is started by path. It must still lead here.
+    fn unmoved(&self) -> Result<()> {
+        Self::open_as(&self.path, Some(&self.dir)).map(|_| ())
     }
 
     fn relay(&self) -> PathBuf {
@@ -242,6 +258,8 @@ impl Status {
 pub trait ServiceManager {
     /// The one rehearsal this manager may touch.
     fn root(&self) -> &Path;
+    /// The directory it opened there, which a rename cannot exchange.
+    fn dir(&self) -> &File;
     fn status(&self, role: Role) -> Result<Status>;
     fn unload(&mut self, role: Role) -> Result<()>;
     fn stop(&mut self, role: Role) -> Result<()>;
@@ -349,6 +367,10 @@ impl FakeManager {
 impl ServiceManager for FakeManager {
     fn root(&self) -> &Path {
         &self.root.path
+    }
+
+    fn dir(&self) -> &File {
+        &self.root.dir
     }
 
     fn status(&self, role: Role) -> Result<Status> {
@@ -572,14 +594,18 @@ pub enum Phase {
 
 /// What one copy knows. Pause and heartbeat changes are left out, because
 /// they carry no evidence.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Evidence {
     tick: u64,
     cycles: u64,
     pending: bool,
-    /// The newest message time per room.
-    water: BTreeMap<String, String>,
+    /// Known messages and the newest message time per room.
+    dedupe: RelayState,
+    /// Every Save, with its proof and whether it was confirmed.
+    saves: BTreeMap<String, (String, bool)>,
+    /// Old v1 sends and whether they are done. Achan's state has none.
+    sends: Option<BTreeMap<String, bool>>,
     /// Messages, cursor and file claims. Only a collection changes them.
     work: String,
     /// Schedule claims and failures.
@@ -597,7 +623,9 @@ impl Evidence {
             tick: state.last_tick_ms,
             cycles: state.health.cycles,
             pending: state.pending.is_some(),
-            water: state.dedupe.high_water.clone(),
+            dedupe: state.dedupe.clone(),
+            saves: files.map(files::saves).transpose()?.unwrap_or_default(),
+            sends: None,
             work: digest(&(
                 &state.dedupe,
                 &state.dates,
@@ -616,6 +644,13 @@ impl Evidence {
         let claims = saved.file_claims.as_ref().map(files::normal).transpose()?;
         Ok(Self {
             revision: None,
+            sends: Some(
+                saved
+                    .sends
+                    .iter()
+                    .map(|(id, status)| (id.clone(), status == "done"))
+                    .collect(),
+            ),
             ..Self::new(&saved.progress(config, 0)?, claims.as_ref())?
         })
     }
@@ -630,9 +665,37 @@ impl Evidence {
             || found.cycles < self.cycles
             || found.revision.is_some() && found.revision < self.revision
             || self
-                .water
+                .dedupe
+                .high_water
                 .iter()
-                .any(|(room, water)| found.water.get(room).and_then(at) < at(water))
+                .any(|(room, water)| found.dedupe.high_water.get(room).and_then(at) < at(water))
+            || self.lost(found)
+    }
+
+    // Counters alone do not prove that a newer copy kept what was known. Only
+    // a full history may drop a message, and only its outcome closes a claim.
+    fn lost(&self, found: &Self) -> bool {
+        let known = |room: &String, hash: &String| {
+            [&found.dedupe.rings, &found.dedupe.retry]
+                .iter()
+                .filter_map(|lists| lists.get(room))
+                .any(|list| list.len() >= HISTORY || list.contains(hash))
+        };
+        let messages = self.dedupe.rings.iter().chain(&self.dedupe.retry);
+        let sends = self.sends.iter().flatten().filter(|(_, done)| !**done);
+        messages
+            .flat_map(|(room, list)| list.iter().map(move |hash| (room, hash)))
+            .any(|(room, hash)| !known(room, hash))
+            || self.saves.iter().any(|(key, (proof, done))| {
+                !found
+                    .saves
+                    .get(key)
+                    .is_some_and(|(p, d)| p == proof && (*d || !done))
+            })
+            || found
+                .sends
+                .as_ref()
+                .is_some_and(|all| sends.into_iter().any(|(id, _)| !all.contains_key(id)))
     }
 
     // Changed evidence needs a counter that moved with it. Equal counters
@@ -693,7 +756,7 @@ struct Journal {
     resumed: bool,
 }
 
-const REASONS: [&str; 15] = [
+const REASONS: [&str; 16] = [
     "checkpoint",
     "checkpoint_changed",
     "file_evidence",
@@ -705,6 +768,7 @@ const REASONS: [&str; 15] = [
     "relay_state_present",
     "room_changes",
     "room_mapping",
+    "send_evidence",
     "sending_on",
     "start_failed",
     "unfinished_publication",
@@ -775,9 +839,17 @@ impl Gate {
         if manager.root() != path {
             return Err(Error::Isolation);
         }
-        let root = Root::open(path)?;
+        let root = Root::open_as(path, Some(manager.dir()))?;
         let lock = change.then(|| root.lock()).transpose()?;
-        let journal = root.load(JOURNAL)?.unwrap_or(Journal {
+        let saved: Option<Journal> = root.load(JOURNAL)?;
+        // Every saved journal has a record. Without it nothing can be judged.
+        if saved
+            .as_ref()
+            .is_some_and(|j| j.record.is_none() || j.phase == Phase::Active && j.synced.is_none())
+        {
+            return Err(Error::Checkpoint);
+        }
+        let journal = saved.unwrap_or(Journal {
             schema: "achan-takeover/v2".into(),
             phase: Phase::Legacy,
             reason: None,
@@ -816,9 +888,11 @@ impl Gate {
 
     /// Only for evidence the gate accepted.
     fn raise(&mut self, found: &Evidence) {
-        let known = self.journal.record.as_ref().and_then(|r| r.revision);
+        let known = self.journal.record.take();
+        let (revision, sends) = known.map_or((None, None), |r| (r.revision, r.sends));
         self.journal.record = Some(Evidence {
-            revision: found.revision.max(known),
+            revision: found.revision.max(revision),
+            sends: found.sends.clone().or(sends),
             ..found.clone()
         });
     }
@@ -841,6 +915,11 @@ impl Gate {
         }
         if !saved.maps(config) {
             return Err(Stop::Hold("room_mapping"));
+        }
+        // A damaged completion hides whether a request was sent.
+        let sends = self.root.uncertain(&saved.sends);
+        if sends.map_err(because("send_evidence"))?.1 {
+            return Err(Stop::Hold("send_evidence"));
         }
         let evidence = Evidence::of(&saved, config).map_err(because("checkpoint"))?;
         let journal = &self.journal;
@@ -1145,6 +1224,7 @@ impl Gate {
 
     /// The only start. After it was tried, every error ends in a hold.
     fn start(&mut self, manager: &mut impl ServiceManager, role: Role) -> Result<()> {
+        self.root.unmoved()?;
         if role == Role::Achan {
             // Achan takes the same locks itself. The check after its start
             // reads the evidence again without them.
@@ -1158,6 +1238,7 @@ impl Gate {
     }
 
     fn verify(&self, manager: &impl ServiceManager, role: Role) -> Checked<()> {
+        self.root.unmoved()?;
         if self.root.sending()? {
             return Err(Error::Forbidden.into());
         }
@@ -1168,10 +1249,10 @@ impl Gate {
         if !status.running || !manager.status(role.other())?.quiet() {
             return Err(Error::Incumbent.into());
         }
+        let old = self.old(&self.config()?)?;
         match role {
             Role::Achan => self.relay_ready().map(|_| ()),
             Role::Legacy => {
-                let old = self.old(&self.config()?)?;
                 if !self.reached(&old.evidence) {
                     return Err(Stop::Hold("older_checkpoint"));
                 }
@@ -1215,6 +1296,9 @@ impl Gate {
                 }
                 if legacy.always_respawns || achan.always_respawns {
                     block("respawn");
+                }
+                if achan.sending {
+                    block("sending_on");
                 }
                 if !legacy.trusted || !achan.trusted {
                     block("untrusted_program");
@@ -1344,8 +1428,11 @@ fn takeover_checked(
         _ => return Err(Error::Conflict),
     }
     // What is accepted now must not go back while the services stop.
-    if let Ok((_, evidence)) = gate.compare(Role::Achan) {
-        gate.raise(&evidence);
+    match gate.compare(Role::Achan) {
+        Ok((_, evidence)) => gate.raise(&evidence),
+        // No journal without a record.
+        Err(_) if gate.journal.record.is_none() => return Err(Error::Blocked),
+        Err(_) => {}
     }
     gate.enter(Phase::TakingOver)?;
     step("journal")?;
@@ -1392,6 +1479,10 @@ fn collect_checked(
         || gate.root.sending()?
     {
         return Err(Error::Blocked);
+    }
+    // A running copy can send whatever the setting says now.
+    if manager.status(Role::Achan)?.sending {
+        return gate.guarded(manager, Err(Error::Forbidden.into()));
     }
     let lock = |path| {
         let dir = gate.root.folder(path, false)?.ok_or(Error::Isolation)?;
