@@ -40,6 +40,7 @@ pub struct VerifiedRequest {
     pub target: String,
     pub text: String,
     pub fingerprint: String,
+    deadline: DateTime<Utc>,
 }
 
 /// Reconstruct the signed plan using the receiver's independent policy.
@@ -98,6 +99,8 @@ pub fn verify_request(
         target: plan.recipients[0].clone(),
         text,
         fingerprint,
+        deadline: instant(&signed.expires_at, InvalidApproval)?
+            .min(instant(&plan.expires_at, InvalidInput)?),
     })
 }
 
@@ -171,6 +174,8 @@ pub struct Intent {
     id: String,
     fingerprint: String,
     packet_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline: Option<String>,
 }
 
 pub fn reconcile(intent: &Intent, result: &VerifiedResult) -> Result<Outcome> {
@@ -225,6 +230,11 @@ pub(super) fn publish_or_reconcile(
             }
             return decision;
         }
+        if let Some(end) = &intent.deadline
+            && clock() >= instant(end, Held)?
+        {
+            return Err(WindowElapsed);
+        }
         if matches_record(&published, &encode(&intent)?)? {
             return Err(Pending);
         }
@@ -235,44 +245,52 @@ pub(super) fn publish_or_reconcile(
         }
         None
     };
-    let approvals = dir.join("approvals");
-    let packet = encode(&Packet {
-        schema: "achan-kakao-request/v1".into(),
-        id: id.into(),
-        request: decode(
-            &read(&dir.join("requests").join(name), InvalidInput)?,
-            InvalidInput,
-        )?,
-        approval: text(&approvals.join(name), MissingApproval)?,
-        signature: text(&approvals.join(format!("{name}.sig")), InvalidApproval)?,
-    })?;
-    let check = || {
-        if verify_request(&local, id, &packet, clock)?.fingerprint != fingerprint {
-            return Err(Changed);
+    // Recovery can finish an interrupted publication only with the identical
+    // packet and fresh authorization. Never suggest a new operation here.
+    let recovering = prior.is_some();
+    let publish_packet = || {
+        let approvals = dir.join("approvals");
+        let packet = encode(&Packet {
+            schema: "achan-kakao-request/v1".into(),
+            id: id.into(),
+            request: decode(
+                &read(&dir.join("requests").join(name), InvalidInput)?,
+                InvalidInput,
+            )?,
+            approval: text(&approvals.join(name), MissingApproval)?,
+            signature: text(&approvals.join(format!("{name}.sig")), InvalidApproval)?,
+        })?;
+        let check = || {
+            let verified = verify_request(&local, id, &packet, clock)?;
+            if verified.fingerprint != fingerprint {
+                return Err(Changed);
+            }
+            Ok(verified.deadline)
+        };
+        let intent = if let Some(old) = prior {
+            if old.packet_digest != digest(&packet) {
+                return Err(Held);
+            }
+            old
+        } else {
+            let new = Intent {
+                id: id.into(),
+                fingerprint: fingerprint.into(),
+                packet_digest: digest(&packet),
+                deadline: Some(check()?.to_rfc3339()),
+            };
+            publish(&started, &encode(&new)?)?;
+            new
+        };
+        if !matches_record(&request, &packet)? {
+            for path in [&bus, &queue, &requests] {
+                ensure_dir(path)?;
+            }
+            check().map_err(|_| Held)?;
+            publish(&request, &packet)?;
         }
-        Ok(())
+        publish(&published, &encode(&intent)?)
     };
-    let intent = Intent {
-        id: id.into(),
-        fingerprint: fingerprint.into(),
-        packet_digest: digest(&packet),
-    };
-    let bytes = encode(&intent)?;
-    if let Some(old) = prior {
-        if old.packet_digest != intent.packet_digest {
-            return Err(Held);
-        }
-    } else {
-        check()?;
-        publish(&started, &bytes)?;
-    }
-    if !matches_record(&request, &packet)? {
-        for path in [&bus, &queue, &requests] {
-            ensure_dir(path)?;
-        }
-        check()?;
-        publish(&request, &packet)?;
-    }
-    publish(&published, &bytes)?;
+    publish_packet().map_err(|e| if recovering { Held } else { e })?;
     Err(Pending)
 }

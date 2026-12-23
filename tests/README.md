@@ -887,7 +887,14 @@ No key or provider credential ships with the fixture.
    and publishes one complete packet without replacement under
    `delivery/bus/verified-v1/requests/<uuid>.json`. A pending request exits
    with a failure status and reason `pending`. Repeating the command checks
-   evidence. After confirmed publication it never recreates a lost packet.
+   the local receipt, signed result and publication record in that order.
+   Keep the same operation ID. Changes to policy or request content cannot
+   redirect reconciliation. After confirmed publication the sender never
+   recreates a lost packet. Before confirmation it can finish publication
+   only with an identical packet and current authorization. Missing proof
+   holds that operation. Once the stored approval or request window ends,
+   check relay evidence for an earlier attempt. A late signed result can
+   still settle the operation. Do not start another operation to recover it.
 3. Initialize the marked relay and collect a fresh synthetic tick before
    copying packets into its `bus/verified-v1/requests`. Use the test's
    `local/queue.json` fixture for the account, master switch and recorded
@@ -897,7 +904,9 @@ No key or provider credential ships with the fixture.
    original expiry, quiet hours, pause, allowlist, last successful heartbeat,
    and a unique focused observation no older than five seconds.
 4. The relay persists a local in-flight marker before passing text to the
-   fake driver's input stream. An interrupted attempt stays held. A
+   fake driver's input stream. The panel reports `not_authorized` before
+   that marker when a gate fails. The request can still run later. A
+   recorded provider refusal is final. An interrupted attempt stays held. A
    matching observation records a simulated confirmation. Refusal and
    uncertainty have separate outcomes. Sign the exact local
    `verified-v1/<uuid>.result.json` bytes with the separate fixture relay
@@ -909,6 +918,11 @@ No key or provider credential ships with the fixture.
    Only confirmed evidence yields `simulated`. Other outcomes include
    `rejected`, `held`, `invalid_result` and `mismatched_result`. A local
    verified receipt remains authoritative if the bus copy disappears.
+   Replay verifies it against current local trust. Rotating or revoking
+   the relay key can produce `invalid_result` for earlier receipts. Keep
+   the original receipt and compare its UUID and fingerprint with the
+   relay marker and signed outcome using the historical trust record.
+   Do not restore revoked keys or repeat the send.
 
 The legacy `outbox/pending` and `outbox/done` trees stay separate.
 `legacy_evidence` reports only presence for reconciliation. It never

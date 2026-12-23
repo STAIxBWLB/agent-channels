@@ -9,6 +9,7 @@ use std::{io::Read, time::SystemTime};
 #[serde(rename_all = "snake_case")]
 pub enum QueueStatus {
     Pending,
+    NotAuthorized,
     Refused,
     Held,
     Recorded,
@@ -123,14 +124,14 @@ pub fn dispatch(session: &Session, id: &str) -> Result<QueueStatus> {
     dispatch_checked(session, id, &mut |_| Ok(()))
 }
 
-fn dispatch_checked(
+pub(crate) fn dispatch_checked(
     session: &Session,
     id: &str,
     step: &mut impl FnMut(&str) -> Result<()>,
 ) -> Result<QueueStatus> {
     use QueueStatus::*;
     if !queue::valid_id(id) {
-        return Ok(Refused);
+        return Ok(NotAuthorized);
     }
     session.verify_binding()?;
     let local = session.local().join(QUEUE);
@@ -173,7 +174,7 @@ fn dispatch_checked(
         return Ok(Pending);
     };
     let Ok((request, _)) = authorize(session, id, &bytes) else {
-        return Ok(Refused);
+        return Ok(NotAuthorized);
     };
     step("before_marker")?;
     session.install(&marker, request.fingerprint.as_bytes(), true, || {

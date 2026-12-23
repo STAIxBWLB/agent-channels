@@ -40,7 +40,7 @@ pub(crate) struct Rule {
     response: Response,
 }
 
-#[derive(Clone, Copy, Serialize, PartialEq, Debug)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Adapter {
     Mail,
@@ -51,10 +51,10 @@ pub(crate) enum Adapter {
     Handoff,
 }
 
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub(crate) struct Plan {
     pub adapter: Adapter,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verified_queue: bool,
     pub response: Response,
 }

@@ -479,7 +479,7 @@ mod tests {
         let mut disabled: Value = serde_json::from_slice(&original).unwrap();
         disabled["enabled"] = json!(false);
         fs::write(&file, disabled.to_string()).unwrap();
-        assert_eq!(attempt()["queue"], "refused");
+        assert_eq!(attempt()["queue"], "not_authorized");
         fs::write(&file, original).unwrap();
         assert_eq!(attempt()["queue"], "recorded");
         assert_eq!(

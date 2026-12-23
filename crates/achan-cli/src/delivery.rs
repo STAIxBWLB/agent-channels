@@ -34,6 +34,9 @@ pub fn run(root: &Path, file: &str, send: bool, report: &mut Report) -> (Value, 
                 Pending => {
                     "Awaiting signed completion. Check the verified queue before taking further action."
                 }
+                WindowElapsed => {
+                    "Approval window elapsed. Check relay evidence for an earlier attempt before taking further action."
+                }
                 InvalidResult => {
                     "Cannot authenticate the relay result. Check the result signature and local trust files."
                 }

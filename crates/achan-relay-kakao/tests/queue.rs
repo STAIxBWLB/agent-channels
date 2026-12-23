@@ -270,7 +270,7 @@ fn queue_rechecks_evidence_and_current_local_authority_before_attempt() {
         let mut edited = original.clone();
         *edited.pointer_mut(pointer).unwrap() = changed;
         write(&packet, &edited);
-        assert_eq!(step(root, &id), Refused, "{pointer}");
+        assert_eq!(step(root, &id), NotAuthorized, "{pointer}");
     }
     // Re-sign the same fingerprint with an expired approval, then with the
     // wrong authority or namespace. None can authorize an attempt.
@@ -293,7 +293,7 @@ fn queue_rechecks_evidence_and_current_local_authority_before_attempt() {
         edited["approval"] = json!(approval.to_string());
         edited["signature"] = json!(fs::read_to_string(doc.with_extension("json.sig")).unwrap());
         write(&packet, &edited);
-        assert_eq!(step(root, &id), Refused, "{name}");
+        assert_eq!(step(root, &id), NotAuthorized, "{name}");
     }
     write(&packet, &original);
     let heartbeat = root.join("bus/status/relay.json");
@@ -301,26 +301,26 @@ fn queue_rechecks_evidence_and_current_local_authority_before_attempt() {
     let mut stale = fresh.clone();
     stale["heartbeat_at"] = json!("2000-01-01T00:00:00Z");
     write(&heartbeat, &stale);
-    assert_eq!(step(root, &id), Refused);
+    assert_eq!(step(root, &id), NotAuthorized);
     write(&heartbeat, &fresh);
     let trust = root.join("local/queue_signers");
     let distinct = fs::read(&trust).unwrap();
     let public = fs::read_to_string(keys.path().join("human.pub")).unwrap();
     fs::write(&trust, format!("human {public}relay {public}")).unwrap();
-    assert_eq!(step(root, &id), Refused);
+    assert_eq!(step(root, &id), NotAuthorized);
     fs::write(&trust, distinct).unwrap();
     let revoked = root.join("local/queue_revoked");
     fs::remove_file(&revoked).unwrap();
-    assert_eq!(step(root, &id), Refused);
+    assert_eq!(step(root, &id), NotAuthorized);
     fs::copy(keys.path().join("human.pub"), &revoked).unwrap();
-    assert_eq!(step(root, &id), Refused);
+    assert_eq!(step(root, &id), NotAuthorized);
     fs::write(revoked, b"").unwrap();
     let config = root.join("local/queue.json");
     let original = read(&config);
     let mut disabled = original.clone();
     disabled["enabled"] = json!(false);
     write(&config, &disabled);
-    assert_eq!(step(root, &id), Refused);
+    assert_eq!(step(root, &id), NotAuthorized);
     write(&config, &original);
     let runtime = root.join("local/runtime.json");
     let original = read(&runtime);
@@ -336,11 +336,11 @@ fn queue_rechecks_evidence_and_current_local_authority_before_attempt() {
         let mut changed = original.clone();
         *changed.pointer_mut(pointer).unwrap() = value;
         write(&runtime, &changed);
-        assert_eq!(step(root, &id), Refused, "{pointer}");
+        assert_eq!(step(root, &id), NotAuthorized, "{pointer}");
     }
     write(&runtime, &original);
     run(root, RelayAction::Pause).unwrap();
-    assert_eq!(step(root, &id), Refused);
+    assert_eq!(step(root, &id), NotAuthorized);
     assert!(!local_result(root, &id).exists());
     assert!(
         !root
@@ -402,6 +402,82 @@ fn queue_result_requires_relay_signature_and_exact_request_identity() {
     )
     .unwrap();
     assert_eq!(attempt(sender.path()), Err(DeliveryError::InvalidResult));
+}
+
+#[test]
+fn queue_reconciles_stored_intent_after_edits() {
+    for edit in ["revision", "disabled", "body", "lost"] {
+        let (sender, relay, keys, id) = setup();
+        let dir = sender.path().join("delivery");
+        let state = dir
+            .join("state")
+            .join(format!("{:x}", Sha256::digest(OP.as_bytes())));
+        let request = dir.join(format!("bus/verified-v1/requests/{id}.json"));
+        fs::remove_file(&request).unwrap();
+        let policy = sender.path().join("operator/delivery.json");
+        let body = dir.join("requests").join(FILE);
+        let mut calls = 0;
+        let mut dispatch_once = || {
+            crate::cycle::queue::dispatch_checked(
+                &Session::acquire(relay.path()).unwrap(),
+                &id,
+                &mut |point| {
+                    calls += usize::from(point == "before_driver");
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(dispatch_once(), Recorded);
+        match edit {
+            "lost" => {
+                fs::remove_file(state.join("published.json")).unwrap();
+                fs::remove_file(dir.join("approvals").join(FILE)).unwrap();
+            }
+            "body" => {
+                let mut r = read(&body);
+                r["body"] = json!("edited");
+                write(&body, &r);
+            }
+            _ => {
+                let mut p = read(&policy);
+                if edit == "revision" {
+                    p["revision"] = json!("two");
+                } else {
+                    p["rules"][0]["enabled"] = json!(false);
+                }
+                write(&policy, &p);
+            }
+        }
+        if edit != "lost" {
+            assert_eq!(
+                attempt(sender.path()),
+                Err(DeliveryError::Pending),
+                "{edit}"
+            );
+            fs::remove_file(state.join("published.json")).unwrap();
+        }
+        assert_eq!(attempt(sender.path()), Err(DeliveryError::Held), "{edit}");
+        assert!(!request.exists());
+        assert!(!state.join("receipt.json").exists());
+        sign(
+            keys.path(),
+            "relay",
+            RESULT_NS,
+            &local_result(relay.path(), &id),
+        );
+        assert_eq!(dispatch_once(), Published);
+        let result = transfer(relay.path(), &dir, "results", &id);
+        assert_eq!(attempt(sender.path()), Ok(Outcome::Simulated));
+        let receipt = state.join("receipt.json");
+        let bytes = fs::read(&receipt).unwrap();
+        assert_eq!(bytes, fs::read(&result).unwrap());
+        fs::remove_file(result).unwrap();
+        assert_eq!(attempt(sender.path()), Ok(Outcome::Replayed));
+        assert_eq!(bytes, fs::read(receipt).unwrap());
+        assert!(!request.exists());
+        assert_eq!(calls, 1);
+    }
 }
 
 #[test]

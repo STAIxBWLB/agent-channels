@@ -27,6 +27,8 @@ const APPROVAL_NAMESPACE: &str = "achan-delivery-approval";
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryError {
     Pending,
+    #[serde(rename = "held")]
+    WindowElapsed,
     InvalidResult,
     MismatchedResult,
     InvalidInput,
@@ -104,16 +106,16 @@ struct Approval {
     expires_at: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Attachment {
     name: String,
     sha256: String,
     report: Value,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Delivery {
-    schema: &'static str,
+    schema: String,
     operation_id: String,
     provider: String,
     account: String,
@@ -300,6 +302,14 @@ impl Delivery {
                 return Err(InvalidPolicy);
             }
             let plan = rule.plan(&r.provider, &r.account, &r.action, &r.recipients)?;
+            if plan.verified_queue {
+                if policy.principal != "human" {
+                    return Err(InvalidPolicy);
+                }
+                if r.body.contains('\0') {
+                    return Err(Unsupported);
+                }
+            }
             // In v2 required_cc applies only to mail. Every other adapter forbids CC.
             match plan.adapter {
                 Adapter::Mail if r.cc != policy.required_cc => return Err(MissingCc),
@@ -324,7 +334,7 @@ impl Delivery {
             None
         };
         Ok(Self {
-            schema: "achan-prepared/v1",
+            schema: "achan-prepared/v1".into(),
             plan,
             queue_id: None,
             operation_id: r.operation_id,
@@ -538,14 +548,61 @@ fn run(
         .lock()
         .map_err(|_| Held)?;
     let dir = root.join("delivery");
-    let policy = Policy::load(&root)?;
-    let mut delivery = Delivery::load(&dir, name, &policy, inspect)?;
-    let state = dir.join("state").join(format!(
-        "{:x}",
-        Sha256::digest(delivery.operation_id.as_bytes())
-    ));
+    let raw = read(&dir.join("requests").join(name), InvalidInput)?;
+    // Only the operation ID selects evidence. Later edits to the request or
+    // operator policy cannot establish whether an earlier attempt succeeded.
+    #[derive(Deserialize)]
+    struct Operation {
+        operation_id: String,
+    }
+    let Operation { operation_id } = decode(&raw, InvalidInput)?;
+    if !valid(&operation_id) {
+        return Err(InvalidInput);
+    }
+    let state = dir
+        .join("state")
+        .join(format!("{:x}", Sha256::digest(operation_id.as_bytes())));
     check_path(&state).map_err(|_| Held)?;
     let plan = state.join("prepared.json");
+    if send && present(&state.join("intent.json"))? {
+        #[derive(Deserialize)]
+        struct Prepared {
+            delivery: Delivery,
+            fingerprint: String,
+        }
+        let bytes = read(&plan, Held)?;
+        let Prepared {
+            delivery,
+            fingerprint,
+        } = decode(&bytes, Held)?;
+        if delivery.operation_id != operation_id
+            || delivery.schema != "achan-prepared/v1"
+            || digest(&encode(&json!(delivery))?) != fingerprint
+            || encode(&json!({"fingerprint":fingerprint,"delivery":delivery}))? != bytes
+            || delivery.plan.as_ref().is_some_and(|p| p.verified_queue)
+                != delivery.queue_id.is_some()
+        {
+            return Err(Held);
+        }
+        let outcome = if let Some(id) = delivery.queue_id.as_deref() {
+            if !queue::valid_id(id) {
+                return Err(Held);
+            }
+            queue::publish_or_reconcile(&root, name, &state, id, &fingerprint, clock)?
+        } else {
+            // Even if the intent disappears, this path cannot authorize a send.
+            dispatch(
+                &state,
+                &delivery,
+                &fingerprint,
+                || Err(Held),
+                &mut Simulation,
+            )?
+        };
+        return Ok((outcome, fingerprint));
+    }
+    let policy = Policy::load(&root)?;
+    let mut delivery = Delivery::from_request(&dir, decode(&raw, InvalidInput)?, &policy, inspect)?;
     if delivery.plan.as_ref().is_some_and(|p| p.verified_queue) {
         delivery.queue_id = Some(queue::prepared_id(&plan)?);
     }
@@ -655,7 +712,7 @@ mod tests {
 
     fn sample() -> Delivery {
         Delivery {
-            schema: "achan-prepared/v1",
+            schema: "achan-prepared/v1".into(),
             operation_id: "one".into(),
             provider: "kakao".into(),
             account: "fixture".into(),

@@ -139,8 +139,10 @@ async function request(action, fields = {}) {
     }
     if (!/^[a-f0-9]{64}$/.test(data.revision)) throw new Error();
     if (action === 'test_send') {
-      if (!['pending', 'held', 'refused', 'recorded', 'published'].includes(data.queue)) throw new Error();
-      byId('queueResult').textContent = 'Synthetic queue status: ' + data.queue;
+      if (!['pending', 'held', 'not_authorized', 'refused', 'recorded', 'published'].includes(data.queue)) throw new Error();
+      byId('queueResult').textContent = data.queue === 'not_authorized'
+        ? 'No attempt. Check the switch, approval, room permissions and fresh scan. The queued request can still run.'
+        : 'Synthetic queue status: ' + data.queue;
     }
     revision = data.revision;
     render(data);

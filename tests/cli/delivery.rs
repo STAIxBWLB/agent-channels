@@ -375,7 +375,7 @@ fn kakao_refuses_any_attachment_before_and_after_approval() {
 
 #[test]
 fn two_senders_leave_one_stable_receipt_even_after_approval_removal() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     f.approved();
     let first = f
         .command("send", FILE)
@@ -396,6 +396,10 @@ fn two_senders_leave_one_stable_receipt_even_after_approval_removal() {
     assert!(receipt.is_object());
     fs::remove_file(f.path("approvals").join(FILE)).unwrap();
     fs::remove_file(f.path("approvals/sample.json.sig")).unwrap();
+    assert_eq!(f.run("send", 0)["outcome"], "replayed");
+    f.policy["revision"] = json!("later");
+    f.request["body"] = json!("later");
+    f.save();
     assert_eq!(f.run("send", 0)["outcome"], "replayed");
     assert_eq!(snapshot(&state), before);
 }
@@ -806,7 +810,13 @@ fn uploads_require_one_inspected_file_and_one_unambiguous_grant() {
 fn verified_kakao_publication_is_pending_without_exposing_text_or_paths() {
     let mut f = named("kakao", "message.send", "success");
     f.policy["rules"][0]["verified_queue"] = json!(true);
+    f.save();
+    f.refuse("prepare", &["invalid_policy"]);
     f.policy["principal"] = json!("human");
+    f.request["body"] = json!("bad\0body");
+    f.save();
+    f.refuse("prepare", &["unsupported"]);
+    f.request["body"] = json!(BODY);
     generate(f.keys.path(), "result");
     let public = |key: &str| fs::read_to_string(f.keys.path().join(format!("{key}.pub"))).unwrap();
     let operator = f.work.path().join("operator");
@@ -826,5 +836,15 @@ fn verified_kakao_publication_is_pending_without_exposing_text_or_paths() {
     let original = snapshot(&requests);
     assert_eq!(original.len(), 1);
     assert_eq!(f.run("send", 1)["reason"], "pending");
+    assert_eq!(snapshot(&requests), original);
+    for name in ["intent.json", "published.json"] {
+        let file = f.state().join(name);
+        let mut record: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        record["deadline"] = json!("2000-01-01T00:00:00Z");
+        fs::write(file, record.to_string()).unwrap();
+    }
+    let reply = f.run("send", 1);
+    assert_eq!(reply["reason"], "held");
+    assert!(reply["error"].as_str().unwrap().contains("window elapsed"));
     assert_eq!(snapshot(&requests), original);
 }

@@ -30,7 +30,7 @@ async function panel() {
       if (body.action === "register") beta.managed = true;
       return { ok: true, json: () => ({
         revision: (beta.managed ? "b" : "a").repeat(64), health: {}, rooms: [beta],
-        queue: body.action === "test_send" ? (requests.length === 2 ? "pending" : "held") : undefined,
+        queue: body.action === "test_send" ? (requests.length === 2 ? "pending" : requests.length === 3 ? "held" : "not_authorized") : undefined,
         scanned: body.action === "scan" ? ["beta"] : undefined,
         registered: body.action === "register" ? "beta" : undefined,
       }) };
@@ -81,4 +81,8 @@ test("queue tests accept only a UUID, block overlapping clicks and show unresolv
   byId("queueId").value = "21223344-5566-4788-99aa-bbccddeeff00";
   await check();
   expect(byId("queueResult").textContent).toBe("Synthetic queue status: held");
+  byId("queueId").value = id;
+  await check();
+  expect(byId("queueResult").textContent).toContain("No attempt.");
+  expect(byId("queueResult").textContent).toContain("can still run");
 });
