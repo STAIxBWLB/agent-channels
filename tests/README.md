@@ -1042,6 +1042,8 @@ file. The panel holds the exclusive session until interrupted or after
 The page contains no room data. Every API operation requires the bearer
 token. Requests use `POST /api` with JSON and a maximum body of 1024 bytes.
 The service accepts only its loopback Host and rejects foreign origins.
+If the port is in use, the command reports `port_busy` and stops. Start it
+again with another port.
 
 Refresh status, then scan the next tick. To rehearse registration,
 include a second uniquely identified room with `managed: false` and a

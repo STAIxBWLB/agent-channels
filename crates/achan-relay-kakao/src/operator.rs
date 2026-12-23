@@ -261,7 +261,13 @@ pub(super) fn serve(root: &Path, session: &Session, port: u16) -> Result<Health>
     credential(session)?;
     let op = Operator { root, session };
     op.dispatch(Action::Status {})?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            Error::PortBusy
+        } else {
+            Error::Listen
+        }
+    })?;
     for incoming in listener.incoming().take(128) {
         let stream = incoming?;
         session.verify_binding()?;
@@ -405,6 +411,32 @@ mod tests {
             op.dispatch(Action::Status {}).unwrap()["revision"],
             info["revision"]
         );
+    }
+
+    #[test]
+    fn relay_panel_names_an_occupied_port_without_changing_state() {
+        let (_tmp, root) = fixture();
+        fs::write(root.join("local/operator.token"), TOKEN).unwrap();
+        run(&root, RelayAction::Once).unwrap();
+        let files = || {
+            ["local", "bus", "bus/status"].map(|dir| {
+                let mut all: Vec<_> = fs::read_dir(root.join(dir))
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .map(|p| (p.is_file().then(|| fs::read(&p).unwrap()), p))
+                    .collect();
+                all.sort();
+                all
+            })
+        };
+        let before = files();
+        let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(matches!(
+            run(&root, RelayAction::Panel(port)),
+            Err(Error::PortBusy)
+        ));
+        assert_eq!(files(), before);
     }
 
     #[test]

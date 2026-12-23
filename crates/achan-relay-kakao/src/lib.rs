@@ -34,6 +34,8 @@ pub enum Error {
     FileConfirmation,
     PublicationPending,
     StaleRevision,
+    PortBusy,
+    Listen,
     Helper,
     Permission,
     Protected,
@@ -81,6 +83,14 @@ impl Error {
             FileConfirmation => (
                 "file_confirmation",
                 "File confirmation pending. Reconcile held files before registering a room.",
+            ),
+            PortBusy => (
+                "port_busy",
+                "Panel port already in use. Start the panel again with another port from 1024 to 65535.",
+            ),
+            Listen => (
+                "listen",
+                "Panel could not listen on the loopback address. Check that 127.0.0.1 accepts local connections, then retry with another port.",
             ),
             StaleRevision => (
                 "stale_revision",
