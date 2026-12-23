@@ -3,6 +3,7 @@
 //! an explicit flag selects the executable bound in the marked copy.
 #[path = "bound.rs"]
 mod bound;
+pub(crate) use bound::launch;
 
 use achan_core::io::{
     Effect, Provider,

@@ -109,6 +109,8 @@ enum Command {
     },
     Send {
         file: Option<String>,
+        #[arg(long)]
+        bound: bool,
     },
     Drop {
         #[command(subcommand)]
@@ -245,7 +247,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             "Record a signed request or query inbox counts once.",
         ),
         ("prepare", "Fingerprint an offline delivery request."),
-        ("send", "Simulate a separately approved delivery."),
+        ("send", "Run a separately approved delivery plan."),
         ("drop import", "Copy a local file into the pending inbox."),
         ("meeting", "Import and inspect meeting source reviews."),
         ("ocr", "Extract local PDF or image lines on macOS."),
@@ -401,9 +403,14 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         if matches!(topic, "prepare" | "send") {
             flags.extend([
                 "  <file.json>                 Basename in delivery/requests",
-                "  Only simulated delivery. No provider connection or approval command.",
+                "  Default delivery is simulated. No approval command.",
                 "  A separate human surface signs the prepared fingerprint.",
             ]);
+        }
+        if topic == "send" {
+            flags.push(
+                "  --bound                     Run a fixture in a marked .achan-delivery workspace",
+            );
         }
         if topic == "sanitize" {
             flags.extend([
@@ -864,11 +871,12 @@ fn main() -> ExitCode {
             }
         }
         Some(Command::Prepare { file: Some(file) }) => {
-            delivery::run(&args.workspace, file, false, &mut report)
+            delivery::run(&args.workspace, file, false, false, &mut report)
         }
-        Some(Command::Send { file: Some(file) }) => {
-            delivery::run(&args.workspace, file, true, &mut report)
-        }
+        Some(Command::Send {
+            file: Some(file),
+            bound,
+        }) => delivery::run(&args.workspace, file, true, *bound, &mut report),
         Some(Command::Drop {
             action:
                 Some(Action::Import {

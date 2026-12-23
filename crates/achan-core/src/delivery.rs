@@ -1,5 +1,7 @@
 //! Local preparation and simulated dispatch only. The operator policy and
 //! human signer registry are outside the request and approval drop directories.
+mod bound;
+pub use bound::Launcher;
 pub mod queue;
 use crate::{
     RequestError, Workspace,
@@ -32,6 +34,10 @@ pub enum DeliveryError {
     InvalidResult,
     MismatchedResult,
     InvalidInput,
+    #[serde(rename = "invalid")]
+    InvalidBinding,
+    DeliveryMarker,
+    Unbound,
     InvalidPolicy,
     Unsupported,
     MissingCc,
@@ -443,6 +449,10 @@ fn matches_record(path: &Path, expected: &[u8]) -> Result<bool> {
 }
 
 trait Transport {
+    fn before_intent(&self, _delivery: &Delivery) -> Result<()> {
+        Ok(())
+    }
+
     fn attempt(&mut self, delivery: &Delivery) -> Result<Response>;
 }
 
@@ -497,6 +507,7 @@ fn dispatch(
             return Err(Held);
         }
         authorize()?;
+        transport.before_intent(delivery)?;
         publish(&intent_path, &intent)?;
         // The durable write can cross an expiry or quiet-hours boundary.
         authorize().map_err(|_| Held)?;
@@ -538,6 +549,7 @@ fn run(
     inspect: Inspector,
     clock: Clock<'_>,
     send: bool,
+    launch: Option<Launcher>,
 ) -> Result<(Outcome, String)> {
     if !single(name) || !valid(name) || !name.ends_with(".json") {
         return Err(InvalidInput);
@@ -629,11 +641,13 @@ fn run(
             return Err(NotPrepared);
         }
     }
+    let mut bound = launch
+        .map(|launch| bound::Bound::new(&root, &delivery, &raw, &fingerprint, launch))
+        .transpose()?;
     let outcome = if send && let Some(id) = delivery.queue_id.as_deref() {
         queue::publish_or_reconcile(&root, name, &state, id, &fingerprint, clock)?
     } else if send {
-        // Replay is resolved from the committed evidence even if approval files
-        // have since been removed. Only a new attempt needs a fresh signature.
+        let mut simulation = Simulation;
         dispatch(
             &state,
             &delivery,
@@ -662,7 +676,10 @@ fn run(
                     other => other,
                 }
             },
-            &mut Simulation,
+            match &mut bound {
+                Some(transport) => transport,
+                None => &mut simulation,
+            },
         )?
     } else {
         if clock() >= instant(&delivery.expires_at, InvalidInput)? {
@@ -680,12 +697,22 @@ fn run(
 
 /// Freeze and fingerprint an offline request without issuing an approval.
 pub fn prepare(root: &Path, name: &str, inspect: Inspector) -> Result<(Outcome, String)> {
-    run(root, name, inspect, &Utc::now, false)
+    run(root, name, inspect, &Utc::now, false, None)
 }
 
-/// Simulate an approved request. No provider transport is selectable.
+/// Execute an approved named plan through an explicitly selected fixture.
+pub fn send_bound(
+    root: &Path,
+    name: &str,
+    inspect: Inspector,
+    launch: Launcher,
+) -> Result<(Outcome, String)> {
+    run(root, name, inspect, &Utc::now, true, Some(launch))
+}
+
+/// Simulate an approved request without selecting a provider executable.
 pub fn send(root: &Path, name: &str, inspect: Inspector) -> Result<(Outcome, String)> {
-    run(root, name, inspect, &Utc::now, true)
+    run(root, name, inspect, &Utc::now, true, None)
 }
 
 #[cfg(test)]

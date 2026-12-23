@@ -51,13 +51,15 @@ pub enum Error {
     UnsupportedRuntime,
     ProgramDigest,
     BindingChanged,
+    #[serde(rename = "invalid")]
+    InvalidBinding,
 }
 
 impl From<transport::Refusal> for Error {
     fn from(reason: transport::Refusal) -> Self {
         use transport::Refusal;
         match reason {
-            Refusal::Invalid => Self::Invalid,
+            Refusal::Invalid => Self::InvalidBinding,
             Refusal::Unsafe => Self::Unsafe,
             Refusal::Unbound => Self::Unbound,
             Refusal::Runtime => Self::UnsupportedRuntime,
