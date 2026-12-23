@@ -1,25 +1,191 @@
-//! Offline Kakao relay contract. No CLI entry point or device access.
-//! The fixture feature exposes only the synthetic protocol on Unix.
+//! Replay a finite, synthetic Kakao session. No device or transport access.
 #![cfg(all(unix, any(test, feature = "fixture")))]
 
 mod bus;
+mod cycle;
 mod driver;
+mod messages;
+mod schedule;
 mod session;
+mod storage;
 
 pub use bus::{RelayState, Snapshot};
+pub use cycle::{Health, RelayAction, run};
 pub use driver::{Driver, FakeDriver, Observation, Target};
 pub use session::Session;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub trait Clock {
+    fn now_ms(&mut self) -> Result<u64>;
+}
+
+impl<F: FnMut() -> Result<u64>> Clock for F {
+    fn now_ms(&mut self) -> Result<u64> {
+        self()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Error {
     Invalid,
     Driver,
+    Forbidden,
+    Helper,
+    Permission,
+    Protected,
+    Selection,
     Isolation,
     Incumbent,
     Busy,
     Binding,
     Storage,
     Conflict,
+    UnreadableMessage,
+    MissingCapture,
+    MessageIdentity,
+    NonCanonical,
+    MissingDirectory,
+    Marker,
+    BindingCorrupt,
+    IdentityUnavailable,
+    Expired,
+    Clock,
+    Paused,
+    Exhausted,
+    RetryLater,
+    Registry,
+    Recording,
+    Checkpoint,
+}
+
+impl Error {
+    fn diagnostic(self) -> (&'static str, &'static str) {
+        use Error::*;
+        match self {
+            Invalid => (
+                "invalid",
+                "Invalid fixture data. Verify schema, timestamps and input limits.",
+            ),
+            Driver => (
+                "driver",
+                "No observation available. Check the recording for a fresh scan of each managed room.",
+            ),
+            Forbidden => (
+                "forbidden",
+                "Unsafe operation. Use observation-only fixtures with sending and mutations disabled.",
+            ),
+            Helper => (
+                "helper",
+                "Unverified helper response. Check the recorded protocol, version, digest and signature verdict.",
+            ),
+            Permission => (
+                "permission",
+                "Permission missing. Check the recorded Accessibility and Automation grants.",
+            ),
+            Protected => (
+                "protected",
+                "Protected dialog present. Wait for operator review and a fresh clear scan.",
+            ),
+            Selection => (
+                "selection",
+                "Unverified selection. Check the scan, unique target, foreground window and focus.",
+            ),
+            Isolation => (
+                "isolation",
+                "Unsafe local path. Use private directories and regular files without links.",
+            ),
+            Incumbent => (
+                "incumbent",
+                "Existing relay detected. Verify exclusive ownership before retrying.",
+            ),
+            Busy => (
+                "busy",
+                "Another session holds a lock. Wait for it to finish.",
+            ),
+            Binding => (
+                "binding",
+                "Directory identity changed. Restore the original bound directories.",
+            ),
+            Storage => (
+                "storage",
+                "Local storage failed. Check space and permissions, then retry the same recording.",
+            ),
+            UnreadableMessage => (
+                "unreadable_message",
+                "Unreadable message destination. Restore a readable message file or move the obstruction aside before retrying.",
+            ),
+            MissingCapture => (
+                "missing_capture",
+                "Previously filed message is missing. Restore the original file at its destination and retry the pending batch.",
+            ),
+            MessageIdentity => (
+                "message_identity",
+                "Message identity mismatch. Verify the room, full ID and sent time, then restore the correct destination before retrying.",
+            ),
+            Conflict => (
+                "conflict",
+                "Conflicting evidence. Reconcile the original recording and published records.",
+            ),
+            NonCanonical => (
+                "non_canonical",
+                "Linked root path. Use the canonical physical path, including the resolved temporary directory.",
+            ),
+            MissingDirectory => (
+                "missing_directory",
+                "Missing fixture directory. Check the root, local and bus directories.",
+            ),
+            Marker => (
+                "marker",
+                "Invalid fixture marker. Verify the isolated relay fixture root and its version.",
+            ),
+            BindingCorrupt => (
+                "binding_corrupt",
+                "Damaged binding. Restore the original verified binding and directories.",
+            ),
+            IdentityUnavailable => (
+                "identity_unavailable",
+                "Directory identity unavailable. Check filesystem support for stable creation times.",
+            ),
+            Expired => (
+                "expired",
+                "Observation expired. Obtain a fresh scan and verify the target again.",
+            ),
+            Clock => (
+                "clock",
+                "Invalid clock sequence. Check the recorded ticks and observation times.",
+            ),
+            Paused => (
+                "paused",
+                "Scheduled batch pending. Resume and run to recover it before a manual cycle.",
+            ),
+            Exhausted => (
+                "exhausted",
+                "Recording exhausted. Supply a later synthetic tick.",
+            ),
+            RetryLater => (
+                "retry_later",
+                "Scheduled batch pending. Run to recover it before a manual cycle.",
+            ),
+            Registry => (
+                "registry",
+                "Invalid room selection. Check unique names, IDs, slugs and managed flags.",
+            ),
+            Recording => (
+                "recording",
+                "Missing or invalid runtime recording. Check the local fixture schema and limits.",
+            ),
+            Checkpoint => (
+                "checkpoint",
+                "Invalid relay state. Restore the verified local checkpoint with its bus.",
+            ),
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        self.diagnostic().0
+    }
+    pub fn advice(self) -> &'static str {
+        self.diagnostic().1
+    }
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -32,3 +198,7 @@ impl From<std::io::Error> for Error {
 #[cfg(test)]
 #[path = "../tests/compat.rs"]
 mod compat;
+
+#[cfg(test)]
+#[path = "../tests/cycles.rs"]
+mod cycles;

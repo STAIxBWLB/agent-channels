@@ -7,12 +7,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    io::{ErrorKind, Write},
-    os::unix::fs::MetadataExt,
+    fs,
     path::{Path, PathBuf},
 };
-use tempfile::NamedTempFile;
 
 #[derive(Deserialize, Serialize)]
 struct Room {
@@ -48,7 +45,7 @@ pub struct Snapshot {
     file: Attachment,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RelayState {
     pub rings: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -57,7 +54,7 @@ pub struct RelayState {
     pub retry: BTreeMap<String, Vec<String>>,
 }
 
-fn timestamp(s: &str) -> Result<DateTime<FixedOffset>> {
+pub(crate) fn timestamp(s: &str) -> Result<DateTime<FixedOffset>> {
     let at = DateTime::parse_from_rfc3339(s).map_err(|_| Error::Invalid)?;
     if at.offset().local_minus_utc() != 9 * 3600 || at.to_rfc3339() != s {
         return Err(Error::Invalid);
@@ -108,45 +105,40 @@ impl Snapshot {
     }
 }
 
-// Never replace another writer's records or allow a recorded path to cross
-// a link. Verify every destination before installing the first file.
-fn missing(path: &Path, bytes: &[u8]) -> Result<bool> {
-    for parent in path
-        .ancestors()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
-        match parent.symlink_metadata() {
-            Ok(m) if m.is_dir() => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            _ => return Err(Error::Isolation),
+impl Session {
+    fn missing(&self, path: &Path, bytes: &[u8]) -> Result<bool> {
+        match self.output(path)? {
+            None => Ok(true),
+            Some(stored) if stored == bytes => Ok(false),
+            Some(_) => Err(Error::Conflict),
         }
     }
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
-        Err(_) => Err(Error::Storage),
-        Ok(m) if !m.is_file() || m.nlink() != 1 => Err(Error::Isolation),
-        Ok(_) if crate::session::exact(path, bytes)? => Ok(false),
-        Ok(_) => Err(Error::Conflict),
-    }
-}
 
-impl Session {
     /// Publish a fixture once. A replay accepts only the same bytes.
     pub fn publish(
         &mut self,
         target: &Target,
         driver: &mut impl Driver,
         data: &Snapshot,
+        clock: &mut impl crate::Clock,
     ) -> Result<()> {
         self.verify_binding()?;
         let room = &data.room;
         if room.name != target.title || room.chat_id != target.id {
             return Err(Error::Driver);
         }
-        driver.observe(target)?.verify(target)?;
+        let observation = driver.observe(target)?;
+        let mut previous = target.now_ms;
+        let mut recheck = || {
+            let now = clock.now_ms()?;
+            if now < previous {
+                return Err(Error::Clock);
+            }
+            observation.verify_at(target, now)?;
+            previous = now;
+            Ok(())
+        };
+        recheck()?;
         self.verify_binding()?;
 
         let sent = timestamp(&data.sent_at)?;
@@ -201,31 +193,20 @@ impl Session {
         for (path, value) in files {
             let bytes = format!("{value}\n").into_bytes();
             intent.update(&bytes);
-            if missing(&path, &bytes)? {
+            if self.missing(&path, &bytes)? {
                 pending.push((path, bytes));
             }
         }
         let pin = self.local().join("snapshot.sha256");
         let digest = format!("{:x}\n", intent.finalize()).into_bytes();
-        if missing(&pin, &digest)? {
+        if self.missing(&pin, &digest)? {
             if fs::read_dir(self.bus())?.next().is_some() {
                 return Err(Error::Conflict);
             }
             pending.insert(0, (pin, digest));
         }
         for (path, bytes) in pending {
-            self.verify_binding()?;
-            let parent = path.parent().ok_or(Error::Isolation)?;
-            fs::create_dir_all(parent)?;
-            if !missing(&path, &bytes)? {
-                continue;
-            }
-            let mut tmp = NamedTempFile::new_in(self.local())?;
-            tmp.write_all(&bytes)?;
-            tmp.as_file().sync_all()?;
-            tmp.persist_noclobber(path.as_path())
-                .map_err(|_| Error::Storage)?;
-            File::open(parent)?.sync_all()?;
+            self.put(&path, &bytes, true, &mut recheck)?;
         }
         Ok(())
     }

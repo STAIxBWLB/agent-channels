@@ -39,10 +39,15 @@ fn target() -> Target {
     }
 }
 fn publish(session: &mut Session) -> crate::Result<()> {
+    timed(session, &mut || Ok(10_000))
+}
+
+fn timed(session: &mut Session, clock: &mut impl crate::Clock) -> crate::Result<()> {
     session.publish(
         &target(),
         &mut FakeDriver::from_json(DRIVER)?,
         &Snapshot::decode(SNAPSHOT)?,
+        clock,
     )
 }
 
@@ -145,7 +150,8 @@ fn restart_completes_the_same_snapshot_and_refuses_changed_evidence() {
         session.publish(
             &target(),
             &mut FakeDriver::from_json(DRIVER).unwrap(),
-            &different
+            &different,
+            &mut || Ok(10_000),
         ),
         Err(Error::Conflict)
     );
@@ -188,7 +194,12 @@ fn lost_selection_or_incumbent_blocks_every_output() {
     frame["focused"] = json!(false);
     let mut driver = FakeDriver::from_json(frame.to_string().as_bytes()).unwrap();
     assert_eq!(
-        session.publish(&target(), &mut driver, &Snapshot::decode(SNAPSHOT).unwrap()),
+        session.publish(
+            &target(),
+            &mut driver,
+            &Snapshot::decode(SNAPSHOT).unwrap(),
+            &mut || Ok(10_000)
+        ),
         Err(Error::Driver)
     );
     fs::write(root.join("local/incumbent.running"), b"").unwrap();
@@ -223,4 +234,143 @@ fn unsafe_snapshot_and_aliased_outputs_fail_before_publication() {
     fs::hard_link(root.join("other"), root.join("bus/status/relay.json")).unwrap();
     assert_eq!(publish(&mut session), Err(Error::Isolation));
     assert!(!root.join("bus/rooms").exists());
+}
+
+#[test]
+fn expiry_and_clock_regression_before_the_pin_have_no_effect() {
+    for (samples, expected) in [
+        (vec![14_901], Error::Expired),
+        (vec![10_000, 14_901], Error::Expired),
+        (vec![10_000, 12_000, 11_000], Error::Clock),
+    ] {
+        let (_tmp, root, mut session) = setup();
+        let mut clock = samples.into_iter();
+        assert_eq!(
+            timed(&mut session, &mut || Ok(clock.next().unwrap())),
+            Err(expected)
+        );
+        assert!(!root.join("local/snapshot.sha256").exists());
+        assert!(!root.join("local/dedupe.json").exists());
+        assert_eq!(fs::read_dir(root.join("bus")).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn destination_local_staging_survives_expiry_at_every_install() {
+    // Inspect the actual staging directory at the final clock check. A bus
+    // on another filesystem cannot accept a rename from local state.
+    let (_tmp, root, mut session) = setup();
+    for relative in [
+        "local/snapshot.sha256",
+        "bus/rooms/rooms.json",
+        "bus/messages/alpha/2026-01-10/114000-2a53a97b.json",
+        "bus/media/captured.jsonl",
+        "local/dedupe.json",
+        "bus/status/relay.json",
+    ] {
+        let path = root.join(relative);
+        let parent = path.parent().unwrap();
+        let entries = || {
+            if !parent.exists() {
+                return Vec::new();
+            }
+            let mut paths: Vec<_> = fs::read_dir(parent)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            paths.sort();
+            paths
+        };
+        let before = entries();
+        let result = timed(&mut session, &mut || {
+            let files = entries();
+            if let Some(stage) = files.iter().find(|p| !before.contains(p)) {
+                assert_ne!(stage, &path);
+                assert!(!fs::read(stage).unwrap().is_empty());
+                return Ok(14_901);
+            }
+            Ok(14_900)
+        });
+        assert_eq!(result, Err(Error::Expired), "{relative}");
+        assert!(!path.exists());
+        assert_eq!(entries(), before);
+        let pin = root.join("local/snapshot.sha256");
+        assert_eq!(pin.exists(), relative != "local/snapshot.sha256");
+        drop(session);
+        session = Session::acquire(&root).unwrap();
+        if relative == "bus/rooms/rooms.json" {
+            let original = fs::read(&pin).unwrap();
+            let mut data = json_bytes(SNAPSHOT);
+            data["text"] = json!("different");
+            let changed = Snapshot::decode(data.to_string().as_bytes()).unwrap();
+            assert_eq!(
+                session.publish(
+                    &target(),
+                    &mut FakeDriver::from_json(DRIVER).unwrap(),
+                    &changed,
+                    &mut || Ok(10_000)
+                ),
+                Err(Error::Conflict)
+            );
+            assert_eq!(fs::read(&pin).unwrap(), original);
+            assert!(!path.exists());
+        }
+    }
+    timed(&mut session, &mut || Ok(14_900)).unwrap();
+    assert_eq!(read(&root.join("local/dedupe.json")), json_bytes(STATE));
+    assert!(root.join("bus/status/relay.json").is_file());
+}
+
+#[test]
+fn expiry_after_the_pin_blocks_staging_and_competing_records_are_never_replaced() {
+    let (_tmp, root, mut session) = setup();
+    let pin = root.join("local/snapshot.sha256");
+    let rooms = root.join("bus/rooms");
+    assert_eq!(
+        timed(&mut session, &mut || {
+            Ok(if pin.exists() { 14_901 } else { 10_000 })
+        }),
+        Err(Error::Expired)
+    );
+    assert!(pin.is_file());
+    assert!(!rooms.exists());
+
+    let competing = rooms.join("rooms.json");
+    let result = timed(&mut session, &mut || {
+        if rooms.exists() && !competing.exists() {
+            fs::write(&competing, b"other writer").unwrap();
+        }
+        Ok(10_000)
+    });
+    assert_eq!(result, Err(Error::Conflict));
+    assert_eq!(fs::read(competing).unwrap(), b"other writer");
+    assert!(!root.join("bus/messages").exists());
+}
+
+#[test]
+fn publication_refuses_a_replaced_parent_and_cleans_up_in_the_original() {
+    for relative in ["bus", "bus/status", "local"] {
+        let (_tmp, root, session) = setup();
+        let parent = root.join(relative);
+        let saved = root.join("saved");
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        let mut calls = 0;
+        let result = session.put(&parent.join("fixture.json"), b"fixture", false, &mut || {
+            calls += 1;
+            if calls == 2 {
+                fs::rename(&parent, &saved)?;
+                symlink(&other, &parent)?;
+            }
+            Ok(())
+        });
+        assert_eq!(calls, 2);
+        assert!(result.is_err());
+        assert!(fs::read_dir(other).unwrap().next().is_none());
+        assert!(
+            fs::read_dir(saved)
+                .unwrap()
+                .all(|entry| entry.unwrap().file_name() == "binding.json")
+        );
+    }
 }

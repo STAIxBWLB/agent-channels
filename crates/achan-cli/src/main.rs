@@ -4,6 +4,8 @@ mod meeting;
 mod ocr;
 #[path = "io.rs"]
 mod provider_io;
+#[cfg(all(feature = "relay", target_os = "macos"))]
+mod relay;
 mod sanitize;
 
 mod delivery;
@@ -64,6 +66,11 @@ enum Command {
     Io {
         #[command(subcommand)]
         action: Option<IoAction>,
+    },
+    #[cfg(all(feature = "relay", target_os = "macos"))]
+    Relay {
+        #[command(subcommand)]
+        role: Option<relay::Role>,
     },
     Request {
         #[command(subcommand)]
@@ -213,6 +220,11 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             "io",
             "List providers, describe operations or read a recording.",
         ),
+        #[cfg(all(feature = "relay", target_os = "macos"))]
+        (
+            "relay kakao",
+            "Control a synthetic Kakao relay in an isolated copy.",
+        ),
         (
             "request",
             "Record a signed request or query inbox counts once.",
@@ -248,6 +260,8 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         };
         let topic = match topic {
             "drop" => "drop import",
+            #[cfg(all(feature = "relay", target_os = "macos"))]
+            "relay" => "relay kakao",
             "io list" | "io describe" | "io kakao" | "io read" => "io",
             "request intake" | "request status" => "request",
             _ => topic,
@@ -264,6 +278,8 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             (" <channel|all>", " all --json")
         } else if topic == "stage" {
             (" <handle>", " <handle> --json")
+        } else if topic == "relay kakao" {
+            (" <doctor|status|once|run|pause|resume>", " status --json")
         } else if topic == "manifest" {
             ("", " --json")
         } else if topic == "status" {
@@ -327,6 +343,16 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         }
         if topic == "stage" {
             flags.push("  Use a handle from io read or collect in the same .achan-read copy.");
+        }
+        #[cfg(all(feature = "relay", target_os = "macos"))]
+        if topic == "relay kakao" {
+            flags.extend([
+                "  Set --workspace to the canonical path of a marked relay fixture.",
+                "  doctor, status              Inspect local relay health",
+                "  once, run                   Collect once or replay the recorded schedule",
+                "  pause, resume               Change collection state",
+                "  The fixture driver cannot send messages or control a device.",
+            ]);
         }
         if topic == "drop import" {
             flags.push("  --channel <name>            Configured inbox channel");
@@ -632,6 +658,8 @@ fn main() -> ExitCode {
                 Some(Command::Manifest) => "manifest",
                 Some(Command::Mcp) => "mcp",
                 Some(Command::Io { .. }) => "io",
+                #[cfg(all(feature = "relay", target_os = "macos"))]
+                Some(Command::Relay { .. }) => "relay kakao",
                 Some(Command::Request { .. }) => "request",
                 Some(Command::Meeting { .. }) => "meeting",
                 Some(Command::Ocr(_)) => "ocr",
@@ -647,6 +675,12 @@ fn main() -> ExitCode {
     }
     let workspace = || Workspace::load(&args.workspace);
     let (result, failed) = match cmd {
+        #[cfg(all(feature = "relay", target_os = "macos"))]
+        Some(Command::Relay {
+            role: Some(relay::Role::Kakao {
+                action: Some(action),
+            }),
+        }) => relay::run(&args.workspace, action, &mut report),
         Some(Command::Compare {
             page: Some(page),
             reference: Some(reference),

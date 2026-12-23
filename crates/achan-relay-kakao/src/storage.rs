@@ -1,0 +1,370 @@
+//! All destinations come from the relay, never the driver. Messages are
+//! immutable. Heartbeats and the local checkpoint are replaceable.
+use crate::{Error, Result, Session};
+use rustix::{
+    fs::{self, AtFlags, FileType, Mode, OFlags},
+    io::Errno,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsStr,
+    fs::{File, Metadata},
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::MetadataExt,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+const LIMIT: u64 = 8 * 1024 * 1024;
+
+pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(value).map_err(|_| Error::Invalid)?;
+    bytes.push(b'\n');
+    if bytes.len() > LIMIT as usize {
+        return Err(Error::Invalid);
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn digest(value: &impl Serialize) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(encode(value)?)))
+}
+
+fn file_meta(path: &Path) -> Result<Option<Metadata>> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() && m.nlink() == 1 => Ok(Some(m)),
+        Ok(_) => Err(Error::Isolation),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Error::Storage),
+    }
+}
+
+pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(meta) = file_meta(path)? else {
+        return Ok(None);
+    };
+    if meta.len() > LIMIT {
+        return Err(Error::Invalid);
+    }
+    let file = File::open(path)?;
+    let opened = file.metadata()?;
+    if (opened.dev(), opened.ino(), opened.nlink()) != (meta.dev(), meta.ino(), 1) {
+        return Err(Error::Isolation);
+    }
+    read_bytes(file, meta.len())
+}
+
+fn read_bytes(file: File, len: u64) -> Result<Option<Vec<u8>>> {
+    if len > LIMIT {
+        return Err(Error::Invalid);
+    }
+    let mut data = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut data)?;
+    if data.len() as u64 != len {
+        return Err(Error::Conflict);
+    }
+    Ok(Some(data))
+}
+
+fn isolation(err: Errno) -> Error {
+    match err {
+        Errno::LOOP | Errno::NOTDIR => Error::Isolation,
+        Errno::EXIST => Error::Conflict,
+        _ => Error::Storage,
+    }
+}
+
+fn regular(dir: &File, name: &OsStr) -> Result<bool> {
+    match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(m) if FileType::from_raw_mode(m.st_mode) == FileType::RegularFile && m.st_nlink == 1 => {
+            Ok(true)
+        }
+        Ok(_) => Err(Error::Isolation),
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(isolation(e)),
+    }
+}
+
+fn open_file(dir: &File, name: &OsStr) -> Result<File> {
+    let file = File::from(
+        fs::openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(isolation)?,
+    );
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(Error::Isolation);
+    }
+    Ok(file)
+}
+
+fn same(a: &File, b: &File) -> Result<bool> {
+    let a = a.metadata()?;
+    let b = b.metadata()?;
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+fn stage(dir: &File) -> Result<(String, File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..128 {
+        let name = format!(
+            ".relay-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match fs::openat(dir, name.as_str(), flags, Mode::RUSR | Mode::WUSR) {
+            Ok(fd) => return Ok((name, File::from(fd))),
+            Err(Errno::EXIST) => continue,
+            Err(e) => return Err(isolation(e)),
+        }
+    }
+    Err(Error::Storage)
+}
+
+fn publish(dir: &File, temp: &str, name: &OsStr, immutable: bool) -> Result<()> {
+    if !immutable {
+        return fs::renameat(dir, temp, dir, name).map_err(isolation);
+    }
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "redox"
+    ))]
+    {
+        fs::renameat_with(dir, temp, dir, name, fs::RenameFlags::NOREPLACE).map_err(isolation)
+    }
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "redox"
+    )))]
+    {
+        fs::linkat(dir, temp, dir, name, AtFlags::empty()).map_err(isolation)?;
+        fs::unlinkat(dir, temp, AtFlags::empty()).map_err(isolation)
+    }
+}
+
+// Match the portable reader's kakao-msg/v1 checks before relying on
+// identity. Optional fields may be absent in older bus records.
+fn readable(envelope: &serde_json::Value) -> bool {
+    let msg = &envelope["message"];
+    envelope["schema"] == "kakao-msg/v1"
+        && envelope.get("provider").is_none_or(|v| v == "kakao")
+        && envelope.get("kind").is_none_or(|v| v == "message")
+        && msg["id"].as_str().is_some_and(|id| !id.trim().is_empty())
+        && ["text", "sender", "reply_to"]
+            .iter()
+            .all(|k| msg.get(k).is_none_or(|v| v.is_null() || v.is_string()))
+        && ["sent_at_estimated", "text_truncated", "is_me"]
+            .iter()
+            .all(|k| msg.get(k).is_none_or(serde_json::Value::is_boolean))
+        && ["sent_at", "captured_at"].iter().all(|k| {
+            msg.get(k).is_none_or(|v| {
+                v.is_null()
+                    || v.as_str()
+                        .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+            })
+        })
+        && msg
+            .get("attachments")
+            .is_none_or(|v| v.is_null() || v.is_array())
+}
+
+impl Session {
+    // Start at the directory locked during acquisition. Each lookup consumes
+    // exactly one normal component and never follows a replacement link.
+    fn parent(&self, path: &Path, create: bool) -> Result<Option<File>> {
+        let parent = path.parent().ok_or(Error::Isolation)?;
+        let (base, lock) = if parent.starts_with(self.local()) {
+            (self.local(), &self.locks[0])
+        } else {
+            (self.bus(), &self.locks[1])
+        };
+        let mut dir = lock.try_clone()?;
+        for part in parent
+            .strip_prefix(base)
+            .map_err(|_| Error::Isolation)?
+            .components()
+        {
+            let std::path::Component::Normal(name) = part else {
+                return Err(Error::Isolation);
+            };
+            let open = || {
+                fs::openat(
+                    &dir,
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+            };
+            let fd = match open() {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) if !create => return Ok(None),
+                Err(Errno::NOENT) => {
+                    fs::mkdirat(&dir, name, Mode::RWXU).map_err(isolation)?;
+                    dir.sync_all()?;
+                    open().map_err(isolation)?
+                }
+                Err(e) => return Err(isolation(e)),
+            };
+            dir = File::from(fd);
+        }
+        Ok(Some(dir))
+    }
+
+    pub(crate) fn check_output(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = self.parent(path, false)? {
+            regular(&dir, path.file_name().ok_or(Error::Isolation)?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn output(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        let Some(dir) = self.parent(path, false)? else {
+            return Ok(None);
+        };
+        let name = path.file_name().ok_or(Error::Isolation)?;
+        if !regular(&dir, name)? {
+            return Ok(None);
+        }
+        let file = open_file(&dir, name)?;
+        let len = file.metadata()?.len();
+        read_bytes(file, len)
+    }
+
+    pub(crate) fn existing_message(
+        &self,
+        path: &Path,
+        envelope: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>> {
+        let unreadable = |err| match err {
+            Error::Isolation => err,
+            _ => Error::UnreadableMessage,
+        };
+        let Some(bytes) = self.output(path).map_err(unreadable)? else {
+            return Ok(None);
+        };
+        let prior: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| Error::UnreadableMessage)?;
+        if !readable(&prior) {
+            return Err(Error::UnreadableMessage);
+        }
+        for field in ["id", "chat", "room_slug", "sent_at"] {
+            if prior["message"][field] != envelope["message"][field] {
+                return Err(Error::MessageIdentity);
+            }
+        }
+        Ok(Some(prior))
+    }
+
+    pub(crate) fn put(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        immutable: bool,
+        guard: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        guard()?;
+        self.verify_binding()?;
+        if let Some(existing) = self.output(path)? {
+            if existing == bytes {
+                return Ok(());
+            }
+            if immutable {
+                return Err(Error::Conflict);
+            }
+        }
+        self.install(path, bytes, immutable, || {
+            guard()?;
+            self.verify_binding()
+        })
+    }
+
+    pub(crate) fn install(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        immutable: bool,
+        guard: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let dir = self.parent(path, true)?.ok_or(Error::Isolation)?;
+        self.install_at(dir, path, bytes, immutable, guard)
+    }
+
+    fn install_at(
+        &self,
+        dir: File,
+        path: &Path,
+        bytes: &[u8],
+        immutable: bool,
+        guard: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let name = path.file_name().ok_or(Error::Isolation)?;
+        let (tmp, mut file) = stage(&dir)?;
+        let temp = tmp.as_str();
+        let result = (|| {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            guard()?;
+            let current = self.parent(path, false)?.ok_or(Error::Isolation)?;
+            if !same(&dir, &current)? || !same(&file, &open_file(&dir, temp.as_ref())?)? {
+                return Err(Error::Isolation);
+            }
+            regular(&dir, name)?;
+            publish(&dir, temp, name, immutable)?;
+            Ok(())
+        })();
+        if result.is_err()
+            && open_file(&dir, temp.as_ref())
+                .and_then(|f| same(&file, &f))
+                .unwrap_or(false)
+        {
+            let _ = fs::unlinkat(&dir, temp, AtFlags::empty());
+        }
+        result?;
+        dir.sync_all()?;
+        Ok(())
+    }
+}
+
+#[test]
+fn staging_uses_the_open_directory_even_if_its_name_changes() {
+    use std::{fs, os::unix::fs::symlink};
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    fs::create_dir(root.join("bus")).unwrap();
+    fs::create_dir(root.join("local")).unwrap();
+    fs::write(root.join(".achan-relay"), b"achan-relay-fixture/v1\n").unwrap();
+    let session = Session::acquire(&root).unwrap();
+    let parent = session.bus().join("status");
+    let path = parent.join("relay.json");
+    let original = root.join("original");
+    let other = tempfile::tempdir().unwrap();
+    let dir = session.parent(&path, true).unwrap().unwrap();
+    // Swap after opening the verified parent, before creating the temp file.
+    fs::rename(&parent, &original).unwrap();
+    symlink(other.path(), &parent).unwrap();
+    let result = session.install_at(dir, &path, b"fixture", false, || {
+        assert_eq!(fs::read_dir(&original).unwrap().count(), 1);
+        assert!(fs::read_dir(other.path()).unwrap().next().is_none());
+        session.verify_binding()
+    });
+    assert_eq!(result, Err(Error::Isolation));
+    assert!(fs::read_dir(&original).unwrap().next().is_none());
+    fs::remove_file(&parent).unwrap();
+    fs::rename(original, parent).unwrap();
+    session
+        .put(&path, b"fixture", false, &mut || Ok(()))
+        .unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"fixture");
+    assert!(fs::read_dir(other.path()).unwrap().next().is_none());
+}

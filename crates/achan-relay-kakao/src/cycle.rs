@@ -1,0 +1,802 @@
+//! Explicit, bounded replay. A tick carries a clock independent of the
+//! driver's observation. The session lock covers the complete input stream.
+use crate::{
+    Clock, Driver, Error, FakeDriver, Observation, RelayState, Result, Session, Target,
+    messages::{self, Row},
+    schedule::{Claims, Schedule},
+    storage::{digest, encode, read},
+};
+use chrono::{DateTime, FixedOffset, SecondsFormat};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayAction {
+    Doctor,
+    Status,
+    Once,
+    Run,
+    Pause,
+    Resume,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Health {
+    pub state: String,
+    pub ready: bool,
+    pub paused: bool,
+    pub send_enabled: bool,
+    pub heartbeat_at: String,
+    pub last_cycle_finished: Option<String>,
+    pub cycles: u64,
+    pub messages: u64,
+    pub content_differences: u64,
+    pub failed_rooms: usize,
+    pub truncated: usize,
+    pub schedule_due: bool,
+    pub pending: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Room {
+    name: String,
+    chat_id: String,
+    slug: String,
+    managed: bool,
+    send_allowed: bool,
+    priority: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Runtime {
+    schema: String,
+    rooms: Vec<Room>,
+    schedule: Schedule,
+    ticks: Vec<Tick>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tick {
+    at_ms: u64,
+    #[serde(default)]
+    checks_ms: Vec<u64>,
+    scans: Vec<Scan>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Scan {
+    slug: String,
+    window_id: u64,
+    scan_id: u64,
+    observation: Value,
+    rows: Vec<Row>,
+}
+
+fn time(ms: u64) -> Result<String> {
+    let utc = DateTime::from_timestamp_millis(ms.try_into().map_err(|_| Error::Clock)?)
+        .filter(|t| t.timestamp() > 0)
+        .ok_or(Error::Clock)?;
+    Ok(utc
+        .with_timezone(&FixedOffset::east_opt(9 * 3600).unwrap())
+        .to_rfc3339_opts(SecondsFormat::Secs, false))
+}
+
+impl Runtime {
+    fn managed_rooms(&self) -> Vec<&Room> {
+        let mut rooms: Vec<_> = self.rooms.iter().filter(|r| r.managed).collect();
+        rooms.sort_by_key(|room| match room.priority.as_str() {
+            "high" => 0,
+            "medium" => 1,
+            _ => 2,
+        });
+        rooms
+    }
+
+    fn load(root: &Path) -> Result<Self> {
+        let bytes = read(&root.join("local/runtime.json"))?.ok_or(Error::Recording)?;
+        let config: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Recording)?;
+        if !bytes.trim_ascii_start().starts_with(b"{")
+            || config.schema != "achan-relay-runtime/v1"
+            || !(1..=512).contains(&config.ticks.len())
+            || !(1..=32).contains(&config.rooms.len())
+        {
+            return Err(Error::Recording);
+        }
+        config.schedule.validate()?;
+        let (mut names, mut ids, mut slugs) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for r in &config.rooms {
+            if [&r.name, &r.chat_id, &r.slug]
+                .iter()
+                .any(|s| s.is_empty() || s.trim() != s.as_str() || s.chars().any(char::is_control))
+                || r.name.len() > 256
+                || r.chat_id.len() > 128
+                || r.slug.len() > 64
+                || !r
+                    .slug
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+                || !matches!(r.priority.as_str(), "high" | "medium" | "low")
+                || !names.insert(&r.name)
+                || !ids.insert(&r.chat_id)
+                || !slugs.insert(&r.slug)
+            {
+                return Err(Error::Registry);
+            }
+        }
+        if !config.rooms.iter().any(|r| r.managed) {
+            return Err(Error::Registry);
+        }
+        let mut previous = 0;
+        for tick in &config.ticks {
+            if tick.at_ms <= previous {
+                return Err(Error::Clock);
+            }
+            time(tick.at_ms)?;
+            previous = tick.at_ms;
+            if tick.checks_ms.len() > 16384 || tick.scans.len() > config.rooms.len() {
+                return Err(Error::Recording);
+            }
+            let mut selected = BTreeSet::new();
+            for scan in &tick.scans {
+                if !config
+                    .rooms
+                    .iter()
+                    .any(|r| r.managed && r.slug == scan.slug)
+                    || !selected.insert(&scan.slug)
+                    || scan.rows.len() > 1024
+                {
+                    return Err(Error::Registry);
+                }
+            }
+        }
+        Ok(config)
+    }
+}
+
+// Subsequent sampling consumes the recorded readings in order. Once the
+// stream ends, the deterministic clock stays at its last reading.
+impl Tick {
+    fn clock(&self) -> impl Clock + '_ {
+        let mut samples = self.checks_ms.iter().copied();
+        let mut current = self.at_ms;
+        move || {
+            if let Some(ms) = samples.next() {
+                if ms < current {
+                    return Err(Error::Clock);
+                }
+                current = ms;
+            }
+            Ok(current)
+        }
+    }
+    fn scan(&self, room: &Room) -> Result<&Scan> {
+        self.scans
+            .iter()
+            .find(|s| s.slug == room.slug)
+            .ok_or(Error::Driver)
+    }
+}
+
+struct Frames<'a>(&'a Runtime, &'a Tick);
+
+impl Driver for Frames<'_> {
+    fn observe(&mut self, target: &Target) -> Result<Observation> {
+        let room = self
+            .0
+            .rooms
+            .iter()
+            .find(|r| r.chat_id == target.id && r.managed)
+            .ok_or(Error::Registry)?;
+        let scan = self.1.scan(room)?;
+        FakeDriver::from_json(&encode(&scan.observation)?)?.observe_checked(target)
+    }
+}
+
+struct Selection(Vec<(Target, Observation)>);
+
+impl Selection {
+    fn check(&self, clock: &mut impl Clock) -> Result<()> {
+        let now = clock.now_ms()?;
+        for (target, observation) in &self.0 {
+            observation.verify_at(target, now)?;
+        }
+        Ok(())
+    }
+}
+
+fn preflight(
+    config: &Runtime,
+    tick: &Tick,
+    clock: &mut impl Clock,
+    driver: &mut impl Driver,
+) -> std::result::Result<Selection, (Error, Vec<String>)> {
+    let mut selection = Selection(Vec::new());
+    let mut first = None;
+    let mut failed = Vec::new();
+    for room in config.managed_rooms() {
+        let mut observe = || {
+            let scan = tick.scan(room)?;
+            let target = Target {
+                title: room.name.clone(),
+                id: room.chat_id.clone(),
+                scan_id: scan.scan_id,
+                window_id: scan.window_id,
+                now_ms: tick.at_ms,
+            };
+            let observation = driver.observe(&target)?;
+            observation.verify_at(&target, clock.now_ms()?)?;
+            Ok((target, observation))
+        };
+        match observe() {
+            Ok(pair) => selection.0.push(pair),
+            Err(reason) => {
+                first.get_or_insert(reason);
+                failed.push(room.slug.clone());
+            }
+        }
+    }
+    match first {
+        Some(reason) => Err((reason, failed)),
+        None => Ok(selection),
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Publication {
+    destination: String,
+    envelope: Value,
+    existing: bool,
+    different: bool,
+}
+
+fn differs(first: &Value, observed: &Value) -> bool {
+    let mut normalized = first.clone();
+    normalized["message"]["captured_at"] = observed["message"]["captured_at"].clone();
+    normalized != *observed
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+    at_ms: u64,
+    manual: bool,
+    gaps: BTreeMap<String, bool>,
+    messages: Vec<Publication>,
+    next: Box<Progress>,
+}
+
+impl Intent {
+    // A checksum detects damage, not authority. Reconstruct every allowed
+    // relative destination from the pinned identity and the bound registry.
+    fn validate(&self, config: &Runtime, key: &str) -> Result<()> {
+        let captured = time(self.at_ms)?;
+        if self.next.pending.is_some()
+            || self.next.config != key
+            || self.next.health.send_enabled
+            || self.next.health.pending
+            || self.next.last_tick_ms != self.at_ms
+            || self.next.health.last_cycle_finished.as_deref() != Some(captured.as_str())
+            || self.next.blocked.is_some()
+            || !self.next.failures.is_empty()
+            || self.gaps.len() != config.managed_rooms().len()
+            || config
+                .rooms
+                .iter()
+                .any(|r| r.managed && !self.gaps.contains_key(&r.slug))
+            || self.next.health.truncated != self.gaps.values().filter(|v| **v).count()
+            || self.messages.len() > self.gaps.len() * messages::WINDOW
+        {
+            return Err(Error::Checkpoint);
+        }
+        let mut destinations = BTreeSet::new();
+        for item in &self.messages {
+            let msg = &item.envelope["message"];
+            if item.envelope["schema"] != "kakao-msg/v1"
+                || item.envelope["provider"] != "kakao"
+                || item.envelope["kind"] != "message"
+                || msg["captured_at"] != captured
+            {
+                return Err(Error::Checkpoint);
+            }
+            let room = config
+                .rooms
+                .iter()
+                .find(|r| r.managed && msg["room_slug"] == r.slug && msg["chat"] == r.name)
+                .ok_or(Error::Checkpoint)?;
+            let hash = msg["id"]
+                .as_str()
+                .and_then(|id| id.strip_prefix("sha256:"))
+                .filter(|s| {
+                    s.len() == 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+                .ok_or(Error::Checkpoint)?;
+            let sent = crate::bus::timestamp(msg["sent_at"].as_str().ok_or(Error::Checkpoint)?)
+                .map_err(|_| Error::Checkpoint)?;
+            let expected = format!(
+                "messages/{}/{}-{}.json",
+                room.slug,
+                sent.format("%Y-%m-%d/%H%M%S"),
+                &hash[..8]
+            );
+            if item.destination != expected || !destinations.insert(&item.destination) {
+                return Err(Error::Checkpoint);
+            }
+        }
+        Ok(())
+    }
+}
+
+// The committed cursor stays in place until all pinned publications finish.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+struct Progress {
+    config: String,
+    last_tick_ms: u64,
+    claims: Claims,
+    health: Health,
+    dedupe: RelayState,
+    pending: Option<Intent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocked: Option<Error>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    failures: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    failure_cycles: BTreeMap<String, String>,
+    // Kept out of the legacy dedupe mirror. At most one day per retained ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dates: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl Progress {
+    fn load(root: &Path, config: &Runtime) -> Result<Self> {
+        let key = digest(&(&config.rooms, &config.schedule))?;
+        let local = root.join("local");
+        if read(&local.join("snapshot.sha256"))?.is_some() {
+            return Err(Error::Conflict);
+        }
+        let Some(bytes) = read(&local.join("progress.json"))? else {
+            if fs::read_dir(root.join("bus"))?.next().is_some()
+                || read(&local.join("dedupe.json"))?.is_some()
+            {
+                return Err(Error::Checkpoint);
+            }
+            return Ok(Self {
+                config: key,
+                ..Self::default()
+            });
+        };
+        let (version, checksum, state): (String, String, Self) =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Checkpoint)?;
+        if version != "achan-relay-progress/v2"
+            || digest(&state)? != checksum
+            || state.health.send_enabled
+            || state.health.failed_rooms > config.rooms.len()
+            || state.failures.iter().any(|(slug, count)| {
+                *count == 0 || !config.rooms.iter().any(|r| r.managed && &r.slug == slug)
+            })
+            || (!state.failures.is_empty() && state.failures.len() != state.health.failed_rooms)
+            || state.health.truncated > config.rooms.len()
+            || state
+                .health
+                .last_cycle_finished
+                .as_deref()
+                .is_some_and(|s| crate::bus::timestamp(s).is_err())
+        {
+            return Err(Error::Checkpoint);
+        }
+        if state.config != key {
+            return Err(Error::Conflict);
+        }
+        if let Some(intent) = &state.pending {
+            intent.validate(config, &key)?;
+        }
+        Ok(state)
+    }
+    fn save(&self, session: &Session, guard: &mut impl FnMut() -> Result<()>) -> Result<()> {
+        let bytes = encode(&("achan-relay-progress/v2", digest(self)?, self))?;
+        session.put(&session.local().join("progress.json"), &bytes, false, guard)
+    }
+    fn update_failures(
+        &mut self,
+        config: &Runtime,
+        tick: &Tick,
+        manual: bool,
+        failed: &[String],
+    ) -> Result<()> {
+        let cycle = match config.schedule {
+            Schedule::Daily { .. } => crate::schedule::kst(tick.at_ms)?.date().to_string(),
+            Schedule::Interval { .. } => tick.at_ms.to_string(),
+        };
+        self.failures.retain(|slug, _| {
+            config
+                .rooms
+                .iter()
+                .any(|room| room.managed && &room.slug == slug)
+        });
+        for room in config.managed_rooms() {
+            let slug = &room.slug;
+            if manual && !tick.scans.iter().any(|scan| &scan.slug == slug) {
+                continue;
+            }
+            if !failed.contains(slug) {
+                self.failures.remove(slug);
+                continue;
+            }
+            if self.failure_cycles.get(slug) == Some(&cycle) {
+                continue;
+            }
+            self.failure_cycles.insert(slug.clone(), cycle.clone());
+            let count = self.failures.entry(slug.clone()).or_default();
+            *count = count.saturating_add(1);
+        }
+        self.failure_cycles
+            .retain(|slug, _| self.failures.contains_key(slug));
+        self.health.failed_rooms = self.failures.len();
+        Ok(())
+    }
+
+    fn heartbeat(&mut self, schedule: &Schedule, at: u64) -> Result<()> {
+        self.health.paused = self.claims.paused;
+        self.health.state = if self.claims.paused {
+            "paused"
+        } else {
+            "running"
+        }
+        .into();
+        self.health.heartbeat_at = time(at)?;
+        self.health.schedule_due = self.claims.scheduled(schedule, at)?;
+        self.health.pending = self.pending.is_some();
+        Ok(())
+    }
+    fn finish(&self, session: &Session, guard: &mut impl FnMut() -> Result<()>) -> Result<()> {
+        let h = &self.health;
+        let failing: Vec<_> = self
+            .failures
+            .iter()
+            .map(|(slug, count)| json!({"slug":slug, "count":count}))
+            .collect();
+        let status = json!({"state":h.state,"heartbeat_at":h.heartbeat_at,
+            "last_cycle_finished":h.last_cycle_finished, "schedule_due":h.schedule_due,
+            "kakao":{"ready":h.ready},"send_enabled":false,
+            "rooms_failing":failing,
+            "truncated_last_cycle":h.truncated});
+        session.put(
+            &session.bus().join("status/relay.json"),
+            &encode(&status)?,
+            false,
+            guard,
+        )?;
+        self.save(session, guard)
+    }
+}
+
+struct Relay<'a> {
+    session: &'a Session,
+    config: &'a Runtime,
+    tick: &'a Tick,
+    state: &'a mut Progress,
+    manual: bool,
+}
+
+impl Relay<'_> {
+    fn cycle(&mut self, clock: &mut impl Clock, driver: &mut impl Driver) -> Result<Health> {
+        let tick = self.tick;
+        let at = tick.at_ms;
+        let schedule = &self.config.schedule;
+        let session = self.session;
+        let state = &mut *self.state;
+        let manual = state.pending.as_ref().map_or(self.manual, |p| p.manual);
+        // A paused run only emits heartbeats, even with a manual intent on disk.
+        if (!self.manual && state.claims.paused) || !state.claims.due(schedule, at, manual)? {
+            state.last_tick_ms = at;
+            state.heartbeat(schedule, at)?;
+            state.finish(session, &mut || Ok(()))?;
+            return Ok(state.health.clone());
+        }
+
+        let selection = match preflight(self.config, tick, clock, driver) {
+            Ok(s) => s,
+            Err((reason, failed)) => {
+                let mut blocked = state.clone();
+                // A recovery recheck can update health, never the pinned
+                // intent, retry deadline or a later paused heartbeat.
+                if !manual && state.pending.is_none() {
+                    blocked.claims.blocked(at)?;
+                }
+                blocked.last_tick_ms = blocked.last_tick_ms.max(at);
+                blocked.blocked = Some(reason);
+                blocked.update_failures(self.config, tick, manual, &failed)?;
+                blocked.health.ready = false;
+                blocked.heartbeat(schedule, blocked.last_tick_ms)?;
+                blocked.finish(session, &mut || Ok(()))?;
+                *state = blocked;
+                return Err(reason);
+            }
+        };
+        let mut guard = || selection.check(clock);
+        if state.pending.is_none() {
+            let mut pinned = state.clone();
+            let intent = pinned.plan(self.config, tick, manual, session)?;
+            pinned.pending = Some(intent);
+            pinned.health.pending = true;
+            pinned.save(session, &mut guard)?;
+            *state = pinned;
+        }
+
+        // The recording still supplies the target and clock checks above.
+        // Never derive publications, gaps or dedupe state from it again.
+        let intent = state.pending.as_ref().ok_or(Error::Checkpoint)?;
+        let mut next = (*intent.next).clone();
+        let rooms = json!({"updated_at":time(at)?,"rooms":self.config.rooms});
+        session.put(
+            &session.bus().join("rooms/rooms.json"),
+            &encode(&rooms)?,
+            false,
+            &mut guard,
+        )?;
+        for item in &intent.messages {
+            let path = session.bus().join(&item.destination);
+            if let Some(prior) = session.existing_message(&path, &item.envelope)? {
+                // Exact bytes from a partial publication are already counted
+                // by the saved plan. A different first capture wins as well.
+                if !item.existing && prior != item.envelope {
+                    next.health.messages = next
+                        .health
+                        .messages
+                        .checked_sub(1)
+                        .ok_or(Error::Checkpoint)?;
+                }
+                if !item.different && differs(&prior, &item.envelope) {
+                    next.health.content_differences = next
+                        .health
+                        .content_differences
+                        .checked_add(1)
+                        .ok_or(Error::Checkpoint)?;
+                }
+            } else if item.existing {
+                // The checkpoint holds the observation, not the first capture.
+                return Err(Error::MissingCapture);
+            } else {
+                session.put(&path, &encode(&item.envelope)?, true, &mut guard)?;
+            }
+        }
+        session.put(
+            &session.local().join("dedupe.json"),
+            &encode(&next.dedupe)?,
+            false,
+            &mut guard,
+        )?;
+        // Pause and heartbeat controls may have advanced during recovery.
+        next.claims.paused = state.claims.paused;
+        next.last_tick_ms = next.last_tick_ms.max(state.last_tick_ms);
+        next.heartbeat(schedule, next.last_tick_ms)?;
+        next.finish(session, &mut guard)?;
+        *state = next;
+        Ok(state.health.clone())
+    }
+}
+
+impl Progress {
+    fn plan(
+        &mut self,
+        config: &Runtime,
+        tick: &Tick,
+        manual: bool,
+        session: &Session,
+    ) -> Result<Intent> {
+        session.verify_binding()?;
+        session.check_output(&session.bus().join("rooms/rooms.json"))?;
+        session.check_output(&session.bus().join("status/relay.json"))?;
+        session.check_output(&session.local().join("dedupe.json"))?;
+        let at = tick.at_ms;
+        let captured = time(at)?;
+        let mut next = self.clone();
+        let mut gaps = BTreeMap::new();
+        let mut messages = Vec::new();
+        for room in config.managed_rooms() {
+            let scan = messages::normalize(
+                &room.name,
+                &room.slug,
+                &captured,
+                &tick.scan(room)?.rows,
+                &mut next.dedupe,
+                self.dates.get(&room.name),
+            )?;
+            gaps.insert(room.slug.clone(), scan.gap);
+            let comparisons = scan.suppressed.into_iter().map(|event| (event, true));
+            for (event, suppressed) in
+                comparisons.chain(scan.events.into_iter().map(|event| (event, false)))
+            {
+                let destination = format!("messages/{}/{}/{}", room.slug, event.day, event.name);
+                let prior =
+                    match session
+                        .existing_message(&session.bus().join(&destination), &event.envelope)
+                    {
+                        // This row is comparison-only. An unavailable or foreign
+                        // record provides no evidence and is never written.
+                        Ok(None)
+                        | Err(
+                            Error::UnreadableMessage | Error::MessageIdentity | Error::Isolation,
+                        ) if suppressed => continue,
+                        result => result?,
+                    };
+                let different = prior.as_ref().is_some_and(|p| differs(p, &event.envelope));
+                if different {
+                    next.health.content_differences = next
+                        .health
+                        .content_differences
+                        .checked_add(1)
+                        .ok_or(Error::Checkpoint)?;
+                }
+                next.dates
+                    .entry(room.name.clone())
+                    .or_default()
+                    .entry(event.hash.clone())
+                    .and_modify(|day| {
+                        if *day < event.day {
+                            day.clone_from(&event.day);
+                        }
+                    })
+                    .or_insert(event.day.clone());
+                if suppressed {
+                    continue;
+                }
+                if prior.is_none() {
+                    next.health.messages = next
+                        .health
+                        .messages
+                        .checked_add(1)
+                        .ok_or(Error::Checkpoint)?;
+                }
+                messages::record(&mut self.dedupe, &room.name, &event, false)?;
+                messages::record(&mut next.dedupe, &room.name, &event, true)?;
+                messages.push(Publication {
+                    destination,
+                    existing: prior.is_some(),
+                    different,
+                    // Store only the planned recording, never an untrusted
+                    // bus payload. Existing identities always win on disk.
+                    envelope: event.envelope,
+                });
+            }
+        }
+        for (room, dates) in &mut next.dates {
+            dates.retain(|hash, _| {
+                next.dedupe
+                    .rings
+                    .get(room)
+                    .is_some_and(|ring| ring.contains(hash))
+            });
+        }
+        next.claims.claim(&config.schedule, at, manual)?;
+        next.last_tick_ms = at;
+        next.health.ready = true;
+        next.blocked = None;
+        next.update_failures(config, tick, manual, &[])?;
+        next.health.truncated = gaps.values().filter(|v| **v).count();
+        next.health.last_cycle_finished = Some(captured);
+        next.health.cycles = next.health.cycles.checked_add(1).ok_or(Error::Checkpoint)?;
+        next.heartbeat(&config.schedule, at)?;
+        let intent = Intent {
+            at_ms: at,
+            manual,
+            messages,
+            gaps,
+            next: Box::new(next),
+        };
+        intent.validate(config, &self.config)?;
+        Ok(intent)
+    }
+}
+
+/// Only the marked synthetic recording is accepted. Run is finite and
+/// consumes remaining ticks. Once consumes a single manual tick.
+pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
+    use RelayAction::*;
+    Session::inspect_only(root)?;
+    let read_only = matches!(action, Doctor | Status);
+    let session = if read_only {
+        None
+    } else {
+        Some(Session::acquire(root)?)
+    };
+    let config = Runtime::load(root)?;
+    let mut state = Progress::load(root, &config)?;
+    let start = config
+        .ticks
+        .partition_point(|t| t.at_ms <= state.last_tick_ms);
+    let upcoming = config.ticks.get(start);
+    // Paused heartbeats can advance beyond an unfinished tick. Recover
+    // that exact tick first, without replaying ticks skipped during pause.
+    let pending = state
+        .pending
+        .as_ref()
+        .map(|intent| {
+            config
+                .ticks
+                .iter()
+                .find(|t| t.at_ms == intent.at_ms)
+                .ok_or(Error::Conflict)
+        })
+        .transpose()?;
+    let initial = if state.last_tick_ms == 0 {
+        config.ticks[0].at_ms
+    } else {
+        state.last_tick_ms
+    };
+    state.heartbeat(&config.schedule, initial)?;
+    let Some(session) = session else {
+        if action == Doctor {
+            let tick = pending
+                .or(upcoming)
+                .unwrap_or_else(|| config.ticks.last().unwrap());
+            preflight(&config, tick, &mut tick.clock(), &mut Frames(&config, tick))
+                .map_err(|(reason, _)| reason)?;
+            state.health.ready = true;
+        }
+        return Ok(state.health);
+    };
+    if matches!(action, Pause | Resume) {
+        state.claims.paused = action == Pause;
+        state.heartbeat(&config.schedule, initial)?;
+        state.save(&session, &mut || Ok(()))?;
+        state.finish(&session, &mut || Ok(()))?;
+        return Ok(state.health);
+    }
+    // Never replace an unfinished scheduled batch with a manual one.
+    if action == Once && state.pending.as_ref().is_some_and(|p| !p.manual) {
+        return Err(if state.claims.paused {
+            Error::Paused
+        } else {
+            Error::RetryLater
+        });
+    }
+    if pending.is_none() && upcoming.is_none() && action == Once {
+        return Err(Error::Exhausted);
+    }
+    if state.last_tick_ms == 0 && state.pending.is_none() {
+        state.save(&session, &mut || Ok(()))?;
+    }
+    let retry = pending.filter(|_| !state.claims.paused || action == Once);
+    let ticks = config.ticks[start..]
+        .iter()
+        .filter(|tick| retry.is_none_or(|t| tick.at_ms > t.at_ms));
+    for tick in retry.into_iter().chain(ticks) {
+        let result = Relay {
+            session: &session,
+            config: &config,
+            tick,
+            state: &mut state,
+            manual: action == Once,
+        }
+        .cycle(&mut tick.clock(), &mut Frames(&config, tick));
+        if action == Once {
+            return result;
+        }
+        if let Err(e) = result
+            && (state.pending.is_some()
+                || state.last_tick_ms != tick.at_ms
+                || state.blocked != Some(e))
+        {
+            return Err(e);
+        }
+    }
+    // Do not turn an exhausted recording into a success after restart.
+    if !state.claims.paused && (state.blocked.is_some() || state.health.failed_rooms > 0) {
+        return Err(state.blocked.unwrap_or(Error::Driver));
+    }
+    Ok(state.health)
+}

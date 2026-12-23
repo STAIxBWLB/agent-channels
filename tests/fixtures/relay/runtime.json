@@ -1,0 +1,107 @@
+{
+  "schema": "achan-relay-runtime/v1",
+  "schedule": {
+    "mode": "interval",
+    "seconds": 60
+  },
+  "rooms": [
+    {
+      "name": "Fixture A",
+      "chat_id": "fixture-alpha",
+      "slug": "alpha",
+      "managed": true,
+      "send_allowed": false,
+      "priority": "high"
+    }
+  ],
+  "ticks": [
+    {
+      "at_ms": 1768013101000,
+      "checks_ms": [],
+      "scans": [
+        {
+          "slug": "alpha",
+          "scan_id": 1,
+          "window_id": 7,
+          "observation": {
+            "schema": "achan-kakao-swift-observation/v1",
+            "operation": "observe",
+            "helper": {
+              "identity": "synthetic-swift-ax",
+              "version": "1.0.0",
+              "sha256": "b75415d0f1a9d18eb043a97771a5c219a27d1671a36b714172328428926c9a20",
+              "signature_valid": true
+            },
+            "accessibility": true,
+            "automation": true,
+            "scan_ok": true,
+            "scan_id": 1,
+            "observed_ms": 1768013100900,
+            "matches": 1,
+            "title": "Fixture A",
+            "id": "fixture-alpha",
+            "window_id": 7,
+            "foreground": true,
+            "focused": true,
+            "protected_dialog": false,
+            "send_enabled": false,
+            "test_send_enabled": false,
+            "mutations_enabled": false,
+            "result": "observed"
+          },
+          "rows": [
+            {
+              "sender": "fixture-source",
+              "text": "SYNTHETIC_BODY",
+              "sent_at": "2026-01-10T11:40:00+09:00"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at_ms": 1768013161000,
+      "checks_ms": [],
+      "scans": [
+        {
+          "slug": "alpha",
+          "scan_id": 2,
+          "window_id": 7,
+          "observation": {
+            "schema": "achan-kakao-swift-observation/v1",
+            "operation": "observe",
+            "helper": {
+              "identity": "synthetic-swift-ax",
+              "version": "1.0.0",
+              "sha256": "b75415d0f1a9d18eb043a97771a5c219a27d1671a36b714172328428926c9a20",
+              "signature_valid": true
+            },
+            "accessibility": true,
+            "automation": true,
+            "scan_ok": true,
+            "scan_id": 2,
+            "observed_ms": 1768013160900,
+            "matches": 1,
+            "title": "Fixture A",
+            "id": "fixture-alpha",
+            "window_id": 7,
+            "foreground": true,
+            "focused": true,
+            "protected_dialog": false,
+            "send_enabled": false,
+            "test_send_enabled": false,
+            "mutations_enabled": false,
+            "result": "observed"
+          },
+          "rows": [
+            {
+              "sender": "fixture-source",
+              "text": "SYNTHETIC_BODY",
+              "sent_at": "2026-01-10T11:40:00+09:00"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -827,19 +827,25 @@ on Unix. The relay library is gated by tests or the opt-in `fixture`
 feature. Only its tests depend on the portable reader. The Windows core
 job builds and tests that reader independently.
 
-The [relay fixtures](fixtures/relay/) describe a single observation.
+The [relay fixtures](fixtures/relay/) include a single observation and a
+finite, two-tick recording.
 `driver.json` simulates a Swift Accessibility helper at protocol v1 with
 a SHA-256 pin over the ASCII string `synthetic-swift-ax-helper-v1`.
 Its signature and permission flags are synthetic. An observation expires
 after five seconds and is consumed even on refusal. Tests reject mismatched
 targets, lost focus, protected dialogs and attempts to enable sends.
-No helper, scheduler, device or service runs.
+No external helper, system scheduler, device or service runs.
 
 The test creates an empty private directory containing `local/`, `bus/`
 and a file named `.achan-relay` with the line `achan-relay-fixture/v1`.
-It locks both directories and binds their identities to the root in
-`local/binding.json`. A second session is busy. Replacing the bus breaks
-the binding. The presence of `local/incumbent.running` simulates an active
+It locks both directories and records the canonical location digest,
+inode and creation time of the root and both directories in
+`local/binding.json`. Device numbers are checked within a session.
+The v2 binding survives a device number change between sessions. A v1
+binding must match exactly before upgrade. A replacement, link, damaged
+binding or unavailable creation time blocks the session. Use the original
+directories on a filesystem that reports creation times. A second session
+is busy. The presence of `local/incumbent.running` simulates an active
 old relay. This check needs separate device validation before cutover.
 Before writing to an empty bus the publisher pins the record digest
 in `local/snapshot.sha256`. It can complete missing records of the same
@@ -858,8 +864,126 @@ collector. Two CPython 3.9.6 runs produced the same index and cursor
 `57f790af70802ea576b7b8d1d1bd459c7cd10d70adb63349377388799c892c46`).
 The independent `dedupe.json` records the SHA-256 of the UTF-8 fields
 room name, local HH:MM, sender and text joined by `|`, the original
-sent time and no retries. Multi-cycle scheduling, file recovery and
-operator controls are separate steps.
+sent time and no retries.
+
+### Replay recorded cycles
+
+The CLI role requires macOS and the `relay` feature. Use a separate empty
+fixture for this rehearsal. A single-snapshot pin cannot seed a cycle run.
+
+```sh
+cargo build --locked --offline -p achan-cli --features relay
+copy=$(mktemp -d)
+copy=$(cd "$copy" && pwd -P)
+mkdir "$copy/local" "$copy/bus"
+printf 'achan-relay-fixture/v1\n' > "$copy/.achan-relay"
+cp tests/fixtures/relay/runtime.json "$copy/local/runtime.json"
+target/debug/achan --workspace "$copy" relay kakao doctor --json
+target/debug/achan --workspace "$copy" relay kakao once --json
+target/debug/achan --workspace "$copy" relay kakao run --json
+target/debug/achan --workspace "$copy" relay kakao status --json
+```
+
+`doctor` checks a recorded observation and `status` reads local progress.
+Both leave the fixture unchanged. `once` requests one manual tick and
+`run` consumes the remaining recorded ticks, then exits. Expect two cycles
+and one message. Repeating `run` preserves the single published envelope.
+`pause` and `resume` persist the scheduling setting. While paused, `run`
+only publishes heartbeats. Explicit `once` still collects without resuming
+or claiming a daily or interval slot. Scheduled retry delays neither block
+manual attempts nor change when they succeed or fail. A pending manual
+batch can be retried with `once`. Recover a pending scheduled batch with
+`run` (after `resume` if paused) before manual collection. The lock
+serializes controls and collection. Preflight and publication process
+managed rooms from high to medium to low priority, in configuration
+order within each priority. The heartbeat lists each failing room by
+`slug` and consecutive `count` in `rooms_failing`. A clean read resets
+only that room. Daily retries count once per Korean calendar day. In
+interval mode each distinct tick counts once, including recovery retries.
+A manual attempt changes only the counters for managed rooms with a
+scan. Missing scans still block preflight. CLI health reports only the
+number of failing rooms. If the
+last preflight failed, another unpaused `run` reports the failure until
+a fresh eligible observation succeeds. Use `status` to inspect progress.
+Append later synthetic ticks to exercise more cycles. Send permission in
+the room registry is preserved independently. Sending, file Save and
+operator HTTP access are unavailable.
+
+The recording is bounded to 8 MiB, 32 rooms and 512 increasing Unix
+millisecond ticks. A tick supplies a scan per managed room. Its optional
+`checks_ms` readings advance the injected clock after observation and
+before writes. After the final sample the clock holds steady. A stale
+observation, reversed clock or failed preflight cannot consume a daily
+claim. The schedule accepts `{"mode":"daily","at":"11:40"}` in Korean
+local time or `{"mode":"interval","seconds":60}`. Preflight retries
+back off from one minute to fifteen. Room, schedule or binding changes
+require a separate fixture.
+
+### Commit and recover a recorded cycle
+
+Each scan uses the newest 100 rows. A complete 100-row scan reports
+no gap, even without overlap. Display labels with narrow spaces and
+mixed-case AM/PM retain the same ID. Repeated bubbles get occurrence
+numbers within each day in the window. Expansion keeps the preview ID.
+An exact later date can file that ID again in a separate directory.
+An estimated date shift alone cannot establish another occurrence.
+The checkpoint keeps 200 recent hashes per room, their filing dates,
+high-water times and retry exceptions. A completed scan remembers IDs
+suppressed below the mark. The legacy `local/dedupe.json` mirror keeps
+its original format.
+
+Under the session lock, the relay checks the observations and all
+destinations it plans to publish to. A link, unreadable message or
+conflicting identity at a publication destination stops the attempt
+before it can leave a pending batch. The relay checks the envelope
+schema and field types against the portable reader's requirements.
+The private v2 checkpoint in `local/progress.json` contains message
+bodies while a batch is pending. Keep it with the isolated fixture.
+Use a fresh fixture for this version of the unreleased role.
+
+The checkpoint pins the envelopes, relative destinations, gap flag
+for each managed room and complete success state before publication.
+The relay then writes the registry, immutable messages, dedupe mirror
+and heartbeat. The final atomic checkpoint commits the success state.
+Temporary files stay in their destination directories.
+
+For recovery, keep the same tick, schedule and room bindings. Supply
+fresh, valid observations and retry the interrupted action. The relay
+rechecks the session, targets and clock before writing. It publishes
+the saved batch even if rows have changed or disappeared. Removing a
+clipped row cannot hide the original gap in `truncated_last_cycle`.
+If a destination becomes obstructed after the checkpoint, preserve
+the obstruction separately, restore the correct destination and retry.
+If a previously filed message disappears while a batch is pending,
+restore the original file at its destination and retry. The saved
+observation cannot replace that first capture.
+A paused schedule keeps sending heartbeats locally until resumed.
+
+A readable envelope at the destination with matching full ID, room
+name, slug and sent time is already filed. Its first bytes stay intact
+and its hash returns to the ring. The cumulative `content_differences`
+count in CLI health and status includes observations that differ from
+the first record beyond `captured_at`, including altered text, expansion
+and estimate changes. After eviction, a row below the high-water mark
+is compared once against its own readable, matching envelope. Missing,
+unreadable, linked or foreign files for these suppressed rows are skipped
+without recording a difference or a filing date. New messages in the same
+scan still publish. The saved plan includes the count, so retry does not
+repeat the comparison. Rows still recognized by the 200-hash ring are
+not compared. This count does not indicate which version is correct.
+Message content stays out of diagnostics and the bus heartbeat keeps
+its existing fields.
+
+The relay stages and publishes files relative to the locked local and
+bus directories. Tests replace a parent before staging and before
+publication and check that no bytes reach the replacement directory.
+
+The [cycle tests](../crates/achan-relay-kakao/tests/cycles.rs) use the
+unchanged portable reader and cover lock contention, backoff, pause,
+restart, expired observations and interrupted writes. On macOS also run
+`cargo test --locked --offline -p achan-cli --features relay --test cli relay:: -- --test-threads=2`.
+Physical remounts, a real helper and the dedicated Mac still need
+separate operational verification.
 
 ## Offline Kakao relay copy
 

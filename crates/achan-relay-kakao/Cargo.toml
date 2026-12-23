@@ -16,7 +16,9 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 sha2 = "0.10"
-tempfile.workspace = true
+rustix = { version = "1", features = ["fs"] }
+unicode-normalization = "0.1"
 
 [target.'cfg(unix)'.dev-dependencies]
+tempfile.workspace = true
 achan-core = { path = "../achan-core" }

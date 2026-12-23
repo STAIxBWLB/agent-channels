@@ -9,6 +9,7 @@ dependencies = [
  "achan-core",
  "achan-meeting",
  "achan-ocr",
+ "achan-relay-kakao",
  "achan-sanitize",
  "chrono",
  "clap",
@@ -63,10 +64,12 @@ version = "0.1.2"
 dependencies = [
  "achan-core",
  "chrono",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "unicode-normalization",
 ]
 
 [[package]]
