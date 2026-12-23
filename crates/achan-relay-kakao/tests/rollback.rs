@@ -1740,11 +1740,14 @@ fn gate_repeats_a_takeover_that_met_a_busy_writer() {
     assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Busy));
     assert_eq!(tree(&r.root), before);
     // A running copy that can send does not get away with it.
-    obstruct(&r.root, "running copy", Role::Achan);
-    let result = collect(&r.root, &mut r.manager);
-    assert_eq!(result.err(), Some(Error::Forbidden));
-    r.blocked("sending_on");
-    assert!(r.manager.status(Role::Achan).unwrap().quiet());
+    for sender in ["running copy", "queue"] {
+        r.rewind(&before);
+        obstruct(&r.root, sender, Role::Achan);
+        let result = collect(&r.root, &mut r.manager);
+        assert_eq!(result.err(), Some(Error::Forbidden), "{sender}");
+        r.blocked("sending_on");
+        assert!(r.manager.status(Role::Achan).unwrap().quiet());
+    }
     drop(bus);
 }
 
@@ -2587,28 +2590,36 @@ fn gate_loses_nothing_to_a_failed_read_before_or_during_a_stop() {
     let mode = |path: &Path, bits| {
         fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
     };
-    // The operator's pause is behind an unreadable file when the locks are taken.
-    let (mut r, _) = Command::Rollback.story();
-    run(&r.path("relay"), RelayAction::Pause).unwrap();
-    let path = r.path(PROGRESS);
-    let result = rollback_checked(&r.root, &mut r.manager, &mut |step| {
-        match step {
-            "journal" => mode(&path, 0o000),
-            // Readable again before the copies are compared.
-            "sending_off" => mode(&path, 0o600),
-            _ => {}
+    // Either the operator's pause cannot be read when the locks are taken, or
+    // the gate cannot set its own.
+    for file in [PROGRESS, "relay/local/binding.json"] {
+        let (mut r, _) = Command::Rollback.story();
+        let paused = file == PROGRESS;
+        if paused {
+            run(&r.path("relay"), RelayAction::Pause).unwrap();
         }
-        Ok(())
-    });
-    mode(&path, 0o600);
-    assert_eq!(result.err(), Some(Error::Storage));
-    assert_eq!(r.preview().phase, Phase::RollingBack);
-    rollback(&r.root, &mut r.manager).unwrap();
-    assert_eq!(get(&r.path(CHECKPOINT))["claims"]["paused"], json!(true));
+        let path = r.path(file);
+        let result = rollback_checked(&r.root, &mut r.manager, &mut |step| {
+            match step {
+                "journal" => mode(&path, 0o000),
+                // Readable again before the copies are compared.
+                "sending_off" => mode(&path, 0o600),
+                _ => {}
+            }
+            Ok(())
+        });
+        mode(&path, 0o600);
+        assert_eq!(result.err(), Some(Error::Storage), "{file}");
+        assert_eq!(r.preview().phase, Phase::RollingBack, "{file}");
+        rollback(&r.root, &mut r.manager).unwrap();
+        let saved = get(&r.path(CHECKPOINT));
+        assert_eq!(saved["claims"]["paused"], json!(paused), "{file}");
+    }
 
     // Evidence that cannot be recorded stops nothing.
     let (mut r, _) = Command::Second.story();
-    assert!(takeover_checked(&r.root, &mut r.manager, &mut stop_at("requests_held")).is_err());
+    assert!(takeover_checked(&r.root, &mut r.manager, &mut stop_at("journal")).is_err());
+    assert!(r.manager.status(Role::Legacy).unwrap().running);
     let before = tree(&r.root);
     mode(&r.path(CHECKPOINT), 0o000);
     assert_eq!(
