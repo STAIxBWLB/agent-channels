@@ -272,7 +272,7 @@ impl Session {
         Ok(())
     }
 
-    /// Read-only prerequisites of acquire_import. The old relay may still run.
+    /// Read-only prerequisites of an import. The old relay may still run.
     pub(crate) fn inspect_import(root: &Path) -> Result<()> {
         let root = absolute(root)?;
         existing_or(&root, &observe(&root)?, true)?;
@@ -283,22 +283,49 @@ impl Session {
         Self::acquire_after(root, |_| Ok(())).map(|(session, ())| session)
     }
 
+    /// Continue under locks the caller already holds. They come back with an
+    /// error, so a refused session never opens a gap. An import may bind a
+    /// bus that the old relay filled.
+    pub(crate) fn adopt(
+        root: &Path,
+        locks: [Lock; 2],
+        import: bool,
+    ) -> std::result::Result<Self, (Error, [Lock; 2])> {
+        let ids = || {
+            let root = absolute(root)?;
+            let ids = inspect(&root)?;
+            for (lock, expected) in locks.iter().zip(&ids.runtime[1..]) {
+                if identity(&lock.0.metadata()?) != *expected {
+                    return Err(Error::Binding);
+                }
+            }
+            Ok((root, ids))
+        };
+        let (root, ids) = match ids() {
+            Ok(found) => found,
+            Err(e) => return Err((e, locks)),
+        };
+        let session = Self {
+            local: root.join("local"),
+            bus: root.join("bus"),
+            root,
+            ids,
+            locks,
+        };
+        match session.bind(import, |_| Ok(())) {
+            Ok(()) => Ok(session),
+            Err(e) => Err((e, session.locks)),
+        }
+    }
+
+    pub(crate) fn release(self) -> [Lock; 2] {
+        self.locks
+    }
+
     /// Finish the caller's startup checks under both locks before creating
     /// or upgrading a binding, so a refused start changes no relay state.
     pub(crate) fn acquire_after<T>(
         root: &Path,
-        ready: impl FnOnce(&Self) -> Result<T>,
-    ) -> Result<(Self, T)> {
-        Self::acquire_or(root, false, ready)
-    }
-
-    pub(crate) fn acquire_import(root: &Path) -> Result<Self> {
-        Self::acquire_or(root, true, |_| Ok(())).map(|(session, ())| session)
-    }
-
-    fn acquire_or<T>(
-        root: &Path,
-        import: bool,
         ready: impl FnOnce(&Self) -> Result<T>,
     ) -> Result<(Self, T)> {
         let root = absolute(root)?;
@@ -313,20 +340,25 @@ impl Session {
             ids,
             locks,
         };
-        let prior = session.check_or(import)?;
-        let value = ready(&session)?;
+        let value = session.bind(false, ready)?;
+        Ok((session, value))
+    }
+
+    fn bind<T>(&self, import: bool, ready: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let prior = self.check_or(import)?;
+        let value = ready(self)?;
         if prior != Existing::Current {
-            let file = session.local().join("binding.json");
-            let bytes = binding(&session.ids.persistent)?;
-            session.install(&file, &bytes, prior == Existing::Empty, || {
-                if session.check_or(import)? != prior {
+            let file = self.local().join("binding.json");
+            let bytes = binding(&self.ids.persistent)?;
+            self.install(&file, &bytes, prior == Existing::Empty, || {
+                if self.check_or(import)? != prior {
                     return Err(Error::Binding);
                 }
                 Ok(())
             })?;
         }
-        session.verify_binding()?;
-        Ok((session, value))
+        self.verify_binding()?;
+        Ok(value)
     }
 
     fn check(&self) -> Result<Existing> {

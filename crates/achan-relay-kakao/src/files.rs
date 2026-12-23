@@ -243,6 +243,12 @@ pub(crate) fn import(
         .save(session, guard)
 }
 
+/// The exact bytes that import writes.
+pub(crate) fn sealed(claims: &Value) -> Result<Vec<u8>> {
+    let claims = Claims::deserialize(claims).map_err(|_| Error::Checkpoint)?;
+    encode(&(digest(&claims)?, &claims))
+}
+
 /// The one written form, so equal ledgers compare equal.
 pub(crate) fn normal(claims: &Value) -> Result<Value> {
     let claims = Claims::deserialize(claims).map_err(|_| Error::Checkpoint)?;

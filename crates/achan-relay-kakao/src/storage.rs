@@ -232,6 +232,30 @@ pub(crate) fn fetch(dir: &File, name: &OsStr) -> Result<Option<Vec<u8>>> {
     read_bytes(file, len)
 }
 
+/// Replace one file in an open directory through an exclusive staging file.
+pub(crate) fn place(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
+    let (temp, mut file) = stage(dir)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if !same(&file, &open_file(dir, temp.as_ref())?)? {
+            return Err(Error::Isolation);
+        }
+        regular(dir, name.as_ref())?;
+        publish(dir, &temp, name.as_ref(), false)
+    })();
+    if result.is_err()
+        && open_file(dir, temp.as_ref())
+            .and_then(|f| same(&file, &f))
+            .unwrap_or(false)
+    {
+        let _ = fs::unlinkat(dir, temp.as_str(), AtFlags::empty());
+    }
+    result?;
+    dir.sync_all()?;
+    Ok(())
+}
+
 /// Move one entry between open directories. The caller owns the target.
 pub(crate) fn relocate(from: &File, to: &File, name: &str) -> Result<()> {
     fs::renameat(from, name, to, name).map_err(isolation)?;

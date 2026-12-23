@@ -13,25 +13,53 @@ const FIRST: u64 = 1_768_013_101_000;
 const TAKEOVER: [&str; 8] = [
     "journal",
     "sending_off",
-    "legacy_stopped",
     "requests_held",
-    "checkpoint_pinned",
+    "import_planned",
+    "ledger_imported",
     "imported",
     "achan_started",
     "active",
 ];
-const ROLLBACK: [&str; 10] = [
+const COLLECT: [&str; 4] = ["checked", "resumed", "ran", "recorded"];
+const ROLLBACK: [&str; 9] = [
     "journal",
     "sending_off",
-    "achan_paused",
-    "both_stopped",
     "requests_held",
-    "checkpoint_exported",
+    "export_planned",
+    "exported",
     "verified_off",
     "legacy_started",
     "late_requests_held",
     "rolled_back",
 ];
+
+// Shorthands for the opened root.
+fn hold_checked(root: &Path, taken: &mut impl FnMut() -> Result<()>) -> Result<()> {
+    Root::open(root)?.hold(taken)
+}
+
+fn hold(root: &Path) -> Result<()> {
+    hold_checked(root, &mut || Ok(()))
+}
+
+fn requests(root: &Path, path: &str) -> Result<Vec<String>> {
+    Root::open(root)?.names(path)
+}
+
+fn lock(root: &Path) -> Result<Lock> {
+    Root::open(root)?.lock()
+}
+
+/// The process dies at one step. Nothing after it runs, not even a cleanup.
+fn stop_at(stop: &str) -> impl FnMut(&str) -> Result<()> + '_ {
+    move |step| {
+        if step == stop {
+            Err(Error::Storage)
+        } else {
+            Ok(())
+        }
+    }
+}
 
 struct Rehearsal {
     _dir: tempfile::TempDir,
@@ -166,7 +194,7 @@ impl Rehearsal {
     }
 
     fn sending_off(&self) {
-        assert!(!send_setting(&self.root).unwrap());
+        assert!(!Root::open(&self.root).unwrap().sending().unwrap());
         assert!(!self.manager.status(Role::Legacy).unwrap().sending);
     }
 
@@ -359,7 +387,7 @@ fn rollback_full_sequence_keeps_new_work_and_never_sends() {
     assert_eq!((status.cycles, status.messages), (1, 1));
 
     // Only an explicit call collects. The filed message is not filed again.
-    let health = collect(&r.root, &r.manager).unwrap();
+    let health = collect(&r.root, &mut r.manager).unwrap();
     assert_eq!((health.cycles, health.messages), (2, 2));
     assert_eq!(fs::read(r.path(MESSAGE)).unwrap(), first);
     r.edit(CONFIG, "/send_enabled", json!(true));
@@ -419,7 +447,7 @@ fn rollback_full_sequence_keeps_new_work_and_never_sends() {
     // A second takeover from the returned state files nothing twice.
     let bus = tree(&r.path("relay/bus/messages"));
     takeover(&r.root, &mut r.manager).unwrap();
-    let health = collect(&r.root, &r.manager).unwrap();
+    let health = collect(&r.root, &mut r.manager).unwrap();
     assert_eq!((health.cycles, health.messages), (2, 2));
     assert_eq!(tree(&r.path("relay/bus/messages")), bus);
     assert_eq!(r.manager.sends(), 0);
@@ -427,25 +455,16 @@ fn rollback_full_sequence_keeps_new_work_and_never_sends() {
 
 #[test]
 fn rollback_after_an_interruption_at_any_step_completes_once() {
-    let interrupt = |stop: &'static str| {
-        move |step: &str| {
-            if step == stop {
-                Err(Error::Storage)
-            } else {
-                Ok(())
-            }
-        }
-    };
     for stop in TAKEOVER {
         for resume in [true, false] {
             let mut r = Rehearsal::new();
             r.request("late");
-            let result = takeover_checked(&r.root, &mut r.manager, &mut interrupt(stop));
+            let result = takeover_checked(&r.root, &mut r.manager, &mut stop_at(stop));
             assert_eq!(result.err(), Some(Error::Storage), "{stop}");
             r.one_writer();
             if resume && stop != "active" {
                 takeover(&r.root, &mut r.manager).unwrap();
-                let health = collect(&r.root, &r.manager).unwrap();
+                let health = collect(&r.root, &mut r.manager).unwrap();
                 assert_eq!((health.cycles, health.messages), (2, 2), "{stop}");
             }
             let found = rollback(&r.root, &mut r.manager).unwrap();
@@ -462,10 +481,10 @@ fn rollback_after_an_interruption_at_any_step_completes_once() {
     for stop in ROLLBACK {
         let mut r = Rehearsal::new();
         takeover(&r.root, &mut r.manager).unwrap();
-        collect(&r.root, &r.manager).unwrap();
+        collect(&r.root, &mut r.manager).unwrap();
         r.edit(CONFIG, "/send_enabled", json!(true));
         r.request("late");
-        let result = rollback_checked(&r.root, &mut r.manager, &mut interrupt(stop));
+        let result = rollback_checked(&r.root, &mut r.manager, &mut stop_at(stop));
         assert_eq!(result.err(), Some(Error::Storage), "{stop}");
         r.one_writer();
         r.manager.poll().unwrap();
@@ -506,7 +525,7 @@ fn rollback_holds_state_without_an_exact_old_form() {
             takeover(&r.root, &mut r.manager).err(),
             Some(Error::Conflict)
         );
-        assert_eq!(collect(&r.root, &r.manager).err(), Some(Error::Blocked));
+        assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Blocked));
     };
 
     // Unfinished publication: the clock expires after the batch is pinned.
@@ -520,7 +539,7 @@ fn rollback_holds_state_without_an_exact_old_form() {
         "/ticks/1/checks_ms",
         json!([at, at, at, at + 5000]),
     );
-    assert_eq!(collect(&r.root, &r.manager).err(), Some(Error::Expired));
+    assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Expired));
     hold(&mut r, "unfinished_publication");
 
     // Damaged forward state.
@@ -532,8 +551,9 @@ fn rollback_holds_state_without_an_exact_old_form() {
     // The old checkpoint changed under another hand.
     let mut r = Rehearsal::new();
     takeover(&r.root, &mut r.manager).unwrap();
+    collect(&r.root, &mut r.manager).unwrap();
     r.edit(CHECKPOINT, "/future", json!("newer"));
-    hold(&mut r, "checkpoint_changed");
+    hold(&mut r, "older_checkpoint");
 
     // Rooms changed in the panel have no old form.
     let mut r = Rehearsal::new();
@@ -541,6 +561,7 @@ fn rollback_holds_state_without_an_exact_old_form() {
     let progress = r.path("relay/local/progress.json");
     let mut doc = get(&progress);
     doc[2]["overrides"] = json!({"alpha":"low"});
+    doc[2]["revision"] = json!(1);
     let relay = r.path("relay");
     let mut config = Runtime::load(&relay).unwrap();
     let mut state: Progress = serde_json::from_value(doc[2].clone()).unwrap();
@@ -587,7 +608,7 @@ fn rollback_holds_when_the_newer_state_is_missing_or_replaced() {
         let mut r = Rehearsal::new();
         takeover(&r.root, &mut r.manager).unwrap();
         if collected {
-            collect(&r.root, &r.manager).unwrap();
+            collect(&r.root, &mut r.manager).unwrap();
         }
         fs::remove_file(r.path(progress)).unwrap();
         lost(&mut r, "missing");
@@ -599,7 +620,7 @@ fn rollback_holds_when_the_newer_state_is_missing_or_replaced() {
     rollback(&r.root, &mut r.manager).unwrap();
     let old = fs::read(r.path(progress)).unwrap();
     takeover(&r.root, &mut r.manager).unwrap();
-    collect(&r.root, &r.manager).unwrap();
+    collect(&r.root, &mut r.manager).unwrap();
     let newest = fs::read(r.path(progress)).unwrap();
     fs::write(r.path(progress), old).unwrap();
     lost(&mut r, "earlier round");
@@ -613,30 +634,23 @@ fn rollback_holds_when_the_newer_state_is_missing_or_replaced() {
     let mut r = Rehearsal::new();
     takeover(&r.root, &mut r.manager).unwrap();
     let old = fs::read(r.path(progress)).unwrap();
-    collect(&r.root, &r.manager).unwrap();
+    collect(&r.root, &mut r.manager).unwrap();
     fs::write(r.path(progress), old).unwrap();
     lost(&mut r, "same round");
 }
 
 #[test]
 fn rollback_second_round_trip_survives_an_interruption_at_every_step() {
-    fn stop_at(stop: &str) -> impl FnMut(&str) -> Result<()> + '_ {
-        move |step| {
-            if step == stop {
-                Err(Error::Storage)
-            } else {
-                Ok(())
-            }
-        }
-    }
     let second = || {
         let mut r = Rehearsal::new();
         takeover(&r.root, &mut r.manager).unwrap();
         rollback(&r.root, &mut r.manager).unwrap();
+        // The old relay went on, so the second round needs a new import.
+        r.edit(CHECKPOINT, "/counts/cycles", json!(5));
         r.request("late");
         r
     };
-    // Ten pairs cover all eight takeover and all ten rollback steps.
+    // Nine pairs cover every takeover and every rollback step.
     for (first, last) in TAKEOVER.into_iter().cycle().zip(ROLLBACK) {
         let mut r = second();
         assert!(takeover_checked(&r.root, &mut r.manager, &mut stop_at(first)).is_err());
@@ -644,7 +658,7 @@ fn rollback_second_round_trip_survives_an_interruption_at_every_step() {
         if first != "active" {
             takeover(&r.root, &mut r.manager).unwrap();
         }
-        collect(&r.root, &r.manager).unwrap();
+        collect(&r.root, &mut r.manager).unwrap();
         assert!(rollback_checked(&r.root, &mut r.manager, &mut stop_at(last)).is_err());
         r.one_writer();
         if last != "rolled_back" {
@@ -653,13 +667,13 @@ fn rollback_second_round_trip_survives_an_interruption_at_every_step() {
         assert_eq!(r.preview().phase, Phase::RolledBack, "{first} {last}");
         let rolled = get(&r.path(CHECKPOINT));
         assert_eq!(hashes(&rolled).len(), 2, "{first} {last}");
-        assert_eq!(rolled["counts"]["cycles"], 2, "{first} {last}");
+        assert_eq!(rolled["counts"]["cycles"], 6, "{first} {last}");
         r.manager.poll().unwrap();
         assert_eq!(r.manager.sends(), 0);
         assert_eq!(r.held(), ["late.json"]);
         r.sending_off();
     }
-    // Turning back at once must also work, with or without a new import.
+    // Turning back at once must also work, before and after the import.
     for first in TAKEOVER {
         let mut r = second();
         let before = get(&r.path(CHECKPOINT));
@@ -727,7 +741,7 @@ fn rollback_hold_keeps_a_request_that_is_replaced_while_it_is_taken() {
 fn rollback_waits_for_a_writer_that_still_holds_the_relay() {
     let mut r = Rehearsal::new();
     takeover(&r.root, &mut r.manager).unwrap();
-    collect(&r.root, &r.manager).unwrap();
+    collect(&r.root, &mut r.manager).unwrap();
     let checkpoint = fs::read(r.path(CHECKPOINT)).unwrap();
     let writer = Session::acquire(&r.path("relay")).unwrap();
     for _ in 0..2 {
@@ -740,22 +754,28 @@ fn rollback_waits_for_a_writer_that_still_holds_the_relay() {
         r.blocked("unfinished_rollback");
     }
     drop(writer);
-    let found = rollback(&r.root, &mut r.manager).unwrap();
+    // From the pause on, no other writer can get in.
+    let relay = r.path("relay");
+    let mut owned = Vec::new();
+    let mut watch = |step: &str| {
+        for path in ["local", "bus"] {
+            let dir = File::open(relay.join(path)).unwrap();
+            if Lock::acquire(dir).err() == Some(Error::Busy) {
+                owned.push(step.to_owned());
+            }
+        }
+        Ok(())
+    };
+    let found = rollback_checked(&r.root, &mut r.manager, &mut watch).unwrap();
     assert_eq!(found.phase, Phase::RolledBack);
+    for step in &ROLLBACK[1..] {
+        assert_eq!(owned.iter().filter(|s| s == step).count(), 2, "{step}");
+    }
     assert_eq!(hashes(&get(&r.path(CHECKPOINT))).len(), 2);
 }
 
 #[test]
 fn rollback_never_restarts_without_a_current_checkpoint() {
-    let stop = |at: &'static str| {
-        move |step: &str| {
-            if step == at {
-                Err(Error::Storage)
-            } else {
-                Ok(())
-            }
-        }
-    };
     type Change = fn(&Rehearsal, &[u8]);
     let damage: [(&str, Change); 3] = [
         ("checkpoint", |r, _| {
@@ -774,13 +794,13 @@ fn rollback_never_restarts_without_a_current_checkpoint() {
             let old = fs::read(r.path(CHECKPOINT)).unwrap();
             if exported {
                 takeover(&r.root, &mut r.manager).unwrap();
-                collect(&r.root, &r.manager).unwrap();
-                let mut stop = stop("checkpoint_exported");
+                collect(&r.root, &mut r.manager).unwrap();
+                let mut stop = stop_at("exported");
                 assert!(rollback_checked(&r.root, &mut r.manager, &mut stop).is_err());
             } else if reason == "older_checkpoint" {
                 continue;
             } else {
-                let mut stop = stop("legacy_stopped");
+                let mut stop = stop_at("sending_off");
                 assert!(takeover_checked(&r.root, &mut r.manager, &mut stop).is_err());
             }
             let good = fs::read(r.path(CHECKPOINT)).unwrap();
@@ -796,6 +816,22 @@ fn rollback_never_restarts_without_a_current_checkpoint() {
             assert_eq!(found.phase, Phase::RolledBack, "{reason}");
         }
     }
+}
+
+#[test]
+fn rollback_before_the_import_creates_no_binding() {
+    let mut r = Rehearsal::new();
+    let mut stop = |step: &str| {
+        if step == "requests_held" {
+            Err(Error::Storage)
+        } else {
+            Ok(())
+        }
+    };
+    assert!(takeover_checked(&r.root, &mut r.manager, &mut stop).is_err());
+    let found = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(found.phase, Phase::RolledBack);
+    assert!(!r.path("relay/local/binding.json").exists());
 }
 
 #[test]
@@ -826,7 +862,7 @@ fn rollback_lock_is_released_while_a_copied_descriptor_is_open() {
 fn rollback_repeated_after_the_restart_keeps_what_the_old_relay_did_since() {
     let mut r = Rehearsal::new();
     takeover(&r.root, &mut r.manager).unwrap();
-    collect(&r.root, &r.manager).unwrap();
+    collect(&r.root, &mut r.manager).unwrap();
     let mut stop = |step: &str| {
         if step == "legacy_started" {
             Err(Error::Storage)
@@ -877,7 +913,7 @@ fn rollback_restores_the_newest_deliberate_pause() {
         r.edit(CHECKPOINT, "/claims/paused", json!(paused));
         takeover(&r.root, &mut r.manager).unwrap();
         if collected {
-            collect(&r.root, &r.manager).unwrap();
+            collect(&r.root, &mut r.manager).unwrap();
             run(&r.path("relay"), RelayAction::Pause).unwrap();
         }
         rollback(&r.root, &mut r.manager).unwrap();
@@ -908,16 +944,18 @@ fn rollback_holds_requests_byte_for_byte() {
 fn rollback_from_a_hold_continues_after_reconciliation() {
     let mut r = Rehearsal::new();
     takeover(&r.root, &mut r.manager).unwrap();
-    collect(&r.root, &r.manager).unwrap();
+    collect(&r.root, &mut r.manager).unwrap();
     let saved = fs::read(r.path(CHECKPOINT)).unwrap();
     r.edit(CHECKPOINT, "/future", json!("newer"));
     assert_eq!(
         rollback(&r.root, &mut r.manager).unwrap().phase,
         Phase::Held
     );
+    r.blocked("older_checkpoint");
     fs::write(r.path(CHECKPOINT), saved).unwrap();
     let found = rollback(&r.root, &mut r.manager).unwrap();
     assert_eq!(found.phase, Phase::RolledBack);
+    assert!(r.preview().blockers.is_empty());
     assert_eq!(hashes(&get(&r.path(CHECKPOINT))).len(), 2);
     r.sending_off();
 }
@@ -937,7 +975,7 @@ fn rollback_carries_file_claims_and_never_repeats_a_save() {
     doc["ticks"][1]["scans"][0]["files"] = json!([files[0]]);
     set(&runtime, &doc);
     takeover(&r.root, &mut r.manager).unwrap();
-    assert_eq!(collect(&r.root, &r.manager).unwrap().pending_files, 1);
+    assert_eq!(collect(&r.root, &mut r.manager).unwrap().pending_files, 1);
     // An older ledger would forget the uncertain Save.
     let ledger = r.path("relay/local/file-claims.json");
     let newest = fs::read(&ledger).unwrap();
@@ -950,9 +988,12 @@ fn rollback_carries_file_claims_and_never_repeats_a_save() {
     files::import(&session, &value, &mut || Ok(())).unwrap();
     drop(session);
     // A run without new ticks must not record the older ledger as newest.
-    for _ in 0..2 {
-        assert_eq!(collect(&r.root, &r.manager).err(), Some(Error::Checkpoint));
-    }
+    assert_eq!(
+        collect(&r.root, &mut r.manager).err(),
+        Some(Error::Checkpoint)
+    );
+    r.blocked("forward_state");
+    assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Blocked));
     lost(&mut r, "older ledger");
     fs::write(&ledger, newest).unwrap();
     rollback(&r.root, &mut r.manager).unwrap();
@@ -972,12 +1013,12 @@ fn rollback_carries_file_claims_and_never_repeats_a_save() {
     doc["ticks"].as_array_mut().unwrap().push(third);
     set(&runtime, &doc);
     takeover(&r.root, &mut r.manager).unwrap();
-    assert_eq!(collect(&r.root, &r.manager).unwrap().pending_files, 0);
+    assert_eq!(collect(&r.root, &mut r.manager).unwrap().pending_files, 0);
     let once = fs::read(&manifest).unwrap();
     assert_eq!(once.iter().filter(|b| **b == b'\n').count(), 1);
     rollback(&r.root, &mut r.manager).unwrap();
     takeover(&r.root, &mut r.manager).unwrap();
-    collect(&r.root, &r.manager).unwrap();
+    collect(&r.root, &mut r.manager).unwrap();
     assert_eq!(fs::read(&manifest).unwrap(), once);
     assert_eq!(r.manager.sends(), 0);
 }
@@ -1032,7 +1073,7 @@ fn rollback_steps_are_serialized_and_stay_in_the_marked_root() {
         rollback(&r.root, &mut r.manager).err(),
         Some(Error::Conflict)
     );
-    assert_eq!(collect(&r.root, &r.manager).err(), Some(Error::Blocked));
+    assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Blocked));
     let outside = tempfile::tempdir().unwrap();
     fs::remove_dir(r.path(HELD)).unwrap();
     symlink(outside.path(), r.path(HELD)).unwrap();
@@ -1042,4 +1083,660 @@ fn rollback_steps_are_serialized_and_stay_in_the_marked_root() {
     );
     fs::remove_file(r.path(".achan-rehearsal")).unwrap();
     assert_eq!(FakeManager::open(&r.root).err(), Some(Error::Marker));
+}
+
+// The ownership gate, by class. Each case interrupts one step, changes the
+// evidence or adds a request while nothing runs, and repeats the command.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    /// Older than the last transfer, then older than what was last accepted.
+    OlderCheckpoint,
+    RecentCheckpoint,
+    OlderRelay,
+    Advanced,
+    Missing,
+    Late,
+}
+use Change::*;
+
+const PROGRESS_FILES: [&str; 2] = [PROGRESS, LEDGER];
+
+/// Copies that an earlier point in the same story left behind.
+#[derive(Default)]
+struct Earlier {
+    checkpoint: Vec<u8>,
+    recent: Vec<u8>,
+    relay: [Option<Vec<u8>>; 2],
+}
+
+impl Rehearsal {
+    fn record(&self) -> Option<Evidence> {
+        let journal: Option<Journal> = Root::open(&self.root).unwrap().load(JOURNAL).unwrap();
+        journal.and_then(|j| j.record)
+    }
+
+    fn relay_copy(&self) -> [Option<Vec<u8>>; 2] {
+        PROGRESS_FILES.map(|path| fs::read(self.path(path)).ok())
+    }
+
+    /// Put the files back in place. The directories keep their identity.
+    fn rewind(&mut self, saved: &BTreeMap<PathBuf, Vec<u8>>) {
+        for (path, _) in tree(&self.root).into_iter().rev() {
+            if saved.contains_key(&path) {
+                continue;
+            } else if path.is_dir() {
+                fs::remove_dir(path).unwrap();
+            } else {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        for (path, bytes) in saved.iter().filter(|(path, _)| !path.is_dir()) {
+            fs::write(path, bytes).unwrap();
+        }
+        assert_eq!(&tree(&self.root), saved);
+        self.manager = FakeManager::open(&self.root).unwrap();
+    }
+
+    /// One more recorded minute with one more message.
+    fn add_tick(&self, n: u64) {
+        let path = self.path("relay/local/runtime.json");
+        let mut doc = get(&path);
+        let mut tick = doc["ticks"].as_array().unwrap().last().unwrap().clone();
+        let at = tick["at_ms"].as_u64().unwrap() + 60_000;
+        tick["at_ms"] = json!(at);
+        let scan = &mut tick["scans"][0];
+        scan["scan_id"] = json!(10 + n);
+        scan["observation"]["scan_id"] = json!(10 + n);
+        scan["observation"]["observed_ms"] = json!(at - 100);
+        let mut row = scan["rows"][0].clone();
+        row["text"] = json!(format!("SYNTHETIC_MORE_{n}"));
+        row["sent_at"] = json!(format!("2026-01-10T11:45:{}+09:00", 40 + n));
+        scan["rows"].as_array_mut().unwrap().push(row);
+        doc["ticks"].as_array_mut().unwrap().push(tick);
+        set(&path, &doc);
+    }
+
+    /// An ordinary Resume and Run, outside the rehearsal.
+    fn advance(&self) -> bool {
+        self.add_tick(9);
+        let relay = self.path("relay");
+        run(&relay, RelayAction::Resume).is_ok() && run(&relay, RelayAction::Run).is_ok()
+    }
+
+    /// The old relay collects once more while it owns the bus.
+    fn legacy_works(&self) {
+        let mut doc = get(&self.path(CHECKPOINT));
+        let ring = doc["dedupe"]["rings"]["Fixture A"].as_array_mut().unwrap();
+        ring.push(json!("f".repeat(64)));
+        doc["counts"]["cycles"] = json!(doc["counts"]["cycles"].as_u64().unwrap() + 1);
+        doc["counts"]["messages"] = json!(doc["counts"]["messages"].as_u64().unwrap() + 1);
+        doc["dedupe"]["high_water"]["Fixture A"] = json!("2026-01-10T11:45:35+09:00");
+        set(&self.path(CHECKPOINT), &doc);
+    }
+
+    fn known(&self) -> BTreeSet<String> {
+        let mut all = BTreeSet::new();
+        if let Ok(bytes) = fs::read(self.path(CHECKPOINT)) {
+            all.extend(hashes(&serde_json::from_slice(&bytes).unwrap()));
+        }
+        if let Ok(bytes) = fs::read(self.path(PROGRESS)) {
+            all.extend(hashes(&serde_json::from_slice::<Value>(&bytes).unwrap()[2]));
+        }
+        all
+    }
+
+    /// Returns whether the change was possible at this point.
+    fn change(&self, change: Change, earlier: &Earlier) -> bool {
+        match change {
+            OlderCheckpoint => fs::write(self.path(CHECKPOINT), &earlier.checkpoint).is_ok(),
+            RecentCheckpoint => fs::write(self.path(CHECKPOINT), &earlier.recent).is_ok(),
+            OlderRelay => {
+                if earlier.relay[0].is_none() || !self.path(PROGRESS).exists() {
+                    return false;
+                }
+                for (path, bytes) in PROGRESS_FILES.iter().zip(&earlier.relay) {
+                    match bytes {
+                        Some(bytes) => fs::write(self.path(path), bytes).unwrap(),
+                        None => drop(fs::remove_file(self.path(path))),
+                    }
+                }
+                true
+            }
+            Advanced => self.advance(),
+            Missing => fs::remove_file(self.path(PROGRESS)).is_ok(),
+            Late => {
+                self.request("late");
+                true
+            }
+        }
+    }
+
+    /// The invariant, whatever happened before.
+    fn sound(&mut self, before: Option<Evidence>, context: &str) {
+        self.one_writer();
+        self.manager.poll().unwrap();
+        assert_eq!(self.manager.sends(), 0, "{context}");
+        let after = self.record();
+        if let Some(before) = before {
+            let after = after.as_ref().unwrap();
+            assert!(
+                before.reached(after) || before.pending && !before.behind(after),
+                "the record fell: {context}"
+            );
+        }
+        let running =
+            [Role::Legacy, Role::Achan].map(|role| self.manager.status(role).unwrap().running);
+        let mut config = Runtime::load(&self.path("relay")).unwrap();
+        let used = if running[0] {
+            let (saved, _) = Checkpoint::load(&Root::open(&self.root).unwrap()).unwrap();
+            Evidence::of(&saved, &config).unwrap()
+        } else if running[1] {
+            let state = Progress::load(&self.path("relay"), &mut config).unwrap();
+            let claims = self.path(LEDGER);
+            let claims = state
+                .file_ledger
+                .then(|| files::export(&fs::read(claims).unwrap()).unwrap());
+            Evidence::new(&state, claims.as_ref()).unwrap()
+        } else {
+            let found = self.preview();
+            assert_eq!(found.phase, Phase::Held, "{context}: {found:?}");
+            assert!(!found.compatible);
+            return;
+        };
+        assert!(
+            after.is_none_or(|record| record.reached(&used)),
+            "an owner runs behind the record: {context}"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Command {
+    First,
+    Collect,
+    Rollback,
+    Second,
+}
+
+impl Command {
+    fn steps(self) -> &'static [&'static str] {
+        match self {
+            Self::First | Self::Second => &TAKEOVER,
+            Self::Collect => &COLLECT,
+            Self::Rollback => &ROLLBACK,
+        }
+    }
+
+    fn run(self, r: &mut Rehearsal, step: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
+        match self {
+            Self::First | Self::Second => {
+                takeover_checked(&r.root, &mut r.manager, step).map(|_| ())
+            }
+            Self::Collect => collect_checked(&r.root, &mut r.manager, step).map(|_| ()),
+            Self::Rollback => rollback_checked(&r.root, &mut r.manager, step).map(|_| ()),
+        }
+    }
+
+    /// Everything before this command, and the older copies it leaves.
+    fn story(self) -> (Rehearsal, Earlier) {
+        let mut r = Rehearsal::new();
+        let mut earlier = Earlier {
+            checkpoint: fs::read(r.path(CHECKPOINT)).unwrap(),
+            ..Earlier::default()
+        };
+        // Every story starts from work the old relay has already done, so
+        // that an older checkpoint exists.
+        r.legacy_works();
+        earlier.recent = fs::read(r.path(CHECKPOINT)).unwrap();
+        if self == Self::First {
+            return (r, earlier);
+        }
+        takeover(&r.root, &mut r.manager).unwrap();
+        earlier.relay = r.relay_copy();
+        if self == Self::Collect {
+            return (r, earlier);
+        }
+        r.add_tick(1);
+        collect(&r.root, &mut r.manager).unwrap();
+        if self == Self::Rollback {
+            return (r, earlier);
+        }
+        rollback(&r.root, &mut r.manager).unwrap();
+        // Between the last export and what the preview sees.
+        earlier.recent = fs::read(r.path(CHECKPOINT)).unwrap();
+        let mut doc = get(&r.path(CHECKPOINT));
+        doc["counts"]["cycles"] = json!(9);
+        set(&r.path(CHECKPOINT), &doc);
+        (r, earlier)
+    }
+}
+
+fn every_step(command: Command, changes: &[Change]) {
+    let (mut r, earlier) = command.story();
+    let start = tree(&r.root);
+    for step in command.steps() {
+        for change in changes {
+            let context = format!("{command:?} {step} {change:?}");
+            r.rewind(&start);
+            let stopped = command.run(&mut r, &mut stop_at(step));
+            assert_eq!(stopped.err(), Some(Error::Storage), "{context}");
+            // Until sending is off, the old relay is still the lawful sender.
+            let lawful = command == Command::First && *step == "journal";
+            let known = r.known();
+            let record = r.record();
+            let possible = r.change(*change, &earlier);
+            if !lawful {
+                r.manager.poll().unwrap();
+                assert_eq!(r.manager.sends(), 0, "{context}");
+            }
+            let newest = if *change == Advanced {
+                r.known()
+            } else {
+                known
+            };
+            match *step {
+                // The command had finished. The next change of owner decides.
+                "active" => drop(rollback(&r.root, &mut r.manager)),
+                "rolled_back" => {
+                    let next = takeover(&r.root, &mut r.manager);
+                    if *change == OlderCheckpoint {
+                        assert_eq!(next.err(), Some(Error::Blocked), "{context}");
+                        r.blocked("older_checkpoint");
+                        continue;
+                    }
+                }
+                _ => drop(command.run(&mut r, &mut |_| Ok(()))),
+            }
+            r.sound(record, &context);
+            r.sending_off();
+            let phase = r.preview().phase;
+            if *change == Late || !possible {
+                assert_ne!(phase, Phase::Held, "{context}: {:?}", r.preview());
+            }
+            if phase != Phase::Held {
+                assert!(r.known().is_superset(&newest), "lost work: {context}");
+            }
+            if *change == Late && r.held().is_empty() {
+                // It arrived after the last pass and must simply stay put.
+                assert_eq!(r.preview().requests_pending, 1, "{context}");
+            }
+        }
+    }
+}
+
+const ALL: [Change; 6] = [
+    OlderCheckpoint,
+    RecentCheckpoint,
+    OlderRelay,
+    Advanced,
+    Missing,
+    Late,
+];
+
+#[test]
+fn gate_takeover_survives_any_change_at_any_step() {
+    every_step(Command::First, &[OlderCheckpoint, Advanced, Missing, Late]);
+}
+
+#[test]
+fn gate_collect_survives_any_change_at_any_step() {
+    every_step(Command::Collect, &ALL);
+}
+
+#[test]
+fn gate_rollback_survives_any_change_at_any_step() {
+    let changes = [OlderCheckpoint, OlderRelay, Advanced, Missing, Late];
+    every_step(Command::Rollback, &changes);
+}
+
+#[test]
+fn gate_second_takeover_survives_any_change_at_any_step() {
+    every_step(Command::Second, &ALL);
+}
+
+/// What one lost copy must lead to, stated exactly.
+#[test]
+fn gate_names_the_evidence_that_went_back() {
+    let held = |r: &mut Rehearsal, reason: &str| {
+        assert_eq!(r.preview().phase, Phase::Held, "{reason}");
+        r.blocked(reason);
+        for role in [Role::Legacy, Role::Achan] {
+            assert!(r.manager.status(role).unwrap().quiet());
+        }
+    };
+    // Older than the last export. The preview already refuses it.
+    let (mut r, earlier) = Command::Second.story();
+    r.change(OlderCheckpoint, &earlier);
+    r.blocked("older_checkpoint");
+    let before = tree(&r.root);
+    assert_eq!(
+        takeover(&r.root, &mut r.manager).err(),
+        Some(Error::Blocked)
+    );
+    assert_eq!(tree(&r.root), before);
+
+    // Still the last export, but older than what the preview accepted.
+    let (mut r, earlier) = Command::Second.story();
+    let recent = r.path(CHECKPOINT);
+    let mut swap = |step: &str| {
+        if step == "journal" {
+            fs::write(&recent, &earlier.recent).unwrap();
+        }
+        Ok(())
+    };
+    takeover_checked(&r.root, &mut r.manager, &mut swap).unwrap();
+    held(&mut r, "older_checkpoint");
+
+    // Both copies look like the last transfer, but the record is newer.
+    let (mut r, earlier) = Command::Rollback.story();
+    r.change(OlderRelay, &earlier);
+    rollback(&r.root, &mut r.manager).unwrap();
+    held(&mut r, "forward_state");
+
+    // Equal counters with other content cannot be ordered.
+    let (mut r, _) = Command::Second.story();
+    let mut doc = get(&r.path(CHECKPOINT));
+    takeover(&r.root, &mut r.manager).unwrap();
+    rollback(&r.root, &mut r.manager).unwrap();
+    doc["counts"]["messages"] = json!(1);
+    set(&r.path(CHECKPOINT), &doc);
+    r.blocked("older_checkpoint");
+
+    // A newer counter with an older message mark is behind as well.
+    let (r, _) = Command::Second.story();
+    r.edit(
+        CHECKPOINT,
+        "/dedupe/high_water/Fixture A",
+        json!("2026-01-10T11:40:00+09:00"),
+    );
+    r.edit(CHECKPOINT, "/counts/cycles", json!(20));
+    r.blocked("older_checkpoint");
+
+    // A collection on older evidence stops the owner as well.
+    let (mut r, earlier) = Command::Rollback.story();
+    r.change(OlderRelay, &earlier);
+    let bus = tree(&r.path("relay/bus/messages"));
+    assert_eq!(
+        collect(&r.root, &mut r.manager).err(),
+        Some(Error::Checkpoint)
+    );
+    held(&mut r, "forward_state");
+    assert_eq!(tree(&r.path("relay/bus/messages")), bus);
+
+    // The run published a cycle that its state no longer has.
+    let (mut r, earlier) = Command::Collect.story();
+    assert!(collect_checked(&r.root, &mut r.manager, &mut stop_at("ran")).is_err());
+    r.change(OlderRelay, &earlier);
+    rollback(&r.root, &mut r.manager).unwrap();
+    held(&mut r, "forward_state");
+
+    // Both copies went on after the last transfer.
+    let (mut r, _) = Command::Rollback.story();
+    r.edit(CHECKPOINT, "/counts/cycles", json!(9));
+    let tick = get(&r.path(PROGRESS))[2]["last_tick_ms"].clone();
+    r.edit(CHECKPOINT, "/last_tick_ms", tick);
+    r.edit(
+        CHECKPOINT,
+        "/dedupe/high_water/Fixture A",
+        json!("2026-01-10T11:50:00+09:00"),
+    );
+    rollback(&r.root, &mut r.manager).unwrap();
+    held(&mut r, "checkpoint_changed");
+}
+
+#[test]
+fn gate_exports_again_when_the_relay_went_on_after_the_export() {
+    for step in ["exported", "verified_off"] {
+        let (mut r, _) = Command::Rollback.story();
+        assert!(rollback_checked(&r.root, &mut r.manager, &mut stop_at(step)).is_err());
+        assert!(r.advance());
+        let newest = r.known();
+        let found = rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(found.phase, Phase::RolledBack, "{step}");
+        assert!(hashes(&get(&r.path(CHECKPOINT))).is_superset(&newest));
+    }
+}
+
+#[test]
+fn gate_does_not_take_a_pause_or_a_heartbeat_for_new_evidence() {
+    // The old relay went on. Achan only paused, resumed and beat.
+    let (mut r, _) = Command::Second.story();
+    let relay = r.path("relay");
+    halt(&mut r.manager, Role::Legacy).unwrap();
+    run(&relay, RelayAction::Resume).unwrap();
+    run(&relay, RelayAction::Pause).unwrap();
+    r.add_tick(3);
+    run(&relay, RelayAction::Run).unwrap();
+    assert!(r.preview().compatible, "{:?}", r.preview());
+    takeover(&r.root, &mut r.manager).unwrap();
+    assert_eq!(run(&relay, RelayAction::Status).unwrap().cycles, 9);
+}
+
+/// Fails at one point, once, as a manager would.
+struct Failing {
+    inner: FakeManager,
+    at: &'static str,
+    role: Role,
+    started: bool,
+}
+
+impl Failing {
+    fn hit(&self, at: &str, role: Role) -> bool {
+        self.at == at && self.role == role
+    }
+}
+
+impl ServiceManager for Failing {
+    fn root(&self) -> &Path {
+        self.inner.root()
+    }
+
+    fn status(&self, role: Role) -> Result<Status> {
+        if self.started && self.hit("status", role) {
+            return Err(Error::Driver);
+        }
+        self.inner.status(role)
+    }
+
+    fn unload(&mut self, role: Role) -> Result<()> {
+        self.inner.unload(role)
+    }
+
+    fn stop(&mut self, role: Role) -> Result<()> {
+        if self.hit("stop", role) {
+            return Err(Error::Driver);
+        }
+        let result = self.inner.stop(role);
+        // The cleanup fails too, after the start has failed.
+        if self.started && self.at == "cleanup" {
+            return Err(Error::Untrusted);
+        }
+        result
+    }
+
+    fn start(&mut self, role: Role) -> Result<()> {
+        if self.hit("before", role) {
+            self.started = true;
+            return Err(Error::Driver);
+        }
+        self.inner.start(role)?;
+        self.started = true;
+        let root = self.inner.root.path.clone();
+        if self.role != role {
+            return Ok(());
+        }
+        match self.at {
+            "after" | "cleanup" => return Err(Error::Driver),
+            "setting" => fs::write(root.join(CONFIG), b"{").unwrap(),
+            // The evidence is gone right after a start that succeeded.
+            "evidence" if role == Role::Achan => fs::remove_file(root.join(PROGRESS)).unwrap(),
+            "evidence" => fs::remove_file(root.join(CHECKPOINT)).unwrap(),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn gate_stops_both_and_holds_after_any_failed_start() {
+    for role in [Role::Achan, Role::Legacy] {
+        for (at, error) in [
+            ("before", Error::Driver),
+            ("after", Error::Driver),
+            ("cleanup", Error::Driver),
+            ("status", Error::Driver),
+            ("setting", Error::Checkpoint),
+            ("evidence", Error::Checkpoint),
+        ] {
+            let (mut r, _) = if role == Role::Achan {
+                Command::First.story()
+            } else {
+                Command::Rollback.story()
+            };
+            r.request("late");
+            let mut manager = Failing {
+                inner: FakeManager::open(&r.root).unwrap(),
+                at,
+                role,
+                started: false,
+            };
+            let failed = if role == Role::Achan {
+                takeover(&r.root, &mut manager)
+            } else {
+                rollback(&r.root, &mut manager)
+            };
+            assert_eq!(failed.err(), Some(error), "{role:?} {at}");
+            for role in [Role::Legacy, Role::Achan] {
+                assert!(!r.manager.status(role).unwrap().running, "{role:?} {at}");
+            }
+            r.request("later");
+            r.manager.poll().unwrap();
+            assert_eq!(r.manager.sends() + manager.inner.sends(), 0);
+            let found = r.preview();
+            assert_eq!(found.phase, Phase::Held, "{role:?} {at}");
+            assert!(!found.compatible);
+        }
+    }
+}
+
+#[test]
+fn gate_forces_sending_off_even_when_a_stop_fails() {
+    let mut r = Rehearsal::new();
+    let mut manager = Failing {
+        inner: FakeManager::open(&r.root).unwrap(),
+        at: "stop",
+        role: Role::Legacy,
+        started: false,
+    };
+    let mut steps = Vec::new();
+    let result = takeover_checked(&r.root, &mut manager, &mut |step| {
+        steps.push(step.to_owned());
+        Ok(())
+    });
+    assert_eq!(result.err(), Some(Error::Driver));
+    assert!(!Root::open(&r.root).unwrap().sending().unwrap());
+    // The running copy may still send, so the step was never reached.
+    assert_eq!(steps, ["journal"]);
+    // With a working manager the same command finishes.
+    r.request("late");
+    takeover(&r.root, &mut r.manager).unwrap();
+    assert_eq!(r.manager.sends(), 0);
+}
+
+#[test]
+fn gate_repeats_a_takeover_that_met_a_busy_writer() {
+    let (mut r, _) = Command::Second.story();
+    let bus = Lock::acquire(File::open(r.path("relay/bus")).unwrap()).unwrap();
+    assert_eq!(takeover(&r.root, &mut r.manager).err(), Some(Error::Busy));
+    assert_eq!(r.preview().phase, Phase::TakingOver);
+    for role in [Role::Legacy, Role::Achan] {
+        assert!(r.manager.status(role).unwrap().quiet());
+    }
+    r.sending_off();
+    drop(bus);
+    let found = takeover(&r.root, &mut r.manager).unwrap();
+    assert_eq!(found.phase, Phase::Active);
+
+    // A collection that meets one changes nothing.
+    let bus = Lock::acquire(File::open(r.path("relay/bus")).unwrap()).unwrap();
+    let before = tree(&r.root);
+    assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Busy));
+    assert_eq!(tree(&r.root), before);
+    drop(bus);
+}
+
+#[test]
+fn gate_refuses_a_manager_for_another_root() {
+    let r = Rehearsal::new();
+    let mut other = Rehearsal::new();
+    let before = (tree(&r.root), tree(&other.root));
+    let refused = Some(Error::Isolation);
+    assert_eq!(preview(&r.root, &other.manager).err(), refused);
+    assert_eq!(takeover(&r.root, &mut other.manager).err(), refused);
+    assert_eq!(collect(&r.root, &mut other.manager).err(), refused);
+    assert_eq!(rollback(&r.root, &mut other.manager).err(), refused);
+    assert_eq!((tree(&r.root), tree(&other.root)), before);
+}
+
+#[test]
+fn gate_never_writes_through_a_link() {
+    for linked in [JOURNAL, CONFIG, SERVICES, CHECKPOINT] {
+        let mut r = Rehearsal::new();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target");
+        let path = r.path(linked);
+        if path.exists() {
+            fs::rename(&path, &target).unwrap();
+        } else {
+            fs::write(&target, b"outside").unwrap();
+        }
+        symlink(&target, &path).unwrap();
+        let before = fs::read(&target).unwrap();
+        assert!(takeover(&r.root, &mut r.manager).is_err(), "{linked}");
+        assert_eq!(fs::read(&target).unwrap(), before, "{linked}");
+    }
+    // A link that appears under a staging name is never opened or followed.
+    let r = Rehearsal::new();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("target");
+    fs::write(&target, b"outside").unwrap();
+    let old_name = r.path("legacy/config.rehearsal-tmp");
+    symlink(&target, &old_name).unwrap();
+    Root::open(&r.root).unwrap().force_off().unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"outside");
+    // Below the root no path is opened by name.
+    let source = include_str!("../src/rollback.rs");
+    let code = source.split("#[cfg(test)]").next().unwrap();
+    for call in ["fs::", "File::create", "symlink_metadata", ".join("] {
+        let lines: Vec<_> = code
+            .lines()
+            .filter(|l| l.contains(call) && !l.trim_start().starts_with("//"))
+            .filter(|l| !l.contains("std::{fs::File"))
+            .filter(|l| !l.contains(r#"self.path.join("relay")"#))
+            .filter(|l| !l.contains(r#"session.local().join("dedupe.json")"#))
+            .collect();
+        assert!(lines.is_empty(), "{call}: {lines:?}");
+    }
+}
+
+#[test]
+fn gate_done_file_must_match_its_request() {
+    let r = Rehearsal::new();
+    assert_eq!(r.preview().sends_uncertain, 1);
+    let done = r.path(DONE).join("maybe.json");
+    for wrong in [
+        json!({}),
+        json!({"schema":"kakao-send/v1","id":"other"}),
+        json!({"schema":"other","id":"maybe"}),
+    ] {
+        set(&done, &wrong);
+        r.blocked("send_evidence");
+        assert_eq!(r.preview().sends_uncertain, 1);
+    }
+    fs::write(&done, b"").unwrap();
+    r.blocked("send_evidence");
+    set(&done, &json!({"schema":"kakao-send/v1","id":"maybe"}));
+    assert_eq!(r.preview().sends_uncertain, 0);
+    assert!(r.preview().compatible);
 }
