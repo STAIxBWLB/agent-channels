@@ -160,6 +160,22 @@ fn recorded(result: read::Result<read::Report>, report: &mut Report) -> (Value, 
             source["added"],
             source["error"].as_str().unwrap_or("ok"),
         ));
+        // The intake above is committed, so this never changes the outcome.
+        if let Some(cause) = source["cleanup"].as_str() {
+            let advice = match cause {
+                "unsafe" => {
+                    "Remove unknown files and links from this source's receipt history folder."
+                }
+                "storage" => "Check this copy's free space and permissions.",
+                _ => "Restore this source's verified checkpoint, history and artifacts together.",
+            };
+            report.note(
+                &format!(
+                    "Records are saved. Old receipt history was not cleaned up ({cause}). {advice} The next changed collection retries."
+                ),
+                None,
+            );
+        }
         for handle in source["handles"]
             .as_array()
             .into_iter()

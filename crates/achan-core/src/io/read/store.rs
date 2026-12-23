@@ -190,12 +190,9 @@ impl Pages {
         locked_at: SystemTime,
     ) -> Result<usize> {
         use std::fs;
-        // The cache was populated before publication and cannot attest to
-        // files on disk after an interruption or an external restore.
-        self.cache.borrow_mut().clear();
-        let roots = [committed, previous.unwrap_or(committed)];
-        let live = self.reachable(&roots)?;
-        let mut obsolete = Vec::new();
+        // Names and types alone can block a sweep. Check them all before
+        // paying for a page read, as a blocked sweep repeats on every change.
+        let mut pages = Vec::new();
         let mut temps = Vec::new();
         for entry in fs::read_dir(&self.dir).map_err(|_| Error::Storage)? {
             let entry = entry.map_err(|_| Error::Storage)?;
@@ -214,15 +211,20 @@ impl Pages {
                 }
                 return Err(Error::Unsafe);
             }
-            if live.contains(&hash) {
-                continue;
-            }
+            pages.push(hash);
+        }
+        // The cache was populated before publication and cannot attest to
+        // files on disk after an interruption or an external restore.
+        self.cache.borrow_mut().clear();
+        let roots = [committed, previous.unwrap_or(committed)];
+        let live = self.reachable(&roots)?;
+        pages.retain(|hash| !live.contains(hash));
+        for hash in &pages {
             // A digest-shaped filename alone never proves ownership.
-            let page = self.read(&hash)?;
-            if sha(&encoded(page.as_ref())?) != hash {
+            let page = self.read(hash)?;
+            if sha(&encoded(page.as_ref())?) != *hash {
                 return Err(Error::Conflict);
             }
-            obsolete.push(hash);
         }
         for name in &temps {
             let path = self.dir.join(name);
@@ -233,14 +235,14 @@ impl Pages {
             }
             fs::remove_file(path).map_err(|_| Error::Storage)?;
         }
-        for hash in &obsolete {
+        for hash in &pages {
             let path = self.dir.join(hash);
             if sha(&compare::read(&path)?) != *hash {
                 return Err(Error::Digest);
             }
             fs::remove_file(path).map_err(|_| Error::Storage)?;
         }
-        if !obsolete.is_empty() || !temps.is_empty() {
+        if !pages.is_empty() || !temps.is_empty() {
             crate::import::sync_dir(&self.dir).map_err(|_| Error::Storage)?;
         }
         Ok(live.len())
@@ -723,6 +725,7 @@ impl Batch {
             handles: self.handles.clone(),
             added,
             error: None,
+            cleanup: None,
         }
     }
 
@@ -868,20 +871,22 @@ impl Batch {
             // within this scope and must never make the caller retry intake.
             // Keep the durable checkpoint due until both trees and the
             // directory have been verified and cleanup has finished.
-            if let Ok(live) = state.pages.prune(previous.as_deref(), root, locked_at)
-                && live >= 64
-            {
-                state.sweep_in = Some((live as u64 / 64).min(MAX_SWEEP_SKIP));
-                state.checksum.clear();
-                state.checksum = compare::digest(&state);
-                if let Ok(rearmed) = encoded(&state) {
-                    let _ = compare::publish_bytes(&checkpoint, &rearmed, || {
-                        if compare::read(&checkpoint)? != bytes {
-                            return Err(compare::Failure::Stale);
-                        }
-                        Ok(())
-                    });
+            match state.pages.prune(previous.as_deref(), root, locked_at) {
+                Err(error) => report.cleanup = Some(error),
+                Ok(live) if live >= 64 => {
+                    state.sweep_in = Some((live as u64 / 64).min(MAX_SWEEP_SKIP));
+                    state.checksum.clear();
+                    state.checksum = compare::digest(&state);
+                    if let Ok(rearmed) = encoded(&state) {
+                        let _ = compare::publish_bytes(&checkpoint, &rearmed, || {
+                            if compare::read(&checkpoint)? != bytes {
+                                return Err(compare::Failure::Stale);
+                            }
+                            Ok(())
+                        });
+                    }
                 }
+                Ok(_) => {}
             }
         }
         Ok(report)
@@ -1214,6 +1219,34 @@ mod history_tests {
             assert!(tasks(root, true).ok);
             assert!(!old.exists() && committed.exists(), "blocked={blocked}");
         }
+    }
+
+    #[test]
+    fn read_blocked_sweep_is_cheap_and_reported() {
+        let tmp = fixture_for("tasks.list");
+        let root = tmp.path();
+        let (session, scope) = large_history(root);
+        let state = Progress::load(&session, &scope, true).unwrap();
+        let old = state.pages.dir.join(state.history.unwrap());
+        let pages = fs::read_dir(&state.pages.dir).unwrap().count();
+        assert!(pages > 256);
+        let unknown = state.pages.dir.join(".DS_Store");
+        fs::write(&unknown, "synthetic").unwrap();
+        for status in ["completed", "archived"] {
+            change_task_status(root, status);
+            PAGE_READS.set(0);
+            let report = tasks(root, true);
+            let reads = PAGE_READS.get();
+            assert!(report.ok && report.error.is_none());
+            assert_eq!(report.sources[0].cleanup, Some(Error::Unsafe));
+            assert!(reads < 32, "{reads} page reads for {pages} files");
+            assert!(old.exists() && unknown.exists());
+        }
+        fs::remove_file(unknown).unwrap();
+        change_task_status(root, "reopened");
+        let report = tasks(root, true);
+        assert!(report.ok && report.sources[0].cleanup.is_none());
+        assert!(!old.exists());
     }
 
     #[test]
