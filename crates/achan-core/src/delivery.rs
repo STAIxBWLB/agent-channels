@@ -1,5 +1,6 @@
 //! Local preparation and simulated dispatch only. The operator policy and
 //! human signer registry are outside the request and approval drop directories.
+pub mod queue;
 use crate::{
     RequestError, Workspace,
     import::sync_dir,
@@ -25,6 +26,9 @@ const APPROVAL_NAMESPACE: &str = "achan-delivery-approval";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryError {
+    Pending,
+    InvalidResult,
+    MismatchedResult,
     InvalidInput,
     InvalidPolicy,
     Unsupported,
@@ -36,6 +40,7 @@ pub enum DeliveryError {
     InvalidApproval,
     Expired,
     QuietHours,
+    QuietNotification,
     Deferred,
     NotificationDeferred,
     Rejected,
@@ -53,7 +58,7 @@ pub enum Outcome {
     Replayed,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     schema: String,
@@ -122,6 +127,8 @@ struct Delivery {
     policy_hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<Plan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_id: Option<String>,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -179,7 +186,11 @@ fn minute(s: &str) -> Result<i32> {
 
 impl Policy {
     fn load(root: &Path) -> Result<Self> {
-        let bytes = read(&root.join("operator/delivery.json"), InvalidPolicy)?;
+        Self::local(&root.join("operator"))
+    }
+
+    fn local(dir: &Path) -> Result<Self> {
+        let bytes = read(&dir.join("delivery.json"), InvalidPolicy)?;
         let policy: Self = decode(&bytes, InvalidPolicy)?;
         if !matches!(
             (policy.schema.as_str(), &policy.rules),
@@ -264,7 +275,10 @@ fn attachments(dir: &Path, names: Vec<String>, inspect: Inspector) -> Result<Vec
 impl Delivery {
     fn load(dir: &Path, name: &str, policy: &Policy, inspect: Inspector) -> Result<Self> {
         let bytes = read(&dir.join("requests").join(name), InvalidInput)?;
-        let r: Request = decode(&bytes, InvalidInput)?;
+        Self::from_request(dir, decode(&bytes, InvalidInput)?, policy, inspect)
+    }
+
+    fn from_request(dir: &Path, r: Request, policy: &Policy, inspect: Inspector) -> Result<Self> {
         if r.schema != "achan-delivery/v1"
             || !valid(&r.operation_id)
             || !valid(&r.account)
@@ -286,6 +300,7 @@ impl Delivery {
                 return Err(InvalidPolicy);
             }
             let plan = rule.plan(&r.provider, &r.account, &r.action, &r.recipients)?;
+            // In v2 required_cc applies only to mail. Every other adapter forbids CC.
             match plan.adapter {
                 Adapter::Mail if r.cc != policy.required_cc => return Err(MissingCc),
                 Adapter::Mail => {}
@@ -311,6 +326,7 @@ impl Delivery {
         Ok(Self {
             schema: "achan-prepared/v1",
             plan,
+            queue_id: None,
             operation_id: r.operation_id,
             provider: r.provider,
             account: r.account,
@@ -523,18 +539,21 @@ fn run(
         .map_err(|_| Held)?;
     let dir = root.join("delivery");
     let policy = Policy::load(&root)?;
-    let delivery = Delivery::load(&dir, name, &policy, inspect)?;
-    let fingerprint = digest(&encode(&json!(delivery))?);
-    let prepared = encode(&json!({"fingerprint":fingerprint, "delivery":delivery}))?;
-    if prepared.len() as u64 > LIMIT {
-        return Err(InvalidInput);
-    }
+    let mut delivery = Delivery::load(&dir, name, &policy, inspect)?;
     let state = dir.join("state").join(format!(
         "{:x}",
         Sha256::digest(delivery.operation_id.as_bytes())
     ));
     check_path(&state).map_err(|_| Held)?;
     let plan = state.join("prepared.json");
+    if delivery.plan.as_ref().is_some_and(|p| p.verified_queue) {
+        delivery.queue_id = Some(queue::prepared_id(&plan)?);
+    }
+    let fingerprint = digest(&encode(&json!(delivery))?);
+    let prepared = encode(&json!({"fingerprint":fingerprint, "delivery":delivery}))?;
+    if prepared.len() as u64 > LIMIT {
+        return Err(InvalidInput);
+    }
     if present(&plan)? {
         if read(&plan, Held)? != prepared {
             return Err(Changed);
@@ -549,7 +568,9 @@ fn run(
             return Err(NotPrepared);
         }
     }
-    let outcome = if send {
+    let outcome = if send && let Some(id) = delivery.queue_id.as_deref() {
+        queue::publish_or_reconcile(&root, name, &state, id, &fingerprint, clock)?
+    } else if send {
         // Replay is resolved from the committed evidence even if approval files
         // have since been removed. Only a new attempt needs a fresh signature.
         dispatch(
@@ -575,7 +596,7 @@ fn run(
                             .as_ref()
                             .is_some_and(|p| p.adapter == Adapter::Notification) =>
                     {
-                        Err(NotificationDeferred)
+                        Err(QuietNotification)
                     }
                     other => other,
                 }
@@ -647,6 +668,7 @@ mod tests {
             policy_revision: "one".into(),
             policy_hash: digest(b"policy"),
             plan: None,
+            queue_id: None,
         }
     }
 

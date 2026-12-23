@@ -35,6 +35,8 @@ pub(crate) struct Rule {
     owner: Owner,
     handoff: bool,
     owner_target: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    verified_queue: bool,
     response: Response,
 }
 
@@ -52,6 +54,8 @@ pub(crate) enum Adapter {
 #[derive(Serialize, Debug, PartialEq)]
 pub(crate) struct Plan {
     pub adapter: Adapter,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub verified_queue: bool,
     pub response: Response,
 }
 
@@ -141,7 +145,13 @@ impl Rule {
         {
             return Err(Unsupported);
         }
+        if self.verified_queue
+            && (provider != Kakao || adapter != Text || self.response != Response::Success)
+        {
+            return Err(Unsupported);
+        }
         Ok(Plan {
+            verified_queue: self.verified_queue,
             adapter,
             response: self.response,
         })
@@ -191,6 +201,7 @@ mod tests {
                     },
                     handoff: managed,
                     scopes: op.required_scopes.iter().map(|s| s.to_string()).collect(),
+                    verified_queue: false,
                     owner_target: (op.name == "bot.notify").then(|| "target".into()),
                     response: Response::Success,
                 };

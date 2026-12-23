@@ -18,6 +18,8 @@ use std::{
 
 #[path = "operator.rs"]
 mod operator;
+#[path = "queue.rs"]
+pub(crate) mod queue;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelayAction {

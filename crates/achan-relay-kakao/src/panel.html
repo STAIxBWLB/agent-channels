@@ -22,7 +22,7 @@
 <body>
 <main>
   <h1>Kakao collection</h1>
-  <p>Local synthetic replay only. Sending is disabled.</p>
+  <p>Local synthetic replay only. Live sending is disabled.</p>
   <div class="row">
     <label for="token">Fixture token</label>
     <input id="token" type="password" autocomplete="off" required>
@@ -39,6 +39,16 @@
         <button id="run">Run scheduled cycles</button>
         <button id="scan">Scan rooms</button>
       </div>
+    </section>
+    <section>
+      <h2>Test a queued request</h2>
+      <p>Use an existing synthetic request. This check cannot grant approval or confirm delivery.</p>
+      <div class="row">
+        <label for="queueId">Request UUID</label>
+        <input id="queueId" type="text" maxlength="36" autocomplete="off" spellcheck="false">
+        <button id="testSend">Run queue test</button>
+      </div>
+      <p id="queueResult" role="status"></p>
     </section>
     <section>
       <h2>Rooms</h2>
@@ -128,6 +138,10 @@ async function request(action, fields = {}) {
       throw new Error();
     }
     if (!/^[a-f0-9]{64}$/.test(data.revision)) throw new Error();
+    if (action === 'test_send') {
+      if (!['pending', 'held', 'refused', 'recorded', 'published'].includes(data.queue)) throw new Error();
+      byId('queueResult').textContent = 'Synthetic queue status: ' + data.queue;
+    }
     revision = data.revision;
     render(data);
     byId('notice').textContent = action === 'scan'
@@ -149,8 +163,21 @@ token.oninput = () => {
   revision = null;
   scanned.clear();
   byId('registered').textContent = '';
+  byId('queueId').value = '';
+  byId('queueResult').textContent = '';
   byId('controls').hidden = true;
   byId('notice').textContent = 'Refresh status to continue.';
+};
+byId('testSend').onclick = () => {
+  if (busy || revision === null) return;
+  const id = byId('queueId').value;
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) {
+    byId('queueResult').textContent = 'Enter a lowercase version 4 UUID.';
+    return;
+  }
+  byId('queueResult').textContent = '';
+  byId('queueId').value = '';
+  return request('test_send', {id});
 };
 byId('refresh').onclick = () => request('status');
 byId('once').onclick = () => request('once');
