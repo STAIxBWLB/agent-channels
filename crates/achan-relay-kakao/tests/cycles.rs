@@ -262,7 +262,23 @@ enum Recapture {
     Estimated,
 }
 
+#[test]
+fn evicted_recaptures_below_high_water_still_report_differences() {
+    for case in [
+        Recapture::Same,
+        Recapture::LateExpansion,
+        Recapture::Estimated,
+        Recapture::Altered,
+    ] {
+        replay_recapture(case, true);
+    }
+}
+
 fn check_recapture(case: Recapture) {
+    replay_recapture(case, false);
+}
+
+fn replay_recapture(case: Recapture, advance: bool) {
     let (_tmp, root) = setup();
     let mut data = read(&root, INPUT);
     let preview = matches!(case, Recapture::LateExpansion | Recapture::FailedExpansion);
@@ -286,6 +302,9 @@ fn check_recapture(case: Recapture) {
                     .map(|i| {
                         let mut other = row.clone();
                         other["text"] = json!(format!("fixture-{n}-{i}"));
+                        if advance && n == 2 && i == count - 1 {
+                            other["sent_at"] = json!("2026-01-10T11:41:00+09:00");
+                        }
                         other
                     })
                     .collect(),

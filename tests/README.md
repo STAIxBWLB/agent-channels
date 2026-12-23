@@ -957,9 +957,15 @@ name, slug and sent time is already filed. Its first bytes stay intact
 and its hash returns to the ring. The cumulative `content_differences`
 count in CLI health and status includes observations that differ from
 the first record beyond `captured_at`, including altered text, expansion
-and estimate changes. This count does not indicate which version is
+and estimate changes. After eviction, a row below the high-water mark
+still contributes to this count if its envelope exists. Missing older
+rows stay suppressed. This count does not indicate which version is
 correct. Message content stays out of diagnostics and the bus heartbeat
 keeps its existing fields.
+
+The relay stages and publishes files relative to the locked local and
+bus directories. Tests replace a parent before staging and before
+publication and check that no bytes reach the replacement directory.
 
 The [cycle tests](../crates/achan-relay-kakao/tests/cycles.rs) use the
 unchanged portable reader and cover lock contention, backoff, pause,

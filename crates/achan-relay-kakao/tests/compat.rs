@@ -346,3 +346,31 @@ fn expiry_after_the_pin_blocks_staging_and_competing_records_are_never_replaced(
     assert_eq!(fs::read(competing).unwrap(), b"other writer");
     assert!(!root.join("bus/messages").exists());
 }
+
+#[test]
+fn publication_refuses_a_replaced_parent_and_cleans_up_in_the_original() {
+    for relative in ["bus", "bus/status", "local"] {
+        let (_tmp, root, session) = setup();
+        let parent = root.join(relative);
+        let saved = root.join("saved");
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        let mut calls = 0;
+        let result = session.put(&parent.join("fixture.json"), b"fixture", false, &mut || {
+            calls += 1;
+            if calls == 2 {
+                fs::rename(&parent, &saved)?;
+                symlink(&other, &parent)?;
+            }
+            Ok(())
+        });
+        assert_eq!(calls, 2);
+        assert!(result.is_err());
+        assert!(fs::read_dir(other).unwrap().next().is_none());
+        assert!(
+            fs::read_dir(saved)
+                .unwrap()
+                .all(|entry| entry.unwrap().file_name() == "binding.json")
+        );
+    }
+}

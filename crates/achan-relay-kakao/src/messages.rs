@@ -60,6 +60,12 @@ fn contains(list: Option<&Vec<String>>, hash: &str) -> bool {
     list.is_some_and(|hashes| hashes.iter().any(|h| h == hash))
 }
 
+pub(crate) struct Scan {
+    pub events: Vec<Event>,
+    pub suppressed: Vec<Event>,
+    pub gap: bool,
+}
+
 pub(crate) fn normalize(
     room: &str,
     slug: &str,
@@ -67,7 +73,7 @@ pub(crate) fn normalize(
     rows: &[Row],
     state: &mut RelayState,
     dates: Option<&BTreeMap<String, String>>,
-) -> Result<(Vec<Event>, bool)> {
+) -> Result<Scan> {
     let captured = timestamp(captured_at)?;
     let mark = state
         .high_water
@@ -140,11 +146,6 @@ pub(crate) fn normalize(
         if seen {
             continue;
         }
-        if old {
-            // An undated row can later be estimated above the same mark.
-            suppressed.push(hash);
-            continue;
-        }
         let whole = row.expanded.as_deref().filter(|s| !s.trim().is_empty());
         let mut envelope = json!({
             "schema":"kakao-msg/v1","provider":"kakao","kind":"message",
@@ -156,7 +157,8 @@ pub(crate) fn normalize(
         if row.preview && whole.is_none() {
             envelope["message"]["text_truncated"] = json!(true);
         }
-        events.push(Event {
+        let batch = if old { &mut suppressed } else { &mut events };
+        batch.push(Event {
             day,
             name: format!("{}-{}.json", sent.format("%H%M%S"), &hash[..8]),
             hash,
@@ -165,11 +167,15 @@ pub(crate) fn normalize(
         });
     }
     // Delay eviction until all rows have seen the same pre-scan ring.
-    for hash in suppressed {
-        remember(&mut state.rings, room, hash);
+    for event in &suppressed {
+        remember(&mut state.rings, room, event.hash.clone());
     }
     let gap = clipped || (rows.len() >= WINDOW && mark.is_some() && !overlap);
-    Ok((events, gap))
+    Ok(Scan {
+        events,
+        suppressed,
+        gap,
+    })
 }
 
 pub(crate) fn record(
@@ -228,7 +234,8 @@ mod tests {
     }
 
     fn read(rows: &[Row], state: &RelayState) -> (Vec<Event>, bool) {
-        normalize(ROOM, "alpha", NOW, rows, &mut state.clone(), None).unwrap()
+        let scan = normalize(ROOM, "alpha", NOW, rows, &mut state.clone(), None).unwrap();
+        (scan.events, scan.gap)
     }
 
     #[test]
@@ -359,12 +366,15 @@ mod tests {
             text: "fixture-0-0".into(),
             ..row()
         };
-        let (events, _) =
-            normalize(ROOM, "alpha", NOW, &[old.clone(), oldest], &mut state, None).unwrap();
+        let Scan {
+            events, suppressed, ..
+        } = normalize(ROOM, "alpha", NOW, &[old.clone(), oldest], &mut state, None).unwrap();
         assert!(events.is_empty());
+        assert_eq!(suppressed.len(), 1);
         assert_eq!(state.rings[ROOM].len(), HISTORY);
         assert_eq!(state.rings[ROOM][0], initial[0].hash);
-        let (other, _) = normalize("Fixture B", "beta", NOW, &[old], &mut state, None).unwrap();
+        let Scan { events: other, .. } =
+            normalize("Fixture B", "beta", NOW, &[old], &mut state, None).unwrap();
         assert_eq!(other.len(), 1);
         assert_ne!(other[0].hash, initial[0].hash);
     }

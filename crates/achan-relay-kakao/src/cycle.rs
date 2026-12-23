@@ -604,7 +604,7 @@ impl Progress {
         let mut gaps = BTreeMap::new();
         let mut messages = Vec::new();
         for room in config.managed_rooms() {
-            let (events, gap) = messages::normalize(
+            let scan = messages::normalize(
                 &room.name,
                 &room.slug,
                 &captured,
@@ -612,8 +612,11 @@ impl Progress {
                 &mut next.dedupe,
                 self.dates.get(&room.name),
             )?;
-            gaps.insert(room.slug.clone(), gap);
-            for event in events {
+            gaps.insert(room.slug.clone(), scan.gap);
+            let comparisons = scan.suppressed.into_iter().map(|event| (event, true));
+            for (event, suppressed) in
+                comparisons.chain(scan.events.into_iter().map(|event| (event, false)))
+            {
                 let destination = format!("messages/{}/{}/{}", room.slug, event.day, event.name);
                 let prior =
                     session.existing_message(&session.bus().join(&destination), &event.envelope)?;
@@ -625,6 +628,24 @@ impl Progress {
                         .checked_add(1)
                         .ok_or(Error::Checkpoint)?;
                 }
+                // Below the mark only compare existing records. Never backfill
+                // a missing destination or queue this observation for retry.
+                if suppressed && prior.is_none() {
+                    continue;
+                }
+                next.dates
+                    .entry(room.name.clone())
+                    .or_default()
+                    .entry(event.hash.clone())
+                    .and_modify(|day| {
+                        if *day < event.day {
+                            day.clone_from(&event.day);
+                        }
+                    })
+                    .or_insert(event.day.clone());
+                if suppressed {
+                    continue;
+                }
                 if prior.is_none() {
                     next.health.messages = next
                         .health
@@ -634,16 +655,6 @@ impl Progress {
                 }
                 messages::record(&mut self.dedupe, &room.name, &event, false)?;
                 messages::record(&mut next.dedupe, &room.name, &event, true)?;
-                next.dates
-                    .entry(room.name.clone())
-                    .or_default()
-                    .entry(event.hash)
-                    .and_modify(|day| {
-                        if *day < event.day {
-                            day.clone_from(&event.day);
-                        }
-                    })
-                    .or_insert(event.day);
                 messages.push(Publication {
                     destination,
                     existing: prior.is_some(),

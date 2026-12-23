@@ -1,13 +1,19 @@
 //! All destinations come from the relay, never the driver. Messages are
 //! immutable. Heartbeats and the local checkpoint are replaceable.
-use crate::{Error, Result, Session, session::exact};
+use crate::{Error, Result, Session};
+use rustix::{
+    fs::{self, AtFlags, FileType, Mode, OFlags},
+    io::Errno,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, Metadata},
+    ffi::OsStr,
+    fs::{File, Metadata},
     io::{ErrorKind, Read, Write},
     os::unix::fs::MetadataExt,
     path::Path,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 const LIMIT: u64 = 8 * 1024 * 1024;
@@ -46,53 +52,167 @@ pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     if (opened.dev(), opened.ino(), opened.nlink()) != (meta.dev(), meta.ino(), 1) {
         return Err(Error::Isolation);
     }
+    read_bytes(file, meta.len())
+}
+
+fn read_bytes(file: File, len: u64) -> Result<Option<Vec<u8>>> {
+    if len > LIMIT {
+        return Err(Error::Invalid);
+    }
     let mut data = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut data)?;
-    if data.len() as u64 != meta.len() {
+    if data.len() as u64 != len {
         return Err(Error::Conflict);
     }
     Ok(Some(data))
 }
 
-fn check_parent(base: &Path, parent: &Path, create: bool) -> Result<()> {
-    let mut dir = base.to_path_buf();
-    for part in parent
-        .strip_prefix(base)
-        .map_err(|_| Error::Isolation)?
-        .components()
-    {
-        let std::path::Component::Normal(name) = part else {
-            return Err(Error::Isolation);
-        };
-        let child = dir.join(name);
-        match child.symlink_metadata() {
-            Ok(m) if m.is_dir() => (),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                if !create {
-                    return Ok(());
-                }
-                fs::create_dir(&child)?;
-                File::open(&dir)?.sync_all()?;
-            }
-            Ok(_) => return Err(Error::Isolation),
-            Err(_) => return Err(Error::Storage),
-        }
-        dir = child;
+fn isolation(err: Errno) -> Error {
+    match err {
+        Errno::LOOP | Errno::NOTDIR => Error::Isolation,
+        Errno::EXIST => Error::Conflict,
+        _ => Error::Storage,
     }
-    Ok(())
+}
+
+fn regular(dir: &File, name: &OsStr) -> Result<bool> {
+    match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(m) if FileType::from_raw_mode(m.st_mode) == FileType::RegularFile && m.st_nlink == 1 => {
+            Ok(true)
+        }
+        Ok(_) => Err(Error::Isolation),
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(isolation(e)),
+    }
+}
+
+fn open_file(dir: &File, name: &OsStr) -> Result<File> {
+    let file = File::from(
+        fs::openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(isolation)?,
+    );
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(Error::Isolation);
+    }
+    Ok(file)
+}
+
+fn same(a: &File, b: &File) -> Result<bool> {
+    let a = a.metadata()?;
+    let b = b.metadata()?;
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+fn stage(dir: &File) -> Result<(String, File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..128 {
+        let name = format!(
+            ".relay-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match fs::openat(dir, name.as_str(), flags, Mode::RUSR | Mode::WUSR) {
+            Ok(fd) => return Ok((name, File::from(fd))),
+            Err(Errno::EXIST) => continue,
+            Err(e) => return Err(isolation(e)),
+        }
+    }
+    Err(Error::Storage)
+}
+
+fn publish(dir: &File, temp: &str, name: &OsStr, immutable: bool) -> Result<()> {
+    if !immutable {
+        return fs::renameat(dir, temp, dir, name).map_err(isolation);
+    }
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "redox"
+    ))]
+    {
+        fs::renameat_with(dir, temp, dir, name, fs::RenameFlags::NOREPLACE).map_err(isolation)
+    }
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "redox"
+    )))]
+    {
+        fs::linkat(dir, temp, dir, name, AtFlags::empty()).map_err(isolation)?;
+        fs::unlinkat(dir, temp, AtFlags::empty()).map_err(isolation)
+    }
 }
 
 impl Session {
-    // Inspect without creating a directory or following an intermediate link.
-    pub(crate) fn check_output(&self, path: &Path) -> Result<()> {
-        let base = if path.starts_with(self.local()) {
-            self.local()
+    // Start at the directory locked during acquisition. Each lookup consumes
+    // exactly one normal component and never follows a replacement link.
+    fn parent(&self, path: &Path, create: bool) -> Result<Option<File>> {
+        let parent = path.parent().ok_or(Error::Isolation)?;
+        let (base, lock) = if parent.starts_with(self.local()) {
+            (self.local(), &self.locks[0])
         } else {
-            self.bus()
+            (self.bus(), &self.locks[1])
         };
-        check_parent(base, path.parent().ok_or(Error::Isolation)?, false)?;
-        file_meta(path)?;
+        let mut dir = lock.try_clone()?;
+        for part in parent
+            .strip_prefix(base)
+            .map_err(|_| Error::Isolation)?
+            .components()
+        {
+            let std::path::Component::Normal(name) = part else {
+                return Err(Error::Isolation);
+            };
+            let open = || {
+                fs::openat(
+                    &dir,
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+            };
+            let fd = match open() {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) if !create => return Ok(None),
+                Err(Errno::NOENT) => {
+                    fs::mkdirat(&dir, name, Mode::RWXU).map_err(isolation)?;
+                    dir.sync_all()?;
+                    open().map_err(isolation)?
+                }
+                Err(e) => return Err(isolation(e)),
+            };
+            dir = File::from(fd);
+        }
+        Ok(Some(dir))
+    }
+
+    pub(crate) fn check_output(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = self.parent(path, false)? {
+            regular(&dir, path.file_name().ok_or(Error::Isolation)?)?;
+        }
         Ok(())
+    }
+
+    pub(crate) fn output(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        let Some(dir) = self.parent(path, false)? else {
+            return Ok(None);
+        };
+        let name = path.file_name().ok_or(Error::Isolation)?;
+        if !regular(&dir, name)? {
+            return Ok(None);
+        }
+        let file = open_file(&dir, name)?;
+        let len = file.metadata()?.len();
+        read_bytes(file, len)
     }
 
     pub(crate) fn existing_message(
@@ -104,8 +224,7 @@ impl Session {
             Error::Isolation => err,
             _ => Error::UnreadableMessage,
         };
-        self.check_output(path).map_err(unreadable)?;
-        let Some(bytes) = read(path).map_err(unreadable)? else {
+        let Some(bytes) = self.output(path).map_err(unreadable)? else {
             return Ok(None);
         };
         let prior: serde_json::Value =
@@ -128,40 +247,72 @@ impl Session {
         immutable: bool,
         guard: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        self.verify_binding()?;
         guard()?;
-        let base = if path.starts_with(self.local()) {
-            self.local()
-        } else {
-            self.bus()
-        };
-        let parent = path.parent().ok_or(Error::Isolation)?;
-        check_parent(base, parent, true)?;
-        if file_meta(path)?.is_some() {
-            if exact(path, bytes)? {
+        self.verify_binding()?;
+        if let Some(existing) = self.output(path)? {
+            if existing == bytes {
                 return Ok(());
             }
             if immutable {
                 return Err(Error::Conflict);
             }
         }
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(bytes)?;
-        temp.as_file().sync_all()?;
-        self.verify_binding()?;
-        check_parent(base, parent, true)?;
-        file_meta(path)?;
-        guard()?;
-        if immutable {
-            temp.persist_noclobber(path)
-                .map_err(|e| match e.error.kind() {
-                    ErrorKind::AlreadyExists => Error::Conflict,
-                    _ => Error::Storage,
-                })?;
-        } else {
-            temp.persist(path).map_err(|_| Error::Storage)?;
+        self.install(path, bytes, immutable, || {
+            guard()?;
+            self.verify_binding()
+        })
+    }
+
+    pub(crate) fn install(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        immutable: bool,
+        guard: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let name = path.file_name().ok_or(Error::Isolation)?;
+        let dir = self.parent(path, true)?.ok_or(Error::Isolation)?;
+        let (tmp, mut file) = stage(&dir)?;
+        let temp = tmp.as_str();
+        let result = (|| {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            guard()?;
+            let current = self.parent(path, false)?.ok_or(Error::Isolation)?;
+            if !same(&dir, &current)? || !same(&file, &open_file(&dir, temp.as_ref())?)? {
+                return Err(Error::Isolation);
+            }
+            regular(&dir, name)?;
+            publish(&dir, temp, name, immutable)?;
+            Ok(())
+        })();
+        if result.is_err()
+            && open_file(&dir, temp.as_ref())
+                .and_then(|f| same(&file, &f))
+                .unwrap_or(false)
+        {
+            let _ = fs::unlinkat(&dir, temp, AtFlags::empty());
         }
-        File::open(parent)?.sync_all()?;
+        result?;
+        dir.sync_all()?;
         Ok(())
     }
+}
+
+#[test]
+fn staging_uses_the_open_directory_even_if_its_name_changes() {
+    use std::{fs, os::unix::fs::symlink};
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("parent");
+    let original = root.path().join("original");
+    let other = root.path().join("other");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&other).unwrap();
+    let dir = File::open(&parent).unwrap();
+    fs::rename(&parent, &original).unwrap();
+    symlink(&other, &parent).unwrap();
+    let (name, mut file) = stage(&dir).unwrap();
+    file.write_all(b"fixture").unwrap();
+    assert_eq!(fs::read(original.join(name)).unwrap(), b"fixture");
+    assert!(fs::read_dir(other).unwrap().next().is_none());
 }

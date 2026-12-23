@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, Metadata, TryLockError},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
     time::UNIX_EPOCH,
@@ -232,7 +232,7 @@ pub struct Session {
     local: PathBuf,
     bus: PathBuf,
     ids: Observation,
-    locks: [File; 2],
+    pub(crate) locks: [File; 2],
 }
 
 impl Session {
@@ -261,21 +261,12 @@ impl Session {
         if prior != Existing::Current {
             let file = session.local().join("binding.json");
             let bytes = binding(&session.ids.persistent)?;
-            let mut tmp = tempfile::NamedTempFile::new_in(session.local())?;
-            tmp.write_all(&bytes)?;
-            tmp.as_file().sync_all()?;
-            // Repeat the entire check under both locks immediately before
-            // publishing, including the original inode on a legacy upgrade.
-            if session.check()? != prior {
-                return Err(Error::Binding);
-            }
-            match prior {
-                Existing::Empty => tmp.persist_noclobber(&file),
-                Existing::Legacy(_) => tmp.persist(&file),
-                Existing::Current => unreachable!(),
-            }
-            .map_err(|_| Error::Storage)?;
-            session.locks[0].sync_all()?;
+            session.install(&file, &bytes, prior == Existing::Empty, || {
+                if session.check()? != prior {
+                    return Err(Error::Binding);
+                }
+                Ok(())
+            })?;
         }
         session.verify_binding()?;
         Ok(session)

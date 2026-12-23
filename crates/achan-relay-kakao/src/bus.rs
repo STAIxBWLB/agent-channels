@@ -7,12 +7,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    io::{ErrorKind, Write},
-    os::unix::fs::MetadataExt,
+    fs,
     path::{Path, PathBuf},
 };
-use tempfile::NamedTempFile;
 
 #[derive(Deserialize, Serialize)]
 struct Room {
@@ -108,32 +105,15 @@ impl Snapshot {
     }
 }
 
-// Never replace another writer's records or allow a recorded path to cross
-// a link. Verify every destination before installing the first file.
-fn missing(path: &Path, bytes: &[u8]) -> Result<bool> {
-    for parent in path
-        .ancestors()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
-        match parent.symlink_metadata() {
-            Ok(m) if m.is_dir() => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            _ => return Err(Error::Isolation),
+impl Session {
+    fn missing(&self, path: &Path, bytes: &[u8]) -> Result<bool> {
+        match self.output(path)? {
+            None => Ok(true),
+            Some(stored) if stored == bytes => Ok(false),
+            Some(_) => Err(Error::Conflict),
         }
     }
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
-        Err(_) => Err(Error::Storage),
-        Ok(m) if !m.is_file() || m.nlink() != 1 => Err(Error::Isolation),
-        Ok(_) if crate::session::exact(path, bytes)? => Ok(false),
-        Ok(_) => Err(Error::Conflict),
-    }
-}
 
-impl Session {
     /// Publish a fixture once. A replay accepts only the same bytes.
     pub fn publish(
         &mut self,
@@ -213,42 +193,20 @@ impl Session {
         for (path, value) in files {
             let bytes = format!("{value}\n").into_bytes();
             intent.update(&bytes);
-            if missing(&path, &bytes)? {
+            if self.missing(&path, &bytes)? {
                 pending.push((path, bytes));
             }
         }
         let pin = self.local().join("snapshot.sha256");
         let digest = format!("{:x}\n", intent.finalize()).into_bytes();
-        if missing(&pin, &digest)? {
+        if self.missing(&pin, &digest)? {
             if fs::read_dir(self.bus())?.next().is_some() {
                 return Err(Error::Conflict);
             }
             pending.insert(0, (pin, digest));
         }
         for (path, bytes) in pending {
-            recheck()?;
-            self.verify_binding()?;
-            if !missing(&path, &bytes)? {
-                continue;
-            }
-            let parent = path.parent().ok_or(Error::Isolation)?;
-            fs::create_dir_all(parent)?;
-            // The local state and synchronized bus can be on different
-            // filesystems. Stage beside the final name for atomic install.
-            let mut tmp = NamedTempFile::new_in(parent)?;
-            tmp.write_all(&bytes)?;
-            tmp.as_file().sync_all()?;
-            recheck()?;
-            self.verify_binding()?;
-            if !missing(&path, &bytes)? {
-                continue;
-            }
-            tmp.persist_noclobber(&path)
-                .map_err(|e| match e.error.kind() {
-                    ErrorKind::AlreadyExists => Error::Conflict,
-                    _ => Error::Storage,
-                })?;
-            File::open(parent)?.sync_all()?;
+            self.put(&path, &bytes, true, &mut recheck)?;
         }
         Ok(())
     }
