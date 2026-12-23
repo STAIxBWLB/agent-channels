@@ -27,6 +27,13 @@ pub fn run(root: &Path, since: &str, until: &str, report: &mut Report) -> (Value
         Err(error) => {
             let message = match error {
                 ClassifyError::Labels => "invalid shadow labels, check each JSONL row".into(),
+                ClassifyError::LabelFile => {
+                    "cannot read shadow-labels.jsonl, use a readable regular file without links"
+                        .into()
+                }
+                ClassifyError::LabelSize => {
+                    "shadow-labels.jsonl is over 64 MiB, move older rows to another file".into()
+                }
                 ClassifyError::Period => {
                     "invalid period, use RFC 3339 times with --since before --until".into()
                 }

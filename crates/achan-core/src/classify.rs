@@ -1,7 +1,10 @@
 //! Shadow labels from an external decision tool. This module only reads.
 //! No intake, status, delivery or recovery path may use these labels.
 use crate::{
-    Error, Ledger, Log, Workspace, request::object, signature::regular, workspace::check_path,
+    Error, Ledger, Log, Workspace,
+    request::object,
+    signature::regular,
+    workspace::{check_path, overlaps},
 };
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -14,10 +17,14 @@ use std::{
 
 const LABELS: [&str; 4] = ["action", "schedule", "info", "noise"];
 const FILE: &str = "shadow-labels.jsonl";
+/// Bounds memory. The command message and README state the same limit.
+const LIMIT: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ClassifyError {
     Labels,
+    LabelFile,
+    LabelSize,
     Period,
     OwnerLedger,
     Workspace(Error),
@@ -124,20 +131,24 @@ impl Workspace {
 
     fn shadow_labels(&self) -> Result<Vec<(String, String, DateTime<Utc>)>> {
         let path = self.state.join(FILE);
-        if path == self.receipts || path == self.cursors {
+        if overlaps(&path, &self.receipts) || overlaps(&path, &self.cursors) {
             return Err(Error::Config.into());
         }
-        check_path(&path).map_err(|_| ClassifyError::Labels)?;
+        check_path(&path).map_err(|_| ClassifyError::LabelFile)?;
         match path.symlink_metadata() {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(_) => return Err(ClassifyError::Labels),
+            Err(_) => return Err(ClassifyError::LabelFile),
             Ok(_) => {}
         }
         let mut bytes = Vec::new();
         regular(&path, crate::RequestError::Io)
-            .map_err(|_| ClassifyError::Labels)?
+            .map_err(|_| ClassifyError::LabelFile)?
+            .take(LIMIT + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| Error::Io)?;
+            .map_err(|_| ClassifyError::LabelFile)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(ClassifyError::LabelSize);
+        }
         parse(&bytes)
     }
 

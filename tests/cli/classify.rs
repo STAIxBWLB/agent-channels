@@ -51,6 +51,12 @@ fn report(root: &Path, period: [&str; 2]) -> Value {
     value["report"].clone()
 }
 
+fn refused(root: &Path, cause: &str) {
+    let value = run(root, WEEK, 1);
+    let error = value["error"].as_str().unwrap();
+    assert!(error.contains(cause), "{error}");
+}
+
 fn agreeing(root: &Path) {
     write(
         root,
@@ -211,7 +217,45 @@ fn linked_labels_are_refused() {
     agreeing(root);
     fs::rename(root.join(LABELS), root.join("elsewhere")).unwrap();
     std::os::unix::fs::symlink(root.join("elsewhere"), root.join(LABELS)).unwrap();
-    assert_eq!(run(root, WEEK, 1)["ok"], false);
+    refused(root, "regular file");
+    fs::remove_file(root.join(LABELS)).unwrap();
+    fs::hard_link(root.join("elsewhere"), root.join(LABELS)).unwrap();
+    refused(root, "regular file");
+}
+
+#[test]
+fn unusable_label_files_name_their_cause() {
+    let tmp = fixture();
+    let root = tmp.path();
+    agreeing(root);
+    let path = root.join(LABELS);
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    refused(root, "64 MiB");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    refused(root, "regular file");
+}
+
+#[test]
+fn label_file_name_is_reserved_in_any_case() {
+    for key in ["receipts", "cursors"] {
+        for name in ["shadow-labels.jsonl", "Shadow-Labels.JSONL"] {
+            let tmp = fixture();
+            let root = tmp.path();
+            let line = format!("    {key}: _state/{name}\n");
+            let config = if key == "receipts" {
+                CONFIG.replace("    receipts: _state/index.jsonl\n", &line)
+            } else {
+                CONFIG.replace("  naming:\n", &format!("{line}  naming:\n"))
+            };
+            assert!(config.contains(&line));
+            fs::write(root.join("workspace.config.yaml"), config).unwrap();
+            refused(root, "configuration");
+        }
+    }
 }
 
 #[test]
