@@ -63,10 +63,17 @@ journal without it is refused.
   relay that ends up beside a blocker is stopped and held with that reason.
 - The next owner's own copy is compared with the record again right before its start.
 - An accepted copy raises the record before anything stops. A refused copy never
-  changes it. If a read fails at that point, the command returns the error and nothing
-  was stopped or written.
+  changes it.
+- An error at that point that can be repeated (contention, storage or a service call)
+  is returned, and nothing was stopped or written. A takeover does so for every error.
+  A rollback carries any other error, such as a link in place of the relay's state,
+  past the stop. It is returned once both relays are stopped with sending off.
 - A completion or an attempt that the gate saw right before or after a start is recorded
   before the command reports success, and may not be gone again.
+- What the send evidence proves is kept from the takeover's own preview on, even if
+  another check refuses the copies at that point. From a refused checkpoint, or one that
+  was not compared, only attempts and matching completion files of recorded sends count.
+  Its own send ids and statuses are not recorded, so the right one can still replace it.
 - Send evidence that was damaged or lost before the stop ends in a hold, even if it
   looks right after the stop.
 - Every retry passes the gate again. If the new relay moved on after an export, it
@@ -95,8 +102,8 @@ journal without it is refused.
 
 ## Rollback sequence
 
-1. Record the newest accepted evidence. If it cannot be read, return the error and
-   leave both relays as they are. Then stop and unload both relays, force
+1. Record the newest accepted evidence. After an error that can be repeated, return it
+   and leave both relays as they are. Otherwise stop and unload both relays, force
    sending off and take the relay's own locks, as above.
 2. Move pending v1 requests to the hold.
 3. Compare both copies with the record. If the new relay moved on, translate its

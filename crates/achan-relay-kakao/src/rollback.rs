@@ -223,7 +223,12 @@ impl Root {
 
     /// One look at all send evidence. A v1 send is done only with a completion
     /// that matches it, a verified attempt only with a matching result.
-    fn sends(&self, saved: &BTreeMap<String, String>) -> Result<Sends> {
+    /// `recorded` are the v1 sends of the journal.
+    fn sends(
+        &self,
+        saved: &BTreeMap<String, String>,
+        recorded: &BTreeMap<String, bool>,
+    ) -> Result<Sends> {
         let mut seen = Sends::default();
         for (id, status) in saved {
             let completed = match status.as_str() {
@@ -232,6 +237,12 @@ impl Root {
             };
             seen.damaged |= completed == Some(false);
             seen.known.insert(id.clone(), completed == Some(true));
+        }
+        // These files count whatever the checkpoint says about their sends.
+        for (id, _) in recorded.iter().filter(|(_, done)| !**done) {
+            if self.completed(id)? == Some(true) {
+                seen.completed.insert(id.clone());
+            }
         }
         let Some(local) = self.folder(&format!("relay/local/{QUEUE}"), false)? else {
             return Ok(seen);
@@ -267,12 +278,20 @@ impl Root {
 struct Sends {
     /// Every v1 send of the old checkpoint and whether it is done.
     known: BTreeMap<String, bool>,
+    /// Recorded v1 sends with a completion file that matches.
+    completed: BTreeSet<String>,
     /// Verified attempts by request.
     attempts: BTreeMap<String, Attempt>,
     damaged: bool,
 }
 
 impl Sends {
+    /// Without what only the old checkpoint says, if nothing has judged it.
+    fn without_checkpoint(mut self) -> Self {
+        self.known.clear();
+        self
+    }
+
     fn uncertain(&self) -> usize {
         let sends = self.known.values().filter(|done| !**done).count();
         sends + self.attempts.values().filter(|a| !a.resolved).count()
@@ -882,6 +901,12 @@ fn because(reason: &'static str) -> impl Fn(Error) -> Stop {
     }
 }
 
+/// Contention, a storage error or a failed service call. The command can be
+/// repeated as it is.
+fn repeatable(error: &Error) -> bool {
+    matches!(error, Error::Busy | Error::Storage | Error::Driver)
+}
+
 struct Old {
     saved: Checkpoint,
     sha: String,
@@ -989,18 +1014,29 @@ impl Gate {
     fn sends(&self) -> Checked<Sends> {
         let (saved, _) = Checkpoint::load(&self.root).map_err(because("checkpoint"))?;
         self.root
-            .sends(&saved.sends)
+            .sends(&saved.sends, &self.journal.sends)
             .map_err(because("send_evidence"))
     }
 
+    /// For sends read with a checkpoint that was accepted.
     fn note(&mut self, seen: &Sends) {
+        for (id, done) in &seen.known {
+            *self.journal.sends.entry(id.clone()).or_default() |= done;
+        }
+        self.keep(seen);
+    }
+
+    /// For every reading, before anything else can refuse the copies. Takes
+    /// only the attempts and the completion files of recorded sends. What a
+    /// refused checkpoint says could make the right one look lost later.
+    fn keep(&mut self, seen: &Sends) {
         for (id, now) in &seen.attempts {
             let known = self.journal.attempts.entry(id.clone());
             let known = known.or_insert_with(|| now.clone());
             known.resolved |= now.resolved && now.marker == known.marker;
         }
-        for (id, done) in &seen.known {
-            *self.journal.sends.entry(id.clone()).or_default() |= done;
+        for id in &seen.completed {
+            self.journal.sends.insert(id.clone(), true);
         }
     }
 
@@ -1137,9 +1173,10 @@ impl Gate {
     }
 
     /// Record what is accepted now, so that it cannot go back while the
-    /// services stop. After a failed read nothing is stopped. Damaged or lost
-    /// send evidence comes back as a hold for when both have stopped, even if
-    /// it looks right by then.
+    /// services stop. After an error that can be repeated nothing is stopped.
+    /// A takeover stops nothing after any error. For a rollback, any other
+    /// error comes back for when both have stopped. So does damaged or lost
+    /// send evidence, as a hold, even if it looks right by then.
     fn accept(&mut self, to: Role) -> Result<Checked<()>> {
         let seen = match self.sends() {
             Ok(seen) => seen,
@@ -1147,14 +1184,21 @@ impl Gate {
             hold => return Ok(hold.map(|_| ())),
         };
         let sound = !seen.damaged && !self.lost(&seen);
-        match self.compare(to) {
-            Ok((_, evidence)) => self.raise(&evidence, &seen),
+        self.keep(&seen);
+        let compared = match self.compare(to) {
+            Ok((_, evidence)) => {
+                self.raise(&evidence, &seen);
+                Ok(())
+            }
             // Compared again after the stop.
-            Err(Stop::Hold(_)) => {}
-            Err(Stop::Fail(error)) => return Err(error),
-        }
+            Err(Stop::Hold(_)) => Ok(()),
+            Err(Stop::Fail(error)) if to == Role::Achan || repeatable(&error) => {
+                return Err(error);
+            }
+            fail => fail.map(|_| ()),
+        };
         Ok(if sound {
-            Ok(())
+            compared
         } else {
             Err(Stop::Hold("send_evidence"))
         })
@@ -1417,7 +1461,7 @@ impl Gate {
     }
 
     /// Everything that would have blocked this running owner's start.
-    fn verify(&self, manager: &impl ServiceManager, role: Role) -> Checked<(Evidence, Sends)> {
+    fn verify(&mut self, manager: &impl ServiceManager, role: Role) -> Checked<(Evidence, Sends)> {
         if !manager.status(role)?.running {
             return Err(Error::Incumbent.into());
         }
@@ -1425,10 +1469,13 @@ impl Gate {
     }
 
     /// Nothing blocks this owner, and its own copy is not behind the record.
-    fn ready(&self, manager: &impl ServiceManager, role: Role) -> Checked<(Evidence, Sends)> {
+    fn ready(&mut self, manager: &impl ServiceManager, role: Role) -> Checked<(Evidence, Sends)> {
         let seen = self.clear(manager, role)?;
         match role {
-            Role::Achan => self.relay_ready().map(|relay| (relay.evidence, seen)),
+            Role::Achan => {
+                let relay = self.relay_ready()?;
+                Ok((relay.evidence, seen.without_checkpoint()))
+            }
             Role::Legacy => {
                 let old = self.old(&self.config()?)?;
                 if !self.reached(&old.evidence) {
@@ -1468,7 +1515,11 @@ impl Gate {
             .map_err(Stop::from)
             .and_then(|(found, seen)| {
                 // What was counted here may not be gone in the last check.
-                self.note(&seen);
+                if found.compatible {
+                    self.note(&seen);
+                } else {
+                    self.keep(&seen);
+                }
                 self.confirm(manager, role).map(|()| found)
             });
         self.guarded(manager, done)
@@ -1552,10 +1603,14 @@ impl Gate {
 
     /// The first condition decides. Every owner passes this before its start,
     /// after it, and before a collection. The sends it was judged by come back
-    /// for the record.
-    fn clear(&self, manager: &impl ServiceManager, owner: Role) -> Checked<Sends> {
+    /// for the record. What they prove is kept even if a later check refuses
+    /// the copies.
+    fn clear(&mut self, manager: &impl ServiceManager, owner: Role) -> Checked<Sends> {
         self.root.unmoved()?;
         let (found, seen) = self.conditions(manager, Some(owner))?;
+        if let Some(seen) = &seen {
+            self.keep(seen);
+        }
         match (found.first(), seen) {
             (None, Some(seen)) => Ok(seen),
             (reason, _) => Err(Stop::Hold(reason.copied().unwrap_or("send_evidence"))),
@@ -1682,9 +1737,13 @@ fn takeover_checked(
     let mut gate = Gate::open(root, manager, true)?;
     match gate.journal.phase {
         Phase::Legacy | Phase::RolledBack => {
-            if !gate.preview(manager)?.compatible {
+            let (found, seen) = gate.look(manager)?;
+            if !found.compatible {
                 return Err(Error::Blocked);
             }
+            // The next reading may not fall behind this one.
+            gate.note(&seen);
+            step("previewed")?;
         }
         Phase::TakingOver => {}
         _ => return Err(Error::Conflict),
@@ -1754,9 +1813,7 @@ fn collect_checked(
         Ok(ready) => ready,
         // Contention or a failed read changes nothing. Older evidence must
         // not stay under a running owner.
-        Err(Stop::Fail(error @ (Error::Busy | Error::Storage | Error::Driver))) => {
-            return Err(error);
-        }
+        Err(Stop::Fail(error)) if repeatable(&error) => return Err(error),
         Err(stop) => return gate.guarded(manager, Err(stop)),
     };
     gate.journal.resumed = true;
@@ -1780,7 +1837,7 @@ fn collect_checked(
                 }) =>
         {
             gate.published(&found).and_then(|()| {
-                gate.raise(&found.evidence, &sends);
+                gate.raise(&found.evidence, &sends.without_checkpoint());
                 Ok(gate.save()?)
             })
         }

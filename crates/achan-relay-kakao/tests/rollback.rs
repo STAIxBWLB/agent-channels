@@ -1041,6 +1041,37 @@ fn rollback_carries_file_claims_and_never_repeats_a_save() {
     assert_eq!(collect(&r.root, &mut r.manager).unwrap().pending_files, 0);
     let once = fs::read(&manifest).unwrap();
     assert_eq!(once.iter().filter(|b| **b == b'\n').count(), 1);
+
+    // A completion counts even while the manifest is missing, both before the
+    // stop and after it.
+    let before = tree(&r.root);
+    let done = r.path(DONE).join("maybe.json");
+    let completed = json!({"schema":"kakao-send/v1","id":"maybe"});
+    for early in [true, false] {
+        fs::remove_file(&manifest).unwrap();
+        if early {
+            set(&done, &completed);
+        }
+        let result = rollback_checked(&r.root, &mut r.manager, &mut |step| {
+            if step == "sending_off" && early {
+                fs::write(&manifest, &once).unwrap();
+                fs::remove_file(&done).unwrap();
+            } else if step == "sending_off" {
+                set(&done, &completed);
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap().phase, Phase::Held, "{early}");
+        if !early {
+            r.blocked("file_evidence");
+            fs::write(&manifest, &once).unwrap();
+            fs::remove_file(&done).unwrap();
+        }
+        r.blocked("send_evidence");
+        let again = rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(again.phase, Phase::Held, "{early}");
+        r.rewind(&before);
+    }
     rollback(&r.root, &mut r.manager).unwrap();
     takeover(&r.root, &mut r.manager).unwrap();
     collect(&r.root, &mut r.manager).unwrap();
@@ -1738,7 +1769,7 @@ fn gate_forces_sending_off_even_when_a_stop_fails() {
     assert_eq!(result.err(), Some(Error::Driver));
     assert!(!Root::open(&r.root).unwrap().sending().unwrap());
     // The running copy may still send, so the step was never reached.
-    assert_eq!(steps, ["journal"]);
+    assert_eq!(steps, ["previewed", "journal"]);
     // With a working manager the same command finishes.
     r.request("late");
     takeover(&r.root, &mut r.manager).unwrap();
@@ -2703,16 +2734,26 @@ fn gate_stops_nothing_before_a_rollback_is_recorded() {
     );
     assert_eq!(tree_without(&r.root, &marker), before);
     assert!(r.manager.status(Role::Achan).unwrap().running);
+}
 
-    // Neither does a link in place of the relay's state.
+#[test]
+fn gate_stops_both_before_a_rollback_returns_a_lasting_error() {
     let (mut r, _) = Command::Rollback.story();
     let path = r.path(PROGRESS);
     fs::rename(&path, r.path("copy")).unwrap();
     symlink(r.path("copy"), &path).unwrap();
-    let before = tree(&r.root);
-    let refused = rollback(&r.root, &mut r.manager).err();
-    assert_eq!(refused, Some(Error::Isolation));
-    assert_eq!(tree(&r.root), before);
+    for _ in 0..2 {
+        let refused = rollback(&r.root, &mut r.manager).err();
+        assert_eq!(refused, Some(Error::Isolation));
+        for role in [Role::Legacy, Role::Achan] {
+            let now = r.manager.status(role).unwrap();
+            assert!(!now.running && !now.sending, "{role:?}");
+        }
+    }
+    fs::remove_file(&path).unwrap();
+    fs::rename(r.path("copy"), &path).unwrap();
+    let done = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(done.phase, Phase::RolledBack);
 }
 
 #[test]
@@ -2736,6 +2777,108 @@ fn gate_holds_for_send_evidence_that_was_damaged_before_the_stop() {
         });
         assert_eq!(found.unwrap().phase, Phase::Held, "{file}");
         r.blocked("send_evidence");
+    }
+}
+
+#[test]
+fn gate_remembers_a_completion_that_the_takeover_preview_accepted() {
+    for command in [Command::First, Command::Second] {
+        let (mut r, _) = command.story();
+        let done = r.path(DONE).join("maybe.json");
+        set(&done, &json!({"schema":"kakao-send/v1","id":"maybe"}));
+        let result = takeover_checked(&r.root, &mut r.manager, &mut |step| {
+            if step == "previewed" {
+                fs::remove_file(&done).unwrap();
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap().phase, Phase::Held, "{command:?}");
+        r.blocked("send_evidence");
+        for role in [Role::Legacy, Role::Achan] {
+            let now = r.manager.status(role).unwrap();
+            assert!(!now.running && !now.sending, "{command:?} {role:?}");
+        }
+    }
+}
+
+#[test]
+fn gate_remembers_a_completion_seen_before_another_hold() {
+    for (command, step, file, reason) in [
+        // After the stop, when the copies are compared.
+        (
+            Command::First,
+            "requests_held",
+            CHECKPOINT,
+            "older_checkpoint",
+        ),
+        (
+            Command::Rollback,
+            "requests_held",
+            PROGRESS,
+            "forward_state",
+        ),
+        // Right before a start.
+        (Command::First, "imported", PROGRESS, "forward_state"),
+        (
+            Command::Rollback,
+            "verified_off",
+            CHECKPOINT,
+            "older_checkpoint",
+        ),
+        // After a run.
+        (Command::Collect, "ran", PROGRESS, "forward_state"),
+    ] {
+        let context = format!("{command:?} {step}");
+        let (mut r, earlier) = command.story();
+        let (path, done) = (r.path(file), r.path(DONE).join("maybe.json"));
+        let mut right = Vec::new();
+        let _ = command.run(&mut r, &mut |now| {
+            if now == step {
+                right = fs::read(&path).unwrap();
+                if file == CHECKPOINT {
+                    fs::write(&path, &earlier.checkpoint).unwrap();
+                } else {
+                    fs::remove_file(&path).unwrap();
+                }
+                set(&done, &json!({"schema":"kakao-send/v1","id":"maybe"}));
+            }
+            Ok(())
+        });
+        assert_eq!(r.preview().phase, Phase::Held, "{context}");
+        r.blocked(reason);
+        fs::write(&path, right).unwrap();
+        fs::remove_file(&done).unwrap();
+        let again = rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(again.phase, Phase::Held, "{context}");
+        r.blocked("send_evidence");
+    }
+}
+
+#[test]
+fn gate_records_nothing_that_only_a_refused_checkpoint_says() {
+    for collected in [false, true] {
+        let (mut r, earlier) = if collected {
+            Command::Collect.story()
+        } else {
+            Command::Rollback.story()
+        };
+        let right = fs::read(r.path(CHECKPOINT)).unwrap();
+        // An older copy with a send nobody knows and a status without a file.
+        let mut other: Value = serde_json::from_slice(&earlier.checkpoint).unwrap();
+        other["sends"]["ghost"] = json!("in_flight");
+        other["sends"]["maybe"] = json!("done");
+        set(&r.path(CHECKPOINT), &other);
+        if collected {
+            // A collection does not judge the old relay's checkpoint.
+            collect(&r.root, &mut r.manager).unwrap();
+        } else {
+            let held = rollback(&r.root, &mut r.manager).unwrap();
+            assert_eq!(held.phase, Phase::Held);
+            r.blocked("older_checkpoint");
+        }
+        fs::write(r.path(CHECKPOINT), &right).unwrap();
+        let done = rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(done.phase, Phase::RolledBack, "{collected}");
     }
 }
 
