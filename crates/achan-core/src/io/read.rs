@@ -298,6 +298,9 @@ struct SourceResult {
     handles: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<Error>,
+    /// Why receipt history cleanup is still due. The intake is committed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleanup: Option<Error>,
 }
 
 #[derive(Deserialize)]

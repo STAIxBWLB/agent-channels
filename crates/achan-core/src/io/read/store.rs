@@ -190,12 +190,9 @@ impl Pages {
         locked_at: SystemTime,
     ) -> Result<usize> {
         use std::fs;
-        // The cache was populated before publication and cannot attest to
-        // files on disk after an interruption or an external restore.
-        self.cache.borrow_mut().clear();
-        let roots = [committed, previous.unwrap_or(committed)];
-        let live = self.reachable(&roots)?;
-        let mut obsolete = Vec::new();
+        // Names and types alone can block a sweep. Check them all before
+        // paying for a page read, as a blocked sweep repeats on every change.
+        let mut pages = Vec::new();
         let mut temps = Vec::new();
         for entry in fs::read_dir(&self.dir).map_err(|_| Error::Storage)? {
             let entry = entry.map_err(|_| Error::Storage)?;
@@ -214,15 +211,25 @@ impl Pages {
                 }
                 return Err(Error::Unsafe);
             }
-            if live.contains(&hash) {
-                continue;
+            pages.push(hash);
+        }
+        // The cache was populated before publication and cannot attest to
+        // files on disk after an interruption or an external restore.
+        self.cache.borrow_mut().clear();
+        let roots = [committed, previous.unwrap_or(committed)];
+        let live = self.reachable(&roots)?;
+        pages.retain(|hash| !live.contains(hash));
+        for hash in &pages {
+            // A digest-shaped filename alone never proves ownership. Both
+            // retained trees passed, so keep this apart from their damage.
+            let valid = match self.read(hash) {
+                Ok(page) => sha(&encoded(page.as_ref())?) == *hash,
+                Err(error @ (Error::Storage | Error::Unsafe)) => return Err(error),
+                Err(_) => false,
+            };
+            if !valid {
+                return Err(Error::Mismatch);
             }
-            // A digest-shaped filename alone never proves ownership.
-            let page = self.read(&hash)?;
-            if sha(&encoded(page.as_ref())?) != hash {
-                return Err(Error::Conflict);
-            }
-            obsolete.push(hash);
         }
         for name in &temps {
             let path = self.dir.join(name);
@@ -233,14 +240,15 @@ impl Pages {
             }
             fs::remove_file(path).map_err(|_| Error::Storage)?;
         }
-        for hash in &obsolete {
+        for hash in &pages {
             let path = self.dir.join(hash);
+            // Still an unreferenced file, whatever changed it since the check.
             if sha(&compare::read(&path)?) != *hash {
-                return Err(Error::Digest);
+                return Err(Error::Mismatch);
             }
             fs::remove_file(path).map_err(|_| Error::Storage)?;
         }
-        if !obsolete.is_empty() || !temps.is_empty() {
+        if !pages.is_empty() || !temps.is_empty() {
             crate::import::sync_dir(&self.dir).map_err(|_| Error::Storage)?;
         }
         Ok(live.len())
@@ -723,6 +731,7 @@ impl Batch {
             handles: self.handles.clone(),
             added,
             error: None,
+            cleanup: None,
         }
     }
 
@@ -862,26 +871,34 @@ impl Batch {
         step("checkpoint")?;
         if let Some(root) = state.history.as_deref()
             && sweep
-            && compare::read(&checkpoint).is_ok_and(|saved| saved == bytes)
         {
             // The checkpoint is already committed. Cleanup is best effort
             // within this scope and must never make the caller retry intake.
             // Keep the durable checkpoint due until both trees and the
             // directory have been verified and cleanup has finished.
-            if let Ok(live) = state.pages.prune(previous.as_deref(), root, locked_at)
-                && live >= 64
-            {
-                state.sweep_in = Some((live as u64 / 64).min(MAX_SWEEP_SKIP));
-                state.checksum.clear();
-                state.checksum = compare::digest(&state);
-                if let Ok(rearmed) = encoded(&state) {
-                    let _ = compare::publish_bytes(&checkpoint, &rearmed, || {
-                        if compare::read(&checkpoint)? != bytes {
-                            return Err(compare::Failure::Stale);
-                        }
-                        Ok(())
-                    });
+            let pruned = match compare::read(&checkpoint) {
+                Ok(saved) if saved == bytes => {
+                    state.pages.prune(previous.as_deref(), root, locked_at)
                 }
+                Ok(_) => Err(Error::Stale),
+                Err(failure) => Err(failure.into()),
+            };
+            match pruned {
+                Err(error) => report.cleanup = Some(error),
+                Ok(live) if live >= 64 => {
+                    state.sweep_in = Some((live as u64 / 64).min(MAX_SWEEP_SKIP));
+                    state.checksum.clear();
+                    state.checksum = compare::digest(&state);
+                    if let Ok(rearmed) = encoded(&state) {
+                        let _ = compare::publish_bytes(&checkpoint, &rearmed, || {
+                            if compare::read(&checkpoint)? != bytes {
+                                return Err(compare::Failure::Stale);
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+                Ok(_) => {}
             }
         }
         Ok(report)
@@ -1051,7 +1068,7 @@ mod history_tests {
             .unwrap();
         assert_eq!(
             pages.prune(None, &root, SystemTime::now()),
-            Err(Error::Conflict)
+            Err(Error::Mismatch)
         );
         assert!(pages.dir.join(&orphan).exists());
         fs::remove_file(pages.dir.join(invalid)).unwrap();
@@ -1217,6 +1234,61 @@ mod history_tests {
     }
 
     #[test]
+    fn read_blocked_sweep_is_cheap_and_reported() {
+        let tmp = fixture_for("tasks.list");
+        let root = tmp.path();
+        let (session, scope) = large_history(root);
+        let state = Progress::load(&session, &scope, true).unwrap();
+        let old = state.pages.dir.join(state.history.unwrap());
+        let pages = fs::read_dir(&state.pages.dir).unwrap().count();
+        assert!(pages > 256);
+        let unknown = state.pages.dir.join(".DS_Store");
+        fs::write(&unknown, "synthetic").unwrap();
+        for status in ["completed", "archived"] {
+            change_task_status(root, status);
+            PAGE_READS.set(0);
+            let report = tasks(root, true);
+            let reads = PAGE_READS.get();
+            assert!(report.ok && report.error.is_none());
+            assert_eq!(report.sources[0].cleanup, Some(Error::Unsafe));
+            assert!(reads < 32, "{reads} page reads for {pages} files");
+            assert!(old.exists() && unknown.exists());
+        }
+        fs::remove_file(unknown).unwrap();
+        change_task_status(root, "reopened");
+        let report = tasks(root, true);
+        assert!(report.ok && report.sources[0].cleanup.is_none());
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn read_unconfirmed_checkpoint_skips_cleanup_and_reports_it() {
+        for (replace, cause) in [(true, Error::Stale), (false, Error::Storage)] {
+            let tmp = fixture_for("tasks.list");
+            let root = tmp.path();
+            let (session, scope) = large_history(root);
+            let state = Progress::load(&session, &scope, true).unwrap();
+            let old = state.pages.dir.join(state.history.unwrap());
+            let checkpoint = Progress::path(&session, &scope, true);
+            change_task_status(root, "completed");
+            let report = execute_checked(root, Mode::Managed("all"), &Replay(root), |step| {
+                if step == "checkpoint" {
+                    if replace {
+                        fs::write(&checkpoint, b"{}").unwrap();
+                    } else {
+                        fs::remove_file(&checkpoint).unwrap();
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(report.ok && report.error.is_none());
+            assert_eq!(report.sources[0].cleanup, Some(cause));
+            assert!(old.exists());
+        }
+    }
+
+    #[test]
     fn read_large_history_batches_full_sweeps() {
         let tmp = fixture_for("tasks.list");
         let root = tmp.path();
@@ -1325,7 +1397,9 @@ mod history_tests {
         fs::write(&bad, b"foreign data").unwrap();
         for name in ["completed", "archived"] {
             change_task_status(root, name);
-            assert!(tasks(root, true).ok);
+            let report = tasks(root, true);
+            assert!(report.ok);
+            assert_eq!(report.sources[0].cleanup, Some(Error::Mismatch));
         }
         assert!(file.is_file());
         assert_eq!(fs::read(&bad).unwrap(), b"foreign data");

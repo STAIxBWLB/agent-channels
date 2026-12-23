@@ -692,6 +692,57 @@ fn two_collectors_and_selection_retries_produce_one_file_receipt_even_after_sett
 }
 
 #[test]
+fn blocked_history_cleanup_is_reported_without_failing_intake() {
+    use sha2::{Digest, Sha256};
+    let dir = isolated(&[case("tasks.list")]);
+    let root = dir.path();
+    let first = run(root, COLLECT, 0);
+    assert!(first["sources"][0].get("cleanup").is_none());
+    let file = checkpoint(root, &first["sources"][0]);
+    // Grow the checkpoint past its inline limit, keeping its field order.
+    let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let text = fs::read_to_string(&file).unwrap();
+    let doc = load(&file);
+    let mut receipts: std::collections::BTreeMap<String, String> =
+        serde_json::from_value(doc["receipts"].clone()).unwrap();
+    let old = format!("\"receipts\":{}", serde_json::to_string(&receipts).unwrap());
+    receipts.extend((0..2048u32).map(|i| (hash(&i.to_be_bytes()), "b".repeat(64))));
+    let new = format!("\"receipts\":{}", serde_json::to_string(&receipts).unwrap());
+    let sum = |s: &str| format!("\"checksum\":\"{s}\"");
+    assert!(text.contains(&old));
+    let blank = text
+        .replace(&old, &new)
+        .replace(&sum(doc["checksum"].as_str().unwrap()), &sum(""));
+    let grown = blank.replace(&sum(""), &sum(&hash(blank.as_bytes())));
+    let history = file.with_extension("history");
+    fs::create_dir(&history).unwrap();
+    for (name, cause, advice) in [
+        ("PRIVATE_NOTE".to_owned(), "unsafe", "unknown files"),
+        ("f".repeat(64), "mismatch", "Do not restore a backup"),
+        // The name matches its bytes, but they are not a receipt page.
+        (hash(b"synthetic"), "mismatch", "If all match, move aside"),
+    ] {
+        let unknown = history.join(&name);
+        fs::write(&unknown, "synthetic").unwrap();
+        fs::write(&file, &grown).unwrap();
+        let blocked = run(root, COLLECT, 0);
+        assert_eq!(blocked["sources"][0]["cleanup"], cause);
+        assert!(blocked["sources"][0].get("error").is_none());
+
+        fs::write(&file, &grown).unwrap();
+        let text = check(achan(root).args(COLLECT).output().unwrap(), 0);
+        // The note may wrap at any space.
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            text.contains(&format!("({cause})")) && text.contains(advice),
+            "{text}"
+        );
+        assert!(!text.contains(&name) && !text.contains(".history"));
+        fs::remove_file(unknown).unwrap();
+    }
+}
+
+#[test]
 fn cross_provider_pairing_preserves_both_mailboxes_and_requires_a_complete_pass() {
     let cases = [case("gmail.read"), case("mail.read"), case("session.read")];
     let dir = isolated(&cases);

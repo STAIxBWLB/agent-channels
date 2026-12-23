@@ -160,6 +160,30 @@ fn recorded(result: read::Result<read::Report>, report: &mut Report) -> (Value, 
             source["added"],
             source["error"].as_str().unwrap_or("ok"),
         ));
+        // The intake above is committed, so this never changes the outcome.
+        if let Some(cause) = source["cleanup"].as_str() {
+            let advice = match cause {
+                "unsafe" => {
+                    "Check this source's checkpoint and history folder for links and unknown files."
+                }
+                "storage" => "Check this copy's free space and permissions.",
+                "stale" => {
+                    "Another program changed this source's checkpoint. Stop it before collecting again."
+                }
+                "mismatch" => {
+                    "Current history is intact. Do not restore a backup. Move aside history files whose SHA-256 differs from their name. If all match, move aside the file that is not a receipt page."
+                }
+                _ => {
+                    "Keep the saved checkpoint. Restore only the damaged history pages from a backup."
+                }
+            };
+            report.note(
+                &format!(
+                    "Records are saved. Old receipt history was not cleaned up ({cause}). {advice} The next changed collection retries."
+                ),
+                None,
+            );
+        }
         for handle in source["handles"]
             .as_array()
             .into_iter()

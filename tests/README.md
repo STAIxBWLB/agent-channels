@@ -211,6 +211,26 @@ An incomplete traversal, unknown file, invalid page or unsafe link skips
 cleanup. The committed checkpoint keeps the sweep due until cleanup
 succeeds and the writer atomically saves the new countdown. A blocked or
 interrupted sweep leaves intake valid and retries on the next root change.
+The sweep checks every name and file type in the directory before it reads
+a page, so an unknown file costs one directory listing per retry. A page
+that fails verification still costs a full traversal.
+
+A blocked sweep adds `cleanup` with the cause to that source's result, and
+the text output prints a note. `ok`, the exit code and the receipts do not
+change. No cause justifies restoring an older checkpoint, which would roll
+back the intake just saved.
+
+- `unsafe`: remove unknown files and links from the source's history
+  directory. Check that the checkpoint is a regular file.
+- `storage`: check free space and permissions, and that the checkpoint exists.
+- `stale`: the checkpoint changed right after it was saved. Find the other
+  writer, such as a file sync tool, before collecting again.
+- `mismatch`: every page the checkpoint needs passed, but another file with
+  a page name failed its check. Move aside files whose SHA-256 differs from
+  their name. If all match, move aside the file that is not a receipt page.
+- Any other cause: a page the checkpoint needs is missing or damaged.
+  Restore only that page from a backup. Its name is the SHA-256 of its bytes.
+
 A missing or damaged referenced page reports `digest`. Restore the verified checkpoint, history and
 artifacts together. A provider download with mismatched bytes also reports
 `digest`. Verify the download against its SHA-256 and retry with a corrected
