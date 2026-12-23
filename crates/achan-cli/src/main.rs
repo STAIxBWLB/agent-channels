@@ -247,7 +247,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             "Record a signed request or query inbox counts once.",
         ),
         ("prepare", "Fingerprint an offline delivery request."),
-        ("send", "Simulate a separately approved delivery."),
+        ("send", "Run a separately approved delivery plan."),
         ("drop import", "Copy a local file into the pending inbox."),
         ("meeting", "Import and inspect meeting source reviews."),
         ("ocr", "Extract local PDF or image lines on macOS."),
@@ -403,13 +403,13 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         if matches!(topic, "prepare" | "send") {
             flags.extend([
                 "  <file.json>                 Basename in delivery/requests",
-                "  Only simulated delivery. No provider connection or approval command.",
+                "  Default delivery is simulated. No approval command.",
                 "  A separate human surface signs the prepared fingerprint.",
             ]);
         }
         if topic == "send" {
             flags.push(
-                "  --bound                     Use a signed plan with a bound fixture program",
+                "  --bound                     Run a fixture in a marked .achan-delivery workspace",
             );
         }
         if topic == "sanitize" {

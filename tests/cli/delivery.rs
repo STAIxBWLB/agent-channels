@@ -931,6 +931,8 @@ fn queue_prepare_edits_never_suggest_a_duplicate_after_intent() {
 mod bound {
     use super::*;
     use achan_core::io::{Effect, Provider, Route};
+    const MARKER: &str = ".achan-delivery";
+    const CONTENT: &[u8] = b"achan-delivery/v1\n";
     const CONFIG: &str = "operator/transports.json";
     const PROGRAM: &str = "operator/transports/fixture";
 
@@ -953,10 +955,20 @@ mod bound {
     }
 
     fn bind(f: &Fixture, body: &str) -> Value {
+        bind_program(f, body, true)
+    }
+
+    fn bind_program(f: &Fixture, body: &str, consume: bool) -> Value {
+        fs::write(f.work.path().join(MARKER), CONTENT).unwrap();
         let log = f.keys.path().display();
         let intent = f.state().join("intent.json");
+        let input = if consume {
+            format!("/bin/cat > '{log}/input'")
+        } else {
+            String::new()
+        };
         let script = format!(
-            "#!/bin/sh\necho launch >> '{log}/starts'\ntest -f '{}' || exit 1\n/bin/cat > '{log}/input'\nprintf '%s\\n' \"$@\" > '{log}/args'\n/usr/bin/env > '{log}/env'\n{body}\n",
+            "#!/bin/sh\necho launch >> '{log}/starts'\ntest -f '{}' || exit 1\n{input}\nprintf '%s\\n' \"$@\" > '{log}/args'\n/usr/bin/env > '{log}/env'\n{body}\n",
             intent.display()
         );
         let program = f.work.path().join(PROGRAM);
@@ -1082,6 +1094,7 @@ mod bound {
     fn unusable_write_bindings_fail_before_intent() {
         let f = named("gws", "gmail.label", "success");
         f.approved();
+        fs::write(f.work.path().join(MARKER), CONTENT).unwrap();
         assert_eq!(send(&f, 1)["reason"], "unbound");
         let row = bind(&f, "exit 1");
         let file = f.work.path().join(CONFIG);
@@ -1140,13 +1153,21 @@ mod bound {
             // The first inspection constructs the plan. The next two check
             // authorization on either side of publishing the intent.
             if dir.join("inspected").exists() && started == dir.join("after").exists() {
-                fs::remove_file(dir.parent()?.join(CONFIG)).unwrap();
+                let removed = if dir.join("marker").exists() {
+                    MARKER
+                } else {
+                    CONFIG
+                };
+                fs::remove_file(dir.parent()?.join(removed)).unwrap();
             }
             fs::write(dir.join("inspected"), b"yes").unwrap();
             Some(report)
         }
-        for after in [false, true] {
+        for (after, marker) in [(false, false), (true, false), (true, true)] {
             let f = named("mso", "mail.send", "success");
+            if marker {
+                fs::write(f.path("marker"), b"yes").unwrap();
+            }
             f.approved();
             bind(&f, "exit 1");
             if after {
@@ -1221,6 +1242,115 @@ mod bound {
             fs::remove_file(f.state().join("result.json")).unwrap();
             assert_eq!(send(&f, 1)["reason"], "held");
             assert_eq!(starts(&f), 1);
+        }
+    }
+
+    #[test]
+    fn bound_requires_an_independent_exact_regular_marker() {
+        let f = named("gws", "gmail.label", "success");
+        f.approved();
+        bind(&f, &reply(&f, "success"));
+        let marker = f.work.path().join(MARKER);
+        fs::remove_file(&marker).unwrap();
+        fs::write(f.work.path().join(".achan-read"), b"achan-read/v1\n").unwrap();
+        let denied = || {
+            let response = send(&f, 1);
+            assert!(response["error"].as_str().unwrap().contains(MARKER));
+            f.no_dispatch();
+            assert_eq!(starts(&f), 0);
+        };
+        denied();
+        for bytes in [
+            "achan-read/v1\n",
+            "achan-delivery/v1",
+            "achan-delivery/v1\nextra",
+        ] {
+            fs::write(&marker, bytes).unwrap();
+            denied();
+        }
+        let outside = f.keys.path().join("marker");
+        fs::write(&outside, CONTENT).unwrap();
+        fs::remove_file(&marker).unwrap();
+        std::os::unix::fs::symlink(&outside, &marker).unwrap();
+        denied();
+        fs::remove_file(&marker).unwrap();
+        fs::hard_link(&outside, &marker).unwrap();
+        denied();
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(f.run("send", 0)["outcome"], "simulated");
+        assert_eq!(starts(&f), 0);
+    }
+
+    #[test]
+    fn interrupted_input_overrides_a_matching_success_reply() {
+        let mut seed = 17u32;
+        let image = RgbImage::from_fn(384, 384, |_, _| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let [r, g, b, _] = seed.to_be_bytes();
+            image::Rgb([r, g, b])
+        });
+        let mut png = Cursor::new(Vec::new());
+        image.write_to(&mut png, ImageFormat::Png).unwrap();
+        let bytes = png.into_inner();
+        assert!(bytes.len() > 400_000);
+        for consume in [true, false] {
+            let mut f = named("gws", "drive.upload", "success");
+            f.request["attachments"] = json!([PNG]);
+            fs::write(f.path("files").join(PNG), &bytes).unwrap();
+            f.save();
+            f.approved();
+            bind_program(&f, &reply(&f, "success"), consume);
+            if consume {
+                assert_eq!(send(&f, 0)["outcome"], "simulated");
+                assert!(
+                    fs::read(f.keys.path().join("input"))
+                        .unwrap()
+                        .ends_with(&bytes)
+                );
+            } else {
+                assert_eq!(send(&f, 1)["reason"], "held");
+                assert_eq!(f.run("send", 1)["reason"], "held");
+                assert!(!f.state().join("result.json").exists());
+                assert!(!f.state().join("receipt.json").exists());
+            }
+            assert_eq!(starts(&f), 1);
+        }
+    }
+
+    #[test]
+    fn bound_reports_only_the_fixture_result_and_replay_is_neutral() {
+        for (action, expected) in [("gmail.label", "success"), ("tasks.write", "handoff")] {
+            let mut f = named("gws", action, "success");
+            if action == "tasks.write" {
+                f.policy["rules"][0]["owner"] = json!("managed");
+                f.policy["rules"][0]["handoff"] = json!(true);
+                f.save();
+            }
+            f.approved();
+            bind(&f, &reply(&f, "success"));
+            for (index, bound) in [true, false, true].into_iter().enumerate() {
+                let mut command = achan(f.work.path());
+                command.args(["send", FILE]);
+                if bound {
+                    command.arg("--bound");
+                }
+                let text = check(command.output().unwrap(), 0).to_lowercase();
+                assert!(
+                    !text.contains("simulat") && !text.contains("no external"),
+                    "{text}"
+                );
+                if index == 0 {
+                    assert!(
+                        text.contains("bound fixture") && text.contains(expected),
+                        "{text}"
+                    );
+                    fs::remove_file(f.work.path().join(MARKER)).unwrap();
+                    fs::remove_file(f.work.path().join(CONFIG)).unwrap();
+                } else {
+                    assert!(text.contains("no new attempt"), "{text}");
+                }
+                assert_eq!(starts(&f), 1);
+            }
         }
     }
 }

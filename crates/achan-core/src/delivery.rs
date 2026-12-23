@@ -36,6 +36,7 @@ pub enum DeliveryError {
     InvalidInput,
     #[serde(rename = "invalid")]
     InvalidBinding,
+    DeliveryMarker,
     Unbound,
     InvalidPolicy,
     Unsupported,

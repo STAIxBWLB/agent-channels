@@ -14,6 +14,16 @@ pub(super) struct Bound<'a> {
 }
 
 fn resolve(root: &Path, delivery: &Delivery) -> Result<Program> {
+    const MARKER: &[u8] = b"achan-delivery/v1\n";
+    let bytes = read_once(
+        &root.join(".achan-delivery"),
+        MARKER.len() as u64,
+        RequestError::Io,
+    )
+    .map_err(|_| DeliveryMarker)?;
+    if bytes != MARKER {
+        return Err(DeliveryMarker);
+    }
     transport::resolve(
         root,
         &delivery.provider,

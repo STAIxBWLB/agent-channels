@@ -64,8 +64,15 @@ result is discarded. One command keeps the binding it first resolved.
 
 ## Write and send fixtures
 
-Use `send sample.json --bound` only in a synthetic delivery workspace. Without
-the flag, `send` retains the existing simulation and verified queue behavior.
+Use `send sample.json --bound` only in an isolated synthetic delivery workspace.
+A new bound attempt requires a regular file named `.achan-delivery` in the
+workspace root containing exactly `achan-delivery/v1` followed by one LF.
+Links and extra bytes are refused. The read marker `.achan-read` grants no
+write access. The marker is checked at binding selection, before intent and
+again before launch. Preparation, ordinary simulation and replay of existing
+evidence require no delivery marker.
+
+Without the flag, `send` retains the existing simulation and verified queue behavior.
 The flag selects only a named v2 plan with a matching operator binding. The
 signed human approval, grants, recipient rules, attachment checks, expiry and
 quiet hours still apply. No program runs during preparation. Before intent,
@@ -77,15 +84,22 @@ The fixture receives the same argument and process limits as a read. Its first
 stdin line is JSON with schema `achan-transport/v1`, provider, account, operation,
 operation_id, fingerprint, adapter, recipients, cc, body and attachments. Each
 attachment entry has a name, size in bytes and sha256. The exact inspected
-bytes follow the newline in array order. The fixture reads those bytes directly.
+bytes follow the newline in array order. A failed write to stdin holds the
+attempt even if the program returns success. Bytes that fit in the pipe can
+be written successfully even when the program never reads them.
 
 Return a single JSON object with schema `achan-write-result/v1`, the same
 fingerprint and a status matching the signed simulation plan. Only `success`,
 `rejected` or `deferred` produces a definite result. Any mismatch, unknown
-status, interrupted input, timeout, nonzero exit, stderr output or malformed
+status, failed input write, timeout, nonzero exit, stderr output or malformed
 reply leaves the attempt held. Inspect local evidence before further action.
 Reusing the same operation ID checks existing evidence even if the flag or
 binding changed. It cannot launch another write after intent.
+
+A bound success or handoff reports the program's reply. It cannot establish
+whether an unsandboxed program had external effects. JSON outcome names
+(`simulated`, `delegated`, `replayed`) and stored receipts retain their
+existing format.
 
 ## Read program contract
 
