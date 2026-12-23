@@ -524,3 +524,204 @@ fn attempted_delivery_without_confirmed_result_is_never_retried() {
     assert_eq!(f.run("send", 1)["reason"], "held");
     assert_eq!(snapshot(&state), before);
 }
+
+fn named(provider: &str, action: &str, response: &str) -> Fixture {
+    let mut f = if action == "mail.send" {
+        Fixture::mail()
+    } else {
+        Fixture::new()
+    };
+    f.request["provider"] = json!(provider);
+    f.request["action"] = json!(action);
+    f.policy["schema"] = json!("achan-delivery-policy/v2");
+    let mut rule = json!({
+        "provider":provider, "account":"fixture", "action":action,
+        "targets":f.request["recipients"], "enabled":true, "granted":true,
+        "owner":"direct", "handoff":false, "response":response
+    });
+    if provider == "mso" {
+        rule["scopes"] = json!(["Mail.Send"]);
+    }
+    if action == "bot.notify" {
+        rule["owner_target"] = f.request["recipients"][0].clone();
+    }
+    f.policy["rules"] = json!([rule]);
+    f.save();
+    f
+}
+
+#[test]
+fn named_responses_replay_without_turning_a_refusal_or_unknown_into_success() {
+    for (provider, action) in [
+        ("gws", "tasks.create"),
+        ("mso", "mail.send"),
+        ("telegram", "message.send"),
+        ("kakao", "message.send"),
+    ] {
+        for (response, expected) in [
+            ("success", "simulated"),
+            ("rejected", "rejected"),
+            ("deferred", "deferred"),
+            ("unknown", "held"),
+        ] {
+            let f = named(provider, action, response);
+            f.approved();
+            let success = response == "success";
+            let code = i32::from(!success);
+            let field = if success { "outcome" } else { "reason" };
+            assert_eq!(
+                f.run("send", code)[field],
+                expected,
+                "{provider} {response}"
+            );
+            let state = f.state();
+            let before = snapshot(&state);
+            assert!(state.join("intent.json").is_file());
+            if response == "unknown" {
+                assert!(!state.join("receipt.json").exists());
+            } else {
+                for name in ["result.json", "receipt.json"] {
+                    let record: Value = serde_json::from_slice(&before[&state.join(name)]).unwrap();
+                    assert_eq!(record["status"], expected);
+                }
+            }
+            let replay = if success { "replayed" } else { expected };
+            assert_eq!(f.run("send", code)[field], replay);
+            assert_eq!(snapshot(&state), before);
+        }
+    }
+}
+
+#[test]
+fn each_google_task_mutation_needs_one_known_available_owner() {
+    for action in ["tasks.create", "tasks.update", "tasks.complete"] {
+        for (owner, handoff, expected) in [
+            ("direct", false, Some("simulated")),
+            ("managed", true, Some("delegated")),
+            ("managed", false, None),
+            ("unknown", false, None),
+        ] {
+            let mut f = named("gws", action, "success");
+            f.policy["rules"][0]["owner"] = json!(owner);
+            f.policy["rules"][0]["handoff"] = json!(handoff);
+            f.save();
+            if let Some(outcome) = expected {
+                f.approved();
+                assert_eq!(f.run("send", 0)["outcome"], outcome);
+                assert!(f.state().join("receipt.json").is_file());
+            } else {
+                f.refuse("prepare", &["unsupported", "invalid_policy"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn notification_deferral_is_distinct_and_cannot_expand_the_owner_route() {
+    let mut f = named("telegram", "bot.notify", "deferred");
+    f.approved();
+    f.request["recipients"] = json!(["PRIVATE_ROOM", "PRIVATE_OTHER"]);
+    f.policy["rules"][0]["targets"] = f.request["recipients"].clone();
+    f.save();
+    f.refuse("send", &["unsupported", "invalid_policy", "changed"]);
+    f.refuse("prepare", &["unsupported", "invalid_policy"]);
+    f.request["recipients"] = json!(["PRIVATE_ROOM"]);
+    f.policy["rules"][0]["targets"] = f.request["recipients"].clone();
+    f.save();
+    assert_eq!(f.run("send", 1)["reason"], "notification_deferred");
+}
+
+#[test]
+fn signed_named_mail_binds_the_grant_scope_and_exact_delivery() {
+    let mut f = named("mso", "mail.send", "success");
+    f.approved();
+    let request = f.request.clone();
+    let policy = f.policy.clone();
+    let before = snapshot(&f.state());
+    for (field, value) in [
+        ("recipients", json!(["other@example.invalid"])),
+        ("cc", json!([CC, "extra@example.invalid"])),
+        ("body", json!("PRIVATE_CHANGED")),
+        ("action", json!("mail.draft")),
+        ("account", json!("PRIVATE_OTHER")),
+        (
+            "expires_at",
+            json!((Utc::now() + TimeDelta::minutes(5)).to_rfc3339()),
+        ),
+    ] {
+        f.request[field] = value;
+        f.save();
+        f.refuse(
+            "send",
+            &["changed", "unsupported", "invalid_policy", "missing_cc"],
+        );
+        f.request = request.clone();
+    }
+    for (field, value) in [
+        ("granted", json!(false)),
+        ("enabled", json!(false)),
+        ("scopes", json!(["Mail.Read"])),
+        ("targets", json!(["other@example.invalid"])),
+    ] {
+        f.policy["rules"][0][field] = value;
+        f.save();
+        f.refuse("send", &["changed", "unsupported", "invalid_policy"]);
+        f.refuse("prepare", &["unsupported", "invalid_policy"]);
+        f.policy = policy.clone();
+    }
+    f.policy["revision"] = json!("two");
+    f.save();
+    f.refuse("send", &["changed"]);
+    f.policy = policy;
+    f.save();
+    fs::write(f.path("files").join(PNG), png(2, false)).unwrap();
+    f.refuse("send", &["changed"]);
+    assert_eq!(snapshot(&f.state()), before);
+}
+
+#[test]
+fn a_signed_draft_never_authorizes_a_send_even_with_both_grants() {
+    let mut f = named("gws", "gmail.draft", "success");
+    let mut send = f.policy["rules"][0].clone();
+    send["action"] = json!("gmail.send");
+    f.policy["rules"].as_array_mut().unwrap().push(send);
+    f.save();
+    f.approved();
+    f.request["action"] = json!("gmail.send");
+    f.save();
+    f.refuse("send", &["changed"]);
+    f.request["action"] = json!("gmail.draft");
+    f.save();
+    assert_eq!(f.run("send", 0)["outcome"], "simulated");
+}
+
+#[test]
+fn a_rejected_plan_cannot_repair_a_receipt_from_substituted_success() {
+    let f = named("gws", "gmail.label", "rejected");
+    f.approved();
+    assert_eq!(f.run("send", 1)["reason"], "rejected");
+    let result = f.state().join("result.json");
+    let receipt = f.state().join("receipt.json");
+    fs::remove_file(&receipt).unwrap();
+    let mut saved: Value = serde_json::from_slice(&fs::read(&result).unwrap()).unwrap();
+    saved["status"] = json!("simulated");
+    fs::write(result, saved.to_string()).unwrap();
+    assert_eq!(f.run("send", 1)["reason"], "held");
+    assert!(!receipt.exists());
+}
+
+#[test]
+fn uploads_require_one_inspected_file_and_one_unambiguous_grant() {
+    let mut f = named("gws", "drive.upload", "success");
+    f.refuse("prepare", &["unsupported"]);
+    f.request["attachments"] = json!([PNG]);
+    fs::write(f.path("files").join(PNG), png(1, false)).unwrap();
+    let rule = f.policy["rules"][0].clone();
+    f.policy["rules"] = json!([rule, rule]);
+    f.save();
+    f.refuse("prepare", &["invalid_policy"]);
+    f.policy["rules"] = json!([rule]);
+    f.save();
+    f.approved();
+    assert_eq!(f.run("send", 0)["outcome"], "simulated");
+}
