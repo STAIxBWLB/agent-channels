@@ -144,6 +144,40 @@ fn allowed(node: Node, root: &str) -> bool {
     }
     let root = if root.starts_with('*') { "*" } else { root };
     let element = qualified(tag.namespace(), tag.name());
+    // VML shape types reference local definitions. Do not accept a
+    // linked shape or a URL in the fallback style.
+    if tag.namespace() == Some("urn:schemas-microsoft-com:vml") {
+        if tag.name() == "shape"
+            && node.attribute("type").is_some_and(|v| {
+                !v.strip_prefix('#').is_some_and(|id| {
+                    !id.is_empty()
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+            })
+        {
+            return false;
+        }
+        if let Some(style) = node.attribute("style") {
+            let lower = style.to_ascii_lowercase();
+            if lower.contains("url(")
+                || lower.contains("file:")
+                || lower.contains("://")
+                || lower.contains('\\')
+            {
+                return false;
+            }
+        }
+    }
+    if element == "w:docPart"
+        && node.attributes().next().is_some()
+        && !node
+            .parent_element()
+            .is_some_and(|p| p.has_tag_name((tag.namespace().unwrap(), "placeholder")))
+    {
+        return false;
+    }
     // The chart tracking switches are booleans, never free-form identifiers.
     if matches!(
         element.as_str(),
@@ -231,6 +265,7 @@ impl Package {
                         | ("jpeg" | "jpg", "image/jpeg")
                         | ("png", "image/png")
                         | ("wmf", "image/x-wmf")
+                        | ("emf", "image/x-emf")
                         | ("bin", "application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings"
                             | "application/vnd.openxmlformats-officedocument.presentationml.printerSettings"
                             | "application/vnd.openxmlformats-officedocument.wordprocessingml.printerSettings")

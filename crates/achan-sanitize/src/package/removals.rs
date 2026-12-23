@@ -2,7 +2,10 @@
 //! Preserve retained bytes exactly, including the source namespace prefixes.
 use super::{Error, Files, Report, Result, office};
 use roxmltree::{Document, Node};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -15,18 +18,21 @@ fn printer_source(format: &str, source: &str) -> bool {
     )
 }
 
-fn edit(bytes: &mut Vec<u8>, mut remove: impl FnMut(Node) -> Result<bool>) -> Result<()> {
+fn edit(
+    bytes: &mut Vec<u8>,
+    mut remove: impl FnMut(Node) -> Result<Option<Range<usize>>>,
+) -> Result<()> {
     let doc = Document::parse(std::str::from_utf8(bytes).map_err(|_| Error::Invalid)?)
         .map_err(|_| Error::Invalid)?;
     let mut kept = Vec::new();
     let mut start = 0;
     for node in doc.descendants().filter(Node::is_element) {
-        if remove(node)? {
+        if let Some(span) = remove(node)? {
             if node.has_children() || node == doc.root_element() {
                 return Err(Error::Invalid);
             }
-            kept.extend_from_slice(&bytes[start..node.range().start]);
-            start = node.range().end;
+            kept.extend_from_slice(&bytes[start..span.start]);
+            start = span.end;
         }
     }
     if start != 0 {
@@ -47,7 +53,7 @@ pub(super) fn apply(files: &mut Files, report: &mut Report) -> Result<()> {
             if node.tag_name().name() != "Relationship"
                 || node.attribute("TargetMode") == Some("External")
             {
-                return Ok(false);
+                return Ok(None);
             }
             let target = office::resolve(&source, node.attribute("Target").ok_or(Error::Invalid)?)
                 .ok_or(Error::Invalid)?;
@@ -63,10 +69,10 @@ pub(super) fn apply(files: &mut Files, report: &mut Report) -> Result<()> {
                         .or_default()
                         .insert(id.to_owned());
                 }
-                _ => return Ok(false),
+                _ => return Ok(None),
             }
             removed.insert(target);
-            Ok(true)
+            Ok(Some(node.range()))
         })?;
     }
     // A page setup may stand alone. A printer ID must point to a printer,
@@ -91,7 +97,11 @@ pub(super) fn apply(files: &mut Files, report: &mut Report) -> Result<()> {
             }) {
                 return Err(Error::Invalid);
             }
-            Ok(remove)
+            if sheet && remove && node.attributes().len() > 1 {
+                // Preserve unrelated page layout and the original XML formatting.
+                return Ok(node.attribute_node((REL, "id")).map(|a| a.range()));
+            }
+            Ok(remove.then(|| node.range()))
         })?;
     }
     if removed.is_empty() {
@@ -100,20 +110,23 @@ pub(super) fn apply(files: &mut Files, report: &mut Report) -> Result<()> {
     edit(
         files.get_mut("[Content_Types].xml").ok_or(Error::Invalid)?,
         |node| {
-            Ok(match node.tag_name().name() {
+            let remove = match node.tag_name().name() {
                 "Override" => node
                     .attribute("PartName")
                     .and_then(|n| n.strip_prefix('/'))
                     .is_some_and(|part| removed.contains(part)),
                 "Default" => node.attribute("Extension").is_some_and(|ext| {
-                    (ext.eq_ignore_ascii_case("bin") || ext.eq_ignore_ascii_case("wmf"))
+                    (ext.eq_ignore_ascii_case("bin")
+                        || ext.eq_ignore_ascii_case("wmf")
+                        || ext.eq_ignore_ascii_case("emf"))
                         && removed.iter().any(|name| {
                             name.rsplit_once('.')
                                 .is_some_and(|(_, suffix)| ext.eq_ignore_ascii_case(suffix))
                         })
                 }),
                 _ => false,
-            })
+            };
+            Ok(remove.then(|| node.range()))
         },
     )?;
     for name in removed {
@@ -132,6 +145,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn page_setup_keeps_layout_bytes_when_printer_is_removed() {
+        let sheet = "xl/worksheets/sheet1.xml";
+        let mut files = Files::new();
+        files.insert("[Content_Types].xml".into(), b"<Types/>".to_vec());
+        files.insert("xl/printerSettings/printerSettings1.bin".into(), vec![0]);
+        files.insert(
+            "xl/worksheets/_rels/sheet1.xml.rels".into(),
+            br#"<Relationships><Relationship Id="print" Target="../printerSettings/printerSettings1.bin"/></Relationships>"#.to_vec(),
+        );
+        let original = format!(
+            r#"<worksheet xmlns="{SHEET}" xmlns:r="{REL}"><pageSetup paperSize="9" r:id="print" orientation="landscape" scale="50"/></worksheet>"#
+        );
+        files.insert(sheet.into(), original.as_bytes().to_vec());
+        apply(&mut files, &mut Report::new("xlsx")).unwrap();
+        assert_eq!(
+            files[sheet],
+            original.replace(r#"r:id="print""#, "").as_bytes()
+        );
+    }
+
+    #[test]
     fn only_the_matching_printer_reference_can_be_removed() {
         let sheet = "xl/worksheets/sheet1.xml";
         let mut files = Files::new();
@@ -148,6 +182,7 @@ mod tests {
             r#"<pageSetup r:id="other"/>"#,
             r#"<drawing r:id="print"/>"#,
             r#"<pageSetup r:id="print"><child/></pageSetup>"#,
+            r#"<pageSetup r:id="print" scale="50"><child/></pageSetup>"#,
         ] {
             let mut copy = files.clone();
             copy.insert(sheet.into(), document(bad));

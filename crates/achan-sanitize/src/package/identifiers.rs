@@ -14,6 +14,7 @@ const AC: &str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac";
 const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 const CHART: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const C16: &str = "http://schemas.microsoft.com/office/drawing/2014/chart";
+const THEME: &str = "http://schemas.microsoft.com/office/thememl/2012/main";
 const DRAWING: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const A16: &str = "http://schemas.microsoft.com/office/drawing/2014/main";
 const SLIDES: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
@@ -27,6 +28,8 @@ fn identifier(n: Node) -> Option<(&'static str, Range<usize>)> {
     };
     let field = match (tag.namespace()?, tag.name()) {
         (WORD14 | WORD15, "docId") => "document_id",
+        (THEME, "themeFamily") => "theme_family_id",
+        (WORD, "guid") => "glossary_id",
         (WORD, "rsid" | "rsidRoot") => "revision_id",
         (WORD, "nsid" | "tmpl") => "numbering_id",
         (SHEET, "fileVersion") => "application_version",
@@ -69,18 +72,26 @@ fn folder_block<'a, 'i>(n: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
     .then_some(block)
 }
 
+fn whitespace(n: Node) -> bool {
+    n.is_text()
+        && n.text()
+            .is_some_and(|s| s.trim_matches([' ', '\t', '\r', '\n']).is_empty())
+}
+
 // Extension payloads must not leave empty extension records behind.
 fn extension<'a, 'i>(n: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
     let ns = match n.tag_name().namespace()? {
         C16 => CHART,
         P14 => SLIDES,
-        A16 => DRAWING,
+        THEME | A16 => DRAWING,
         _ => return None,
     };
     let parent = n.parent_element()?;
     (parent.has_tag_name((ns, "ext"))
-        && parent.children().filter(Node::is_element).take(2).count() == 1)
-        .then_some(parent)
+        && parent
+            .children()
+            .all(|child| child == n || whitespace(child)))
+    .then_some(parent)
 }
 
 pub(super) fn inspect(n: Node, root: &str, report: &mut Report) {
@@ -120,11 +131,17 @@ pub(super) fn inspect(n: Node, root: &str, report: &mut Report) {
                     root == "x:workbook"
                 }
             }
+            "theme_family_id" => root == "a:theme" && extension(n).is_some(),
+            "glossary_id" => {
+                root == "*w:glossaryDocument"
+                    && n.parent_element()
+                        .is_some_and(|p| p.has_tag_name((WORD, "docPartPr")))
+            }
             "chart_tracking_id" => root == "*c:chartSpace" && extension(n).is_some(),
             "creation_id" | "modification_id" => extension(n).is_some(),
             _ => !root.starts_with('*'),
         };
-        if !valid || (span == n.range() && n.children().any(|c| c.is_element())) {
+        if !valid || (span == n.range() && !n.children().all(whitespace)) {
             report.refuse("unchecked");
         }
         report.field(field);
@@ -145,7 +162,7 @@ pub(super) fn strip(bytes: &[u8]) -> Result<Vec<u8>> {
         } else if let Some((field, span)) = identifier(n) {
             match field {
                 "saved_folder_path" => folder_block(n).ok_or(Error::Invalid)?.range(),
-                "chart_tracking_id" | "creation_id" | "modification_id" => {
+                "theme_family_id" | "chart_tracking_id" | "creation_id" | "modification_id" => {
                     extension(n).ok_or(Error::Invalid)?.range()
                 }
                 _ => span,

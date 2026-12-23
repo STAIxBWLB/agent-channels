@@ -16,6 +16,8 @@ const TYPES: &str = "[Content_Types].xml";
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const GUID: &str = "{76543210-1234-4321-9234-000000000017}";
+const THEME: &str = "ppt/theme/theme1.xml";
+const GLOSSARY: &str = "word/glossary/document.xml";
 const INPUTS: [&str; 3] = ["default.docx", "openpyxl.xlsx", "default.pptx"];
 
 fn unpack(bytes: &[u8]) -> Parts {
@@ -74,7 +76,19 @@ fn desktop(name: &str) -> Parts {
                 ),
             );
             f.insert("word/glossary/document.xml".into(), format!(
-r#"<w:glossaryDocument xmlns:w="{WORD}"><w:docParts><w:docPart><w:docPartPr><w:name w:val="Sample"/></w:docPartPr><w:docPartBody><w:p><w:r><w:t>Glossary content</w:t></w:r></w:p></w:docPartBody></w:docPart></w:docParts></w:glossaryDocument>"#).into_bytes());
+r#"<w:glossaryDocument xmlns:w="{WORD}"><w:docParts><w:docPart><w:docPartPr><w:name w:val="Sample"/><w:guid w:val="{GUID}"/></w:docPartPr><w:docPartBody><w:p><w:r><w:t>Glossary content</w:t></w:r></w:p></w:docPartBody></w:docPart></w:docParts></w:glossaryDocument>"#).into_bytes());
+            replace(
+                &mut f,
+                "word/document.xml",
+                "<w:body>",
+                r#"<w:body><w:sdt><w:sdtPr><w:alias w:val="Meeting"/><w:tag w:val="agenda"/><w:placeholder><w:docPart w:val="Sample"/></w:placeholder></w:sdtPr><w:sdtContent><w:p><w:r><w:t>Visible agenda</w:t></w:r></w:p></w:sdtContent></w:sdt>"#,
+            );
+            replace(
+                &mut f,
+                "word/webSettings.xml",
+                "<w:allowPNG/>",
+                "<w:relyOnVML/><w:allowPNG/>",
+            );
             f.insert("word/glossary/_rels/document.xml.rels".into(), format!(
 r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/settings" Target="settings.xml"/></Relationships>"#).into_bytes());
             f.insert("word/glossary/settings.xml".into(), format!(
@@ -103,7 +117,9 @@ r#"<w:settings xmlns:w="{WORD}"><w:zoom w:val="bestFit" w:percent="100"/></w:set
                 &mut f,
                 "xl/worksheets/sheet1.xml",
                 "<drawing ",
-                &format!(r#"<pageSetup xmlns:r="{REL}" r:id="rIdPrinter"/><drawing "#),
+                &format!(
+                    r#"<pageSetup xmlns:r="{REL}" orientation="landscape" paperSize="9" r:id="rIdPrinter" scale="50"/><drawing "#
+                ),
             );
             replace(
                 &mut f,
@@ -133,6 +149,20 @@ r#"<w:settings xmlns:w="{WORD}"><w:zoom w:val="bestFit" w:percent="100"/></w:set
         "default.pptx" => {
             replace(
                 &mut f,
+                THEME,
+                "<a:latin ",
+                r#"<a:latin panose="020F0502020204030204" "#,
+            );
+            replace(
+                &mut f,
+                THEME,
+                "</a:theme>",
+                &format!(
+                    r#"<a:extLst><a:ext uri="{{05A4C25C-085E-4340-85A3-A5531E510DB2}}"><thm15:themeFamily xmlns:thm15="http://schemas.microsoft.com/office/thememl/2012/main" name="Sample" id="{GUID}" vid="{{12345678-1234-4321-9234-000000000017}}"/></a:ext></a:extLst></a:theme>"#
+                ),
+            );
+            replace(
+                &mut f,
                 "ppt/slides/slide1.xml",
                 "</p:cSld>",
                 r#"<p:extLst><p:ext uri="{BB962C8B-B14F-4D97-AF65-F5344CB8AC3E}"><p14:creationId xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main" val="117771177"/></p:ext></p:extLst></p:cSld>"#,
@@ -146,26 +176,29 @@ r#"<w:settings xmlns:w="{WORD}"><w:zoom w:val="bestFit" w:percent="100"/></w:set
 // The only permitted edits to the injected body XML are the exact metadata
 // ranges. Retain the extension lists and every unrelated byte.
 fn check_body(name: &str, input: &Parts, copy: &Parts) {
-    let (part, begin, end) = match name {
-        "openpyxl.xlsx" => ("xl/charts/chart1.xml", "<ext uri=", "</ext>"),
-        "default.pptx" => ("ppt/slides/slide1.xml", "<p:ext uri=", "</p:ext>"),
-        _ => return,
+    let except = |part: &str, begin: &str, end: &str| {
+        let mut expected = String::from_utf8(input[part].clone()).unwrap();
+        let start = expected.find(begin).unwrap();
+        let stop = start + expected[start..].find(end).unwrap() + end.len();
+        expected.replace_range(start..stop, "");
+        assert!(copy[part] == expected.as_bytes(), "{part}");
     };
-    let mut expected = String::from_utf8(input[part].clone()).unwrap();
-    let start = expected.find(begin).unwrap();
-    let stop = start + expected[start..].find(end).unwrap() + end.len();
-    expected.replace_range(start..stop, "");
-    assert!(copy[part] == expected.as_bytes(), "{part}");
-    if name == "openpyxl.xlsx" {
-        let sheet = "xl/worksheets/sheet1.xml";
-        let expected = std::str::from_utf8(&input[sheet])
-            .unwrap()
-            .replace(&format!(r#"xr:uid="{GUID}""#), "")
-            .replace(
-                &format!(r#"<pageSetup xmlns:r="{REL}" r:id="rIdPrinter"/>"#),
-                "",
-            );
-        assert!(copy[sheet] == expected.as_bytes(), "{sheet}");
+    match name {
+        "default.docx" => except(GLOSSARY, "<w:guid ", "/>"),
+        "default.pptx" => {
+            except("ppt/slides/slide1.xml", "<p:ext uri=", "</p:ext>");
+            except(THEME, "<a:ext uri=", "</a:ext>");
+        }
+        "openpyxl.xlsx" => {
+            except("xl/charts/chart1.xml", "<ext uri=", "</ext>");
+            let sheet = "xl/worksheets/sheet1.xml";
+            let expected = std::str::from_utf8(&input[sheet])
+                .unwrap()
+                .replace(&format!(r#"xr:uid="{GUID}""#), "")
+                .replace(r#"r:id="rIdPrinter""#, "");
+            assert!(copy[sheet] == expected.as_bytes(), "{sheet}");
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -198,10 +231,13 @@ fn check_relationships(parts: &Parts) {
 }
 
 fn round_trip(name: &str) -> Vec<u8> {
+    verify_copy(name, &desktop(name))
+}
+
+fn verify_copy(name: &str, input: &Parts) -> Vec<u8> {
     let work = tempfile::tempdir().unwrap();
     let root = work.path();
-    let input = desktop(name);
-    let raw = pack(&input);
+    let raw = pack(input);
     fs::write(root.join(name), &raw).unwrap();
     let dest = Path::new("clean").with_extension(Path::new(name).extension().unwrap());
     let before = json!(inspect(root, Path::new(name)).unwrap());
@@ -213,13 +249,13 @@ fn round_trip(name: &str) -> Vec<u8> {
     let bytes = fs::read(root.join(dest)).unwrap();
     let clean = unpack(&bytes);
     check_relationships(&clean);
-    check_body(name, &input, &clean);
+    check_body(name, input, &clean);
     let (fields, body): (&[&str], &[&str]) = match name {
         "default.docx" => (
-            &["thumbnail", "document_id"],
+            &["thumbnail", "document_id", "glossary_id"],
             &[
                 "word/document.xml",
-                "word/glossary/document.xml",
+                "word/webSettings.xml",
                 "word/glossary/settings.xml",
             ],
         ),
@@ -234,7 +270,12 @@ fn round_trip(name: &str) -> Vec<u8> {
             &["xl/drawings/drawing1.xml"],
         ),
         "default.pptx" => (
-            &["thumbnail", "printer_settings", "creation_id"],
+            &[
+                "thumbnail",
+                "printer_settings",
+                "creation_id",
+                "theme_family_id",
+            ],
             &["ppt/notesSlides/notesSlide1.xml"],
         ),
         _ => unreachable!(),
@@ -274,6 +315,23 @@ fn desktop_word() {
 }
 
 #[test]
+fn desktop_emf_preview() {
+    let name = "default.docx";
+    let mut parts = desktop(name);
+    parts.remove("docProps/thumbnail.jpeg").unwrap();
+    parts.insert("docProps/thumbnail.emf".into(), b"PRIVATE_PREVIEW".to_vec());
+    replace(&mut parts, "_rels/.rels", "thumbnail.jpeg", "thumbnail.emf");
+    replace(
+        &mut parts,
+        TYPES,
+        r#"Extension="jpeg" ContentType="image/jpeg""#,
+        r#"Extension="emf" ContentType="image/x-emf""#,
+    );
+    let cleaned = unpack(&verify_copy(name, &parts));
+    assert!(!String::from_utf8_lossy(&cleaned[TYPES]).contains("image/x-emf"));
+}
+
+#[test]
 fn desktop_excel() {
     round_trip("openpyxl.xlsx");
 }
@@ -301,8 +359,81 @@ fn desktop_copies() {
 }
 
 #[test]
+fn desktop_grouped_drawing_and_vml_fallback() {
+    let name = "default.docx";
+    let member = "word/document.xml";
+    let mut parts = desktop(name);
+    replace(
+        &mut parts,
+        member,
+        "<w:body>",
+        r##"<w:body><w:p><w:r><mc:AlternateContent>
+<mc:Choice Requires="wpg"><w:drawing><wp:inline>
+<wp:extent cx="914400" cy="457200"/><wp:docPr id="17" name="Sample"/>
+<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+<a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup">
+<wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm>
+<a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/>
+<a:chOff x="0" y="0"/><a:chExt cx="914400" cy="457200"/>
+</a:xfrm></wpg:grpSpPr><wps:wsp><wps:cNvSpPr/><wps:spPr>
+<a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm>
+<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="225588"/></a:solidFill>
+</wps:spPr><wps:bodyPr/></wps:wsp></wpg:wgp>
+</a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice>
+<mc:Fallback><w:pict><v:rect style="width:72pt;height:36pt" fillcolor="#225588"></v:rect></w:pict></mc:Fallback>
+</mc:AlternateContent></w:r></w:p>"##,
+    );
+    verify_copy(name, &parts);
+    for (before, after) in [
+        ("<v:rect ", r#"<v:rect o:gfxdata="UEsDBA==" "#),
+        (
+            "</v:rect>",
+            r#"<v:fill src="file:///PRIVATE_FOLDER/paint.png"/></v:rect>"#,
+        ),
+    ] {
+        let mut bad = parts.clone();
+        replace(&mut bad, member, before, after);
+        refused(name, member, &bad);
+    }
+}
+
+fn refused(name: &str, member: &str, parts: &Parts) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join(name), pack(parts)).unwrap();
+    let input = Path::new(name);
+    let output = Path::new("refused").with_extension(input.extension().unwrap());
+    let report = json!(inspect(root, input).unwrap());
+    assert!(
+        !report["refusals"].as_array().unwrap().is_empty(),
+        "{member}: {report}"
+    );
+    assert!(!report.to_string().contains("PRIVATE_"));
+    assert_eq!(strip(root, input, &output).unwrap_err(), Error::Refused);
+    assert!(!root.join(output).exists());
+}
+
+#[test]
 fn desktop_sensitive_insertions_never_publish_a_copy() {
     for (name, member, close, insertion) in [
+        (
+            "default.pptx",
+            "ppt/slides/slide1.xml",
+            "</p:ext>",
+            "PRIVATE_TEXT",
+        ),
+        (
+            "default.docx",
+            "word/document.xml",
+            "</w:sdtPr>",
+            r#"<w:dataBinding w:xpath="/PRIVATE_RECORD" w:storeItemID="{76543210-1234-4321-9234-000000000017}"/>"#,
+        ),
+        (
+            "default.pptx",
+            THEME,
+            "</a:ext>",
+            r#"<a:unknown val="PRIVATE_ID"/>"#,
+        ),
         (
             "default.docx",
             "word/glossary/document.xml",
@@ -370,20 +501,8 @@ fn desktop_sensitive_insertions_never_publish_a_copy() {
             r#"<p:cm authorId="4" idx="1"/>"#,
         ),
     ] {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
         let mut parts = desktop(name);
         replace(&mut parts, member, close, &format!("{insertion}{close}"));
-        fs::write(root.join(name), pack(&parts)).unwrap();
-        let input = Path::new(name);
-        let output = Path::new("refused").with_extension(input.extension().unwrap());
-        let report = json!(inspect(root, input).unwrap());
-        assert!(
-            !report["refusals"].as_array().unwrap().is_empty(),
-            "{member}: {report}"
-        );
-        assert!(!report.to_string().contains("PRIVATE_"));
-        assert_eq!(strip(root, input, &output).unwrap_err(), Error::Refused);
-        assert!(!root.join(output).exists());
+        refused(name, member, &parts);
     }
 }

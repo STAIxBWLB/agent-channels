@@ -593,7 +593,12 @@ components still block stripping. Template formats are outside the CLI.
   Retained JPEG and PNG media must already pass inspection. Metadata in
   them gives `embedded_metadata`. The writer drops package previews and
   printer settings with their relationships, overrides and print references.
-  It reports `thumbnail`, `printer_settings`, `saved_folder_path`,
+  Excel keeps orientation, paper size and scaling when only the printer
+  relationship is removed. Word keeps unbound content controls, local
+  glossary references and drawing fallbacks. Review control aliases, tags
+  and labels as body content. Data bindings, attached templates, opaque
+  VML payloads and populated custom XML stores remain refused.
+  It reports `theme_family_id`, `glossary_id`, `thumbnail`, `printer_settings`, `saved_folder_path`,
   `revision_pointer`, `sheet_uid`, `chart_tracking_id`, `creation_id` and
   `modification_id` separately. Each retained relationship reference must
   have a matching ID in its source part's relationships.

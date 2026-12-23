@@ -49,6 +49,14 @@ The walker compares namespace URIs, so renaming XML prefixes has no effect.
 An unused namespace declaration grants no permission to use a name.
 This is an allowlist, not a complete Office schema validator.
 
+The desktop additions use the SDK families for Office Math, Word shapes
+and groups (wps, wpg), drawing positioning (wp14), VML geometry and Word
+wrapping (w10). Select control properties from CT_SdtPr, glossary properties
+from CT_DocPartPr, and web options from CT_WebSettings excluding framesets.
+Include font descriptors, DrawingML effects and theme family extensions.
+The Office 2004 core and September 2015 chart extension URIs observed in
+desktop output are declaration-only. Neither enables elements or attributes.
+
 ## Sensitive fields
 
 These are the manual decisions applied to the selected vocabulary. All
@@ -59,6 +67,13 @@ extension payloads and unclassified schema entries.
 | --- | --- |
 | Core creator, last modifier, dates, descriptions, titles, keywords, application, manager, company, template, hyperlink base and custom property names and values | Replace each property part with an empty root. |
 | Preview image and printer binary | Drop each registered part, relationship and override. Remove Word printerSettings and Excel pageSetup references only when the relationship identifies a printer. Reject conflicting or reused references. |
+| Excel pageSetup | Delete only the printer relationship attribute when other attributes exist. Preserve orientation, paper size, scaling and all other layout bytes. |
+| thm15:themeFamily id and vid | Remove the single-purpose theme extension including its name. Preserve font panose, pitch and charset descriptors for rendering. |
+| w:guid | Remove the glossary entry GUID under w:docPartPr. Retain w:placeholder/w:docPart by local name so that placeholder text resolves. |
+| Unbound Word controls | Preserve w:id as a local control reference. Preserve w:alias, w:tag, descriptions and list labels as user content requiring manual review. |
+| w:dataBinding and w15:dataBinding | Refuse XPath, prefix mappings and storeItemID together with the control. Clearing a source property can change displayed text, and cached values can survive detaching the binding. |
+| VML and Word drawing IDs, anchor IDs and shape types | Keep local shape, group, positioning and connector references. Require a local fragment for v:shape type. Refuse direct image sources, linked shapes, URL styles, OLE and opaque o:gfxdata payloads. Drop EMF previews without rendering them. |
+| w:activeWritingStyle, keyboard customizations and nonempty custom stores | Refuse tool and vendor fingerprints, executable shortcut bindings and stored external or personal data. |
 | Word settings w14:docId and w15:docId, rsids, rsidRoot, rsid, numbering nsid and tmpl | Remove the identifier or revision list. Refuse an unexpected parent for a document ID. |
 | Excel fileVersion, calcPr/@calcId and workbookPr/@defaultThemeVersion | Remove the version element and the two attributes. |
 | Excel xr:revisionPtr including documentId, revIDLastSave, xr6 coauthor versions and xr10:uidLastSave | Remove the entire pointer. |
