@@ -926,3 +926,301 @@ fn queue_prepare_edits_never_suggest_a_duplicate_after_intent() {
         }
     }
 }
+
+#[cfg(unix)]
+mod bound {
+    use super::*;
+    use achan_core::io::{Effect, Provider, Route};
+    const CONFIG: &str = "operator/transports.json";
+    const PROGRAM: &str = "operator/transports/fixture";
+
+    fn send(f: &Fixture, code: i32) -> Value {
+        result(
+            f.command("send", FILE).arg("--bound").output().unwrap(),
+            code,
+        )
+    }
+
+    fn starts(f: &Fixture) -> usize {
+        fs::read_to_string(f.keys.path().join("starts")).map_or(0, |v| v.lines().count())
+    }
+
+    fn reply(f: &Fixture, status: &str) -> String {
+        let plan: Value =
+            serde_json::from_slice(&fs::read(f.state().join("prepared.json")).unwrap()).unwrap();
+        let response = json!({"schema":"achan-write-result/v1","fingerprint":plan["fingerprint"],"status":status});
+        format!("echo '{response}'")
+    }
+
+    fn bind(f: &Fixture, body: &str) -> Value {
+        let log = f.keys.path().display();
+        let intent = f.state().join("intent.json");
+        let script = format!(
+            "#!/bin/sh\necho launch >> '{log}/starts'\ntest -f '{}' || exit 1\n/bin/cat > '{log}/input'\nprintf '%s\\n' \"$@\" > '{log}/args'\n/usr/bin/env > '{log}/env'\n{body}\n",
+            intent.display()
+        );
+        let program = f.work.path().join(PROGRAM);
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::write(&program, &script).unwrap();
+        let helper = (f.request["provider"] == "telegram").then_some("telegram-helper/v1");
+        let row = json!({
+            "provider":f.request["provider"],"account":f.request["account"],
+            "operation":f.request["action"],"enabled":true,"program":"fixture",
+            "sha256":format!("{:x}",Sha256::digest(script.as_bytes())),
+            "runtime":{"kind":"fixture","os":std::env::consts::OS,"arch":std::env::consts::ARCH,
+                "protocol":"achan-transport/v1","helper":helper}
+        });
+        save(f, json!([row]));
+        row
+    }
+
+    fn save(f: &Fixture, rows: Value) {
+        fs::write(
+            f.work.path().join(CONFIG),
+            json!({"schema":"achan-transports/v1","transports":rows}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn every_named_write_send_and_notification_uses_only_its_approved_fixture() {
+        for provider in [Provider::Gws, Provider::Mso, Provider::Telegram] {
+            for op in provider
+                .operations()
+                .iter()
+                .filter(|op| matches!(op.effect, Effect::Write | Effect::Send | Effect::Notify))
+            {
+                let mut f = named(provider.as_str(), op.name, "success");
+                let rule = &mut f.policy["rules"][0];
+                rule["scopes"] = json!(op.required_scopes);
+                if op.name == "teams.channel.post" {
+                    rule["scopes"] = json!(["ChannelMessage.Send"]);
+                }
+                let delegated = op.route == Route::Delegated;
+                if delegated {
+                    rule["owner"] = json!("managed");
+                    rule["handoff"] = json!(true);
+                }
+                if op.name.ends_with(".upload") {
+                    f.request["attachments"] = json!([PNG]);
+                    fs::write(f.path("files").join(PNG), png(3, false)).unwrap();
+                }
+                f.save();
+                let approval = f.prepare();
+                let row = bind(&f, &reply(&f, "success"));
+                assert_eq!(send(&f, 1)["reason"], "missing_approval", "{}", op.name);
+                f.no_dispatch();
+                f.sign(&approval, "owner", NS);
+                let mut off = row.clone();
+                off["enabled"] = json!(false);
+                save(&f, json!([off]));
+                assert_eq!(send(&f, 1)["reason"], "unbound");
+                f.no_dispatch();
+                assert_eq!(starts(&f), 0);
+                save(&f, json!([row]));
+                assert_eq!(
+                    send(&f, 0)["outcome"],
+                    if delegated { "delegated" } else { "simulated" }
+                );
+                let input = fs::read(f.keys.path().join("input")).unwrap();
+                let mut parts = input.splitn(2, |b| *b == b'\n');
+                let header: Value = serde_json::from_slice(parts.next().unwrap()).unwrap();
+                assert_eq!(header["schema"], "achan-transport/v1");
+                assert_eq!(header["operation"], op.name);
+                assert_eq!(header["fingerprint"], approval["fingerprint"]);
+                for key in [
+                    "account",
+                    "provider",
+                    "body",
+                    "recipients",
+                    "cc",
+                    "operation_id",
+                ] {
+                    assert_eq!(header[key], f.request[key]);
+                }
+                if !f.request["attachments"].as_array().unwrap().is_empty() {
+                    let file = fs::read(f.path("files").join(PNG)).unwrap();
+                    assert_eq!(parts.next().unwrap(), file);
+                    assert_eq!(header["attachments"][0]["size"], file.len());
+                }
+                assert_eq!(
+                    fs::read_to_string(f.keys.path().join("args")).unwrap(),
+                    "--achan-transport-v1\n"
+                );
+                assert!(
+                    !fs::read_to_string(f.keys.path().join("env"))
+                        .unwrap()
+                        .contains("HOME=")
+                );
+                let before = snapshot(&f.state());
+                fs::remove_file(f.work.path().join(CONFIG)).unwrap();
+                assert_eq!(send(&f, 0)["outcome"], "replayed");
+                assert_eq!(f.run("send", 0)["outcome"], "replayed");
+                assert_eq!(before, snapshot(&f.state()));
+                assert_eq!(starts(&f), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn default_simulation_and_kakao_never_launch_programs() {
+        for (provider, action) in [("gws", "gmail.label"), ("kakao", "message.send")] {
+            let f = named(provider, action, "success");
+            f.approved();
+            bind(&f, "exit 1");
+            if provider == "kakao" {
+                assert_eq!(send(&f, 1)["reason"], "unsupported");
+                f.no_dispatch();
+            }
+            assert_eq!(f.run("send", 0)["outcome"], "simulated");
+            assert_eq!(send(&f, 0)["outcome"], "replayed");
+            assert_eq!(starts(&f), 0);
+        }
+    }
+
+    #[test]
+    fn unusable_write_bindings_fail_before_intent() {
+        let f = named("gws", "gmail.label", "success");
+        f.approved();
+        assert_eq!(send(&f, 1)["reason"], "unbound");
+        let row = bind(&f, "exit 1");
+        let file = f.work.path().join(CONFIG);
+        let mut forbidden = row.clone();
+        forbidden["provider"] = json!("kakao");
+        for data in [
+            "{".to_string(),
+            json!({"schema":"achan-transports/v1","transports":[row,row]}).to_string(),
+            json!({"schema":"achan-transports/v1","transports":[row,forbidden]}).to_string(),
+        ] {
+            fs::write(&file, data).unwrap();
+            let out = send(&f, 1);
+            assert_eq!(out["reason"], "invalid");
+            assert!(out["error"].as_str().unwrap().contains(CONFIG));
+            f.no_dispatch();
+        }
+        for (key, v) in [
+            ("/account", json!("PRIVATE_OTHER")),
+            ("/operation", json!("gmail.read")),
+            ("/operation", json!("gmail.send")),
+            ("/runtime/kind", json!("live")),
+            ("/runtime/os", json!("other")),
+            ("/sha256", json!("0".repeat(64))),
+            ("/program", json!("../fixture")),
+        ] {
+            let mut bad = row.clone();
+            *bad.pointer_mut(key).unwrap() = v;
+            save(&f, json!([bad]));
+            assert_eq!(send(&f, 1)["reason"], "unbound");
+            f.no_dispatch();
+        }
+        let plain = b"#!/bin/sh -x\necho PRIVATE_BODY\n";
+        fs::write(f.work.path().join(PROGRAM), plain).unwrap();
+        let mut changed = row.clone();
+        changed["sha256"] = json!(format!("{:x}", Sha256::digest(plain)));
+        save(&f, json!([changed]));
+        assert_eq!(send(&f, 1)["reason"], "unbound");
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert_eq!(send(&f, 1)["reason"], "unbound");
+        f.no_dispatch();
+        assert_eq!(starts(&f), 0);
+    }
+
+    #[test]
+    fn withdrawal_during_authorization_stops_before_or_after_intent() {
+        use achan_core::delivery::{DeliveryError, send_bound};
+        fn withdraw(root: &Path, name: &Path) -> Option<Value> {
+            let report = serde_json::to_value(achan_sanitize::inspect(root, name).ok()?).ok()?;
+            let dir = root.parent()?;
+            let started = dir
+                .join("state")
+                .join(format!("{:x}", Sha256::digest(ID.as_bytes())))
+                .join("intent.json")
+                .exists();
+            // The first inspection constructs the plan. The next two check
+            // authorization on either side of publishing the intent.
+            if dir.join("inspected").exists() && started == dir.join("after").exists() {
+                fs::remove_file(dir.parent()?.join(CONFIG)).unwrap();
+            }
+            fs::write(dir.join("inspected"), b"yes").unwrap();
+            Some(report)
+        }
+        for after in [false, true] {
+            let f = named("mso", "mail.send", "success");
+            f.approved();
+            bind(&f, "exit 1");
+            if after {
+                fs::write(f.path("after"), b"yes").unwrap();
+            }
+            let result = send_bound(f.work.path(), FILE, withdraw, |_, _| {
+                panic!("unexpected launch")
+            });
+            assert_eq!(
+                result,
+                Err(if after {
+                    DeliveryError::Held
+                } else {
+                    DeliveryError::Unbound
+                })
+            );
+            assert_eq!(f.state().join("intent.json").exists(), after);
+            assert!(!f.state().join("result.json").exists());
+            if after {
+                bind(&f, &reply(&f, "success"));
+                assert_eq!(send(&f, 1)["reason"], "held");
+            }
+            assert_eq!(starts(&f), 0);
+        }
+    }
+
+    #[test]
+    fn unknown_write_outcomes_stay_held_even_if_the_binding_changes() {
+        for body in [
+            "exit 1",
+            "kill -KILL $$",
+            "/bin/sleep 60",
+            "echo PRIVATE_PROVIDER_ERROR >&2",
+            "echo PRIVATE_PAYLOAD",
+            "/bin/dd if=/dev/zero bs=1048577 count=1 2>/dev/null",
+            r#"echo '{"schema":"achan-write-result/v1","fingerprint":"wrong","status":"success"}'"#,
+        ] {
+            let f = named("gws", "gmail.label", "success");
+            f.approved();
+            bind(&f, body);
+            assert_eq!(send(&f, 1)["reason"], "held");
+            assert!(f.state().join("intent.json").exists());
+            assert!(!f.state().join("receipt.json").exists());
+            assert!(!f.state().join("result.json").exists());
+            bind(&f, &reply(&f, "success"));
+            assert_eq!(send(&f, 1)["reason"], "held");
+            assert_eq!(f.run("send", 1)["reason"], "held");
+            assert_eq!(starts(&f), 1);
+        }
+    }
+
+    #[test]
+    fn stored_write_evidence_is_repaired_without_a_second_attempt() {
+        for status in ["success", "rejected", "deferred"] {
+            let f = named("gws", "gmail.label", status);
+            f.approved();
+            bind(&f, &reply(&f, status));
+            let code = i32::from(status != "success");
+            let field = if code == 0 { "outcome" } else { "reason" };
+            assert_eq!(
+                send(&f, code)[field],
+                if code == 0 { "simulated" } else { status }
+            );
+            let receipt = f.state().join("receipt.json");
+            let bytes = fs::read(&receipt).unwrap();
+            fs::remove_file(&receipt).unwrap();
+            assert_eq!(
+                send(&f, code)[field],
+                if code == 0 { "replayed" } else { status }
+            );
+            assert_eq!(fs::read(&receipt).unwrap(), bytes);
+            fs::remove_file(f.state().join("result.json")).unwrap();
+            assert_eq!(send(&f, 1)["reason"], "held");
+            assert_eq!(starts(&f), 1);
+        }
+    }
+}

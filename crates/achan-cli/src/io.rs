@@ -214,6 +214,9 @@ fn recorded(result: read::Result<read::Report>, bound: bool, report: &mut Report
             Some(Timeout | OutputLimit | Runner) if bound => {
                 "Check the bound program. Each page allows 5 seconds, 1 MiB of output, exit code 0 and nothing on stderr."
             }
+            Some(InvalidBinding) => {
+                "Invalid operator/transports.json. Check the schema, operation names and duplicate enabled rows."
+            }
             Some(BindingChanged) => {
                 "The binding changed during the read, so nothing from this source was saved. Check operator/transports.json, then retry."
             }

@@ -109,6 +109,8 @@ enum Command {
     },
     Send {
         file: Option<String>,
+        #[arg(long)]
+        bound: bool,
     },
     Drop {
         #[command(subcommand)]
@@ -404,6 +406,11 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 "  Only simulated delivery. No provider connection or approval command.",
                 "  A separate human surface signs the prepared fingerprint.",
             ]);
+        }
+        if topic == "send" {
+            flags.push(
+                "  --bound                     Use a signed plan with a bound fixture program",
+            );
         }
         if topic == "sanitize" {
             flags.extend([
@@ -864,11 +871,12 @@ fn main() -> ExitCode {
             }
         }
         Some(Command::Prepare { file: Some(file) }) => {
-            delivery::run(&args.workspace, file, false, &mut report)
+            delivery::run(&args.workspace, file, false, false, &mut report)
         }
-        Some(Command::Send { file: Some(file) }) => {
-            delivery::run(&args.workspace, file, true, &mut report)
-        }
+        Some(Command::Send {
+            file: Some(file),
+            bound,
+        }) => delivery::run(&args.workspace, file, true, *bound, &mut report),
         Some(Command::Drop {
             action:
                 Some(Action::Import {

@@ -176,8 +176,8 @@ fn every_unusable_binding_is_refused_before_launch() {
         ("/provider", json!("mso"), "invalid"),
         ("/provider", json!("kakao"), "invalid"),
         ("/operation", json!("drive.search"), "unbound"),
-        ("/operation", json!("drive.upload"), "invalid"),
-        ("/operation", json!("tasks.write"), "invalid"),
+        ("/operation", json!("drive.upload"), "unbound"),
+        ("/operation", json!("tasks.write"), "unbound"),
         ("/operation", json!("PRIVATE_UNKNOWN"), "invalid"),
         ("/program", json!("missing"), "unbound"),
         ("/program", json!("../fixture"), "unsafe"),
@@ -209,9 +209,9 @@ fn every_unusable_binding_is_refused_before_launch() {
     }
     f.bind(&[good.clone(), good.clone()]);
     f.refused(&args, "invalid");
-    // One disabled write row poisons an otherwise valid file.
+    // A forbidden operation invalidates the whole file even when disabled.
     let mut write = good.clone();
-    write["operation"] = json!("drive.upload");
+    write["operation"] = json!("attachment.send");
     write["enabled"] = json!(false);
     f.bind(&[good.clone(), write]);
     f.refused(&args, "invalid");
@@ -529,4 +529,26 @@ fn a_bound_comparison_checks_the_reference_without_writing() {
     assert_eq!(result["error"], "mismatch");
     assert_eq!(result["launches"], 1);
     assert_eq!(snapshot(f.root()), before);
+}
+
+#[test]
+fn invalid_transport_file_points_to_the_operator_binding() {
+    let f = Fixture::new(&case("drive.download"));
+    let row = f.row();
+    let mut forbidden = row.clone();
+    forbidden["provider"] = json!("kakao");
+    for data in [
+        "{".to_string(),
+        json!({"schema":"achan-transports/v1","transports":[row,row]}).to_string(),
+        json!({"schema":"achan-transports/v1","transports":[row,forbidden]}).to_string(),
+    ] {
+        fs::write(f.root().join(FILE), data).unwrap();
+        for args in [f.args(), vec!["collect", "all", "--bound"]] {
+            f.refused(&args, "invalid");
+            let text = check(achan(f.root()).args(args).output().unwrap(), 1);
+            assert!(text.contains(FILE), "{text}");
+            assert!(!text.contains("page sequence"));
+        }
+        assert_eq!(f.launches(), 0);
+    }
 }

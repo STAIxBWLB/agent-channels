@@ -61,13 +61,20 @@ struct Runtime {
 }
 
 impl Binding {
-    // One write row makes the whole file unusable, even when disabled.
-    fn readable(&self) -> bool {
+    fn supported_operation(&self) -> bool {
         Provider::parse(&self.provider)
             .filter(|p| *p != Provider::Kakao)
             .and_then(|p| p.resolve(&self.operation))
             .is_some_and(|op| {
-                op.name == self.operation && matches!(op.effect, Effect::Read | Effect::Import)
+                op.name == self.operation
+                    && matches!(
+                        op.effect,
+                        Effect::Read
+                            | Effect::Import
+                            | Effect::Write
+                            | Effect::Send
+                            | Effect::Notify
+                    )
             })
     }
 }
@@ -125,19 +132,23 @@ pub fn resolve(root: &Path, provider: &str, account: &str, operation: &str) -> R
     present(&path)?;
     let bytes = read_once(&path, LIMIT, RequestError::Io).map_err(|_| Refusal::Unsafe)?;
     let file: Bindings = serde_json::from_slice(&bytes).map_err(|_| Refusal::Invalid)?;
+    let mut enabled = std::collections::BTreeSet::new();
     if file.schema != "achan-transports/v1"
         || file.transports.len() > 64
-        || !file.transports.iter().all(Binding::readable)
+        || file.transports.iter().any(|row| {
+            !row.supported_operation()
+                || (row.enabled && !enabled.insert((&row.provider, &row.account, &row.operation)))
+        })
     {
         return Err(Refusal::Invalid);
     }
-    let mut matches = file.transports.iter().filter(|b| {
-        b.enabled && b.provider == provider && b.account == account && b.operation == operation
-    });
-    let binding = matches.next().ok_or(Refusal::Unbound)?;
-    if matches.next().is_some() {
-        return Err(Refusal::Invalid);
-    }
+    let binding = file
+        .transports
+        .iter()
+        .find(|b| {
+            b.enabled && b.provider == provider && b.account == account && b.operation == operation
+        })
+        .ok_or(Refusal::Unbound)?;
     let provider = Provider::parse(provider).ok_or(Refusal::Invalid)?;
     if !binding.runtime.supported(provider) {
         return Err(Refusal::Runtime);

@@ -7,14 +7,18 @@ fn inspect(root: &Path, name: &Path) -> Option<Value> {
     serde_json::to_value(achan_sanitize::inspect(root, name).ok()?).ok()
 }
 
-pub fn run(root: &Path, file: &str, send: bool, report: &mut Report) -> (Value, bool) {
+pub fn run(root: &Path, file: &str, send: bool, bound: bool, report: &mut Report) -> (Value, bool) {
     report.header("achan", "Delivery", Some("simulation only"));
-    let action = if send {
-        delivery::send
+    let result = if bound {
+        delivery::send_bound(root, file, inspect, |program, request| {
+            crate::provider_io::runner::launch(&program.path(), request, true).ok()
+        })
+    } else if send {
+        delivery::send(root, file, inspect)
     } else {
-        delivery::prepare
+        delivery::prepare(root, file, inspect)
     };
-    match action(root, file, inspect) {
+    match result {
         Ok((outcome, fingerprint)) => {
             let message = match outcome {
                 Outcome::Prepared => "Prepared for separate human approval.",
@@ -42,6 +46,12 @@ pub fn run(root: &Path, file: &str, send: bool, report: &mut Report) -> (Value, 
                 }
                 MismatchedResult => {
                     "Relay result identifies another request. Reconcile the UUID and fingerprint."
+                }
+                InvalidBinding => {
+                    "Invalid operator/transports.json. Check the schema, operation names and duplicate enabled rows."
+                }
+                Unbound => {
+                    "Check operator/transports.json for one enabled fixture matching the provider, account and write operation. Verify the program, permissions, runtime and SHA-256."
                 }
                 InvalidInput => "Check the workspace and local request file.",
                 InvalidPolicy => "Check the operator delivery policy.",
