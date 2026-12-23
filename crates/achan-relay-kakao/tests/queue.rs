@@ -5,12 +5,25 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::SystemTime,
 };
 use tempfile::TempDir;
+
+// Sender approval checks use the real clock. Anchor the relay to the same
+// issuance instant, then advance it only when a test explicitly does so.
+thread_local! {
+    static RELAY_NOW: Cell<Option<DateTime<Utc>>> = const { Cell::new(None) };
+}
+
+pub(crate) fn relay_now() -> DateTime<Utc> {
+    RELAY_NOW
+        .get()
+        .expect("initialize the synthetic relay first")
+}
 
 const FILE: &str = "sample.json";
 const OP: &str = "example-1";
@@ -130,6 +143,7 @@ fn setup_with_policy(
         fs::write(dir.join("queue_revoked"), b"").unwrap();
     }
     let now = DateTime::<Utc>::from(SystemTime::now());
+    RELAY_NOW.set(Some(now));
     let expires = (now + TimeDelta::minutes(10)).to_rfc3339();
     write(
         &delivery.join("requests/sample.json"),
@@ -167,7 +181,7 @@ fn setup_with_policy(
     runtime["ticks"].as_array_mut().unwrap().truncate(1);
     let tick = &mut runtime["ticks"][0];
     tick["scans"][0]["rows"] = json!([]);
-    tick["at_ms"] = json!(DateTime::<Utc>::from(SystemTime::now()).timestamp_millis());
+    tick["at_ms"] = json!(now.timestamp_millis());
     tick["scans"][0]["observation"]["observed_ms"] = tick["at_ms"].clone();
     if !managed {
         // A registry needs a managed room to run the first cycle.
@@ -300,7 +314,7 @@ fn queue_rechecks_evidence_and_current_local_authority_before_attempt() {
         let mut approval: Value =
             serde_json::from_str(original["approval"].as_str().unwrap()).unwrap();
         if name == "expired" {
-            let now = DateTime::<Utc>::from(SystemTime::now());
+            let now = relay_now();
             approval["issued_at"] = json!((now - TimeDelta::minutes(2)).to_rfc3339());
             approval["expires_at"] = json!((now - TimeDelta::minutes(1)).to_rfc3339());
         }
@@ -619,4 +633,49 @@ fn queue_delayed_arrival_rechecks_quiet_hours_and_expiry() {
     assert_eq!(at(4), Some(DeliveryError::QuietHours));
     assert_eq!(at(12), Some(DeliveryError::Expired));
     assert!(!local_result(relay.path(), &id).exists());
+}
+
+#[test]
+fn queue_saved_result_with_bad_signature_never_retries() {
+    let (_sender, relay, keys, id) = setup();
+    assert_eq!(step(relay.path(), &id), Recorded);
+    let result = local_result(relay.path(), &id);
+    let original = fs::read(&result).unwrap();
+    let signature = result.with_extension("json.sig");
+    fs::write(&signature, b"invalid").unwrap();
+    let replay = || {
+        crate::cycle::queue::dispatch_checked(
+            &Session::acquire(relay.path()).unwrap(),
+            &id,
+            &mut |point| {
+                assert_ne!(point, "before_driver");
+                Ok(())
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(json!(replay()), "invalid_result_signature");
+    assert_eq!(fs::read(&result).unwrap(), original);
+    assert!(
+        !relay
+            .path()
+            .join(format!("bus/verified-v1/results/{id}.json"))
+            .exists()
+    );
+    fs::remove_file(signature).unwrap();
+    sign(keys.path(), "relay", RESULT_NS, &result);
+    assert_eq!(replay(), Published);
+}
+
+#[test]
+fn queue_freshness_includes_five_seconds_but_not_one_more_millisecond() {
+    for (age, expected) in [(5000, Recorded), (5001, NotAuthorized)] {
+        let (_sender, relay, _keys, id) = setup();
+        RELAY_NOW.set(Some(relay_now() + TimeDelta::milliseconds(age)));
+        assert_eq!(step(relay.path(), &id), expected);
+        assert_eq!(
+            local_result(relay.path(), &id).exists(),
+            expected == Recorded
+        );
+    }
 }

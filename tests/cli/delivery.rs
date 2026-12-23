@@ -806,6 +806,23 @@ fn uploads_require_one_inspected_file_and_one_unambiguous_grant() {
     assert_eq!(f.run("send", 0)["outcome"], "simulated");
 }
 
+fn queue_signers(f: &Fixture) {
+    generate(f.keys.path(), "result");
+    let public = |key: &str| fs::read_to_string(f.keys.path().join(format!("{key}.pub"))).unwrap();
+    let operator = f.work.path().join("operator");
+    fs::write(
+        operator.join("allowed_signers"),
+        format!("human {}", public("owner")),
+    )
+    .unwrap();
+    fs::write(
+        operator.join("queue_signers"),
+        format!("human {}relay {}", public("owner"), public("result")),
+    )
+    .unwrap();
+    fs::write(operator.join("queue_revoked"), b"").unwrap();
+}
+
 #[test]
 fn verified_kakao_publication_is_pending_without_exposing_text_or_paths() {
     let mut f = named("kakao", "message.send", "success");
@@ -817,15 +834,8 @@ fn verified_kakao_publication_is_pending_without_exposing_text_or_paths() {
     f.save();
     f.refuse("prepare", &["unsupported"]);
     f.request["body"] = json!(BODY);
-    generate(f.keys.path(), "result");
-    let public = |key: &str| fs::read_to_string(f.keys.path().join(format!("{key}.pub"))).unwrap();
+    queue_signers(&f);
     let operator = f.work.path().join("operator");
-    fs::write(
-        operator.join("queue_signers"),
-        format!("human {}relay {}", public("owner"), public("result")),
-    )
-    .unwrap();
-    fs::write(operator.join("queue_revoked"), b"").unwrap();
     f.save();
     f.approved();
     let revision = f.policy["revision"].clone();
@@ -868,4 +878,51 @@ fn verified_kakao_publication_is_pending_without_exposing_text_or_paths() {
     assert_eq!(reply["reason"], "held");
     assert!(reply["error"].as_str().unwrap().contains("window elapsed"));
     assert_eq!(snapshot(&requests), original);
+}
+
+#[test]
+fn queue_prepare_edits_never_suggest_a_duplicate_after_intent() {
+    for queued in [false, true] {
+        let mut f = named("kakao", "message.send", "success");
+        f.policy["principal"] = json!("human");
+        f.policy["rules"][0]["verified_queue"] = json!(queued);
+        queue_signers(&f);
+        f.save();
+        f.approved();
+        let policy = f.policy.clone();
+        let request = f.request.clone();
+        for started in [false, true] {
+            if started {
+                if queued {
+                    assert_eq!(f.run("send", 1)["reason"], "pending");
+                } else {
+                    assert_eq!(f.run("send", 0)["outcome"], "simulated");
+                }
+            }
+            assert_eq!(f.state().join("intent.json").exists(), started);
+            let before = snapshot(&f.state());
+            for edit in ["mode", "revision", "body"] {
+                match edit {
+                    "mode" => f.policy["rules"][0]["verified_queue"] = json!(!queued),
+                    "revision" => f.policy["revision"] = json!("revised"),
+                    _ => f.request["body"] = json!("edited body"),
+                }
+                f.save();
+                let reply = f.run("prepare", 1);
+                assert_eq!(
+                    reply["reason"],
+                    if started { "held" } else { "changed" },
+                    "{queued} {edit}"
+                );
+                assert_eq!(
+                    reply["error"].as_str().unwrap().contains("new operation"),
+                    !started
+                );
+                assert_eq!(snapshot(&f.state()), before);
+                f.policy = policy.clone();
+                f.request = request.clone();
+                f.save();
+            }
+        }
+    }
 }

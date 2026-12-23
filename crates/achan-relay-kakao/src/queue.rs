@@ -2,8 +2,15 @@
 //! The synced bus can supply packets, never the clock, trust or execution state.
 use super::*;
 use achan_core::delivery::queue::{self, QUEUE, Status, VerifiedRequest};
-use chrono::Utc;
-use std::{io::Read, time::SystemTime};
+use std::io::Read;
+
+#[cfg(test)]
+use crate::queue_tests::relay_now;
+
+#[cfg(not(test))]
+fn relay_now() -> DateTime<chrono::Utc> {
+    std::time::SystemTime::now().into()
+}
 
 #[derive(Serialize, Debug, Copy, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -12,6 +19,7 @@ pub enum QueueStatus {
     NotAuthorized,
     Refused,
     Held,
+    InvalidResultSignature,
     Recorded,
     Published,
 }
@@ -85,8 +93,8 @@ fn authorize(session: &Session, id: &str, bytes: &[u8]) -> Result<(VerifiedReque
     {
         return Err(Error::Expired);
     }
-    let request = queue::verify_request(local, id, bytes, || SystemTime::now().into())
-        .map_err(|_| Error::Forbidden)?;
+    let request =
+        queue::verify_request(local, id, bytes, relay_now).map_err(|_| Error::Forbidden)?;
     if request.account != fixture.account {
         return Err(Error::Forbidden);
     }
@@ -109,7 +117,7 @@ fn authorize(session: &Session, id: &str, bytes: &[u8]) -> Result<(VerifiedReque
         now_ms: tick.at_ms,
     };
     let observed = Frames(&config, tick).observe(&target)?;
-    let now: DateTime<Utc> = SystemTime::now().into();
+    let now = relay_now();
     let ms = u64::try_from(now.timestamp_millis()).map_err(|_| Error::Clock)?;
     if ms.saturating_sub(tick.at_ms) > 5000 {
         return Err(Error::Expired);
@@ -157,7 +165,7 @@ pub(crate) fn dispatch_checked(
             });
         };
         let Ok(packet) = queue::signed_result(session.local(), outcome, sig) else {
-            return Ok(Held);
+            return Ok(InvalidResultSignature);
         };
         step("before_result_publication")?;
         session.put(&destination, &packet, true, &mut || Ok(()))?;

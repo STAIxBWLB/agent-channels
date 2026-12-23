@@ -564,7 +564,8 @@ fn run(
         .join(format!("{:x}", Sha256::digest(operation_id.as_bytes())));
     check_path(&state).map_err(|_| Held)?;
     let plan = state.join("prepared.json");
-    if send && present(&state.join("intent.json"))? {
+    let started = present(&state.join("intent.json"))?;
+    if send && started {
         #[derive(Deserialize)]
         struct Prepared {
             delivery: Delivery,
@@ -603,8 +604,11 @@ fn run(
     }
     let policy = Policy::load(&root)?;
     let mut delivery = Delivery::from_request(&dir, decode(&raw, InvalidInput)?, &policy, inspect)?;
+    // A mode change can invalidate the stored UUID before comparing plans.
+    // Neither mismatch is evidence that a previous attempt did not run.
+    let mismatch = if started { Held } else { Changed };
     if delivery.plan.as_ref().is_some_and(|p| p.verified_queue) {
-        delivery.queue_id = Some(queue::prepared_id(&plan)?);
+        delivery.queue_id = Some(queue::prepared_id(&plan, mismatch)?);
     }
     let fingerprint = digest(&encode(&json!(delivery))?);
     let prepared = encode(&json!({"fingerprint":fingerprint, "delivery":delivery}))?;
@@ -613,11 +617,7 @@ fn run(
     }
     if present(&plan)? {
         if read(&plan, Held)? != prepared {
-            return Err(if present(&state.join("intent.json"))? {
-                Held
-            } else {
-                Changed
-            });
+            return Err(mismatch);
         }
     } else {
         for file in ["intent.json", "result.json", "receipt.json"] {

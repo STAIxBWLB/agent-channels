@@ -30,7 +30,7 @@ async function panel() {
       if (body.action === "register") beta.managed = true;
       return { ok: true, json: () => ({
         revision: (beta.managed ? "b" : "a").repeat(64), health: {}, rooms: [beta],
-        queue: body.action === "test_send" ? (requests.length === 2 ? "pending" : requests.length === 3 ? "held" : "not_authorized") : undefined,
+        queue: body.action === "test_send" ? ["pending", "held", "not_authorized", "invalid_result_signature"][requests.length - 2] : undefined,
         scanned: body.action === "scan" ? ["beta"] : undefined,
         registered: body.action === "register" ? "beta" : undefined,
       }) };
@@ -80,11 +80,16 @@ test("queue tests accept only a UUID, block overlapping clicks and show unresolv
   expect(byId("queueId").value).toBe("");
   byId("queueId").value = "21223344-5566-4788-99aa-bbccddeeff00";
   await check();
-  expect(byId("queueResult").textContent).toBe("Synthetic queue status: held");
+  expect(byId("queueResult").textContent).toContain("interrupted or uncertain");
   byId("queueId").value = id;
   await check();
   expect(byId("queueResult").textContent).toContain("No attempt.");
   for (const check of ["quiet hours", "queue_signers", "queue_revoked", "only while the request and approval remain valid"]) {
     expect(byId("queueResult").textContent).toContain(check);
+  }
+  byId("queueId").value = id;
+  await check();
+  for (const detail of ["saved", ".result.json.sig", "queue_signers", "queue_revoked"]) {
+    expect(byId("queueResult").textContent).toContain(detail);
   }
 });

@@ -139,10 +139,13 @@ async function request(action, fields = {}) {
     }
     if (!/^[a-f0-9]{64}$/.test(data.revision)) throw new Error();
     if (action === 'test_send') {
-      if (!['pending', 'held', 'not_authorized', 'refused', 'recorded', 'published'].includes(data.queue)) throw new Error();
-      byId('queueResult').textContent = data.queue === 'not_authorized'
-        ? 'No attempt. Check the switch, room permissions, fresh scan, quiet hours, signature and local trust files (queue_signers and queue_revoked). A later attempt is possible only while the request and approval remain valid.'
-        : 'Synthetic queue status: ' + data.queue;
+      if (!['pending', 'held', 'invalid_result_signature', 'not_authorized', 'refused', 'recorded', 'published'].includes(data.queue)) throw new Error();
+      const guidance = {
+        held: 'Attempt interrupted or uncertain. Check local evidence before taking further action.',
+        invalid_result_signature: 'Outcome saved. Cannot verify its signature. Check the .result.json.sig file, queue_signers and queue_revoked. Do not repeat the attempt.',
+        not_authorized: 'No attempt. Check the switch, room permissions, fresh scan, quiet hours, signature and local trust files (queue_signers and queue_revoked). A later attempt is possible only while the request and approval remain valid.',
+      };
+      byId('queueResult').textContent = guidance[data.queue] ?? 'Synthetic queue status: ' + data.queue;
     }
     revision = data.revision;
     render(data);
