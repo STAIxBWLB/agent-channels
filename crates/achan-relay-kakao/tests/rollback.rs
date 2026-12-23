@@ -2824,6 +2824,8 @@ fn gate_holds_for_send_evidence_that_was_damaged_before_the_stop() {
         (ATTEMPT.to_owned(), &[0xff][..]),
         (result, b"{}"),
         (format!("{DONE}/maybe.json"), other.as_bytes()),
+        // This one is already done in the checkpoint and the journal.
+        (format!("{DONE}/old.json"), other.as_bytes()),
     ] {
         let (mut r, _) = Command::Rollback.story();
         let path = r.path(&file);
@@ -2838,6 +2840,90 @@ fn gate_holds_for_send_evidence_that_was_damaged_before_the_stop() {
         assert_eq!(found.unwrap().phase, Phase::Held, "{file}");
         r.blocked("send_evidence");
     }
+}
+
+#[test]
+fn gate_needs_no_file_for_a_send_that_is_done() {
+    let (mut r, _) = Command::Rollback.story();
+    assert_eq!(get(&r.path(CHECKPOINT))["sends"]["old"], json!("done"));
+    assert!(!r.path(DONE).join("old.json").exists());
+    let done = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(done.phase, Phase::RolledBack);
+}
+
+#[test]
+fn gate_claims_no_send_from_a_checkpoint_that_lost_one() {
+    let (mut r, _) = Command::Collect.story();
+    let right = fs::read(r.path(CHECKPOINT)).unwrap();
+    r.edit(
+        CHECKPOINT,
+        "/sends",
+        json!({"old":"done","ghost":"in_flight"}),
+    );
+    let held = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(held.phase, Phase::Held);
+    r.blocked("send_evidence");
+    fs::write(r.path(CHECKPOINT), right).unwrap();
+    let done = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(done.phase, Phase::RolledBack);
+}
+
+#[test]
+fn gate_raises_nothing_from_a_checkpoint_beside_damaged_sends() {
+    let (mut r, _) = Command::Collect.story();
+    let right = fs::read(r.path(CHECKPOINT)).unwrap();
+    let done = r.path(DONE).join("maybe.json");
+    r.edit(CHECKPOINT, "/counts/cycles", json!(9));
+    set(&done, &json!({"schema":"kakao-send/v1","id":"other"}));
+    let held = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(held.phase, Phase::Held);
+    fs::write(r.path(CHECKPOINT), right).unwrap();
+    fs::remove_file(&done).unwrap();
+    let found = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(found.phase, Phase::RolledBack, "{found:?}");
+}
+
+#[test]
+fn gate_still_raises_the_relay_beside_damaged_sends() {
+    let (mut r, _) = Command::Collect.story();
+    // Work that no command has recorded yet.
+    let older = fs::read(r.path(PROGRESS)).unwrap();
+    assert!(r.advance());
+    let (path, done) = (r.path(PROGRESS), r.path(DONE).join("maybe.json"));
+    set(&done, &json!({"schema":"kakao-send/v1","id":"other"}));
+    let held = rollback_checked(&r.root, &mut r.manager, &mut |step| {
+        if step == "requests_held" {
+            fs::write(&path, &older).unwrap();
+            fs::remove_file(&done).unwrap();
+        }
+        Ok(())
+    });
+    assert_eq!(held.unwrap().phase, Phase::Held);
+    let again = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(again.phase, Phase::Held);
+    // Both copies now look like the last transfer, but the record is newer.
+    r.blocked("older_checkpoint");
+}
+
+#[test]
+fn gate_holds_a_first_takeover_whose_checkpoint_changed_after_its_preview() {
+    let (mut r, _) = Command::First.story();
+    let path = r.path(CHECKPOINT);
+    let right = fs::read(&path).unwrap();
+    let held = takeover_checked(&r.root, &mut r.manager, &mut |step| {
+        if step == "previewed" {
+            let mut doc = get(&path);
+            doc["sends"] = json!({"old":"done","ghost":"in_flight"});
+            doc["counts"]["cycles"] = json!(9);
+            set(&path, &doc);
+        }
+        Ok(())
+    });
+    assert_eq!(held.unwrap().phase, Phase::Held);
+    r.blocked("send_evidence");
+    fs::write(&path, right).unwrap();
+    let found = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(found.phase, Phase::RolledBack, "{found:?}");
 }
 
 #[test]

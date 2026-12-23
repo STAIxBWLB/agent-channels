@@ -207,21 +207,20 @@ impl Root {
         discard(claimed, name)
     }
 
-    /// Everything one check may use. `open` are the recorded v1 sends that are
-    /// not done yet. Only a failure that can be repeated ends the reading.
-    fn reading(&self, open: impl Iterator<Item = String>) -> Result<Reading> {
+    /// Everything one check may use. `ids` are the recorded v1 sends. Only a
+    /// failure that can be repeated ends the reading.
+    fn reading(&self, mut ids: BTreeSet<String>) -> Result<Reading> {
         let mut seen = Reading {
             checkpoint: lasting(Checkpoint::load(self))?,
             ..Reading::default()
         };
-        let mut ids: BTreeSet<String> = open.collect();
         if let Some((saved, _)) = &seen.checkpoint {
-            let open = saved.sends.iter().filter(|(_, status)| *status != "done");
-            ids.extend(open.map(|(id, _)| id.clone()));
+            ids.extend(saved.sends.keys().cloned());
         }
         if let Some((dir, files)) = seen.list(self, DONE)? {
             for id in ids {
                 let name = format!("{id}.json");
+                // A send that is known to be done needs no file any more.
                 if !files.contains(&name) {
                     continue;
                 }
@@ -259,7 +258,7 @@ fn lasting<T>(result: Result<T>) -> Result<Option<T>> {
 struct Reading {
     /// The checkpoint and its digest, if it is sound.
     checkpoint: Option<(Checkpoint, String)>,
-    /// Open v1 sends with a completion file that matches.
+    /// Known v1 sends with a completion file that matches.
     completed: BTreeSet<String>,
     /// Verified attempts by request, resolved only by a result that matches.
     attempts: BTreeMap<String, Attempt>,
@@ -1056,8 +1055,8 @@ impl Gate {
 
     /// The only reader. This alone changes nothing.
     fn reading(&self) -> Result<Reading> {
-        let open = self.journal.sends.iter().filter(|(_, done)| !**done);
-        self.root.reading(open.map(|(id, _)| id.clone()))
+        self.root
+            .reading(self.journal.sends.keys().cloned().collect())
     }
 
     /// The reading of a command. What it proves is saved before anything can
@@ -1243,9 +1242,21 @@ impl Gate {
         let seen = self.take()?;
         let sound = !seen.damaged && !self.lost(&seen);
         let compared = match self.compare(to, &seen) {
-            Ok((_, evidence)) => {
-                self.raise(&evidence);
-                self.claim(&seen);
+            Ok((need, evidence)) => {
+                // Damaged or lost sends refuse the checkpoint. Its evidence
+                // and its sends could keep the right one out for good. The
+                // new relay's own evidence does not depend on them.
+                let relay = match need {
+                    Need::Export(..) => true,
+                    Need::Settle(_) => to == Role::Achan,
+                    Need::Nothing | Need::Import(_) => false,
+                };
+                if sound || relay {
+                    self.raise(&evidence);
+                }
+                if sound {
+                    self.claim(&seen);
+                }
                 Ok(())
             }
             // Compared again after the stop.
@@ -1828,7 +1839,10 @@ fn takeover_checked(
             if !gate.look(manager, &seen)?.compatible {
                 return Err(Error::Blocked);
             }
-            // The next reading may not fall behind this one.
+            // This reading is accepted. The next one may not fall behind it,
+            // and a refusal from here on has a record to hold with.
+            let (_, evidence) = gate.compare(Role::Achan, &seen)?;
+            gate.raise(&evidence);
             gate.claim(&seen);
             step("previewed")?;
         }
@@ -1836,9 +1850,6 @@ fn takeover_checked(
         _ => return Err(Error::Conflict),
     }
     let accepted = gate.accept(Role::Achan)?;
-    if gate.journal.record.is_none() {
-        return Err(Error::Blocked);
-    }
     gate.enter(Phase::TakingOver)?;
     step("journal")?;
     gate.stop_all(manager)?;

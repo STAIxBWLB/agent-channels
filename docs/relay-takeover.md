@@ -76,10 +76,12 @@ journal without it is refused.
   without a valid request id and fingerprint is damage. It is never recorded.
 - Attempts, and matching completion files of recorded sends, are proof whatever the
   checkpoint says. A command saves new proof before anything can refuse the copies. A
-  first takeover has no journal yet, so its proof is saved with the first record.
+  first takeover has no journal yet. Its own preview gives it the first record.
 - The checkpoint's own send ids and statuses are recorded only when the same reading was
   accepted. A refused checkpoint, or one that was not compared, adds nothing, so the
-  right one can still replace it.
+  right one can still replace it. A checkpoint beside damaged or lost sends is refused.
+- Every completion file of a known send must match it, even if the send is already done.
+  A send that is done needs no file.
 - Send evidence that was damaged or lost before the stop ends in a hold, even if it
   looks right after the stop. The decision is saved before the first stop and survives
   an interruption. Only a new rollback from `held` judges the evidence again.
