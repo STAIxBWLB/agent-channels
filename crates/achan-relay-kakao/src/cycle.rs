@@ -789,15 +789,15 @@ impl Progress {
 pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
     use RelayAction::*;
     Session::inspect_only(root)?;
+    if let Panel(port) = action {
+        return operator::serve(root, port);
+    }
     let read_only = matches!(action, Doctor | Status);
     let session = if read_only {
         None
     } else {
         Some(Session::acquire(root)?)
     };
-    if let Panel(port) = action {
-        return operator::serve(root, session.as_ref().ok_or(Error::Busy)?, port);
-    }
     execute(root, session.as_ref(), action)
 }
 
