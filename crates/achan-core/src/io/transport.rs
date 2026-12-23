@@ -1,17 +1,23 @@
 //! Opt-in executable bindings for one marked copy. A binding never grants an
 //! operation. It only names the program that may serve an authorized one.
-use super::{Provider, compare};
-use crate::workspace::{check_path, single};
+//! Bindings and programs belong to the local operator, beside the delivery
+//! policy and outside the inbox and every request directory.
+use super::{Effect, Provider, compare};
+use crate::{
+    RequestError,
+    signature::read_once,
+    workspace::{check_path, single},
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
     env, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
 
 pub const PROTOCOL: &str = "achan-transport/v1";
+const LIMIT: u64 = 1024 * 1024;
 const TELEGRAM_HELPER: &str = "telegram-helper/v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +42,7 @@ struct Bindings {
 struct Binding {
     provider: String,
     account: String,
-    operations: BTreeSet<String>,
+    operation: String,
     enabled: bool,
     program: String,
     sha256: String,
@@ -52,6 +58,18 @@ struct Runtime {
     arch: String,
     protocol: String,
     helper: Option<String>,
+}
+
+impl Binding {
+    // One write row makes the whole file unusable, even when disabled.
+    fn readable(&self) -> bool {
+        Provider::parse(&self.provider)
+            .filter(|p| *p != Provider::Kakao)
+            .and_then(|p| p.resolve(&self.operation))
+            .is_some_and(|op| {
+                op.name == self.operation && matches!(op.effect, Effect::Read | Effect::Import)
+            })
+    }
 }
 
 impl Runtime {
@@ -79,32 +97,43 @@ impl Program {
     }
 }
 
-fn load(path: &Path) -> Result<Option<Vec<u8>>> {
+fn present(path: &Path) -> Result<()> {
     check_path(path).map_err(|_| Refusal::Unsafe)?;
     match path.symlink_metadata() {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(Refusal::Unsafe),
-        Ok(_) => {}
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Err(Refusal::Unbound),
+        Err(_) => Err(Refusal::Unsafe),
     }
-    compare::read(path).map(Some).map_err(|e| match e {
-        compare::Failure::InvalidPage => Refusal::Invalid,
-        _ => Refusal::Unsafe,
-    })
+}
+
+// The platform launcher hands a file without a known header to a shell.
+fn executable(bytes: &[u8]) -> bool {
+    [
+        &b"#!/"[..],
+        b"\x7fELF",
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+    ]
+    .iter()
+    .any(|magic| bytes.starts_with(magic))
 }
 
 /// Resolve the only enabled binding for this exact provider, account and
 /// operation. Nothing is launched here, and every refusal precedes a launch.
 pub fn resolve(root: &Path, provider: &str, account: &str, operation: &str) -> Result<Program> {
-    let bytes = load(&root.join("transports.json"))?.ok_or(Refusal::Unbound)?;
+    let operator = root.join("operator");
+    let path = operator.join("transports.json");
+    present(&path)?;
+    let bytes = read_once(&path, LIMIT, RequestError::Io).map_err(|_| Refusal::Unsafe)?;
     let file: Bindings = serde_json::from_slice(&bytes).map_err(|_| Refusal::Invalid)?;
-    if file.schema != "achan-transports/v1" || file.transports.len() > 64 {
+    if file.schema != "achan-transports/v1"
+        || file.transports.len() > 64
+        || !file.transports.iter().all(Binding::readable)
+    {
         return Err(Refusal::Invalid);
     }
     let mut matches = file.transports.iter().filter(|b| {
-        b.enabled
-            && b.provider == provider
-            && b.account == account
-            && b.operations.contains(operation)
+        b.enabled && b.provider == provider && b.account == account && b.operation == operation
     });
     let binding = matches.next().ok_or(Refusal::Unbound)?;
     if matches.next().is_some() {
@@ -117,9 +146,14 @@ pub fn resolve(root: &Path, provider: &str, account: &str, operation: &str) -> R
     if !single(&binding.program) {
         return Err(Refusal::Unsafe);
     }
-    let bytes = load(&root.join("transports").join(&binding.program))?.ok_or(Refusal::Unbound)?;
+    let path = operator.join("transports").join(&binding.program);
+    present(&path)?;
+    let bytes = compare::read(&path).map_err(|_| Refusal::Unsafe)?;
     if format!("{:x}", Sha256::digest(&bytes)) != binding.sha256 {
         return Err(Refusal::Digest);
+    }
+    if !executable(&bytes) {
+        return Err(Refusal::Runtime);
     }
     snapshot(&bytes)
 }

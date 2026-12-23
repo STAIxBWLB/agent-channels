@@ -214,10 +214,10 @@ fn recorded(result: read::Result<read::Report>, report: &mut Report) -> (Value, 
                 "Check the recorded page size and helper limits."
             }
             Some(Unbound) => {
-                "No enabled transport for this account and operation. Check transports.json in the copy."
+                "No enabled transport for this account and operation. Check operator/transports.json in the copy."
             }
             Some(UnsupportedRuntime) => {
-                "Unsupported transport runtime. Check its kind, platform, protocol and helper version."
+                "Unsupported transport runtime. Check its kind, platform, protocol, helper version and program format."
             }
             Some(ProgramDigest) => {
                 "The bound program changed. Verify it and its SHA-256 before retrying."

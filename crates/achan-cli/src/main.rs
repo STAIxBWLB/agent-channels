@@ -376,7 +376,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         }
         if matches!(topic, "io" | "collect" | "compare") {
             flags.extend([
-                "  --bound                     Use the fixture program bound in transports.json",
+                "  --bound                     Use the fixture program bound in operator/transports.json",
                 "  Off by default. Requires a recorded source in a .achan-read copy.",
             ]);
         }

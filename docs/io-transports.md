@@ -6,7 +6,7 @@ acceptance under #48.
 
 By default `achan` starts no provider program. `io read`, `collect` and
 `compare --source` replay recorded pages. Adding `--bound` selects the program
-named in `transports.json`, inside the same marked `.achan-read` copy. A
+named in `operator/transports.json`, inside the same marked `.achan-read` copy. A
 binding never replaces a grant. Capabilities, scopes, exclusions and the exact
 resource grant are still checked, before each page and before results are saved.
 
@@ -18,10 +18,10 @@ resource grant are still checked, before each page and before results are saved.
   "transports": [{
     "provider": "gws",
     "account": "sample",
-    "operations": ["drive.download"],
+    "operation": "drive.download",
     "enabled": true,
     "program": "fixture",
-    "sha256": "<SHA-256 of transports/fixture>",
+    "sha256": "<SHA-256 of operator/transports/fixture>",
     "runtime": {
       "kind": "fixture",
       "os": "macos",
@@ -33,19 +33,26 @@ resource grant are still checked, before each page and before results are saved.
 }
 ```
 
-- Exactly one enabled row may match the provider, account and operation.
-- `program` is a file name directly inside `transports/`. Links are refused.
+- Each row covers one provider, account and operation, and never implies another.
+  Exactly one enabled row may match.
+- The file sits with the operator's delivery policy, outside the inbox and request
+  directories. Links are refused. It is limited to 1 MiB.
+- `program` is a file name directly inside `operator/transports/`. Links are
+  refused. The path is never searched for provider tools.
 - `os` and `arch` must match the running `achan` build. Unix only.
 - Telegram requires `"helper": "telegram-helper/v1"`. Others require null.
-- Kakao and all writes, sends and notifications have no binding here.
+- The program must be a native executable or start with `#!/`. The launcher would
+  otherwise pass it to a shell.
+- Kakao, write, send and notification rows make the whole file invalid, even when
+  disabled.
 
 | Error | Meaning |
 | --- | --- |
 | `unbound` | No enabled row, or the program is missing |
-| `unsupported_runtime` | Kind, platform, protocol or helper does not match |
+| `unsupported_runtime` | Kind, platform, protocol, helper or program format does not match |
 | `program_digest` | The program differs from its recorded SHA-256 |
 
-All three are refused with zero launches when found before a call. If a binding
+A malformed file reports `invalid`, and an unreadable or linked one `unsafe`. All are refused with zero launches when found before a call. If a binding
 is withdrawn while its program runs, the result is discarded.
 
 ## Program contract
@@ -62,8 +69,10 @@ resource denied, session expired and invalid request. There is no retry and no
 login. When the program exits or times out, its process group is stopped.
 
 The digest pins the program file only. For a script it does not cover the
-interpreter or anything else the script starts, and a bound program is not
-sandboxed. Bind only programs you have reviewed.
+interpreter, modules or anything else the script starts. The launched copy lives
+in a private temporary directory, which another process of the same user could
+still alter before launch. A child that leaves the process group is not stopped.
+A bound program is not sandboxed. Bind only programs you have reviewed.
 
 ## Checks
 

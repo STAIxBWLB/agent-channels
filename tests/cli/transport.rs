@@ -14,8 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FILE: &str = "transports.json";
-const PROGRAM: &str = "transports/fixture";
+const FILE: &str = "operator/transports.json";
+const PROGRAM: &str = "operator/transports/fixture";
 
 struct Fixture {
     dir: TempDir,
@@ -29,7 +29,7 @@ impl Fixture {
         let dir = isolated(std::slice::from_ref(case));
         let log = tempfile::tempdir().unwrap();
         let source = case["source"].clone();
-        fs::create_dir(dir.path().join("transports")).unwrap();
+        fs::create_dir_all(dir.path().join("operator/transports")).unwrap();
         // Move the recording away. Only the program can supply the page.
         let recorded = page(dir.path(), &source, "0");
         fs::copy(&recorded, log.path().join("page")).unwrap();
@@ -52,7 +52,7 @@ impl Fixture {
         let helper = (provider == "telegram").then_some("telegram-helper/v1");
         json!({
             "provider":provider, "account":self.source["account"],
-            "operations":[self.source["operation"]], "enabled":true, "program":"fixture",
+            "operation":self.source["operation"], "enabled":true, "program":"fixture",
             "sha256":format!("{:x}", Sha256::digest(script)),
             "runtime":{"kind":"fixture", "os":std::env::consts::OS, "arch":std::env::consts::ARCH,
                 "protocol":"achan-transport/v1", "helper":helper}
@@ -173,8 +173,12 @@ fn every_unusable_binding_is_refused_before_launch() {
     for (pointer, value, reason) in [
         ("/enabled", json!(false), "unbound"),
         ("/account", json!("PRIVATE_OTHER"), "unbound"),
-        ("/provider", json!("mso"), "unbound"),
-        ("/operations", json!(["drive.search"]), "unbound"),
+        ("/provider", json!("mso"), "invalid"),
+        ("/provider", json!("kakao"), "invalid"),
+        ("/operation", json!("drive.search"), "unbound"),
+        ("/operation", json!("drive.upload"), "invalid"),
+        ("/operation", json!("tasks.write"), "invalid"),
+        ("/operation", json!("PRIVATE_UNKNOWN"), "invalid"),
         ("/program", json!("missing"), "unbound"),
         ("/program", json!("../fixture"), "unsafe"),
         ("/sha256", json!("0".repeat(64)), "program_digest"),
@@ -205,9 +209,56 @@ fn every_unusable_binding_is_refused_before_launch() {
     }
     f.bind(&[good.clone(), good.clone()]);
     f.refused(&args, "invalid");
-    fs::remove_file(f.root().join(FILE)).unwrap();
+    // One disabled write row poisons an otherwise valid file.
+    let mut write = good.clone();
+    write["operation"] = json!("drive.upload");
+    write["enabled"] = json!(false);
+    f.bind(&[good.clone(), write]);
+    f.refused(&args, "invalid");
+    let file = f.root().join(FILE);
+    for (bytes, reason) in [
+        (&b"{"[..], "invalid"),
+        (b"", "unsafe"),
+        (&[b' '; 1024 * 1024 + 1], "unsafe"),
+    ] {
+        fs::write(&file, bytes).unwrap();
+        f.refused(&args, reason);
+    }
+    // Programs with a provider's name on the search path stay unused.
+    for name in ["gws", "m365", "telegram", "fixture"] {
+        let decoy = f.root().join(name);
+        let log = f.logged("launches");
+        fs::write(
+            &decoy,
+            format!("#!/bin/sh\necho decoy >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&decoy, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::remove_file(&file).unwrap();
     f.refused(&args, "unbound");
-    f.bind(&[good]);
+    fs::create_dir(&file).unwrap();
+    f.refused(&args, "unsafe");
+    fs::remove_dir(&file).unwrap();
+    let outside = f.logged("outside.json");
+    save(
+        &outside,
+        &json!({"schema":"achan-transports/v1","transports":[good]}),
+    );
+    symlink(&outside, &file).unwrap();
+    f.refused(&args, "unsafe");
+    fs::remove_file(&file).unwrap();
+    fs::hard_link(&outside, &file).unwrap();
+    f.refused(&args, "unsafe");
+    fs::remove_file(&file).unwrap();
+    // The former location beside the recording is not consulted.
+    fs::copy(&outside, f.root().join("transports.json")).unwrap();
+    f.refused(&args, "unbound");
+    let plain = b"echo launch";
+    fs::write(f.root().join(PROGRAM), plain).unwrap();
+    f.bind(&[f.binding(plain)]);
+    f.refused(&args, "unsupported_runtime");
+    f.program("exit 0");
     let program = f.root().join(PROGRAM);
     let moved = f.logged("moved");
     fs::rename(&program, &moved).unwrap();
@@ -248,6 +299,7 @@ fn failures_are_bounded_redacted_and_commit_nothing() {
         ("exit 21", "session_expired"),
         ("exit 22", "invalid"),
         ("exit 1", "runner"),
+        ("kill -9 $$", "runner"),
         ("echo PRIVATE_BODY >&2", "runner"),
         ("echo PRIVATE_BODY", "invalid"),
         (
@@ -271,6 +323,54 @@ fn failures_are_bounded_redacted_and_commit_nothing() {
         );
     }
     assert!(started.elapsed() < Duration::from_secs(40));
+}
+
+#[test]
+fn failed_and_partial_runs_never_move_a_committed_cursor() {
+    let f = Fixture::new(&case("drive.download"));
+    let collect = ["collect", "all", "--bound"];
+    assert_eq!(run(f.root(), &collect, 0)["sources"][0]["added"], 1);
+    let inbox = f.root().join("inbox");
+    let committed = snapshot(&inbox);
+    let mut first = load(f.logged("page"));
+    first["next"] = json!("1");
+    first["complete"] = json!(false);
+    first["rows"][0]["name"] = json!("changed.txt");
+    save(f.logged("first"), &first);
+    let partial = format!(
+        "if /usr/bin/grep -q '\"token\":\"0\"' '{}'; then /bin/cat '{}'; else exit 1; fi",
+        f.logged("request").display(),
+        f.logged("first").display()
+    );
+    for (body, reason, launches) in [
+        (partial.as_str(), "runner", 2),
+        ("exit 1", "runner", 1),
+        ("kill -9 $$", "runner", 1),
+        ("/bin/sleep 60", "timeout", 1),
+    ] {
+        f.program(body);
+        let result = run(f.root(), &collect, 1);
+        assert_eq!(result["error"], reason, "{body}");
+        assert_eq!(result["launches"], launches, "{body}");
+        assert_eq!(snapshot(&inbox), committed, "{body}");
+    }
+}
+
+#[test]
+fn a_timeout_stops_only_the_started_group() {
+    let f = Fixture::new(&case("drive.download"));
+    let mut bystander = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let late = f.logged("late");
+    f.program(&format!(
+        "(/bin/sleep 7; echo late > '{}') &\n/bin/sleep 60",
+        late.display()
+    ));
+    assert_eq!(run(f.root(), &f.args(), 1)["error"], "timeout");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!late.exists());
+    assert!(bystander.try_wait().unwrap().is_none());
+    bystander.kill().unwrap();
+    bystander.wait().unwrap();
 }
 
 #[test]
