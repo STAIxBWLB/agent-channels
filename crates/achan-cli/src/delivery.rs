@@ -55,7 +55,9 @@ pub fn run(root: &Path, file: &str, send: bool, report: &mut Report) -> (Value, 
                 NotPrepared => "Prepare this operation before requesting approval.",
                 Changed => "The prepared request or policy changed. Prepare a new operation.",
                 MissingApproval => "A separate signed human approval is required.",
-                InvalidApproval => "Cannot verify the signed human approval for this operation.",
+                InvalidApproval => {
+                    "Cannot verify human approval. Check the signature and local signer files. For the verified queue, check queue_signers and queue_revoked."
+                }
                 Expired => "The request or approval expired.",
                 QuietHours => "Deferred during quiet hours. Approval expiry still applies.",
                 QuietNotification => {
@@ -65,6 +67,9 @@ pub fn run(root: &Path, file: &str, send: bool, report: &mut Report) -> (Value, 
                 Deferred => "The simulated provider deferred delivery. Check the receipt.",
                 NotificationDeferred => {
                     "The simulated provider deferred the owner notification. Check the receipt."
+                }
+                Held if !send => {
+                    "Operation on hold. Check local evidence and use send with the original operation ID to reconcile an existing intent."
                 }
                 Held => "Operation on hold. Check local evidence before taking further action.",
             };

@@ -84,5 +84,7 @@ test("queue tests accept only a UUID, block overlapping clicks and show unresolv
   byId("queueId").value = id;
   await check();
   expect(byId("queueResult").textContent).toContain("No attempt.");
-  expect(byId("queueResult").textContent).toContain("can still run");
+  for (const check of ["quiet hours", "queue_signers", "queue_revoked", "only while the request and approval remain valid"]) {
+    expect(byId("queueResult").textContent).toContain(check);
+  }
 });

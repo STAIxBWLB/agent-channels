@@ -68,10 +68,14 @@ fn attempt(sender: &Path) -> Result<Outcome, DeliveryError> {
 }
 
 pub(crate) fn setup() -> (TempDir, TempDir, TempDir, String) {
-    setup_with_quiet_hours(Value::Null)
+    setup_with_policy(Value::Null, true, true)
 }
 
-fn setup_with_quiet_hours(quiet: Value) -> (TempDir, TempDir, TempDir, String) {
+fn setup_with_policy(
+    quiet: Value,
+    managed: bool,
+    send_allowed: bool,
+) -> (TempDir, TempDir, TempDir, String) {
     let sender = temp();
     let relay = temp();
     let keys = temp();
@@ -158,12 +162,25 @@ fn setup_with_quiet_hours(quiet: Value) -> (TempDir, TempDir, TempDir, String) {
     let mut runtime: Value =
         serde_json::from_slice(include_bytes!("../../../tests/fixtures/relay/runtime.json"))
             .unwrap();
-    runtime["rooms"][0]["send_allowed"] = json!(true);
+    runtime["rooms"][0]["send_allowed"] = json!(send_allowed);
+    runtime["rooms"][0]["managed"] = json!(managed);
     runtime["ticks"].as_array_mut().unwrap().truncate(1);
     let tick = &mut runtime["ticks"][0];
     tick["scans"][0]["rows"] = json!([]);
     tick["at_ms"] = json!(DateTime::<Utc>::from(SystemTime::now()).timestamp_millis());
     tick["scans"][0]["observation"]["observed_ms"] = tick["at_ms"].clone();
+    if !managed {
+        // A registry needs a managed room to run the first cycle.
+        let mut other = tick["scans"][0].clone();
+        other["slug"] = json!("beta");
+        other["observation"]["id"] = json!("fixture-beta");
+        other["observation"]["title"] = json!("Fixture B");
+        tick["scans"].as_array_mut().unwrap().push(other);
+        runtime["rooms"].as_array_mut().unwrap().push(json!({
+            "name":"Fixture B","chat_id":"fixture-beta","slug":"beta",
+            "managed":true,"send_allowed":false,"priority":"high"
+        }));
+    }
     write(&local.join("runtime.json"), &runtime);
     write(
         &local.join("queue.json"),
@@ -325,8 +342,6 @@ fn queue_rechecks_evidence_and_current_local_authority_before_attempt() {
     let runtime = root.join("local/runtime.json");
     let original = read(&runtime);
     for (pointer, value) in [
-        ("/rooms/0/send_allowed", json!(false)),
-        ("/rooms/0/managed", json!(false)),
         ("/ticks/0/scans/0/observation/foreground", json!(false)),
         ("/ticks/0/scans/0/observation/focused", json!(false)),
         ("/ticks/0/scans/0/observation/protected_dialog", json!(true)),
@@ -339,6 +354,34 @@ fn queue_rechecks_evidence_and_current_local_authority_before_attempt() {
         assert_eq!(step(root, &id), NotAuthorized, "{pointer}");
     }
     write(&runtime, &original);
+    // The same observation must still be fresh after every negative control.
+    assert_eq!(step(root, &id), Recorded);
+}
+
+#[test]
+fn queue_pins_room_permissions_before_the_first_cycle() {
+    for (managed, allowed, expected) in [
+        (true, false, NotAuthorized),
+        (false, true, NotAuthorized),
+        (true, true, Recorded),
+    ] {
+        let (_sender, relay, _keys, id) = setup_with_policy(Value::Null, managed, allowed);
+        assert_eq!(step(relay.path(), &id), expected);
+        let marker = relay
+            .path()
+            .join(format!("local/verified-v1/{id}.in-flight"));
+        assert_eq!(marker.exists(), expected == Recorded);
+        assert_eq!(
+            local_result(relay.path(), &id).exists(),
+            expected == Recorded
+        );
+    }
+}
+
+#[test]
+fn queue_pause_prevents_an_attempt() {
+    let (_sender, relay, _keys, id) = setup();
+    let root = relay.path();
     run(root, RelayAction::Pause).unwrap();
     assert_eq!(step(root, &id), NotAuthorized);
     assert!(!local_result(root, &id).exists());
@@ -559,7 +602,7 @@ fn queue_delayed_arrival_rechecks_quiet_hours_and_expiry() {
             .to_string()
     };
     let (_sender, relay, _keys, id) =
-        setup_with_quiet_hours(json!({"start":minute(3),"end":minute(6)}));
+        setup_with_policy(json!({"start":minute(3),"end":minute(6)}), true, true);
     let packet = fs::read(
         relay
             .path()

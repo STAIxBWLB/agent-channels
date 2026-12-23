@@ -828,6 +828,20 @@ fn verified_kakao_publication_is_pending_without_exposing_text_or_paths() {
     fs::write(operator.join("queue_revoked"), b"").unwrap();
     f.save();
     f.approved();
+    let revision = f.policy["revision"].clone();
+    f.policy["revision"] = json!("edited");
+    f.save();
+    f.refuse("prepare", &["changed"]);
+    f.policy["revision"] = revision;
+    f.save();
+    fs::remove_file(operator.join("queue_revoked")).unwrap();
+    let invalid = f.run("send", 1);
+    assert_eq!(invalid["reason"], "invalid_approval");
+    for file in ["queue_signers", "queue_revoked"] {
+        assert!(invalid["error"].as_str().unwrap().contains(file));
+    }
+    f.no_dispatch();
+    fs::write(operator.join("queue_revoked"), b"").unwrap();
     let reply = f.run("send", 1);
     assert_eq!(reply["reason"], "pending");
     assert!(!reply.to_string().contains(BODY));
@@ -835,6 +849,13 @@ fn verified_kakao_publication_is_pending_without_exposing_text_or_paths() {
     let requests = f.path("bus/verified-v1/requests");
     let original = snapshot(&requests);
     assert_eq!(original.len(), 1);
+    f.policy["revision"] = json!("edited");
+    f.save();
+    let before = snapshot(&f.state());
+    let held = f.run("prepare", 1);
+    assert_eq!(held["reason"], "held");
+    assert!(!held["error"].as_str().unwrap().contains("new operation"));
+    assert_eq!(snapshot(&f.state()), before);
     assert_eq!(f.run("send", 1)["reason"], "pending");
     assert_eq!(snapshot(&requests), original);
     for name in ["intent.json", "published.json"] {

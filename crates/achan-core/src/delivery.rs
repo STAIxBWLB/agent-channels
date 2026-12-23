@@ -613,7 +613,11 @@ fn run(
     }
     if present(&plan)? {
         if read(&plan, Held)? != prepared {
-            return Err(Changed);
+            return Err(if present(&state.join("intent.json"))? {
+                Held
+            } else {
+                Changed
+            });
         }
     } else {
         for file in ["intent.json", "result.json", "receipt.json"] {
