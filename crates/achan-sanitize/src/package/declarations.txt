@@ -1,3 +1,4 @@
+http://schemas.microsoft.com/office/2004/7/core
 http://schemas.microsoft.com/office/2006/01/customui
 http://schemas.microsoft.com/office/2006/activeX
 http://schemas.microsoft.com/office/2006/coverPageProps
@@ -28,6 +29,7 @@ http://schemas.microsoft.com/office/drawing/2014/chart
 http://schemas.microsoft.com/office/drawing/2014/chart/ac
 http://schemas.microsoft.com/office/drawing/2014/chartex
 http://schemas.microsoft.com/office/drawing/2014/main
+http://schemas.microsoft.com/office/drawing/2015/9/8/chartex
 http://schemas.microsoft.com/office/drawing/2016/11/diagram
 http://schemas.microsoft.com/office/drawing/2016/11/main
 http://schemas.microsoft.com/office/drawing/2016/12/diagram

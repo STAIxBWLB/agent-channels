@@ -178,6 +178,18 @@ fn ac4_producer_round_trips() {
         assert!(original.keys().eq(copy.keys()), "{name}");
         for (member, data) in original {
             let after = &copy[&member];
+            if name == "python-pptx.pptx" && member.ends_with(".xml") {
+                // The default slide layouts and notes carry a creation ID.
+                // Only its enclosing extension may disappear.
+                let mut expected = String::from_utf8(data).unwrap();
+                while let Some(id) = expected.find("<p14:creationId ") {
+                    let start = expected[..id].rfind("<p:ext ").unwrap();
+                    let end = id + expected[id..].find("</p:ext>").unwrap() + "</p:ext>".len();
+                    expected.replace_range(start..end, "");
+                }
+                assert!(expected.as_bytes() == after, "{name} {member}");
+                continue;
+            }
             let stripped: &[&str] = match member.as_str() {
                 "word/settings.xml" if name == "python-docx.docx" => &["<w:rsid", "<w14:docId"],
                 "word/styles.xml" | "word/stylesWithEffects.xml" => &["<w:rsid"],
@@ -375,7 +387,7 @@ fn word_document_id_is_removed_without_reserializing_settings() {
 }
 
 #[test]
-fn default_template_previews_and_printer_settings_block_publication() {
+fn default_template_previews_and_printer_settings_are_removed() {
     let fixture = |name| {
         fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -384,12 +396,17 @@ fn default_template_previews_and_printer_settings_block_publication() {
         )
         .unwrap()
     };
-    assert_refused(vec![
-        ("default.docx", fixture("default.docx"), "unchecked"),
-        ("default.pptx", fixture("default.pptx"), "embedded_metadata"),
-        ("printer.pptx", fixture("default.pptx"), "unchecked"),
-        ("default-poi.pptx", fixture("default-poi.pptx"), "unchecked"),
-    ]);
+    for name in ["default.docx", "default.pptx", "default-poi.pptx"] {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(name), fixture(name)).unwrap();
+        let report = run(
+            tmp.path(),
+            &["strip", name, "-o", &format!("clean-{name}")],
+            true,
+        );
+        assert_eq!(report["clean"], true);
+        assert!(report["removed"]["thumbnail"] == 1 || report["removed"]["printer_settings"] == 1);
+    }
 }
 
 #[test]

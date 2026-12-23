@@ -1,5 +1,6 @@
 mod identifiers;
 mod office;
+mod removals;
 use super::{Error, Report, Result};
 use flate2::{Crc, Decompress, FlushDecompress, Status};
 use std::{collections::BTreeMap, io::Cursor, path::Path};
@@ -198,9 +199,14 @@ pub(super) fn inspect(
     if depth > 3 {
         return Err(Error::Limit);
     }
-    let files = unpack(data, budget, report)?;
+    let mut files = unpack(data, budget, report)?;
     if report.format != "zip" {
-        return office::inspect(&files, report);
+        // Check the original package before discarding any metadata.
+        office::inspect(&files, report)?;
+        if report.refusals.is_empty() && removals::apply(&mut files, report).is_err() {
+            report.refuse("unchecked");
+        }
+        return Ok(());
     }
     report.refuse("zip_container");
     for (name, bytes) in files {
@@ -228,15 +234,16 @@ pub(super) fn strip(data: &[u8], kind: &'static str) -> Result<Vec<u8>> {
     let mut zip = ZipWriter::new(Cursor::new(vec![]));
     let mut budget = super::LIMIT;
     let mut report = Report::new(kind);
-    for (name, bytes) in unpack(data, &mut budget, &mut report)? {
+    let mut files = unpack(data, &mut budget, &mut report)?;
+    removals::apply(&mut files, &mut report)?;
+    for (name, bytes) in files {
         // Keep package relationships valid. Empty the three standard property
         // parts with fresh roots, preserving no source attributes or comments.
         let content: &[u8] = match name.as_str() {
             "docProps/core.xml" => br#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#,
             "docProps/app.xml" => br#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"/>"#,
             "docProps/custom.xml" => br#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"/>"#,
-            "word/settings.xml" | "word/styles.xml" | "word/stylesWithEffects.xml"
-            | "word/numbering.xml" | "xl/workbook.xml" => &identifiers::strip(&bytes)?,
+            _ if name.ends_with(".xml") && name != "[Content_Types].xml" => &identifiers::strip(&bytes)?,
             _ => &bytes,
         };
         zip.start_file(name, SimpleFileOptions::default())

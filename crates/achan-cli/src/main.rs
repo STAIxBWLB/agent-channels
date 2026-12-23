@@ -403,7 +403,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 "  Review page content separately. Only metadata is checked.",
                 "  ZIP supports inspection only. HWP and HWPX require ahwp.",
                 "  container_data counts data discarded when rebuilding the copy.",
-                "  Most files saved by desktop Office applications are still refused (#17).",
+                "  For desktop Office, strip previews, printer settings and saved paths (#17).",
                 "  Use a workspace you control. Keep directories and links stable during publication.",
             ]);
         }

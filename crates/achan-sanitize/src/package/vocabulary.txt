@@ -1,5 +1,5 @@
 [a:tblStyleLst]
-a:tblStyleLst def
+a:tblStyleLst def mc:Ignorable
 
 [a:theme]
 a:accent1
@@ -9,20 +9,52 @@ a:accent4
 a:accent5
 a:accent6
 a:alpha val
-a:bevelT h w
+a:alphaBiLevel thresh
+a:alphaCeiling
+a:alphaFloor
+a:alphaInv
+a:alphaMod val
+a:alphaModFix amt
+a:alphaOff val
+a:alphaOutset rad
+a:alphaRepl a
+a:bevel h prst w
+a:bevelB h prst w
+a:bevelT h prst w
+a:bgClr
 a:bgFillStyleLst
+a:biLevel thresh
+a:blend blend
+a:blip cstate r:embed
+a:blipFill dpi rotWithShape
+a:blue val
+a:blueMod val
+a:blueOff val
+a:blur grow rad
 a:bodyPr
-a:camera prst
+a:camera fov prst zoom
+a:clrChange useA
+a:clrFrom
+a:clrRepl
 a:clrScheme name
-a:cs typeface
+a:clrTo
+a:comp
+a:contourClr
+a:cs charset panose pitchFamily typeface
 a:dk1
 a:dk2
-a:ea typeface
+a:duotone
+a:ea charset panose pitchFamily typeface
 a:effectLst
 a:effectRef idx
 a:effectStyle
 a:effectStyleLst
+a:ext cx cy uri
+a:extLst
 a:extraClrSchemeLst
+a:extrusionClr
+a:fgClr
+a:fillOverlay blend
 a:fillRef idx
 a:fillStyleLst
 a:fillToRect b l r t
@@ -31,11 +63,28 @@ a:folHlink
 a:font script typeface
 a:fontRef idx
 a:fontScheme name
-a:gradFill rotWithShape
+a:gamma
+a:glow rad
+a:gradFill flip rotWithShape
+a:gray
+a:grayscl
+a:green val
+a:greenMod val
+a:greenOff val
+a:grpFill
 a:gs pos
 a:gsLst
+a:headEnd len type w
 a:hlink
-a:latin typeface
+a:hsl hue lum sat
+a:hslClr hue lum sat
+a:hue val
+a:hueMod val
+a:hueOff val
+a:innerShdw blurRad dir dist
+a:inv
+a:invGamma
+a:latin charset panose pitchFamily typeface
 a:lightRig dir rig
 a:lin ang scaled
 a:ln algn cap cmpd w
@@ -45,27 +94,51 @@ a:lnStyleLst
 a:lstStyle
 a:lt1
 a:lt2
+a:lum bright contrast val
+a:lumMod val
+a:lumOff val
 a:majorFont
 a:minorFont
+a:miter lim
+a:noFill
 a:objectDefaults
-a:outerShdw blurRad dir dist rotWithShape
-a:path path
+a:outerShdw algn blurRad dir dist kx ky rotWithShape sx sy
+a:path extrusionOk fill h path stroke w
+a:pattFill prst
+a:prstClr val
 a:prstDash val
+a:red val
+a:redMod val
+a:redOff val
+a:reflection algn blurRad dir dist endA endPos fadeDir kx ky rotWithShape stA stPos sx sy
 a:rot lat lon rev
+a:round
+a:sat val
 a:satMod val
+a:satOff val
 a:scene3d
 a:schemeClr val
+a:scrgbClr b g r
 a:shade val
+a:softEdge rad
 a:solidFill
-a:sp3d
+a:sp3d contourW extrusionH prstMaterial z
 a:spDef
 a:spPr
-a:srgbClr val
+a:srcRect b l r t
+a:srgbClr a14:legacySpreadsheetColorIndex mc:Ignorable val
+a:stretch
 a:style
+a:sym charset panose pitchFamily typeface
 a:sysClr lastClr val
-a:theme name
+a:tailEnd len type w
+a:theme mc:Ignorable name
 a:themeElements
-a:tint val
+a:tile algn flip sx sy tx ty
+a:tileRect b l r t
+a:tint amt hue val
+a:txDef
+thm15:themeFamily id name vid
 
 [app:Properties]
 app:AppVersion
@@ -107,6 +180,7 @@ cp:category
 cp:coreProperties
 cp:keywords
 cp:lastModifiedBy
+cp:lastPrinted
 cp:revision
 dc:creator
 dc:description
@@ -130,11 +204,12 @@ ds:schemaRef ds:uri
 ds:schemaRefs
 
 [p:presentation]
-a:cs typeface
+a:cs charset panose pitchFamily typeface
 a:defPPr
 a:defRPr kern lang sz
-a:ea typeface
-a:latin typeface
+a:ea charset panose pitchFamily typeface
+a:font script typeface
+a:latin charset panose pitchFamily typeface
 a:lvl1pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
 a:lvl2pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
 a:lvl3pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
@@ -146,11 +221,16 @@ a:lvl8pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
 a:lvl9pPr algn defTabSz eaLnBrk hangingPunct latinLnBrk marL rtl
 a:schemeClr val
 a:solidFill
+a:sym charset panose pitchFamily typeface
+p14:creationId val
+p14:modId val
 p:defaultTextStyle
+p:ext uri
+p:extLst mod
 p:notesMasterId r:id
 p:notesMasterIdLst
 p:notesSz cx cy
-p:presentation autoCompressPictures saveSubsetFonts
+p:presentation autoCompressPictures bookmarkIdSeed compatMode conformance embedTrueTypeFonts firstSlideNum mc:Ignorable removePersonalInfoOnSave rtl saveSubsetFonts serverZoom showSpecialPlsOnTitleSld strictFirstAndLastChars
 p:sldId id r:id
 p:sldIdLst
 p:sldMasterId id r:id
@@ -160,15 +240,18 @@ p:sldSz cx cy type
 [p:presentationPr]
 p14:defaultImageDpi val
 p14:discardImageEditData val
+p15:chartTrackingRefBased val
 p:ext uri
-p:extLst
-p:presentationPr
+p:extLst mod
+p:presentationPr mc:Ignorable
 
 [p:viewPr]
 a:sx d n
 a:sy d n
 p:cSldViewPr snapToGrid snapToObjects
 p:cViewPr varScale
+p:ext uri
+p:extLst mod
 p:gridSpacing cx cy
 p:guide orient pos
 p:guideLst
@@ -180,18 +263,19 @@ p:restoredLeft autoAdjust sz
 p:restoredTop autoAdjust sz
 p:scale
 p:slideViewPr
-p:viewPr lastView
+p:viewPr lastView mc:Ignorable
 
 [rel:Relationships]
 rel:Relationship Id Target TargetMode Type
 rel:Relationships
 
 [w:fonts]
-w:charset w:val
+w:altName w:val
+w:charset w:characterSet w:val
 w:family w:val
 w:font w:name
 w:fonts mc:Ignorable
-w:notTrueType
+w:notTrueType w:val
 w:panose1 w:val
 w:pitch w:val
 w:sig w:csb0 w:csb1 w:usb0 w:usb1 w:usb2 w:usb3
@@ -199,134 +283,419 @@ w:sig w:csb0 w:csb1 w:usb0 w:usb1 w:usb2 w:usb3
 [w:numbering]
 w:abstractNum w:abstractNumId
 w:abstractNumId w:val
-w:ind w:hanging w:left
-w:lvl w:ilvl
+w:b w:val
+w:bCs w:val
+w:bdr w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:between w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:bidi w:val
+w:bottom w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
+w:caps w:val
+w:color w:themeColor w:themeShade w:themeTint w:val
+w:contextualSpacing w:val
+w:cs w:val
+w:dstrike w:val
+w:emboss w:val
+w:highlight w:val
+w:i w:val
+w:iCs w:val
+w:ilvl w:val
+w:imprint w:val
+w:ind w:end w:endChars w:firstLine w:firstLineChars w:hanging w:hangingChars w:left w:leftChars w:right w:rightChars w:start w:startChars
+w:isLgl w:val
+w:jc w:val
+w:keepLines w:val
+w:keepNext w:val
+w:kern w:val
+w:lang w:bidi w:eastAsia w:val
+w:left w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
+w:lvl w:ilvl w:tentative w:tplc
 w:lvlJc w:val
-w:lvlText w:val
+w:lvlOverride w:ilvl
+w:lvlRestart w:val
+w:lvlText w:null w:val
 w:multiLevelType w:val
+w:noProof w:val
 w:nsid w:val
 w:num w:numId
-w:numFmt w:val
+w:numFmt w:format w:val
+w:numId w:val
+w:numPr
+w:numStyleLink w:val
 w:numbering mc:Ignorable
+w:outline w:val
+w:outlineLvl w:val
+w:pBdr
 w:pPr
 w:pStyle w:val
-w:rFonts w:ascii w:hAnsi w:hint
+w:pageBreakBefore w:val
+w:position w:val
+w:rFonts w:ascii w:asciiTheme w:cs w:cstheme w:eastAsia w:eastAsiaTheme w:hAnsi w:hAnsiTheme w:hint
 w:rPr
-w:start w:val
-w:tab w:pos w:val
+w:right w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
+w:rtl w:val
+w:shadow w:val
+w:shd w:color w:fill w:themeColor w:themeFill w:themeFillShade w:themeFillTint w:themeShade w:themeTint w:val
+w:smallCaps w:val
+w:snapToGrid w:val
+w:spacing w:after w:afterAutospacing w:afterLines w:before w:beforeAutospacing w:beforeLines w:line w:lineRule w:val
+w:start w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
+w:startOverride w:val
+w:strike w:val
+w:styleLink w:val
+w:suff w:val
+w:suppressAutoHyphens w:val
+w:sz w:val
+w:szCs w:val
+w:tab w:leader w:pos w:val
 w:tabs
+w:textAlignment w:val
+w:textDirection w:val
 w:tmpl w:val
+w:top w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
+w:u w:color w:themeColor w:themeShade w:themeTint w:val
+w:vanish w:val
+w:vertAlign w:val
+w:widowControl w:val
 
 [w:settings]
 m:brkBin m:val
 m:brkBinSub m:val
 m:defJc m:val
-m:dispDef
+m:dispDef m:val
 m:intLim m:val
+m:interSp m:val
+m:intraSp m:val
 m:lMargin m:val
 m:mathFont m:val
 m:mathPr
 m:naryLim m:val
+m:postSp m:val
+m:preSp m:val
 m:rMargin m:val
 m:smallFrac m:val
 m:wrapIndent m:val
+m:wrapRight m:val
 o:idmap data v:ext
+o:r how id idref type
+o:rules v:ext
 o:shapedefaults spidmax v:ext
 o:shapelayout v:ext
+v:textbox inset
 w14:defaultImageDpi w14:val
+w14:discardImageEditingData w14:val
 w14:docId w14:val
+w15:chartTrackingRefBased w:val
+w15:docId w15:val
+w:adjustLineHeightInTable w:val
+w:alignBordersAndEdges w:val
+w:alignTablesRowByRow w:val
+w:allowSpaceOfSameStyleInTable w:val
+w:applyBreakingRules w:val
+w:autoHyphenation w:val
+w:autoSpaceLikeWord95 w:val
+w:autofitToFirstFixedWidthCell w:val
+w:balanceSingleByteDoubleByteWidth w:val
+w:bordersDoNotSurroundFooter w:val
+w:bordersDoNotSurroundHeader w:val
+w:cachedColBalance w:val
 w:characterSpacingControl w:val
 w:clrSchemeMapping w:accent1 w:accent2 w:accent3 w:accent4 w:accent5 w:accent6 w:bg1 w:bg2 w:followedHyperlink w:hyperlink w:t1 w:t2
 w:compat
 w:compatSetting w:name w:uri w:val
+w:consecutiveHyphenLimit w:val
+w:convMailMergeEsc w:val
 w:decimalSymbol w:val
 w:defaultTabStop w:val
-w:doNotAutoCompressPictures
+w:defaultTableStyle w:val
+w:displayBackgroundShape w:val
+w:displayHangulFixedWidth w:val
+w:displayHorizontalDrawingGridEvery w:val
+w:displayVerticalDrawingGridEvery w:val
+w:doNotAutoCompressPictures w:val
+w:doNotAutofitConstrainedTables w:val
+w:doNotBreakConstrainedForcedTable w:val
+w:doNotBreakWrappedTables w:val
+w:doNotExpandShiftReturn w:val
+w:doNotHyphenateCaps w:val
+w:doNotIncludeSubdocsInStats w:val
+w:doNotLeaveBackslashAlone w:val
+w:doNotSnapToGridInCell w:val
+w:doNotSuppressIndentation w:val
+w:doNotSuppressParagraphBorders w:val
+w:doNotTrackFormatting w:val
+w:doNotTrackMoves w:val
+w:doNotUseEastAsianBreakRules w:val
+w:doNotUseHTMLParagraphAutoSpacing w:val
+w:doNotUseIndentAsNumberingTabStop w:val
+w:doNotVertAlignCellWithSp w:val
+w:doNotVertAlignInTxbx w:val
+w:doNotWrapTextWithPunct w:val
+w:drawingGridHorizontalSpacing w:val
+w:drawingGridVerticalSpacing w:val
+w:embedSystemFonts w:val
+w:embedTrueTypeFonts w:val
+w:endnote w:id w:type
+w:endnotePr
+w:evenAndOddHeaders w:val
+w:footnote w:id w:type
+w:footnoteLayoutLikeWW8 w:val
+w:footnotePr
+w:forgetLastTabAlignment w:val
+w:growAutofit w:val
+w:hdrShapeDefaults
+w:hideGrammaticalErrors w:val
+w:hideSpellingErrors w:val
+w:hyphenationZone w:val
+w:layoutRawTableWidth w:val
+w:layoutTableRowsApart w:val
+w:lineWrapLikeWord6 w:val
 w:listSeparator w:val
+w:mirrorMargins w:val
+w:mwSmallCaps w:val
+w:noColumnBalance w:val
+w:noExtraLineSpacing w:val
+w:noLeading w:val
+w:noLineBreaksAfter w:lang w:val
+w:noLineBreaksBefore w:lang w:val
+w:noPunctuationKerning w:val
+w:noSpaceRaiseLower w:val
+w:noTabHangInd w:val
+w:numFmt w:format w:val
+w:numRestart w:val
+w:numStart w:val
+w:pos w:val
+w:printBodyTextBeforeHeader w:val
+w:printColBlack w:val
 w:proofState w:grammar w:spelling
+w:removeDateAndTime w:val
+w:removePersonalInformation w:val
+w:revisionView w:comments w:formatting w:inkAnnotations w:insDel w:markup
 w:rsid w:val
 w:rsidRoot w:val
 w:rsids
-w:savePreviewPicture
+w:savePreviewPicture w:val
+w:saveSubsetFonts w:val
+w:selectFldWithFirstOrLastChar w:val
 w:settings mc:Ignorable
 w:shapeDefaults
-w:themeFontLang w:eastAsia w:val
-w:useFELayout
-w:zoom w:val
+w:shapeLayoutLikeWW8 w:val
+w:showBreaksInFrames w:val
+w:spaceForUL w:val
+w:spacingInWholePoints w:val
+w:splitPgBreakAndParaMark w:val
+w:strictFirstAndLastChars w:val
+w:stylePaneFormatFilter w:allStyles w:alternateStyleNames w:clearFormatting w:customStyles w:directFormattingOnNumbering w:directFormattingOnParagraphs w:directFormattingOnRuns w:directFormattingOnTables w:headingStyles w:latentStyles w:numberingStyles w:stylesInUse w:tableStyles w:top3HeadingStyles w:val w:visibleStyles
+w:stylePaneSortMethod w:val
+w:subFontBySize w:val
+w:suppressBottomSpacing w:val
+w:suppressSpBfAfterPgBrk w:val
+w:suppressSpacingAtTopOfPage w:val
+w:suppressTopSpacing w:val
+w:suppressTopSpacingWP w:val
+w:swapBordersFacingPages w:val
+w:themeFontLang w:bidi w:eastAsia w:fareast w:val
+w:truncateFontHeightsLikeWP6 w:val
+w:ulTrailSpace w:val
+w:underlineTabInNumList w:val
+w:useAltKinsokuLineBreakRules w:val
+w:useAnsiKerningPairs w:val
+w:useFELayout w:val
+w:useNormalStyleForList w:val
+w:usePrinterMetrics w:val
+w:useSingleBorderforContiguousCells w:val
+w:useWord2002TableStyleRules w:val
+w:useWord97LineBreakRules w:val
+w:view w:val
+w:wpJustification w:val
+w:wpSpaceWidth w:val
+w:wrapTrailSpaces w:val
+w:zoom w:percent w:val
 
 [w:styles]
+w14:alpha w14:val
+w14:bevel
+w14:bevelB w14:h w14:prst w14:w
+w14:bevelT w14:h w14:prst w14:w
+w14:camera w14:prst
+w14:cntxtAlts w14:val
+w14:contourClr
+w14:extrusionClr
+w14:fillToRect w14:b w14:l w14:r w14:t
+w14:glow w14:rad
+w14:gradFill
+w14:gs w14:pos
+w14:gsLst
+w14:hueMod w14:val
+w14:ligatures w14:val
+w14:lightRig w14:dir w14:rig
+w14:lin w14:ang w14:scaled
+w14:lum w14:val
+w14:lumMod w14:val
+w14:lumOff w14:val
+w14:miter w14:lim
+w14:noFill
+w14:numForm w14:val
+w14:numSpacing w14:val
+w14:path w14:path
+w14:props3d w14:contourW w14:extrusionH w14:prstMaterial
+w14:prstDash w14:val
+w14:reflection w14:algn w14:blurRad w14:dir w14:dist w14:endA w14:endPos w14:fadeDir w14:kx w14:ky w14:stA w14:stPos w14:sx w14:sy
+w14:rot w14:lat w14:lon w14:rev
+w14:round
+w14:sat w14:val
+w14:satMod w14:val
+w14:satOff w14:val
+w14:scene3d
+w14:schemeClr w14:val
+w14:shade w14:val
+w14:shadow w14:algn w14:blurRad w14:dir w14:dist w14:kx w14:ky w14:sx w14:sy
+w14:solidFill
+w14:srgbClr w14:val
+w14:styleSet w14:id w14:val
+w14:stylisticSets
+w14:textFill
+w14:textOutline w14:algn w14:cap w14:cmpd w14:w
+w14:tint w14:val
+w:autoRedefine w:val
+w:autoSpaceDE w:val
+w:autoSpaceDN w:val
 w:b w:val
 w:bCs w:val
+w:bar w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
 w:basedOn w:val
-w:bottom w:color w:space w:sz w:themeColor w:themeTint w:type w:val w:w
+w:bdr w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:between w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:bidi w:val
+w:bidiVisual w:val
+w:bottom w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
+w:caps w:val
+w:cnfStyle w:evenHBand w:evenVBand w:firstColumn w:firstRow w:firstRowFirstColumn w:firstRowLastColumn w:lastColumn w:lastRow w:lastRowFirstColumn w:lastRowLastColumn w:oddHBand w:oddVBand w:val
 w:color w:themeColor w:themeShade w:themeTint w:val
-w:contextualSpacing
+w:contextualSpacing w:val
+w:cs w:val
 w:docDefaults
+w:dstrike w:val
+w:emboss w:val
+w:gridAfter w:val
+w:gridBefore w:val
+w:highlight w:val
 w:i w:val
 w:iCs w:val
 w:ilvl w:val
-w:ind w:hanging w:left w:right
-w:insideH w:color w:space w:sz w:themeColor w:themeShade w:themeTint w:val
-w:insideV w:color w:space w:sz w:themeColor w:themeTint w:val
-w:keepLines
-w:keepNext
+w:imprint w:val
+w:ind w:end w:endChars w:firstLine w:firstLineChars w:hanging w:hangingChars w:left w:leftChars w:right w:rightChars w:start w:startChars
+w:insideH w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:insideV w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:jc w:val
+w:keepLines w:val
+w:keepNext w:val
 w:kern w:val
 w:lang w:bidi w:eastAsia w:val
 w:latentStyles w:count w:defLockedState w:defQFormat w:defSemiHidden w:defUIPriority w:defUnhideWhenUsed
-w:left w:color w:space w:sz w:themeColor w:themeTint w:type w:val w:w
+w:left w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
 w:link w:val
 w:lsdException w:name w:qFormat w:semiHidden w:uiPriority w:unhideWhenUsed
-w:name w:val
+w:name w:decorated w:val
 w:next w:val
+w:noProof w:val
+w:noWrap w:val
 w:numId w:val
 w:numPr
+w:outline w:val
 w:outlineLvl w:val
 w:pBdr
 w:pPr
 w:pPrDefault
-w:qFormat
-w:rFonts w:ascii w:asciiTheme w:cstheme w:eastAsiaTheme w:hAnsi w:hAnsiTheme
+w:pageBreakBefore w:val
+w:position w:val
+w:qFormat w:val
+w:rFonts w:ascii w:asciiTheme w:cs w:cstheme w:eastAsia w:eastAsiaTheme w:hAnsi w:hAnsiTheme w:hint
 w:rPr
 w:rPrDefault
-w:right w:color w:space w:sz w:themeColor w:themeTint w:type w:val w:w
+w:right w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
 w:rsid w:val
-w:semiHidden
-w:shd w:color w:fill w:themeFill w:themeFillShade w:themeFillTint w:val
-w:smallCaps
-w:spacing w:after w:before w:line w:lineRule w:val
-w:style w:customStyle w:default w:styleId w:type
+w:rtl w:val
+w:semiHidden w:val
+w:shadow w:val
+w:shd w:color w:fill w:themeColor w:themeFill w:themeFillShade w:themeFillTint w:themeShade w:themeTint w:val
+w:smallCaps w:val
+w:snapToGrid w:val
+w:spacing w:after w:afterAutospacing w:afterLines w:before w:beforeAutospacing w:beforeLines w:line w:lineRule w:val
+w:strike w:val
+w:style w:customStyle w:default w:styleId w:type w:val
 w:styles mc:Ignorable
+w:suppressAutoHyphens w:val
 w:sz w:val
 w:szCs w:val
-w:tab w:pos w:val
+w:tab w:leader w:pos w:val
 w:tabs
 w:tblBorders
 w:tblCellMar
+w:tblCellSpacing w:type w:w
 w:tblInd w:type w:w
+w:tblLayout w:type
+w:tblLook w:firstColumn w:firstRow w:lastColumn w:lastRow w:noHBand w:noVBand w:val
 w:tblPr
 w:tblStyleColBandSize w:val
 w:tblStylePr w:type
 w:tblStyleRowBandSize w:val
 w:tcBorders
+w:tcMar
 w:tcPr
-w:top w:color w:space w:sz w:themeColor w:themeTint w:type w:val w:w
-w:u w:val
+w:textAlignment w:val
+w:textDirection w:val
+w:tl2br w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:top w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
+w:tr2bl w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:trPr
+w:u w:color w:themeColor w:themeShade w:themeTint w:val
 w:uiPriority w:val
-w:unhideWhenUsed
+w:unhideWhenUsed w:val
+w:vAlign w:val
+w:vanish w:val
+w:vertAlign w:val
+w:wAfter w:type w:w
+w:wBefore w:type w:w
+w:widowControl w:val
+w:wordWrap w:val
 
 [w:webSettings]
-w:allowPNG
-w:doNotSaveAsSingleFile
+w:allowPNG w:val
+w:blockQuote w:val
+w:bodyDiv w:val
+w:bottom w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
+w:div w:id
+w:divBdr
+w:divs
+w:divsChild
+w:doNotOrganizeInFolder w:val
+w:doNotRelyOnCSS w:val
+w:doNotSaveAsSingleFile w:val
+w:doNotUseLongFileNames w:val
+w:encoding w:val
+w:left w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
+w:marBottom w:val
+w:marLeft w:val
+w:marRight w:val
+w:marTop w:val
+w:optimizeForBrowser w:val
+w:pixelsPerInch w:val
+w:relyOnVML w:val
+w:right w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
+w:targetScreenSz w:val
+w:top w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
 w:webSettings mc:Ignorable
 
 [x:styleSheet]
-x:alignment horizontal vertical textRotation wrapText indent relativeIndent justifyLastLine shrinkToFit readingOrder
-x:b val
+x14:slicerStyles defaultSlicerStyle
+x15:timelineStyles defaultTimelineStyle
+x:alignment horizontal indent justifyLastLine mergeCell readingOrder relativeIndent shrinkToFit textRotation vertical wrapText
+x:b c cp f u v val
 x:bgColor auto indexed rgb theme tint
-x:border diagonalUp diagonalDown outline
+x:border diagonalDown diagonalUp outline
 x:borders count
 x:bottom style
-x:cellStyle builtinId hidden name xfId customBuiltin iLevel
+x:cellStyle builtinId customBuiltin hidden iLevel name xfId
 x:cellStyleXfs count
 x:cellStyles count
 x:cellXfs count
@@ -338,25 +707,27 @@ x:diagonal style
 x:dxf
 x:dxfs count
 x:end style
+x:ext uri
+x:extLst
 x:extend val
 x:family val
 x:fgColor auto indexed rgb theme tint
 x:fill
 x:fills count
-x:font
-x:fonts count
-x:gradientFill type degree left right top bottom
+x:font x14ac:knownFonts
+x:fonts count x14ac:knownFonts
+x:gradientFill bottom degree left right top type
 x:horizontal style
-x:i val
+x:i i r t val
 x:indexedColors
 x:left style
 x:mruColors
 x:name val
-x:numFmt numFmtId formatCode
+x:numFmt formatCode numFmtId
 x:numFmts count
 x:outline val
 x:patternFill patternType
-x:protection locked hidden
+x:protection hidden locked
 x:rgbColor rgb
 x:right style
 x:scheme val
@@ -364,25 +735,872 @@ x:shadow val
 x:start style
 x:stop position
 x:strike val
-x:styleSheet
+x:styleSheet mc:Ignorable
 x:sz val
-x:tableStyle name pivot table count
-x:tableStyleElement type size dxfId
+x:tableStyle count name pivot table
+x:tableStyleElement dxfId size type
 x:tableStyles count defaultPivotStyle defaultTableStyle
 x:top style
 x:u val
 x:vertAlign val
 x:vertical style
-x:xf borderId fillId fontId numFmtId pivotButton quotePrefix xfId applyAlignment applyBorder applyFill applyFont applyNumberFormat applyProtection
+x:xf applyAlignment applyBorder applyFill applyFont applyNumberFormat applyProtection borderId fillId fontId numFmtId pivotButton quotePrefix xfId
 
 [x:workbook]
+mc:AlternateContent
+mc:Choice Requires
+mc:Fallback
+x15:workbookPr chartTrackingRefBase
+x15ac:absPath url
 x:bookViews
-x:calcPr calcId fullCalcOnLoad
+x:calcPr calcCompleted calcId calcMode calcOnSave concurrentCalc concurrentManualCount forceFullCalc fullCalcOnLoad fullPrecision iterate iterateCount iterateDelta refMode
 x:definedNames
+x:ext uri
+x:extLst
 x:fileVersion appName lastEdited lowestEdited rupBuild
-x:sheet name r:id sheetId state
+x:sheet name r:id sheetId state xr:uid
 x:sheets
-x:workbook
-x:workbookPr defaultThemeVersion
-x:workbookProtection lockStructure lockWindows lockRevision
-x:workbookView activeTab autoFilterDateGrouping firstSheet minimized showHorizontalScroll showSheetTabs showVerticalScroll tabRatio visibility windowHeight windowWidth xWindow yWindow
+x:workbook mc:Ignorable
+x:workbookPr allowRefreshQuery autoCompressPictures backupFile checkCompatibility date1904 dateCompatibility defaultThemeVersion filterPrivacy hidePivotFieldList promptedSolutions publishItems refreshAllConnections saveExternalLinkValues showBorderUnselectedTables showInkAnnotation showObjects showPivotChartFilter updateLinks
+x:workbookProtection lockRevision lockStructure lockWindows
+x:workbookView activeTab autoFilterDateGrouping firstSheet minimized showHorizontalScroll showSheetTabs showVerticalScroll tabRatio visibility windowHeight windowWidth xWindow xr2:uid yWindow
+xr:revisionPtr documentId revIDLastSave xr10:uidLastSave xr6:coauthVersionLast xr6:coauthVersionMax
+
+[*]
+a14:hiddenEffects
+a14:hiddenFill
+a14:hiddenLine algn cap cmpd w
+a14:hiddenScene3d
+a14:hiddenSp3d contourW extrusionH prstMaterial z
+a14:shadowObscured val
+a14:useLocalDpi val
+a16:creationId id
+a:ahLst
+a:ahPolar gdRefAng gdRefR maxAng maxR minAng minR
+a:ahXY gdRefX gdRefY maxX maxY minX minY
+a:alpha val
+a:alphaBiLevel thresh
+a:alphaCeiling
+a:alphaFloor
+a:alphaInv
+a:alphaMod val
+a:alphaModFix amt
+a:alphaOff val
+a:alphaOutset rad
+a:alphaRepl a
+a:arcTo hR stAng swAng wR
+a:avLst
+a:bevel h prst w
+a:bevelB h prst w
+a:bevelT h prst w
+a:bgClr
+a:biLevel thresh
+a:blend blend
+a:blip cstate r:embed
+a:blipFill dpi rotWithShape
+a:blue val
+a:blueMod val
+a:blueOff val
+a:blur grow rad
+a:bodyPr anchor anchorCtr bIns compatLnSpc forceAA fromWordArt horzOverflow lIns numCol rIns rot rtlCol spcCol spcFirstLastPara tIns upright vert vertOverflow wrap
+a:br
+a:buChar char
+a:buFont charset panose pitchFamily typeface
+a:buNone
+a:camera fov prst zoom
+a:chExt cx cy
+a:chOff x y
+a:close
+a:clrChange useA
+a:clrFrom
+a:clrRepl
+a:clrTo
+a:comp
+a:contourClr
+a:cs charset panose pitchFamily typeface
+a:cubicBezTo
+a:custGeom
+a:cxn ang
+a:cxnLst
+a:cxnSpLocks noAdjustHandles noChangeArrowheads noChangeAspect noChangeShapeType noEditPoints noGrp noMove noResize noRot noSelect
+a:defPPr algn defTabSz eaLnBrk fontAlgn hangingPunct indent latinLnBrk lvl marL marR rtl
+a:defRPr altLang b baseline bmk cap dirty err i kern kumimoji lang noProof normalizeH smtClean smtId spc strike sz u
+a:duotone
+a:ea charset panose pitchFamily typeface
+a:effectLst
+a:effectRef idx
+a:endCxn id idx
+a:endParaRPr altLang b baseline bmk cap dirty err i kern kumimoji lang noProof normalizeH smtClean smtId spc strike sz u
+a:ext cx cy uri
+a:extLst
+a:extrusionClr
+a:fgClr
+a:fillOverlay blend
+a:fillRect b l r t
+a:fillRef idx
+a:fillToRect b l r t
+a:fld id type
+a:font script typeface
+a:fontRef idx
+a:gamma
+a:gd fmla name
+a:gdLst
+a:glow rad
+a:gradFill flip rotWithShape
+a:graphic
+a:graphicData uri
+a:graphicFrameLocks noChangeAspect noDrilldown noGrp noMove noResize noSelect
+a:gray
+a:grayscl
+a:green val
+a:greenMod val
+a:greenOff val
+a:gridCol w
+a:grpFill
+a:grpSpLocks noChangeAspect noGrp noMove noResize noRot noSelect noUngrp
+a:gs pos
+a:gsLst
+a:headEnd len type w
+a:hsl hue lum sat
+a:hslClr hue lum sat
+a:hue val
+a:hueMod val
+a:hueOff val
+a:innerShdw blurRad dir dist
+a:inv
+a:invGamma
+a:latin charset panose pitchFamily typeface
+a:lightRig dir rig
+a:lin ang scaled
+a:ln algn cap cmpd w
+a:lnB algn cap cmpd w
+a:lnDef
+a:lnL algn cap cmpd w
+a:lnR algn cap cmpd w
+a:lnRef idx
+a:lnSpc
+a:lnT algn cap cmpd w
+a:lnTo
+a:lstStyle
+a:lum bright contrast val
+a:lumMod val
+a:lumOff val
+a:lvl1pPr algn defTabSz eaLnBrk fontAlgn hangingPunct indent latinLnBrk lvl marL marR rtl
+a:lvl2pPr algn defTabSz eaLnBrk fontAlgn hangingPunct indent latinLnBrk lvl marL marR rtl
+a:lvl3pPr algn defTabSz eaLnBrk fontAlgn hangingPunct indent latinLnBrk lvl marL marR rtl
+a:lvl4pPr algn defTabSz eaLnBrk fontAlgn hangingPunct indent latinLnBrk lvl marL marR rtl
+a:lvl5pPr algn defTabSz eaLnBrk fontAlgn hangingPunct indent latinLnBrk lvl marL marR rtl
+a:lvl6pPr algn defTabSz eaLnBrk fontAlgn hangingPunct indent latinLnBrk lvl marL marR rtl
+a:lvl7pPr algn defTabSz eaLnBrk fontAlgn hangingPunct indent latinLnBrk lvl marL marR rtl
+a:lvl8pPr algn defTabSz eaLnBrk fontAlgn hangingPunct indent latinLnBrk lvl marL marR rtl
+a:lvl9pPr algn defTabSz eaLnBrk fontAlgn hangingPunct indent latinLnBrk lvl marL marR rtl
+a:masterClrMapping
+a:miter lim
+a:moveTo
+a:noAutofit
+a:noFill
+a:normAutofit fontScale lnSpcReduction
+a:objectDefaults
+a:off x y
+a:outerShdw algn blurRad dir dist kx ky rotWithShape sx sy
+a:p
+a:pPr algn defTabSz eaLnBrk fontAlgn hangingPunct indent latinLnBrk lvl marL marR rtl
+a:path extrusionOk fill h path stroke w
+a:pathLst
+a:pattFill prst
+a:picLocks noAdjustHandles noChangeArrowheads noChangeAspect noChangeShapeType noCrop noEditPoints noGrp noMove noResize noRot noSelect
+a:pos x y
+a:prstClr val
+a:prstDash val
+a:prstGeom prst
+a:prstTxWarp prst
+a:pt x y
+a:quadBezTo
+a:r
+a:rPr altLang b baseline bmk cap dirty err i kern kumimoji lang noProof normalizeH smtClean smtId spc strike sz u
+a:rect b l r t
+a:red val
+a:redMod val
+a:redOff val
+a:reflection algn blurRad dir dist endA endPos fadeDir kx ky rotWithShape stA stPos sx sy
+a:rot lat lon rev
+a:round
+a:sat val
+a:satMod val
+a:satOff val
+a:scene3d
+a:schemeClr val
+a:scrgbClr b g r
+a:shade val
+a:softEdge rad
+a:solidFill
+a:sp3d contourW extrusionH prstMaterial z
+a:spAutoFit
+a:spDef
+a:spLocks noAdjustHandles noChangeArrowheads noChangeAspect noChangeShapeType noEditPoints noGrp noMove noResize noRot noSelect noTextEdit
+a:spcAft
+a:spcBef
+a:spcPct val
+a:spcPts val
+a:srcRect b l r t
+a:srgbClr a14:legacySpreadsheetColorIndex mc:Ignorable val
+a:stCxn id idx
+a:stretch
+a:sym charset panose pitchFamily typeface
+a:sysClr lastClr val
+a:t xml:space
+a:tableStyleId
+a:tailEnd len type w
+a:tbl
+a:tblGrid
+a:tblPr bandCol bandRow firstCol firstRow lastCol lastRow rtl
+a:tc gridSpan hMerge rowSpan vMerge
+a:tcPr anchor anchorCtr horzOverflow marB marL marR marT vert
+a:tile algn flip sx sy tx ty
+a:tileRect b l r t
+a:tint amt hue val
+a:tr h
+a:txBody
+a:txDef
+a:xfrm flipH flipV kx ky rot sx sy tx ty
+c16:uniqueID val
+c16:uniqueId val
+c:areaChart
+c:axId val
+c:axPos val
+c:barChart
+c:barDir val
+c:cat
+c:catAx
+c:chart r:id
+c:chartSpace fallbackImg featureList mc:Ignorable version
+c:crossAx val
+c:date1904 val
+c:dispBlanksAs val
+c:ext uri
+c:extLst
+c:f
+c:formatCode
+c:gapWidth val
+c:grouping val
+c:idx val
+c:lang val
+c:layout
+c:lblOffset val
+c:legend
+c:legendPos val
+c:lineChart
+c:majorGridlines
+c:majorTickMark val
+c:marker val
+c:minorTickMark val
+c:numCache
+c:numFmt formatCode sourceLinked
+c:numRef
+c:order val
+c:orientation val
+c:pieChart
+c:plotArea
+c:plotVisOnly val
+c:pt formatCode idx
+c:ptCount val
+c:rich
+c:roundedCorners val
+c:scaling
+c:scatterChart
+c:ser
+c:size val
+c:smooth val
+c:spPr bwMode
+c:strCache
+c:strRef
+c:style val
+c:symbol val
+c:title
+c:tx
+c:txPr
+c:v
+c:val val
+c:valAx
+c:varyColors val
+m:acc
+m:accPr
+m:aln m:val
+m:alnScr m:val
+m:argPr
+m:argSz m:val
+m:bar
+m:barPr
+m:baseJc m:val
+m:begChr m:val
+m:borderBox
+m:borderBoxPr
+m:box
+m:boxPr
+m:brk m:alnAt m:val
+m:brkBin m:val
+m:brkBinSub m:val
+m:cGp m:val
+m:cGpRule m:val
+m:cSp m:val
+m:chr m:val
+m:count m:val
+m:ctrlPr
+m:d
+m:dPr
+m:defJc m:val
+m:deg
+m:degHide m:val
+m:den
+m:diff m:val
+m:dispDef m:val
+m:e
+m:endChr m:val
+m:eqArr
+m:eqArrPr
+m:f
+m:fName
+m:fPr
+m:func
+m:funcPr
+m:groupChr
+m:groupChrPr
+m:grow m:val
+m:hideBot m:val
+m:hideLeft m:val
+m:hideRight m:val
+m:hideTop m:val
+m:intLim m:val
+m:interSp m:val
+m:intraSp m:val
+m:jc m:val
+m:lMargin m:val
+m:lim
+m:limLoc m:val
+m:limLow
+m:limLowPr
+m:limUpp
+m:limUppPr
+m:lit m:val
+m:m
+m:mPr
+m:mathFont m:val
+m:mathPr
+m:maxDist m:val
+m:mc
+m:mcJc m:val
+m:mcPr
+m:mcs
+m:mr
+m:nary
+m:naryLim m:val
+m:naryPr
+m:noBreak m:val
+m:nor m:val
+m:num
+m:oMath
+m:oMathPara
+m:oMathParaPr
+m:objDist m:val
+m:opEmu m:val
+m:phant
+m:phantPr
+m:plcHide m:val
+m:pos m:val
+m:postSp m:val
+m:preSp m:val
+m:r
+m:rMargin m:val
+m:rPr
+m:rSp m:val
+m:rSpRule m:val
+m:rad
+m:radPr
+m:sPre
+m:sPrePr
+m:sSub
+m:sSubPr
+m:sSubSup
+m:sSubSupPr
+m:sSup
+m:sSupPr
+m:scr m:val
+m:sepChr m:val
+m:show m:val
+m:shp m:val
+m:smallFrac m:val
+m:strikeBLTR m:val
+m:strikeH m:val
+m:strikeTLBR m:val
+m:strikeV m:val
+m:sty m:val
+m:sub
+m:subHide m:val
+m:sup
+m:supHide m:val
+m:t xml:space
+m:transp m:val
+m:type m:val
+m:vertJc m:val
+m:wrapIndent m:val
+m:wrapRight m:val
+m:zeroAsc m:val
+m:zeroDesc m:val
+m:zeroWid m:val
+mc:AlternateContent
+mc:Choice Requires
+mc:Fallback
+o:callout accentbar angle distance drop dropauto gap length lengthspecified minusx minusy on textborder type v:ext
+o:clippath o:v
+o:extrusion autorotationcenter backdepth brightness color diffusity edge facet foredepth lightface lightharsh lightharsh2 lightlevel lightlevel2 lightposition lightposition2 lockrotationcenter metal on orientation orientationangle render rotationangle rotationcenter shininess skewamt skewangle specularity type v:ext viewpoint viewpointorigin
+o:fill type v:ext
+o:lock adjusthandles aspectratio cropping grouping position rotation selection shapetype text ungrouping v:ext verticies
+o:skew id matrix offset on origin v:ext
+p14:creationId val
+p14:modId val
+p:bg bwMode
+p:bgPr shadeToTitle
+p:bgRef idx
+p:blipFill dpi rotWithShape
+p:bodyStyle
+p:cNvGraphicFramePr
+p:cNvGrpSpPr
+p:cNvPicPr preferRelativeResize
+p:cNvPr descr hidden id name title
+p:cNvSpPr txBox
+p:cSld name
+p:clrMap accent1 accent2 accent3 accent4 accent5 accent6 bg1 bg2 folHlink hlink tx1 tx2
+p:clrMapOvr
+p:ext uri
+p:extLst mod
+p:graphicFrame
+p:grpSp
+p:grpSpPr bwMode
+p:hf dt ftr hdr sldNum
+p:notes mc:Ignorable showMasterPhAnim showMasterSp
+p:notesMaster mc:Ignorable
+p:notesStyle
+p:nvGraphicFramePr
+p:nvGrpSpPr
+p:nvPicPr
+p:nvPr isPhoto userDrawn
+p:nvSpPr
+p:otherStyle
+p:ph hasCustomPrompt idx orient sz type
+p:pic
+p:sld collapse mc:Ignorable r:id show showMasterPhAnim showMasterSp
+p:sldLayout matchingName mc:Ignorable preserve showMasterPhAnim showMasterSp type userDrawn
+p:sldLayoutId id r:id
+p:sldLayoutIdLst
+p:sldMaster mc:Ignorable preserve
+p:sp useBgFill
+p:spPr bwMode
+p:spTree
+p:style
+p:titleStyle
+p:txBody
+p:txStyles
+p:xfrm flipH flipV rot
+pic:blipFill dpi rotWithShape
+pic:cNvPicPr preferRelativeResize
+pic:cNvPr descr hidden id name title
+pic:nvPicPr
+pic:pic
+pic:spPr bwMode
+v:arc alt coordorigin coordsize endangle fillcolor filled id insetpen o:allowincell o:allowoverlap o:borderbottomcolor o:borderleftcolor o:borderrightcolor o:bordertopcolor o:bullet o:bwmode o:bwnormal o:bwpure o:clip o:cliptowrap o:connectortype o:dgmlayout o:dgmlayoutmru o:dgmnodekind o:forcedash o:hr o:hralign o:hrnoshade o:hrpct o:hrstd o:insetmode o:oned o:preferrelative o:regroupid o:spid o:spt o:userdrawn o:userhidden print startangle strokecolor stroked strokeweight style title wrapcoords
+v:background fill fillcolor id o:bwmode o:bwnormal o:bwpure o:targetscreensize
+v:curve alt class control1 control2 coordorigin coordsize fillcolor filled from id insetpen o:allowincell o:allowoverlap o:borderbottomcolor o:borderleftcolor o:borderrightcolor o:bordertopcolor o:bullet o:bwmode o:bwnormal o:bwpure o:clip o:cliptowrap o:connectortype o:dgmlayout o:dgmlayoutmru o:dgmnodekind o:forcedash o:hr o:hralign o:hrnoshade o:hrpct o:hrstd o:insetmode o:oned o:preferrelative o:regroupid o:spid o:spt o:userdrawn o:userhidden print strokecolor stroked strokeweight style title to wrapcoords
+v:f eqn
+v:fill alignshape angle aspect color color2 colors focus focusposition focussize id method o:opacity2 o:title on opacity origin position r:id recolor rotate size type
+v:formulas
+v:group alt class coordorigin coordsize editas id o:allowincell o:allowoverlap o:bullet o:dgmlayout o:dgmlayoutmru o:dgmnodekind o:hr o:hralign o:hrnoshade o:hrpct o:hrstd o:insetmode o:oned o:regroupid o:spid o:tablelimits o:tableproperties o:userdrawn o:userhidden print style title w14:anchorId wrapcoords
+v:h invx invy map polar position radiusrange switch xrange yrange
+v:handles
+v:image alt bilevel blacklevel class coordsize cropbottom cropleft cropright croptop fillcolor filled gain gamma grayscale id insetpen o:allowincell o:allowoverlap o:borderbottomcolor o:borderleftcolor o:borderrightcolor o:bordertopcolor o:bullet o:bwmode o:bwnormal o:bwpure o:clip o:cliptowrap o:connectortype o:dgmlayout o:dgmlayoutmru o:dgmnodekind o:forcedash o:hr o:hralign o:hrnoshade o:hrpct o:hrstd o:insetmode o:oned o:preferrelative o:regroupid o:spid o:spt o:userdrawn o:userhidden print strokecolor stroked strokeweight style title wrapcoords
+v:imagedata bilevel blacklevel chromakey cropbottom cropleft cropright croptop embosscolor gain gamma grayscale id o:title r:id recolortarget
+v:line alt class coordorigin coordsize fillcolor filled from id insetpen o:allowincell o:allowoverlap o:borderbottomcolor o:borderleftcolor o:borderrightcolor o:bordertopcolor o:bullet o:bwmode o:bwnormal o:bwpure o:clip o:cliptowrap o:connectortype o:dgmlayout o:dgmlayoutmru o:dgmnodekind o:forcedash o:hr o:hralign o:hrnoshade o:hrpct o:hrstd o:insetmode o:oned o:preferrelative o:regroupid o:spid o:spt o:userdrawn o:userhidden print strokecolor stroked strokeweight style title to w14:anchorId wrapcoords
+v:oval alt class coordorigin coordsize fillcolor filled id insetpen o:allowincell o:allowoverlap o:borderbottomcolor o:borderleftcolor o:borderrightcolor o:bordertopcolor o:bullet o:bwmode o:bwnormal o:bwpure o:clip o:cliptowrap o:connectortype o:dgmlayout o:dgmlayoutmru o:dgmnodekind o:forcedash o:hr o:hralign o:hrnoshade o:hrpct o:hrstd o:insetmode o:oned o:preferrelative o:regroupid o:spid o:spt o:userdrawn o:userhidden print strokecolor stroked strokeweight style title w14:anchorId wrapcoords
+v:path arrowok fillok gradientshapeok id insetpenok limo o:connectangles o:connectlocs o:connecttype o:extrusionok shadowok strokeok textboxrect textpathok v
+v:polyline alt class coordorigin coordsize fillcolor filled id insetpen o:allowincell o:allowoverlap o:borderbottomcolor o:borderleftcolor o:borderrightcolor o:bordertopcolor o:bullet o:bwmode o:bwnormal o:bwpure o:clip o:cliptowrap o:connectortype o:dgmlayout o:dgmlayoutmru o:dgmnodekind o:forcedash o:hr o:hralign o:hrnoshade o:hrpct o:hrstd o:insetmode o:oned o:preferrelative o:regroupid o:spid o:spt o:userdrawn o:userhidden points print strokecolor stroked strokeweight style title wrapcoords
+v:rect alt class coordorigin coordsize fillcolor filled id insetpen o:allowincell o:allowoverlap o:borderbottomcolor o:borderleftcolor o:borderrightcolor o:bordertopcolor o:bullet o:bwmode o:bwnormal o:bwpure o:clip o:cliptowrap o:connectortype o:dgmlayout o:dgmlayoutmru o:dgmnodekind o:forcedash o:hr o:hralign o:hrnoshade o:hrpct o:hrstd o:insetmode o:oned o:preferrelative o:regroupid o:spid o:spt o:userdrawn o:userhidden print strokecolor stroked strokeweight style title w14:anchorId wrapcoords
+v:roundrect alt arcsize class coordsize fillcolor filled id insetpen o:allowincell o:allowoverlap o:borderbottomcolor o:borderleftcolor o:borderrightcolor o:bordertopcolor o:bullet o:bwmode o:bwnormal o:bwpure o:clip o:cliptowrap o:connectortype o:dgmlayout o:dgmlayoutmru o:dgmnodekind o:forcedash o:hr o:hralign o:hrnoshade o:hrpct o:hrstd o:insetmode o:oned o:preferrelative o:regroupid o:spid o:spt o:userdrawn o:userhidden print strokecolor stroked strokeweight style title w14:anchorId wrapcoords
+v:shadow color color2 id matrix obscured offset offset2 on opacity origin type
+v:shape adj alt class coordorigin coordsize fillcolor filled id insetpen o:allowincell o:allowoverlap o:borderbottomcolor o:borderleftcolor o:borderrightcolor o:bordertopcolor o:bullet o:bwmode o:bwnormal o:bwpure o:clip o:cliptowrap o:connectortype o:dgmlayout o:dgmlayoutmru o:dgmnodekind o:forcedash o:hr o:hralign o:hrnoshade o:hrpct o:hrstd o:insetmode o:oned o:preferrelative o:regroupid o:spid o:spt o:userdrawn o:userhidden path print strokecolor stroked strokeweight style title type w14:anchorId wrapcoords
+v:shapetype adj alt class coordorigin coordsize fillcolor filled id insetpen o:allowincell o:allowoverlap o:borderbottomcolor o:borderleftcolor o:borderrightcolor o:bordertopcolor o:bullet o:bwmode o:bwnormal o:bwpure o:clip o:cliptowrap o:connectortype o:dgmlayout o:dgmlayoutmru o:dgmnodekind o:forcedash o:hr o:hralign o:hrnoshade o:hrpct o:hrstd o:insetmode o:master o:oned o:preferrelative o:regroupid o:spid o:spt o:userdrawn o:userhidden path print strokecolor stroked strokeweight style title w14:anchorId wrapcoords
+v:stroke color color2 dashstyle endarrow endarrowlength endarrowwidth endcap filltype id imagealignshape imageaspect imagesize insetpen joinstyle linestyle miterlimit o:forcedash o:title on opacity r:id startarrow startarrowlength startarrowwidth weight
+v:textbox id inset style
+v:textpath fitpath fitshape id on string style trim xscale
+w10:anchorlock
+w10:borderbottom shadow type width
+w10:borderleft shadow type width
+w10:borderright shadow type width
+w10:bordertop shadow type width
+w10:wrap anchorx anchory side type
+w14:alpha w14:val
+w14:bevel
+w14:bevelB w14:h w14:prst w14:w
+w14:bevelT w14:h w14:prst w14:w
+w14:camera w14:prst
+w14:checkbox
+w14:checked w14:val
+w14:checkedState w14:font w14:val
+w14:cntxtAlts w14:val
+w14:contourClr
+w14:extrusionClr
+w14:fillToRect w14:b w14:l w14:r w14:t
+w14:glow w14:rad
+w14:gradFill
+w14:gs w14:pos
+w14:gsLst
+w14:hueMod w14:val
+w14:ligatures w14:val
+w14:lightRig w14:dir w14:rig
+w14:lin w14:ang w14:scaled
+w14:lum w14:val
+w14:lumMod w14:val
+w14:lumOff w14:val
+w14:miter w14:lim
+w14:noFill
+w14:numForm w14:val
+w14:numSpacing w14:val
+w14:path w14:path
+w14:props3d w14:contourW w14:extrusionH w14:prstMaterial
+w14:prstDash w14:val
+w14:reflection w14:algn w14:blurRad w14:dir w14:dist w14:endA w14:endPos w14:fadeDir w14:kx w14:ky w14:stA w14:stPos w14:sx w14:sy
+w14:rot w14:lat w14:lon w14:rev
+w14:round
+w14:sat w14:val
+w14:satMod w14:val
+w14:satOff w14:val
+w14:scene3d
+w14:schemeClr w14:val
+w14:shade w14:val
+w14:shadow w14:algn w14:blurRad w14:dir w14:dist w14:kx w14:ky w14:sx w14:sy
+w14:solidFill
+w14:srgbClr w14:val
+w14:styleSet w14:id w14:val
+w14:stylisticSets
+w14:textFill
+w14:textOutline w14:algn w14:cap w14:cmpd w14:w
+w14:tint w14:val
+w14:uncheckedState w14:font w14:val
+w15:appearance w15:val
+w15:color w:themeColor w:themeShade w:themeTint w:val
+w15:repeatingSection
+w15:repeatingSectionItem
+w:alias w:val
+w:autoSpaceDE w:val
+w:autoSpaceDN w:val
+w:b w:val
+w:bCs w:val
+w:bar w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:bdr w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:behavior w:val
+w:behaviors
+w:between w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:bibliography
+w:bidi w:val
+w:bidiVisual w:val
+w:body
+w:bookmarkEnd w:displacedByCustomXml w:id
+w:bookmarkStart w:colFirst w:colLast w:displacedByCustomXml w:id w:name
+w:bottom w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
+w:br w:clear w:type
+w:calendar w:val
+w:cantSplit w:val
+w:caps w:val
+w:category
+w:citation
+w:cnfStyle w:evenHBand w:evenVBand w:firstColumn w:firstRow w:firstRowFirstColumn w:firstRowLastColumn w:lastColumn w:lastRow w:lastRowFirstColumn w:lastRowLastColumn w:oddHBand w:oddVBand w:val
+w:col w:space w:w
+w:color w:themeColor w:themeShade w:themeTint w:val
+w:cols w:equalWidth w:num w:sep w:space
+w:comboBox w:lastValue
+w:contextualSpacing w:val
+w:continuationSeparator
+w:cr
+w:cs w:val
+w:customXml w:element
+w:date w:fullDate
+w:dateFormat w:val
+w:description w:val
+w:docGrid w:charSpace w:linePitch w:type
+w:docPart w:val
+w:docPartBody
+w:docPartCategory w:val
+w:docPartGallery w:val
+w:docPartList
+w:docPartObj
+w:docPartPr
+w:docPartUnique w:val
+w:docParts
+w:document mc:Ignorable w:conformance
+w:drawing
+w:dropDownList w:lastValue
+w:dstrike w:val
+w:emboss w:val
+w:endnote w:id w:type
+w:endnotePr
+w:endnoteRef
+w:endnoteReference w:customMarkFollows w:id
+w:endnotes mc:Ignorable
+w:equation
+w:fldChar w:dirty w:fldCharType w:fldLock
+w:fldSimple w:dirty w:fldLock w:instr
+w:footerReference r:id w:type
+w:footnote w:id w:type
+w:footnotePr
+w:footnoteRef
+w:footnoteReference w:customMarkFollows w:id
+w:footnotes mc:Ignorable
+w:ftr mc:Ignorable
+w:gallery w:val
+w:glossaryDocument mc:Ignorable
+w:gridAfter w:val
+w:gridBefore w:val
+w:gridCol w:w
+w:gridSpan w:val
+w:group
+w:guid w:val
+w:hdr mc:Ignorable
+w:headerReference r:id w:type
+w:highlight w:val
+w:hyperlink r:id w:anchor w:docLocation w:history w:tgtFrame w:tooltip
+w:i w:val
+w:iCs w:val
+w:id w:val
+w:ilvl w:val
+w:imprint w:val
+w:ind w:end w:endChars w:firstLine w:firstLineChars w:hanging w:hangingChars w:left w:leftChars w:right w:rightChars w:start w:startChars
+w:insideH w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:insideV w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:instrText xml:space
+w:jc w:val
+w:keepLines w:val
+w:keepNext w:val
+w:kern w:val
+w:lang w:bidi w:eastAsia w:val
+w:lastRenderedPageBreak
+w:left w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
+w:lid w:val
+w:listItem w:displayText w:value
+w:name w:decorated w:val
+w:noBreakHyphen
+w:noProof w:val
+w:noWrap w:val
+w:numId w:val
+w:numPr
+w:outline w:val
+w:outlineLvl w:val
+w:p w14:noSpellErr w14:paraId w14:textId w:rsidDel w:rsidP w:rsidR w:rsidRDefault w:rsidRPr
+w:pBdr
+w:pPr
+w:pStyle w:val
+w:pageBreakBefore w:val
+w:pgBorders w:display w:offsetFrom w:zOrder
+w:pgMar w:bottom w:footer w:gutter w:header w:left w:right w:top
+w:pgNumType w:chapSep w:chapStyle w:fmt w:start
+w:pgSz w:code w:h w:orient w:w
+w:pict w14:anchorId
+w:picture
+w:placeholder w:val
+w:position w:val
+w:printerSettings r:id
+w:proofErr w:type
+w:ptab w:alignment w:leader w:relativeTo
+w:r w:rsidDel w:rsidR w:rsidRPr
+w:rFonts w:ascii w:asciiTheme w:cs w:cstheme w:eastAsia w:eastAsiaTheme w:hAnsi w:hAnsiTheme w:hint
+w:rPr
+w:rStyle w:val
+w:richText
+w:right w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
+w:rtl w:val
+w:rtlGutter w:val
+w:sdt
+w:sdtContent
+w:sdtEndPr
+w:sdtPr
+w:sectPr w:rsidDel w:rsidR w:rsidRPr w:rsidSect
+w:separator
+w:shadow w:val
+w:shd w:color w:fill w:themeColor w:themeFill w:themeFillShade w:themeFillTint w:themeShade w:themeTint w:val
+w:showingPlcHdr w:val
+w:smallCaps w:val
+w:snapToGrid w:val
+w:softHyphen
+w:spacing w:after w:afterAutospacing w:afterLines w:before w:beforeAutospacing w:beforeLines w:line w:lineRule w:val
+w:storeMappedDataAs w:val
+w:strike w:val
+w:style w:val
+w:suppressAutoHyphens w:val
+w:sym w:char w:font
+w:sz w:val
+w:szCs w:val
+w:t xml:space
+w:tab w:leader w:pos w:val
+w:tabs
+w:tag w:val
+w:tbl
+w:tblBorders
+w:tblCellMar
+w:tblGrid
+w:tblHeader w:val
+w:tblInd w:type w:w
+w:tblLayout w:type
+w:tblLook w:firstColumn w:firstRow w:lastColumn w:lastRow w:noHBand w:noVBand w:val
+w:tblPr
+w:tblStyle w:val
+w:tblW w:type w:w
+w:tc
+w:tcBorders
+w:tcMar
+w:tcPr
+w:tcW w:type w:w
+w:temporary w:val
+w:text w:multiLine
+w:textAlignment w:val
+w:textDirection w:val
+w:titlePg w:val
+w:tl2br w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:top w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:type w:val w:w
+w:tr w14:paraId w14:textId w:rsidDel w:rsidR w:rsidRPr w:rsidTr
+w:tr2bl w:color w:frame w:shadow w:space w:sz w:themeColor w:themeShade w:themeTint w:val
+w:trHeight w:hRule w:val
+w:trPr
+w:txbxContent
+w:type w:val
+w:types w:all
+w:u w:color w:themeColor w:themeShade w:themeTint w:val
+w:vAlign w:val
+w:vMerge w:val
+w:vanish w:val
+w:vertAlign w:val
+w:wAfter w:type w:w
+w:wBefore w:type w:w
+w:widowControl w:val
+w:wordWrap w:val
+wp14:pctHeight
+wp14:pctPosHOffset
+wp14:pctPosVOffset
+wp14:pctWidth
+wp14:sizeRelH relativeFrom
+wp14:sizeRelV relativeFrom
+wp:align
+wp:anchor allowOverlap behindDoc distB distL distR distT hidden layoutInCell locked relativeHeight simplePos wp14:anchorId wp14:editId
+wp:cNvGraphicFramePr
+wp:docPr descr hidden id name title
+wp:effectExtent b l r t
+wp:extent cx cy
+wp:inline distB distL distR distT wp14:anchorId wp14:editId
+wp:posOffset
+wp:positionH relativeFrom
+wp:positionV relativeFrom
+wp:simplePos x y
+wp:wrapNone
+wp:wrapSquare distB distL distR distT wrapText
+wp:wrapTopAndBottom distB distT
+wpg:cNvFrPr
+wpg:cNvGrpSpPr
+wpg:cNvPr descr hidden id name title
+wpg:extLst
+wpg:graphicFrame
+wpg:grpSp
+wpg:grpSpPr bwMode
+wpg:wgp
+wpg:xfrm flipH flipV rot
+wps:bodyPr anchor anchorCtr bIns compatLnSpc forceAA fromWordArt horzOverflow lIns numCol rIns rot rtlCol spcCol spcFirstLastPara tIns upright vert vertOverflow wrap
+wps:cNvCnPr
+wps:cNvPr descr hidden id name title
+wps:cNvSpPr txBox
+wps:extLst
+wps:linkedTxbx id seq
+wps:spPr bwMode
+wps:style
+wps:txbx id
+wps:wsp normalEastAsianFlow
+x:autoFilter ref
+x:b c cp f u v val
+x:c a cm i l ph r s t vm
+x:cfRule aboveAverage bottom dxfId equalAverage operator percent priority rank stdDev stopIfTrue text timePeriod type
+x:charset val
+x:col bestFit collapsed customWidth hidden max min outlineLevel phonetic style width
+x:color auto indexed rgb theme tint
+x:cols
+x:conditionalFormatting pivot sqref
+x:dataValidation allowBlank error errorStyle errorTitle imeMode operator prompt promptTitle showDropDown showErrorMessage showInputMessage sqref type
+x:dataValidations count disablePrompts xWindow yWindow
+x:dimension ref
+x:drawing r:id
+x:evenFooter xml:space
+x:evenHeader xml:space
+x:ext uri
+x:extLst
+x:f aca bx ca del1 del2 dt2D dtr r1 r2 ref si t xml:space
+x:family val
+x:filter val
+x:filterColumn colId hiddenButton showButton
+x:filters blank calendarType count
+x:firstFooter xml:space
+x:firstHeader xml:space
+x:formula xml:space
+x:formula1 xml:space
+x:formula2 xml:space
+x:headerFooter alignWithMargins differentFirst differentOddEven scaleWithDoc
+x:hyperlink display location r:id ref tooltip
+x:hyperlinks
+x:i i r t val
+x:is
+x:mergeCell ref
+x:mergeCells count
+x:oddFooter xml:space
+x:oddHeader xml:space
+x:outlinePr applyStyles showOutlineSymbols summaryBelow summaryRight
+x:pageMargins bottom footer header left right top
+x:pageSetUpPr autoPageBreaks fitToPage
+x:pageSetup blackAndWhite cellComments copies draft errors firstPageNumber fitToHeight fitToWidth horizontalDpi orientation pageOrder paperSize r:id scale useFirstPageNumber usePrinterDefaults verticalDpi
+x:pane activePane state topLeftCell xSplit ySplit
+x:printOptions gridLines gridLinesSet headings horizontalCentered verticalCentered
+x:r
+x:rFont val
+x:rPr
+x:row collapsed customFormat customHeight hidden ht outlineLevel ph r s spans thickBot thickTop x14ac:dyDescent
+x:scheme val
+x:selection activeCell activeCellId pane sqref
+x:sheetCalcPr fullCalcOnLoad
+x:sheetData
+x:sheetFormatPr baseColWidth customHeight defaultColWidth defaultRowHeight outlineLevelCol outlineLevelRow thickBottom thickTop x14ac:dyDescent zeroHeight
+x:sheetPr enableFormatConditionsCalculation filterMode published syncHorizontal syncRef syncVertical transitionEntry transitionEvaluation
+x:sheetProtection objects scenarios sheet
+x:sheetView colorId defaultGridColor rightToLeft showFormulas showGridLines showOutlineSymbols showRowColHeaders showRuler showWhiteSpace showZeros tabSelected topLeftCell view windowProtection workbookViewId zoomScale zoomScaleNormal zoomScalePageLayoutView zoomScaleSheetLayoutView zoomToFit
+x:sheetViews
+x:si
+x:sst count mc:Ignorable uniqueCount
+x:sz val
+x:t b bc c ct fc fi i si st u xml:space
+x:tabColor auto indexed rgb theme tint
+x:u val
+x:v xml:space
+x:worksheet mc:Ignorable xr:uid
+xdr:absoluteAnchor
+xdr:blipFill rotWithShape
+xdr:cNvGraphicFramePr
+xdr:cNvPicPr preferRelativeResize
+xdr:cNvPr descr hidden id name title
+xdr:clientData fLocksWithSheet fPrintsWithSheet
+xdr:col
+xdr:colOff
+xdr:ext cx cy
+xdr:from
+xdr:graphicFrame fPublished
+xdr:nvGraphicFramePr
+xdr:nvPicPr
+xdr:oneCellAnchor
+xdr:pic fPublished
+xdr:pos x y
+xdr:row
+xdr:rowOff
+xdr:spPr bwMode
+xdr:to
+xdr:twoCellAnchor editAs
+xdr:wsDr mc:Ignorable
+xdr:xfrm flipH flipV rot

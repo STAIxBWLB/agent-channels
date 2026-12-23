@@ -39,7 +39,11 @@ tree = cargo("tree", "-p", "achan-cli", "-e", "normal,no-proc-macro", "--target"
              TARGET, "--prefix", "none", "--format", "{p}")
 rust = subprocess.check_output(["rustc", "--version"], text=True).split()[1]
 std = ROOT / "scripts" / "licenses" / f"rust-standard-library-{rust}"
-notices = {std.read_text(encoding="utf-8"): [f"Rust standard library {rust}"]}
+sdk = ROOT / "scripts" / "licenses" / "open-xml-sdk-3.5.1"
+notices = {
+    std.read_text(encoding="utf-8"): [f"Rust standard library {rust}"],
+    sdk.read_text(encoding="utf-8").strip(): ["Open XML SDK 3.5.1 (schema data)"],
+}
 for key in sorted({tuple(line.split()[:2]) for line in tree.splitlines()}):
     package = packages[key]
     if not package["source"]:

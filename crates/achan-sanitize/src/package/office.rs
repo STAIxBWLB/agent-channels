@@ -83,6 +83,10 @@ fn part(format: &str, name: &str) -> Option<&'static Part> {
     })
 }
 
+pub(super) fn root(format: &str, name: &str) -> Option<&'static str> {
+    part(format, name).map(|p| p.root)
+}
+
 static NAMESPACES: LazyLock<BTreeMap<&str, &str>> = LazyLock::new(|| {
     include_str!("namespaces.txt")
         .lines()
@@ -138,12 +142,52 @@ fn allowed(node: Node, root: &str) -> bool {
     {
         return false;
     }
-    if root.starts_with('*') {
-        return node
-            .attributes()
-            .all(|a| a.namespace().is_none_or(|ns| NAMESPACES.contains_key(ns)));
-    }
+    let root = if root.starts_with('*') { "*" } else { root };
     let element = qualified(tag.namespace(), tag.name());
+    // VML shape types reference local definitions. Do not accept a
+    // linked shape or a URL in the fallback style.
+    if tag.namespace() == Some("urn:schemas-microsoft-com:vml") {
+        if tag.name() == "shape"
+            && node.attribute("type").is_some_and(|v| {
+                !v.strip_prefix('#').is_some_and(|id| {
+                    !id.is_empty()
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+            })
+        {
+            return false;
+        }
+        if let Some(style) = node.attribute("style") {
+            let lower = style.to_ascii_lowercase();
+            if lower.contains("url(")
+                || lower.contains("file:")
+                || lower.contains("://")
+                || lower.contains('\\')
+            {
+                return false;
+            }
+        }
+    }
+    if element == "w:docPart"
+        && node.attributes().next().is_some()
+        && !node
+            .parent_element()
+            .is_some_and(|p| p.has_tag_name((tag.namespace().unwrap(), "placeholder")))
+    {
+        return false;
+    }
+    // The chart tracking switches are booleans, never free-form identifiers.
+    if matches!(
+        element.as_str(),
+        "w15:chartTrackingRefBased" | "p15:chartTrackingRefBased" | "x15:workbookPr"
+    ) && node
+        .attributes()
+        .any(|a| !matches!(a.value(), "1" | "0" | "true" | "false" | "on" | "off"))
+    {
+        return false;
+    }
     VOCABULARY.get(&(root, &element)).is_some_and(|attrs| {
         node.attributes()
             .all(|a| attrs.contains(qualified(a.namespace(), a.name()).as_str()))
@@ -170,7 +214,7 @@ fn bibliography(root: Node) -> bool {
         })
 }
 
-fn resolve(source: &str, target: &str) -> Option<String> {
+pub(super) fn resolve(source: &str, target: &str) -> Option<String> {
     let (base, relative) = match target.strip_prefix('/') {
         Some(path) => ("", path),
         None => (source.rsplit_once('/').map_or("", |(base, _)| base), target),
@@ -190,7 +234,7 @@ fn resolve(source: &str, target: &str) -> Option<String> {
     Some(components.join("/"))
 }
 
-fn source_of(name: &str) -> Option<String> {
+pub(super) fn source_of(name: &str) -> Option<String> {
     if name == "_rels/.rels" {
         return Some(String::new());
     }
@@ -220,6 +264,11 @@ impl Package {
                         | ("xml", "application/xml")
                         | ("jpeg" | "jpg", "image/jpeg")
                         | ("png", "image/png")
+                        | ("wmf", "image/x-wmf")
+                        | ("emf", "image/x-emf")
+                        | ("bin", "application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings"
+                            | "application/vnd.openxmlformats-officedocument.presentationml.printerSettings"
+                            | "application/vnd.openxmlformats-officedocument.wordprocessingml.printerSettings")
                 ) && self.defaults.insert(ext, mime.into()).is_none()
             }),
             "Override" => n
@@ -259,6 +308,10 @@ impl Package {
         }
         let valid = part(report.format, &path).is_some_and(|p| {
             p.relation == ty
+                && (path != "word/glossary/document.xml" || source == "word/document.xml")
+                && (!path.starts_with("word/glossary/")
+                    || path == "word/glossary/document.xml"
+                    || source == "word/glossary/document.xml")
                 && (source.is_empty()
                     == (path.starts_with("docProps/")
                         || ty.strip_prefix(REL) == Some("officeDocument")))
@@ -314,6 +367,8 @@ pub(super) fn inspect(files: &Files, report: &mut Report) -> Result<()> {
         return Err(Error::Invalid);
     }
     let mut package = Package::default();
+    let mut relationships = BTreeSet::new();
+    let mut references = BTreeSet::new();
     for (name, data) in files {
         let source = source_of(name);
         let root = if name == TYPES {
@@ -330,6 +385,9 @@ pub(super) fn inspect(files: &Files, report: &mut Report) -> Result<()> {
             }
             ""
         };
+        if matches!(root, "thumbnail" | "printer") {
+            continue;
+        }
         if matches!(root, "jpeg" | "png") {
             raster::embedded(data, root, report);
             continue;
@@ -384,6 +442,9 @@ pub(super) fn inspect(files: &Files, report: &mut Report) -> Result<()> {
                     {
                         report.refuse("unchecked");
                     }
+                    if let Some(id) = n.attribute("Id") {
+                        relationships.insert((source.clone(), id.to_owned()));
+                    }
                     package.relationship(source, n, files, report);
                 }
             } else if name == TYPES {
@@ -395,9 +456,17 @@ pub(super) fn inspect(files: &Files, report: &mut Report) -> Result<()> {
                     report.field(property(tag));
                 }
             } else {
+                for attr in n.attributes() {
+                    if attr.namespace() == Some(REL.trim_end_matches('/')) {
+                        references.insert((name.clone(), attr.value().to_owned()));
+                    }
+                }
                 explain_element(n, report);
             }
         }
+    }
+    if !references.is_subset(&relationships) {
+        report.refuse("unchecked");
     }
     package.check(files, report);
     Ok(())
@@ -460,12 +529,6 @@ fn explain_element(node: Node, report: &mut Report) {
     let sheet = namespace == "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     let slides = namespace == "http://schemas.openxmlformats.org/presentationml/2006/main";
 
-    if node.has_tag_name((
-        "http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac",
-        "absPath",
-    )) {
-        report.refuse("local_path");
-    }
     if matches!(
         (namespace, tag),
         (
