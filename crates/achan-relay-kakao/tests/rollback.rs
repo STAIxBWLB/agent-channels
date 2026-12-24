@@ -3542,6 +3542,12 @@ fn gate_lets_an_entry_leave_only_by_the_rule_of_its_list() {
     };
     type Lists = (Vec<String>, Vec<String>);
     let cases: Vec<(&str, Lists, Lists, bool)> = vec![
+        (
+            "retry after a turnover that brought an entry back",
+            (of(0..200), of(300..303)),
+            ([new(100), of(50..51), of(2000..2099)].concat(), vec![]),
+            true,
+        ),
         // The finding: a full retry list says nothing about the other list.
         ("full retry", (of(0..3), vec![]), (vec![], new(200)), false),
         ("empty", (vec![], vec![]), (vec![], vec![]), true),
@@ -3992,4 +3998,63 @@ fn gate_never_reads_an_exchanged_directory() {
     for command in [Command::Second, Command::Collect, Command::Rollback] {
         every_exchange(command);
     }
+}
+
+#[test]
+fn gate_holds_for_a_lasting_error_after_a_run() {
+    let (mut r, _) = Command::Collect.story();
+    let (path, copy) = (r.path(PROGRESS), r.path("copy"));
+    let result = collect_checked(&r.root, &mut r.manager, &mut |step| {
+        if step == "ran" {
+            fs::rename(&path, &copy).unwrap();
+            symlink(&copy, &path).unwrap();
+        }
+        Ok(())
+    });
+    assert_eq!(result.err(), Some(Error::Isolation));
+    for role in [Role::Legacy, Role::Achan] {
+        assert!(r.manager.status(role).unwrap().quiet());
+    }
+    fs::remove_file(&path).unwrap();
+    fs::rename(&copy, &path).unwrap();
+    assert_eq!(r.preview().phase, Phase::Held);
+}
+
+/// The path leads to other real directories than the opened ones.
+#[test]
+fn gate_compares_the_opened_directories_with_the_path() {
+    let swap = |r: &Rehearsal| {
+        let local = r.path(LOCAL);
+        fs::rename(&local, r.path("relay/away")).unwrap();
+        fs::create_dir(&local).unwrap();
+        for file in ["runtime.json", "progress.json", "binding.json"] {
+            let _ = fs::copy(r.path("relay/away").join(file), local.join(file));
+        }
+    };
+    let back = |r: &Rehearsal| {
+        fs::remove_dir_all(r.path(LOCAL)).unwrap();
+        fs::rename(r.path("relay/away"), r.path(LOCAL)).unwrap();
+    };
+    let refused = Some(Error::Binding);
+
+    // Before the first import there is no binding that could tell.
+    let r = Rehearsal::new();
+    let root = Root::open(&r.root).unwrap();
+    swap(&r);
+    let path = root.relay_path();
+    assert_eq!(Session::inspect_import(&path, &root.relay).err(), refused);
+    fs::remove_file(r.path("relay/away/incumbent.running")).unwrap();
+    let locks = root.relay_locks().unwrap();
+    let adopted = Session::adopt(&path, &root.relay.root, locks, true);
+    assert_eq!(adopted.err().map(|(error, _)| error), refused);
+
+    // A manager that was opened on the other directory starts nothing.
+    let (mut r, _) = Command::Collect.story();
+    halt(&mut r.manager, Role::Achan).unwrap();
+    swap(&r);
+    let mut manager = FakeManager::open(&r.root).unwrap();
+    back(&r);
+    assert_eq!(manager.start(Role::Achan).err(), refused);
+    assert!(r.manager.status(Role::Achan).unwrap().quiet());
+    r.manager.start(Role::Achan).unwrap();
 }

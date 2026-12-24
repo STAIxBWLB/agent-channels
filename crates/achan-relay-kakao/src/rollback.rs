@@ -916,14 +916,11 @@ impl Evidence {
         };
         let (left, open) = (open(before), open(now));
         // The most entries this list can have held since the record. Later
-        // successes may have shortened a list that was full.
+        // successes may have shortened a list that was full. A pinned batch
+        // also cuts it, and finishing puts the list from before it back.
         let passed = |hash: &&String| !old.contains(hash) || before.contains(hash);
         let most = now.len() + new.iter().filter(passed).count();
-        most >= HISTORY
-            || open.ends_with(&left)
-            // A pinned batch adds its messages and may cut the end. When it
-            // finishes, the list from before it is back.
-            || self.batch.is_some() && open.windows(left.len()).any(|part| part == left)
+        most >= HISTORY || open.ends_with(&left)
     }
 
     // Changed evidence needs a counter that moved with it. Equal counters

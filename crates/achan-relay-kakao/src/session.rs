@@ -396,7 +396,6 @@ impl Session {
             return Err(Error::Binding);
         }
         let dirs = self.opened()?;
-        dirs.is(&self.ids)?;
         dirs.marked()?;
         dirs.vacant()?;
         existing_or(&dirs, &self.ids, import)
