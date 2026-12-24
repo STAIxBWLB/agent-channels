@@ -3392,15 +3392,19 @@ fn gate_judges_the_relay_by_one_reading() {
 
 /// Achan pinned a batch with one Save, and its first run failed.
 fn pinned() -> Rehearsal {
+    let files: Value = serde_json::from_slice(FILES).unwrap();
+    pinned_with(&files[0])
+}
+
+fn pinned_with(file: &Value) -> Rehearsal {
     let (mut r, _) = Command::Collect.story();
     let mut envelope = get(&r.path(MESSAGE));
     envelope["message"]["attachments"] = json!([{"type":"file","name":"sample.txt","path":null}]);
     set(&r.path(MESSAGE), &envelope);
-    let files: Value = serde_json::from_slice(FILES).unwrap();
     let mut doc = get(&r.path(SETTINGS));
     let tick = &mut doc["ticks"][1];
     let at = tick["at_ms"].as_u64().unwrap();
-    tick["scans"][0]["files"] = json!([files[0]]);
+    tick["scans"][0]["files"] = json!([file]);
     let mut row = tick["scans"][0]["rows"][0].clone();
     row["text"] = json!("SYNTHETIC_PINNED");
     row["sent_at"] = json!("2026-01-10T11:45:50+09:00");
@@ -3475,16 +3479,21 @@ fn gate_lets_only_the_pinned_saves_move_on() {
     ))
     .unwrap();
     let (known, stray) = ("a".repeat(64), "b".repeat(64));
-    let claims = |pending: &[(&str, &str)], completed: &[(&str, &str)]| {
+    let at = state.pending.as_ref().unwrap().at_ms;
+    let raw = |pending: &[(&str, &str)], completed: &[(&str, &str)]| {
         let mut value = json!({"pending":{},"completed":{},"manifest_sha":null,"publishing":null});
-        for (key, proof) in pending {
-            value["pending"][key] = json!({"slug":"alpha","proof":proof,"stopped_at":FIRST});
+        for (known, proof) in pending {
+            // The batch stops its own Saves at its own time.
+            let stopped = if *known == "a".repeat(64) { FIRST } else { at };
+            value["pending"][known] = json!({"slug":"alpha","proof":proof,"stopped_at":stopped});
         }
         for (key, proof) in completed {
             value["completed"][key] = json!(proof);
         }
-        evidence(&state, Some(&value), &config)
+        value
     };
+    let seal = |value: Value| evidence(&state, Some(&value), &config);
+    let claims = |pending: &[_], completed: &[_]| seal(raw(pending, completed));
     let (key, proof) = (key.as_str(), proof.as_str());
     let old = (known.as_str(), "p");
     let start = claims(&[old], &[]);
@@ -3518,6 +3527,192 @@ fn gate_lets_only_the_pinned_saves_move_on() {
         ),
     ] {
         assert_eq!(from.reached(to), kept, "{name}");
+    }
+
+    // The rest of the ledger moves only as the batch itself writes it.
+    let sha = "c".repeat(64);
+    let of_known = format!("/pending/{known}");
+    let of_batch = format!("/pending/{key}");
+    let change = |value: &Value, edits: &[(&str, Value)]| {
+        let mut value = value.clone();
+        for (pointer, new) in edits {
+            *value.pointer_mut(pointer).unwrap() = new.clone();
+        }
+        value
+    };
+    let (open, done) = (raw(&[old, (key, proof)], &[]), raw(&[old], &[(key, proof)]));
+    let stopped = format!("{of_batch}/stopped_at");
+    let earlier = change(&open, &[(&stopped, json!(FIRST))]);
+    let announced = change(&open, &[("/publishing", json!([key, sha]))]);
+    let manifest = ("/manifest_sha", json!(sha));
+    for (name, from, to, kept) in [
+        ("announced", &open, announced.clone(), true),
+        ("withdrawn", &announced, open.clone(), true),
+        (
+            "committed",
+            &announced,
+            change(&done, &[manifest.clone()]),
+            true,
+        ),
+        ("stopped again", &earlier, open.clone(), true),
+        ("manifest alone", &open, change(&open, &[manifest]), false),
+        (
+            "another Save announced",
+            &open,
+            change(&open, &[("/publishing", json!([known, sha]))]),
+            false,
+        ),
+        (
+            "announced and already confirmed",
+            &open,
+            change(&done, &[("/publishing", json!([key, sha]))]),
+            false,
+        ),
+        ("stopped at another time", &open, earlier.clone(), false),
+        (
+            "no longer stopped",
+            &open,
+            change(&open, &[(&stopped, Value::Null)]),
+            false,
+        ),
+        (
+            "another room",
+            &open,
+            change(&open, &[(&format!("{of_batch}/slug"), json!("beta"))]),
+            false,
+        ),
+        (
+            "known Save stopped again",
+            &open,
+            change(&open, &[(&format!("{of_known}/stopped_at"), json!(at))]),
+            false,
+        ),
+        (
+            "known Save in another room",
+            &open,
+            change(&open, &[(&format!("{of_known}/slug"), json!("beta"))]),
+            false,
+        ),
+    ] {
+        assert_eq!(seal(from.clone()).reached(&seal(to)), kept, "{name}");
+    }
+}
+
+#[test]
+fn gate_holds_for_a_changed_ledger_or_manifest_of_a_pinned_batch() {
+    let announced = |r: &Rehearsal, sha: Value| {
+        let mut claims = files::export(&fs::read(r.path(LEDGER)).unwrap()).unwrap();
+        claims["manifest_sha"] = sha;
+        fs::write(r.path(LEDGER), files::sealed(&claims).unwrap()).unwrap();
+    };
+    for (reason, during) in [
+        ("forward_state", true),
+        ("forward_state", false),
+        ("file_evidence", true),
+        ("file_evidence", false),
+    ] {
+        let mut r = pinned();
+        let other = Rehearsal {
+            _dir: tempfile::tempdir().unwrap(),
+            root: r.root.clone(),
+            manager: FakeManager::open(&r.root).unwrap(),
+        };
+        let damage = || {
+            if reason == "forward_state" {
+                announced(&other, json!("c".repeat(64)));
+            } else {
+                fs::create_dir_all(other.path("relay/bus/media")).unwrap();
+                fs::write(other.path(MANIFEST), b"{}\n").unwrap();
+            }
+        };
+        if !during {
+            damage();
+        }
+        let result = collect_checked(&r.root, &mut r.manager, &mut |step| {
+            if step == "ran" && during {
+                damage();
+            }
+            Ok(())
+        });
+        assert!(result.is_err(), "{reason} {during}");
+        assert_eq!(r.preview().phase, Phase::Held, "{reason} {during}");
+        r.blocked(reason);
+        for role in [Role::Legacy, Role::Achan] {
+            assert!(r.manager.status(role).unwrap().quiet(), "{reason} {during}");
+        }
+    }
+}
+
+/// A recovery that fails again at any clock check leaves only what the gate
+/// accepts, and the next one finishes the batch.
+#[test]
+fn gate_never_holds_for_a_recovery_that_failed_again() {
+    let files: Value = serde_json::from_slice(FILES).unwrap();
+    let mut confirmed = files[1].clone();
+    confirmed["operation"] = json!("save");
+    for file in [&files[0], &confirmed] {
+        let mut r = pinned_with(file);
+        let start = tree(&r.root);
+        let first = fs::read(r.path(LEDGER)).unwrap();
+        let at = get(&r.path(SETTINGS))["ticks"][1]["at_ms"]
+            .as_u64()
+            .unwrap();
+        let (mut failed, mut moved) = (0, 0);
+        for n in 1.. {
+            r.rewind(&start);
+            let checks = [vec![at; n], vec![at + 5000]].concat();
+            r.edit(SETTINGS, "/ticks/1/checks_ms", json!(checks));
+            if collect(&r.root, &mut r.manager).is_ok() {
+                break;
+            }
+            failed += 1;
+            assert_eq!(r.preview().phase, Phase::Active, "{n}: {:?}", r.preview());
+            moved += usize::from(fs::read(r.path(LEDGER)).unwrap() != first);
+            r.edit(SETTINGS, "/ticks/1/checks_ms", json!([]));
+            collect(&r.root, &mut r.manager).unwrap();
+        }
+        // The clock ran out before and after the ledger moved.
+        assert!(moved > 0 && moved < failed, "{moved} of {failed}");
+    }
+}
+
+/// Every state that a crash can leave while a row is published.
+#[test]
+fn gate_accepts_every_state_of_an_unfinished_row() {
+    let (first, both) = (&b"{\"a\":1}\n"[..], &b"{\"a\":1}\n{\"b\":2}\n"[..]);
+    let claims = |manifest: Option<&[u8]>, announced: Option<&[u8]>| {
+        json!({"pending":{},"completed":{},"manifest_sha":manifest.map(sha),
+            "publishing":announced.map(|bytes| ("k", sha(bytes)))})
+    };
+    for (name, claims, manifest, fits) in [
+        ("nothing", claims(None, None), &b""[..], true),
+        ("announced", claims(None, Some(first)), b"", true),
+        ("first row", claims(None, Some(first)), first, true),
+        ("committed", claims(Some(first), None), first, true),
+        (
+            "next announced",
+            claims(Some(first), Some(both)),
+            first,
+            true,
+        ),
+        ("next row", claims(Some(first), Some(both)), both, true),
+        ("row lost", claims(Some(both), None), first, false),
+        ("row not announced", claims(Some(first), None), both, false),
+        (
+            "wrong rows before",
+            claims(Some(both), Some(both)),
+            first,
+            false,
+        ),
+        (
+            "earlier rows unknown",
+            claims(None, Some(both)),
+            both,
+            false,
+        ),
+    ] {
+        let found = files::inspect_pinned(Some(&claims), manifest).is_ok();
+        assert_eq!(found, fits, "{name}");
     }
 }
 

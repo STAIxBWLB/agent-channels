@@ -782,12 +782,13 @@ pub enum Phase {
     RolledBack,
 }
 
-/// A pinned batch and the Saves it lists, by key with their proof.
+/// A pinned batch and the Saves it lists, by key with their slug and proof.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Batch {
     sha: String,
-    files: BTreeMap<String, String>,
+    at: u64,
+    files: BTreeMap<String, (String, String)>,
 }
 
 /// What one copy knows. Pause and heartbeat changes are left out, because
@@ -806,7 +807,7 @@ struct Evidence {
     /// Message state. Only a collection changes it.
     messages: String,
     /// The file claims. An unfinished batch may still move them on.
-    files: String,
+    files: Option<Value>,
     /// Schedule claims and failures.
     control: String,
     /// The old checkpoint has no room revision, so it cannot be compared.
@@ -824,11 +825,12 @@ impl Evidence {
             for room in &config.rooms {
                 for file in intent.files.get(&room.slug).into_iter().flatten() {
                     let (key, proof) = file.claim(&room.slug, &room.name)?;
-                    files.insert(key, proof);
+                    files.insert(key, (room.slug.clone(), proof));
                 }
             }
             Ok::<_, Error>(Batch {
                 sha: digest(intent)?,
+                at: intent.at_ms,
                 files,
             })
         });
@@ -844,7 +846,7 @@ impl Evidence {
                 state.health.messages,
                 state.health.content_differences,
             ))?,
-            files: digest(&files)?,
+            files: files.cloned(),
             control: digest(&(claims, &state.failures, &state.failure_cycles))?,
             revision: Some(state.revision.unwrap_or_default()),
             rooms: digest(&state.overrides)?,
@@ -933,19 +935,18 @@ impl Evidence {
         let cycle = found.cycles > self.cycles || found.batch.is_some() && self.batch.is_none();
         let work = found.batch == self.batch
             && found.messages == self.messages
-            && (found.files == self.files || self.only_pinned_saves(found));
+            && (found.files == self.files || self.moved_by_batch(found));
         !self.behind(found)
             && (cycle || work)
             && (cycle || found.tick > self.tick || found.control == self.control)
             && (self.newer_rooms(found) || found.rooms == self.rooms)
     }
 
-    /// Every Save that is new or newly confirmed belongs to the pinned batch.
-    fn only_pinned_saves(&self, found: &Self) -> bool {
+    /// The file claims differ only by what the pinned batch itself writes.
+    fn moved_by_batch(&self, found: &Self) -> bool {
         self.batch.as_ref().is_some_and(|batch| {
-            found.saves.iter().all(|(key, save)| {
-                self.saves.get(key) == Some(save) || batch.files.get(key) == Some(&save.0)
-            })
+            let (before, after) = (self.files.as_ref(), found.files.as_ref());
+            files::only_moved_by(&batch.files, batch.at, before, after)
         })
     }
 
@@ -1364,9 +1365,11 @@ impl Gate {
     // An unfinished publication is achan's own to complete.
     fn published(&self, relay: &Current, seen: &Reading) -> Checked<()> {
         if relay.state.pending.is_none() {
-            self.files(relay.claims.as_ref(), seen)?;
+            return self.files(relay.claims.as_ref(), seen);
         }
-        Ok(())
+        seen.manifest()
+            .and_then(|manifest| files::inspect_pinned(relay.claims.as_ref(), &manifest))
+            .map_err(because("file_evidence"))
     }
 
     /// Record what is accepted now, so that it cannot go back while the

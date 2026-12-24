@@ -164,7 +164,7 @@ impl Capture {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Pending {
     slug: String,
@@ -237,14 +237,73 @@ pub(crate) fn initialize(session: &Session, guard: &mut impl FnMut() -> Result<(
 /// Check a claim ledger against the published manifest without a session.
 /// An unfinished publication has no safe meaning for another owner.
 pub(crate) fn inspect(claims: Option<&Value>, manifest: &[u8]) -> Result<usize> {
-    let claims = claims
-        .map(|v| Claims::deserialize(v).map_err(|_| Error::Checkpoint))
-        .transpose()?
-        .unwrap_or_default();
+    let claims = parsed(claims)?;
     if claims.publishing.is_some() || claims.manifest_sha != manifest_sha(manifest) {
         return Err(Error::Conflict);
     }
     Ok(claims.pending.len())
+}
+
+/// The same check while a batch is pinned. A row may be on the bus that the
+/// ledger only announced so far. Then it is the last one, and the ledger
+/// still fits the rows before it.
+pub(crate) fn inspect_pinned(claims: Option<&Value>, manifest: &[u8]) -> Result<()> {
+    let claims = parsed(claims)?;
+    let announced = claims.publishing.map(|(_, sha)| sha);
+    let rows = if announced.is_some() && announced == manifest_sha(manifest) {
+        let end = manifest.len() - 1;
+        let last = manifest[..end].iter().rposition(|b| *b == b'\n');
+        &manifest[..last.map_or(0, |at| at + 1)]
+    } else {
+        manifest
+    };
+    if claims.manifest_sha != manifest_sha(rows) {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+fn parsed(claims: Option<&Value>) -> Result<Claims> {
+    claims
+        .map(|v| Claims::deserialize(v).map_err(|_| Error::Checkpoint))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+/// Whether `capture` can have written `after` from `before` for one pinned
+/// batch, whose files are given as key, slug and proof. The caller has
+/// checked that no known Save is lost, reopened or has another proof.
+pub(crate) fn only_moved_by(
+    batch: &BTreeMap<String, (String, String)>,
+    at: u64,
+    before: Option<&Value>,
+    after: Option<&Value>,
+) -> bool {
+    let (Ok(before), Ok(after)) = (parsed(before), parsed(after)) else {
+        return false;
+    };
+    let pending = after.pending.iter().all(|(key, now)| {
+        let known = before.pending.get(key);
+        let stopped = now.stopped_at == Some(at) || known.is_none() && now.stopped_at.is_none();
+        known == Some(now)
+            || stopped
+                && batch
+                    .get(key)
+                    .is_some_and(|(slug, proof)| (slug, proof) == (&now.slug, &now.proof))
+    });
+    let confirmed = |(key, proof): (&String, &String)| {
+        before.completed.contains_key(key) || batch.get(key).is_some_and(|(_, p)| p == proof)
+    };
+    let announced = after
+        .publishing
+        .as_ref()
+        .is_none_or(|(key, _)| batch.contains_key(key) && after.pending.contains_key(key));
+    pending
+        && after.completed.iter().all(confirmed)
+        && (announced || after.publishing == before.publishing)
+        // Only a confirmed row moves the manifest.
+        && (after.manifest_sha == before.manifest_sha
+            || after.completed.len() > before.completed.len())
 }
 
 pub(crate) fn import(

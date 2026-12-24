@@ -54,8 +54,10 @@ journal without it is refused.
   the remembered list turned over completely, a missing retry proves nothing. A list
   that is too long or names a message twice is damaged evidence.
 - While a batch stays pinned at the same cycle, the batch and the message state must stay
-  equal. Only Saves that this batch lists, with the same proof, may be added or
-  confirmed. Anything else holds as `forward_state`.
+  equal. Only Saves that this batch lists, with the same room and proof, may be added or
+  confirmed, and the rest of the ledger may change only as the batch itself writes it.
+  Anything else holds as `forward_state`. The manifest must fit the ledger, apart from
+  one row that the ledger has announced. Otherwise it holds as `file_evidence`.
 - The same holds for every v1 send in the old checkpoint, whichever relay owns the bus.
   A matching completion file counts as done and is remembered. A send that is lost or
   open again blocks as `send_evidence`.
