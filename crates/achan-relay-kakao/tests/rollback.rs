@@ -3635,6 +3635,19 @@ fn gate_lets_an_entry_leave_only_by_the_rule_of_its_list() {
             (new(9), of(0..191)),
             true,
         ),
+        // A message in both found lists took only one place.
+        (
+            "retry lost beside new entries in both lists",
+            (vec![], of(300..301)),
+            (new(100), new(100)),
+            false,
+        ),
+        (
+            "retry cut by entries of which some succeeded",
+            (vec![], of(300..301)),
+            (new(150), of(1100..1200)),
+            true,
+        ),
         (
             "retry after a turnover",
             (of(0..200), of(300..303)),
@@ -3869,6 +3882,45 @@ fn gate_marks_only_its_own_pause_and_never_as_evidence() {
         run(&relay, action).unwrap();
         assert_eq!(marker(&r), None);
         rollback(&r.root, &mut r.manager).unwrap();
+    }
+}
+
+/// The operator may choose again while a batch is pinned. Finishing it takes
+/// the pause and whose it is from the state of that moment.
+#[test]
+fn gate_finishes_a_batch_under_the_pause_of_that_moment() {
+    for (choice, paused, by_gate) in [
+        (None, true, true),
+        (Some(RelayAction::Pause), true, false),
+        (Some(RelayAction::Resume), false, false),
+    ] {
+        let context = format!("{paused} {by_gate}");
+        let (mut r, _) = Command::Collect.story();
+        let relay = r.path("relay");
+        let at = get(&r.path(SETTINGS))["ticks"][1]["at_ms"].clone();
+        let late = json!(at.as_u64().unwrap() + 5000);
+        r.edit(SETTINGS, "/ticks/1/checks_ms", json!([at, at, at, late]));
+        assert_eq!(run(&relay, RelayAction::Once).err(), Some(Error::Expired));
+        // Pinned under the gate's pause, which is not part of the batch.
+        let (_, state) = loaded(&relay);
+        assert!(state.claims.paused && state.paused_by_gate, "{context}");
+        let next = state.pending.unwrap().next;
+        assert!(next.claims.paused && !next.paused_by_gate, "{context}");
+        if let Some(action) = choice {
+            run(&relay, action).unwrap();
+        }
+        r.edit(SETTINGS, "/ticks/1/checks_ms", json!([]));
+        run(&relay, RelayAction::Once).unwrap();
+        let (_, state) = loaded(&relay);
+        assert!(state.pending.is_none(), "{context}");
+        assert_eq!(
+            (state.claims.paused, state.paused_by_gate),
+            (paused, by_gate)
+        );
+        // Only the operator's own pause reaches the old relay.
+        rollback(&r.root, &mut r.manager).unwrap();
+        let saved = get(&r.path(CHECKPOINT))["claims"]["paused"].clone();
+        assert_eq!(saved, json!(paused && !by_gate), "{context}");
     }
 }
 

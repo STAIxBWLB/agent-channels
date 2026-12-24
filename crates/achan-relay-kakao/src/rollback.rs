@@ -917,8 +917,10 @@ impl Evidence {
         let (left, open) = (open(before), open(now));
         // The most entries this list can have held since the record. Later
         // successes may have shortened a list that was full. A pinned batch
-        // also cuts it, and finishing puts the list from before it back.
-        let passed = |hash: &&String| !old.contains(hash) || before.contains(hash);
+        // also cuts it, and finishing puts the list from before it back. A
+        // message in both found lists took one place.
+        let passed =
+            |hash: &&String| !now.contains(hash) && (!old.contains(hash) || before.contains(hash));
         let most = now.len() + new.iter().filter(passed).count();
         most >= HISTORY || open.ends_with(&left)
     }
