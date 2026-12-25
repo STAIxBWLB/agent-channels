@@ -956,6 +956,42 @@ fn broken_trust(f: &Fixture) {
     fs::write(revoked, saved).unwrap();
 }
 
+/// A valid list may revoke one of achan's own diagnostic keys. Only a list that
+/// OpenSSH cannot parse, or one that revokes both, stops the query.
+fn revoked_probes(f: &Fixture) {
+    let probes = [
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKfFiD/sSdwaaD3x3dQuPkbvJ9rLyVyv+rA0PL8DIXZh\n",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDSbiEpOZBDRutMgOiKeT9izLczR6z+/5jzAEnNnex8X\n",
+    ];
+    let revoked = f.work.path().join("operator/queue_revoked");
+    let saved = fs::read(&revoked).unwrap();
+    for (index, probe) in probes.iter().enumerate() {
+        fs::write(&revoked, probe).unwrap();
+        settled(f, "stored", "valid", json!("confirmed"));
+        // The binary form of the same list.
+        let name = format!("probe{index}");
+        fs::write(f.keys.path().join(&name), probe).unwrap();
+        let list = format!("{name}.krl");
+        let made = keygen(f.keys.path())
+            .args(["-k", "-f", &list, &name])
+            .status();
+        assert!(made.unwrap().success());
+        let list = fs::read(f.keys.path().join(list)).unwrap();
+        fs::write(&revoked, &list).unwrap();
+        settled(f, "stored", "valid", json!("confirmed"));
+        for damaged in [
+            list[..list.len() - 1].to_vec(),
+            format!("{probe}not a key\n").into_bytes(),
+        ] {
+            fs::write(&revoked, damaged).unwrap();
+            failed(f, "invalid_configuration");
+        }
+    }
+    fs::write(&revoked, probes.concat()).unwrap();
+    failed(f, "invalid_configuration");
+    fs::write(revoked, saved).unwrap();
+}
+
 /// An entry that cannot be read is not a verdict on the record it stands for.
 fn unreadable(f: &Fixture, path: &Path) {
     let aside = f.keys.path().join("aside");
@@ -1072,6 +1108,7 @@ fn settlement_separates_query_evidence_and_outcome_without_writing() {
     assert_eq!(settlement(&f, 0)["fingerprint"], plan["fingerprint"]);
 
     broken_trust(&f);
+    revoked_probes(&f);
     let operator = f.work.path().join("operator");
     // Only a revoked relay key speaks against the evidence.
     let revoked = operator.join("queue_revoked");

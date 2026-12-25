@@ -124,10 +124,7 @@ fn queue_keys(signers: &[u8]) -> Result<(), RequestError> {
 }
 
 /// Read the operator's queue trust files, or say that they are unusable.
-pub(crate) fn queue_trust(
-    allowed_signers: &Path,
-    revoked: &Path,
-) -> Result<(Vec<u8>, Vec<u8>), RequestError> {
+fn queue_trust(allowed_signers: &Path, revoked: &Path) -> Result<(Vec<u8>, Vec<u8>), RequestError> {
     if allowed_signers == revoked {
         return Err(Configuration);
     }
@@ -148,44 +145,78 @@ fn queue_arguments(identity: &str, signature: &[u8]) -> Result<(), RequestError>
     Ok(())
 }
 
-/// `queue_trust` for a diagnostic command, which also proves that OpenSSH can
-/// parse the revocation list. Its verdict on a real signature cannot tell a
-/// malformed list from a revoked key.
-pub(crate) fn inspect_trust(
+/// Whether OpenSSH can read piped input here. Windows has no `/dev/fd`.
+pub(crate) fn pipes() -> bool {
+    Path::new("/dev/fd").exists()
+}
+
+/// Judge stored evidence for a diagnostic command. Every answer leaves through
+/// the comparison at the end, because OpenSSH reads the trust files in place.
+/// A change in the meantime is an `Io` error, whatever the judgment said.
+pub(crate) fn with_queue_trust<T>(
+    pipes: bool,
     allowed_signers: &Path,
     revoked: &Path,
-) -> Result<(Vec<u8>, Vec<u8>), RequestError> {
-    // A signature over no bytes by a discarded key, which no trust file names.
+    judge: impl FnOnce() -> Result<T, RequestError>,
+) -> Result<T, RequestError> {
+    if !pipes {
+        return Err(VerifierUnavailable);
+    }
+    let trust = queue_trust(allowed_signers, revoked)?;
+    let answer = parsed_revocations(revoked).and_then(|()| judge());
+    if queue_trust(allowed_signers, revoked).ok() != Some(trust) {
+        return Err(Io);
+    }
+    answer
+}
+
+/// Prove that OpenSSH can parse the revocation list. Its verdict on a real
+/// signature cannot tell a malformed list from a revoked key.
+fn parsed_revocations(revoked: &Path) -> Result<(), RequestError> {
     const NAMESPACE: &str = "achan-revocation-probe";
-    const SIGNER: &[u8] =
-        b"probe ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKfFiD/sSdwaaD3x3dQuPkbvJ9rLyVyv+rA0PL8DIXZh\n";
-    const SIGNATURE: &[u8] = b"-----BEGIN SSH SIGNATURE-----
+    // Signatures over no bytes by discarded keys, which no trust file names. A
+    // malformed list refuses both. A valid list may name one of them.
+    const PROBES: [(&[u8], &[u8]); 2] = [
+        (
+            b"probe ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKfFiD/sSdwaaD3x3dQuPkbvJ9rLyVyv+rA0PL8DIXZh\n",
+            b"-----BEGIN SSH SIGNATURE-----
 U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgp8WIP+xJ3BpoPfHd1C4+Ru8n2s
 vJXK/6sDQ8vwMhdmEAAAAWYWNoYW4tcmV2b2NhdGlvbi1wcm9iZQAAAAAAAAAGc2hhNTEy
 AAAAUwAAAAtzc2gtZWQyNTUxOQAAAEBeY0lvaYvrghr/OCRh2VKmCqXPqW6wq9EMOnOgmo
 kKSUqMMpEju6VTwg5wQkY5IShYU7aBfD078HIXKGkfnjcG
 -----END SSH SIGNATURE-----
-";
-    let trust = queue_trust(allowed_signers, revoked)?;
-    verify_with(
-        NAMESPACE,
-        "probe",
-        Input::Piped(SIGNER),
-        Some(revoked),
-        Input::Piped(SIGNATURE),
-        b"",
-    )
-    .map_err(|e| match e {
-        Unauthorized | Edited => Configuration,
-        other => other,
-    })?;
-    Ok(trust)
+",
+        ),
+        (
+            b"probe ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDSbiEpOZBDRutMgOiKeT9izLczR6z+/5jzAEnNnex8X\n",
+            b"-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgNJuISk5kENG60yA6Ip5P2LMtzN
+HrP7/mPMASc2d7HxcAAAAWYWNoYW4tcmV2b2NhdGlvbi1wcm9iZQAAAAAAAAAGc2hhNTEy
+AAAAUwAAAAtzc2gtZWQyNTUxOQAAAECBK+hvpJf5SVtNUcEsNbpG/QeJleCyjpfHuD6QvR
+wsUpmWByc0sGwyJau9jYp5yIK2yCPYGkKqOnu9TlQGtQcD
+-----END SSH SIGNATURE-----
+",
+        ),
+    ];
+    for (signer, signature) in PROBES {
+        match verify_with(
+            NAMESPACE,
+            "probe",
+            Input::Piped(signer),
+            Some(revoked),
+            Input::Piped(signature),
+            b"",
+        ) {
+            Err(Unauthorized | Edited) => continue,
+            other => return other,
+        }
+    }
+    Err(Configuration)
 }
 
 /// The checks of `verify_queue` for a diagnostic command, which writes no file.
-/// OpenSSH reads the trust files in place, so the caller must compare them with
-/// `inspect_trust` afterwards. Use `verify_queue` wherever the answer permits an
-/// action.
+/// Call it only inside `with_queue_trust`. Use `verify_queue` wherever the
+/// answer permits an action.
 pub(crate) fn inspect_queue(
     namespace: &str,
     identity: &str,
@@ -249,7 +280,8 @@ fn verify_snapshot(
 #[derive(Clone, Copy)]
 enum Input<'a> {
     Stored(&'a Path),
-    /// Handed to OpenSSH through a pipe on an unused output descriptor.
+    /// Handed to OpenSSH through a pipe on an unused output descriptor. Check
+    /// `pipes` first.
     Piped(&'a [u8]),
 }
 
@@ -261,10 +293,6 @@ fn verify_with(
     signature: Input<'_>,
     bytes: &[u8],
 ) -> Result<(), RequestError> {
-    let piped = |input: &Input| matches!(input, Input::Piped(_));
-    if (piped(&signature) || piped(&allowed_signers)) && !Path::new("/dev/fd").exists() {
-        return Err(VerifierUnavailable);
-    }
     let run = |mode: &str| -> Result<bool, RequestError> {
         let mut command = keygen();
         let mut feeds = Vec::new();
@@ -329,5 +357,20 @@ fn verify_with(
         Err(Unauthorized)
     } else {
         Err(Edited)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_pipe_support_comes_before_missing_trust_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (signers, revoked) = (root.join("signers"), root.join("revoked"));
+        let judge = |pipes| with_queue_trust(pipes, &signers, &revoked, || Ok(()));
+        assert_eq!(judge(false), Err(VerifierUnavailable));
+        assert_eq!(judge(true), Err(Configuration));
     }
 }

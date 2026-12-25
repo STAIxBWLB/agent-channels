@@ -1,7 +1,7 @@
 //! Synthetic, signed exchange. Only the two packet directories are shared.
 //! Neither endpoint loads trust settings from the bus.
 use super::*;
-use crate::signature::{inspect_queue, inspect_trust, queue_trust, verify_queue};
+use crate::signature::{inspect_queue, pipes, verify_queue, with_queue_trust};
 use uuid::Uuid;
 
 pub const QUEUE: &str = "verified-v1";
@@ -259,62 +259,82 @@ impl Records {
     }
 }
 
-/// Read stored evidence through the same checks as reconciliation. Write
-/// nothing, not even the receipt that `send` would keep.
+/// What an inspection read about one attempt, except the intent.
+pub(super) struct Found {
+    evidence: Option<Vec<u8>>,
+    /// Without an intent, any record is evidence of an unexplained attempt.
+    stray: bool,
+}
+
+impl Found {
+    /// Like `send`, look at the bus only while no local receipt settles it.
+    pub(super) fn read(
+        root: &Path,
+        state: &Path,
+        id: &str,
+        receipt: Option<Vec<u8>>,
+        published: bool,
+    ) -> std::result::Result<Self, QueryError> {
+        let records = Records::new(root, state, id);
+        let evidence = match receipt {
+            None => stored(&records.result)?,
+            local => local,
+        };
+        let stray = evidence.is_some() || published || stored(&records.request)?.is_some();
+        Ok(Self { evidence, stray })
+    }
+}
+
+/// Judge bytes that were already read through the same checks as
+/// reconciliation. Only the trust files are opened here.
 pub(super) fn settled(
     root: &Path,
-    state: &Path,
     id: &str,
     fingerprint: &str,
+    found: &Found,
+    started: Option<&[u8]>,
+    during: impl FnOnce(),
 ) -> std::result::Result<(Evidence, Option<Status>), QueryError> {
-    let refuse = |e| match e {
+    let local = root.join("operator");
+    let judge = || {
+        during();
+        let Some(started) = started else {
+            let evidence = if found.stray {
+                Evidence::Invalid
+            } else {
+                Evidence::Missing
+            };
+            return Ok((evidence, None));
+        };
+        let Ok(intent) = Intent::parse(started, id, fingerprint) else {
+            return Ok((Evidence::Invalid, None));
+        };
+        let Some(bytes) = &found.evidence else {
+            return Ok((Evidence::Missing, None));
+        };
+        match authenticate(&local, bytes, inspect_queue) {
+            Ok(result) => Ok(match reconcile(&intent, &result) {
+                Err(MismatchedResult) => (Evidence::Mismatched, None),
+                _ => (Evidence::Valid, Some(result.0.status)),
+            }),
+            Err(
+                e @ (RequestError::Configuration
+                | RequestError::VerifierUnavailable
+                | RequestError::Io),
+            ) => Err(e),
+            Err(_) => Ok((Evidence::Invalid, None)),
+        }
+    };
+    // Without usable trust files, no result could count when it arrives.
+    with_queue_trust(
+        pipes(),
+        &local.join("queue_signers"),
+        &local.join("queue_revoked"),
+        judge,
+    )
+    .map_err(|e| match e {
         RequestError::Configuration => QueryError::InvalidConfiguration,
         _ => QueryError::Unavailable,
-    };
-    let local = root.join("operator");
-    let (signers, revoked) = (local.join("queue_signers"), local.join("queue_revoked"));
-    // Without usable trust files, no result could count when it arrives.
-    let trust = inspect_trust(&signers, &revoked).map_err(refuse)?;
-    let records = Records::new(root, state, id);
-    // An attempt stores its intent first. Read the intent last so that a
-    // concurrent send cannot look like evidence without one.
-    let mut evidence = stored(&records.receipt)?;
-    if evidence.is_none() {
-        evidence = stored(&records.result)?;
-    }
-    let stray = evidence.is_some()
-        || stored(&records.published)?.is_some()
-        || stored(&records.request)?.is_some();
-    let Some(started) = stored(&records.started)? else {
-        let evidence = if stray {
-            Evidence::Invalid
-        } else {
-            Evidence::Missing
-        };
-        return Ok((evidence, None));
-    };
-    let Ok(intent) = Intent::parse(&started, id, fingerprint) else {
-        return Ok((Evidence::Invalid, None));
-    };
-    let Some(bytes) = evidence else {
-        return Ok((Evidence::Missing, None));
-    };
-    let result = authenticate(&local, &bytes, inspect_queue);
-    // A verdict made while the trust files changed is no answer.
-    if queue_trust(&signers, &revoked).map_err(refuse)? != trust {
-        return Err(QueryError::Unavailable);
-    }
-    let result = match result {
-        Ok(result) => result,
-        Err(
-            e
-            @ (RequestError::Configuration | RequestError::VerifierUnavailable | RequestError::Io),
-        ) => return Err(refuse(e)),
-        Err(_) => return Ok((Evidence::Invalid, None)),
-    };
-    Ok(match reconcile(&intent, &result) {
-        Err(MismatchedResult) => (Evidence::Mismatched, None),
-        _ => (Evidence::Valid, Some(result.0.status)),
     })
 }
 
@@ -411,4 +431,222 @@ pub(super) fn publish_or_reconcile(
     };
     publish_packet().map_err(|e| if recovering { Held } else { e })?;
     Err(Pending)
+}
+
+/// Change the workspace while an inspection runs.
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use tempfile::TempDir;
+
+    const FILE: &str = "sample.json";
+
+    struct Fixture {
+        work: TempDir,
+        keys: TempDir,
+    }
+
+    impl Fixture {
+        fn new(queued: bool) -> Self {
+            let temp = || tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap());
+            let f = Self {
+                work: temp().unwrap(),
+                keys: temp().unwrap(),
+            };
+            for dir in ["operator", "delivery/requests"] {
+                fs::create_dir_all(f.path(dir)).unwrap();
+            }
+            let config = include_bytes!("../../../../tests/fixtures/workspace.config.yaml");
+            fs::write(f.path("workspace.config.yaml"), config).unwrap();
+            let mut signers = String::new();
+            for name in ["human", "relay"] {
+                f.keygen(&["-t", "ed25519", "-N", "", "-C", "fixture", "-f", name]);
+                let public = fs::read_to_string(f.keys.path().join(format!("{name}.pub")));
+                signers.push_str(&format!("{name} {}", public.unwrap()));
+            }
+            fs::write(f.path("operator/queue_signers"), signers).unwrap();
+            fs::write(f.path("operator/queue_revoked"), b"").unwrap();
+            let policy = json!({
+                "schema":"achan-delivery-policy/v2","revision":"one","principal":"human",
+                "required_cc":[],"utc_offset_minutes":0,"quiet_hours":null,
+                "rules":[{"provider":"kakao","account":"fixture","action":"message.send",
+                    "targets":["fixture-alpha"],"enabled":true,"granted":true,
+                    "owner":"direct","handoff":false,"response":"success",
+                    "verified_queue":queued}]
+            });
+            fs::write(f.path("operator/delivery.json"), policy.to_string()).unwrap();
+            let request = json!({
+                "schema":"achan-delivery/v1","operation_id":"example-1","provider":"kakao",
+                "account":"fixture","action":"message.send","recipients":["fixture-alpha"],
+                "cc":[],"body":"SYNTHETIC_BODY","attachments":[],
+                "expires_at":"2099-01-01T00:00:00Z"
+            });
+            fs::write(f.path("delivery/requests").join(FILE), request.to_string()).unwrap();
+            f
+        }
+
+        fn path(&self, relative: &str) -> PathBuf {
+            self.work.path().join(relative)
+        }
+
+        fn keygen(&self, args: &[&str]) {
+            let status = Command::new("ssh-keygen")
+                .current_dir(self.keys.path())
+                .env("HOME", self.keys.path())
+                .env_remove("SSH_AUTH_SOCK")
+                .stdin(Stdio::null())
+                .arg("-q")
+                .args(args)
+                .status();
+            assert!(status.unwrap().success());
+        }
+
+        /// Prepare the plan and return its state directory and queue ID.
+        fn prepare(&self) -> (PathBuf, Option<String>, String) {
+            let (_, fingerprint) = prepare(self.work.path(), FILE, |_, _| None).unwrap();
+            let states = fs::read_dir(self.path("delivery/state")).unwrap();
+            let state = states
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.is_dir())
+                .unwrap();
+            let plan: Value =
+                serde_json::from_slice(&fs::read(state.join("prepared.json")).unwrap()).unwrap();
+            let id = plan["delivery"]["queue_id"].as_str().map(str::to_owned);
+            (state, id, fingerprint)
+        }
+
+        fn completion(&self, id: &str, fingerprint: &str) -> Vec<u8> {
+            let doc = completion(id, fingerprint, Status::Confirmed).unwrap();
+            fs::write(self.keys.path().join("doc"), &doc).unwrap();
+            self.keygen(&["-Y", "sign", "-f", "relay", "-n", RESULT_NAMESPACE, "doc"]);
+            let signature = fs::read(self.keys.path().join("doc.sig")).unwrap();
+            signed_result(&self.path("operator"), doc, signature).unwrap()
+        }
+
+        /// Inspect, and require that no record was opened twice.
+        fn inspect(&self, during: impl FnOnce()) -> std::result::Result<Settlement, QueryError> {
+            super::super::tests::OPENED.take();
+            let mut runs = 0;
+            let found = settlement_checked(self.work.path(), FILE, || {
+                runs += 1;
+                during();
+            });
+            assert_eq!(runs, 1, "stopped early: {:?}", found.err());
+            let mut opened = super::super::tests::OPENED.take();
+            let total = opened.len();
+            opened.sort();
+            opened.dedup();
+            assert_eq!(opened.len(), total, "a record was opened twice");
+            found
+        }
+
+        /// Delete every record in the middle, then require the same answer as
+        /// from the untouched records.
+        fn answer(&self, intent: bool, evidence: Evidence, outcome: Option<Status>) {
+            let delivery = self.path("delivery");
+            let aside = self.keys.path().join("aside");
+            for change in [false, true] {
+                let found = self.inspect(|| {
+                    if change {
+                        fs::rename(&delivery, &aside).unwrap();
+                    }
+                });
+                let found = found.unwrap();
+                assert_eq!(
+                    (found.intent, found.evidence, found.outcome),
+                    (intent, evidence, outcome)
+                );
+            }
+            fs::rename(aside, delivery).unwrap();
+        }
+
+        /// A trust file that changes or disappears leaves no verdict.
+        fn trust_changes(&self) {
+            for file in ["operator/queue_signers", "operator/queue_revoked"] {
+                let path = self.path(file);
+                let saved = fs::read(&path).unwrap();
+                let changed = [saved.clone(), b"# changed\n".to_vec()].concat();
+                let changes: [&dyn Fn(); 3] = [
+                    &|| fs::write(&path, &changed).unwrap(),
+                    &|| fs::remove_file(&path).unwrap(),
+                    &|| {
+                        fs::remove_file(&path).unwrap();
+                        fs::create_dir(&path).unwrap();
+                    },
+                ];
+                for change in changes {
+                    assert_eq!(self.inspect(change).err(), Some(QueryError::Unavailable));
+                    let _ = fs::remove_dir(&path);
+                    fs::write(&path, &saved).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn queue_verdicts_use_one_reading_and_unchanged_trust() {
+        use Evidence::{Invalid, Missing, Valid};
+        let f = Fixture::new(true);
+        f.answer(false, Missing, None);
+        let (state, id, fingerprint) = f.prepare();
+        let id = id.unwrap();
+        f.answer(false, Missing, None);
+        f.trust_changes();
+
+        let signed = f.completion(&id, &fingerprint);
+        let results = f.path("delivery/bus/verified-v1/results");
+        fs::create_dir_all(&results).unwrap();
+        let packet = results.join(format!("{id}.json"));
+        fs::write(&packet, &signed).unwrap();
+        f.answer(false, Invalid, None);
+        f.trust_changes();
+
+        let intent = state.join("intent.json");
+        fs::write(&intent, b"{}").unwrap();
+        f.answer(true, Invalid, None);
+        f.trust_changes();
+
+        let started = Intent {
+            id,
+            fingerprint,
+            packet_digest: digest(b"packet"),
+            deadline: None,
+        };
+        fs::write(&intent, encode(&started).unwrap()).unwrap();
+        f.answer(true, Valid, Some(Status::Confirmed));
+        f.trust_changes();
+
+        fs::write(state.join("receipt.json"), &signed).unwrap();
+        f.answer(true, Valid, Some(Status::Confirmed));
+        fs::remove_file(state.join("receipt.json")).unwrap();
+
+        fs::remove_file(&packet).unwrap();
+        f.answer(true, Missing, None);
+        f.trust_changes();
+
+        fs::write(state.join("prepared.json"), b"{}").unwrap();
+        f.answer(true, Invalid, None);
+    }
+
+    #[test]
+    fn simulated_verdicts_use_one_reading() {
+        let f = Fixture::new(false);
+        let (state, id, fingerprint) = f.prepare();
+        assert_eq!(id, None);
+        f.answer(false, Evidence::Missing, None);
+        let trace = Trace {
+            operation_id: "example-1",
+            fingerprint: &fingerprint,
+        };
+        fs::write(state.join("intent.json"), trace.intent().unwrap()).unwrap();
+        f.answer(true, Evidence::Missing, None);
+        let plan = fs::read(state.join("prepared.json")).unwrap();
+        let saved = Prepared::parse(&plan, "example-1").unwrap();
+        let status = saved.delivery.final_status().unwrap();
+        fs::write(state.join("result.json"), trace.result(status).unwrap()).unwrap();
+        f.answer(true, Evidence::Unsigned, None);
+        fs::write(state.join("receipt.json"), trace.receipt(status).unwrap()).unwrap();
+        f.answer(true, Evidence::Unsigned, None);
+    }
 }

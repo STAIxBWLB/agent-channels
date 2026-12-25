@@ -670,6 +670,8 @@ impl Prepared {
 /// delivery, so it fails the query and never counts as a damaged record.
 fn stored(path: &Path) -> std::result::Result<Option<Vec<u8>>, QueryError> {
     use QueryError::Unavailable;
+    #[cfg(test)]
+    tests::OPENED.with_borrow_mut(|opened| opened.push(path.to_owned()));
     // Check the parents first. No link may lead the read out of the workspace.
     check_path(path).map_err(|_| Unavailable)?;
     match path.symlink_metadata() {
@@ -691,31 +693,45 @@ fn stored(path: &Path) -> std::result::Result<Option<Vec<u8>>, QueryError> {
 
 /// Compare the records of a local simulation as a repeated `send` would,
 /// without storing a missing receipt.
-fn simulated(state: &Path, saved: &Prepared) -> std::result::Result<Evidence, QueryError> {
+fn simulated(
+    saved: &Prepared,
+    intent: Option<&[u8]>,
+    result: Option<&[u8]>,
+    receipt: Option<&[u8]>,
+) -> Evidence {
     let trace = Trace {
         operation_id: &saved.delivery.operation_id,
         fingerprint: &saved.fingerprint,
     };
     // None is a missing record and false a different one.
-    let exact = |file: &str, expected: Option<Result<Vec<u8>>>| {
-        let found = stored(&state.join(file))?;
-        Ok(found.map(|bytes| matches!(expected, Some(Ok(own)) if own == bytes)))
+    let exact = |found: Option<&[u8]>, expected: Option<Result<Vec<u8>>>| {
+        found.map(|bytes| matches!(expected, Some(Ok(own)) if own == bytes))
     };
     let status = saved.delivery.final_status();
-    // Read in the opposite order of the writer.
-    let receipt = exact("receipt.json", status.map(|s| trace.receipt(s)))?;
-    let result = exact("result.json", status.map(|s| trace.result(s)))?;
-    let intent = exact("intent.json", Some(trace.intent()))?;
-    Ok(match (intent, result, receipt) {
+    match (
+        exact(intent, Some(trace.intent())),
+        exact(result, status.map(|s| trace.result(s))),
+        exact(receipt, status.map(|s| trace.receipt(s))),
+    ) {
         (None | Some(true), None, None) => Evidence::Missing,
         (Some(true), Some(true), None | Some(true)) => Evidence::Unsigned,
         _ => Evidence::Invalid,
-    })
+    }
 }
 
 /// Report what the stored records prove about one operation. This takes no
 /// workspace lock because acquiring it creates files.
 pub fn settlement(root: &Path, name: &str) -> std::result::Result<Settlement, QueryError> {
+    settlement_checked(root, name, || {})
+}
+
+/// `during` runs once, after the last record was read and any trust files were
+/// loaded, but before the judgment.
+fn settlement_checked(
+    root: &Path,
+    name: &str,
+    during: impl FnOnce(),
+) -> std::result::Result<Settlement, QueryError> {
     use QueryError::{InvalidConfiguration, Unavailable};
     let input = |e| match e {
         InvalidInput => QueryError::InvalidInput,
@@ -730,34 +746,64 @@ pub fn settlement(root: &Path, name: &str) -> std::result::Result<Settlement, Qu
     let dir = root.join("delivery");
     let raw = stored(&dir.join("requests").join(name))?.ok_or(QueryError::InvalidInput)?;
     let Operation { id, state, .. } = Operation::parse(&dir, raw).map_err(input)?;
-    // Writers store the plan, the intent and then the evidence. Read them in
-    // the opposite order so that a concurrent send never looks inconsistent.
-    let mut recorded = false;
-    for file in [
-        "receipt.json",
-        "result.json",
-        "published.json",
-        "intent.json",
-    ] {
-        recorded |= stored(&state.join(file))?.is_some();
-    }
-    let plan = stored(&state.join("prepared.json"))?;
-    let (evidence, outcome, fingerprint) = match plan.map(|plan| Prepared::parse(&plan, &id)) {
-        None if !recorded => (Evidence::Missing, None, None),
-        None | Some(Err(_)) => (Evidence::Invalid, None, None),
-        Some(Ok(saved)) => {
-            let (evidence, outcome) = match saved.delivery.queue_id.as_deref() {
-                Some(id) => queue::settled(&root, &state, id, &saved.fingerprint)?,
-                None => (simulated(&state, &saved)?, None),
+    // Open each record at most once and judge only these bytes. The plan comes
+    // first because it names the bus records. An attempt stores its intent
+    // before anything else, so the intent comes last: a concurrent send then
+    // never looks like evidence without one.
+    // ponytail: a missing plan is not read again. If `prepare` and an approved
+    // `send` both finish before the last read, this one answer is `invalid`.
+    let local = |file: &str| stored(&state.join(file));
+    let saved = local("prepared.json")?.map(|plan| Prepared::parse(&plan, &id));
+    let receipt = local("receipt.json")?;
+    let result = local("result.json")?;
+    let published = local("published.json")?.is_some();
+    let recorded = receipt.is_some() || result.is_some() || published;
+    let saved = match saved {
+        Some(Ok(saved)) => saved,
+        plan => {
+            let intent = local("intent.json")?.is_some();
+            during();
+            let evidence = if plan.is_none() && !recorded && !intent {
+                Evidence::Missing
+            } else {
+                Evidence::Invalid
             };
-            (evidence, outcome, Some(saved.fingerprint))
+            return Ok(Settlement {
+                intent,
+                evidence,
+                outcome: None,
+                fingerprint: None,
+            });
         }
     };
+    let (intent, evidence, outcome) = if let Some(id) = saved.delivery.queue_id.as_deref() {
+        let found = queue::Found::read(&root, &state, id, receipt, published)?;
+        let intent = local("intent.json")?;
+        let (evidence, outcome) = queue::settled(
+            &root,
+            id,
+            &saved.fingerprint,
+            &found,
+            intent.as_deref(),
+            during,
+        )?;
+        (intent, evidence, outcome)
+    } else {
+        let intent = local("intent.json")?;
+        during();
+        let evidence = simulated(
+            &saved,
+            intent.as_deref(),
+            result.as_deref(),
+            receipt.as_deref(),
+        );
+        (intent, evidence, None)
+    };
     Ok(Settlement {
-        intent: stored(&state.join("intent.json"))?.is_some(),
+        intent: intent.is_some(),
         evidence,
         outcome,
-        fingerprint,
+        fingerprint: Some(saved.fingerprint),
     })
 }
 
@@ -906,7 +952,12 @@ pub fn send(root: &Path, name: &str, inspect: Inspector) -> Result<(Outcome, Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        /// Every path that an inspection on this thread tried to read.
+        pub(super) static OPENED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
 
     struct Counter<'a> {
         dir: &'a Path,
