@@ -69,15 +69,13 @@ fn scan(config: &Runtime, state: &Progress) -> Result<Vec<String>> {
 }
 
 struct Operator<'a> {
-    root: &'a Path,
     session: &'a Session,
 }
 
 impl Operator<'_> {
     fn dispatch(&self, action: Action) -> Result<Value> {
         self.session.verify_binding()?;
-        let mut config = Runtime::load(self.root)?;
-        let mut state = Progress::load(self.root, &mut config)?;
+        let (mut config, mut state) = self.session.opened()?.load()?;
         let mut reply = json!({});
         let mut command = None;
         use Action::*;
@@ -146,15 +144,14 @@ impl Operator<'_> {
                 if let TestSend { id, .. } = &action {
                     reply["queue"] = json!(super::queue::dispatch(self.session, id)?);
                 } else if let Some(command) = command {
-                    apply(&config, state, Some(self.session), command)?;
+                    apply(&config, &mut state, Some(self.session), command)?;
                 }
-                config = Runtime::load(self.root)?;
-                state = Progress::load(self.root, &mut config)?;
+                (config, state) = self.session.opened()?.load()?;
             }
         }
         reply["revision"] = json!(digest(&state)?);
         reply["rooms"] = json!(config.rooms);
-        reply["health"] = json!(apply(&config, state, None, RelayAction::Status)?);
+        reply["health"] = json!(apply(&config, &mut state, None, RelayAction::Status)?);
         Ok(reply)
     }
 }
@@ -280,10 +277,7 @@ pub(super) fn serve(root: &Path, port: u16) -> Result<Health> {
         credential(session)?;
         TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(bind_error)
     })?;
-    let op = Operator {
-        root,
-        session: &session,
-    };
+    let op = Operator { session: &session };
     op.dispatch(Action::Status {})?;
     for incoming in listener.incoming().take(128) {
         let stream = incoming?;
@@ -297,6 +291,7 @@ pub(super) fn serve(root: &Path, port: u16) -> Result<Health> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const TOKEN: &str = "fixture-0123456789abcdef0123456789abcdef";
     const RUNTIME: &[u8] = include_bytes!("../../../tests/fixtures/relay/runtime.json");
@@ -330,10 +325,7 @@ mod tests {
         let path = root.join("local/runtime.json");
         fs::write(&path, config.to_string()).unwrap();
         let session = Session::acquire(&root).unwrap();
-        let op = Operator {
-            root: &root,
-            session: &session,
-        };
+        let op = Operator { session: &session };
         assert!(matches!(run(&root, RelayAction::Run), Err(Error::Busy)));
         let call = |v| op.dispatch(serde_json::from_value(v).unwrap());
         let a = call(json!({"action":"scan"})).unwrap();
@@ -367,10 +359,7 @@ mod tests {
         let config = crate::cycles::interrupt_publication(&root, RelayAction::Once);
         fs::write(root.join("local/runtime.json"), config.to_string()).unwrap();
         let session = Session::acquire(&root).unwrap();
-        let op = Operator {
-            root: &root,
-            session: &session,
-        };
+        let op = Operator { session: &session };
         let info = op.dispatch(Action::Status {}).unwrap();
         let revision = info["revision"].as_str().unwrap().to_owned();
         for action in [
@@ -412,10 +401,7 @@ mod tests {
         assert!(!h.pending);
         assert_eq!(h.pending_files, 1);
         let session = Session::acquire(&root).unwrap();
-        let op = Operator {
-            root: &root,
-            session: &session,
-        };
+        let op = Operator { session: &session };
         let info = op.dispatch(Action::Scan {}).unwrap();
         assert_eq!(
             op.dispatch(Action::Register {
@@ -462,10 +448,7 @@ mod tests {
     fn relay_panel_queue_checks_the_same_switch_and_claim_as_dispatch() {
         let (_sender, relay, _keys, id) = crate::queue_tests::setup();
         let session = Session::acquire(relay.path()).unwrap();
-        let op = Operator {
-            root: relay.path(),
-            session: &session,
-        };
+        let op = Operator { session: &session };
         let attempt = || {
             let status = op.dispatch(Action::Status {}).unwrap();
             op.dispatch(Action::TestSend {
@@ -498,10 +481,7 @@ mod tests {
         assert!(!root.join("local/binding.json").exists());
         fs::write(root.join("local/operator.token"), TOKEN).unwrap();
         let session = Session::acquire(&root).unwrap();
-        let op = Operator {
-            root: &root,
-            session: &session,
-        };
+        let op = Operator { session: &session };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let send = |token: &str, extra: &str, body: Value| {

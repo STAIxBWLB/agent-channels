@@ -58,9 +58,7 @@ impl Fixture {
 fn authorize(session: &Session, id: &str, bytes: &[u8]) -> Result<(VerifiedRequest, Fixture)> {
     session.verify_binding()?;
     let local = session.local();
-    let root = local.parent().ok_or(Error::Isolation)?;
-    let mut config = Runtime::load(root)?;
-    let state = Progress::load(root, &mut config)?;
+    let (config, state) = session.opened()?.load()?;
     let fixture: Fixture = serde_json::from_slice(
         &session
             .output(&local.join("queue.json"))?
@@ -243,6 +241,7 @@ mod tests {
     use super::*;
     use crate::queue_tests::{setup, sign};
     use QueueStatus::*;
+    use std::fs;
 
     #[test]
     fn relay_queue_crash_points_never_repeat_the_driver() {
