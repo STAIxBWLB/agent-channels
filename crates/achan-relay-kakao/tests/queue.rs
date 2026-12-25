@@ -1,6 +1,8 @@
 //! Two independent synthetic workspaces. Only queue packets cross the boundary.
 use crate::{QueueStatus::*, RelayAction, Session, dispatch, run};
-use achan_core::delivery::{DeliveryError, Outcome, prepare, send};
+use achan_core::delivery::{
+    DeliveryError, Evidence, Outcome, prepare, queue::Status, send, settlement,
+};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -419,6 +421,8 @@ fn queue_result_requires_relay_signature_and_exact_request_identity() {
         "results",
         &id,
     );
+    let inspect = || settlement(sender.path(), FILE).unwrap();
+    assert_eq!(inspect().outcome, Some(Status::Confirmed));
     let original = read(&packet);
     let mut forged = original.clone();
     forged["signature"] = json!("invalid");
@@ -450,6 +454,11 @@ fn queue_result_requires_relay_signature_and_exact_request_identity() {
             attempt(sender.path()),
             Err(DeliveryError::MismatchedResult),
             "{field}"
+        );
+        let found = inspect();
+        assert_eq!(
+            (found.evidence, found.outcome),
+            (Evidence::Mismatched, None)
         );
     }
     write(&packet, &original);

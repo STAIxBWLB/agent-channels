@@ -979,6 +979,34 @@ No key or provider credential ships with the fixture.
    relay marker and signed outcome using the historical trust record.
    Do not restore revoked keys or repeat the send.
 
+`achan settlement <file.json>` reads the same evidence without a retry. It
+takes no workspace lock and writes nothing, not even temporary copies, so
+it never stores the receipt that `send` would keep. OpenSSH reads
+signatures through `/dev/fd`, so a system without it (Windows) reports
+`unavailable` for every plan for the verified queue. Exit 0 means only that
+the query completed. It opens each record at most once, so all fields
+describe the same bytes. If `prepare` and an approved `send` both finish
+while the query runs, it can report `invalid` once; repeat it then. Read
+these fields separately:
+
+- `query`: `complete`, or on failure `invalid_input`,
+  `invalid_configuration` or `unavailable`. A failed query says nothing
+  about delivery and returns no other settlement field. A record that
+  exists but cannot be read is `unavailable`. So is a link or a directory in
+  its place, any record under a linked directory and, on Unix, a hard-linked
+  file. A plan for the verified queue needs usable `queue_signers` and
+  `queue_revoked` even while its result is missing, and a revocation list
+  that OpenSSH cannot parse is `invalid_configuration`. So is a list that
+  revokes both of achan's built-in diagnostic keys. If either trust file
+  changes or disappears during the query, the answer is `unavailable`.
+- `intent`: `stored` once an attempt is recorded, otherwise `missing`.
+- `evidence`: `missing`, `valid`, `invalid`, `mismatched` or `unsigned`.
+  Local simulations are `unsigned` because nothing independent signs them.
+  Their records must still match the plan, or they are `invalid`. A result
+  without its receipt stays `unsigned` until `send` repairs it.
+- `outcome`: `confirmed`, `refused` or `uncertain` with valid evidence,
+  otherwise null.
+
 The legacy `outbox/pending` and `outbox/done` trees stay separate.
 `legacy_evidence` reports only presence for reconciliation. It never
 promotes an old request or treats an old done file as authenticated.

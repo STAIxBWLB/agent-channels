@@ -190,6 +190,19 @@ impl Workspace {
         crate::io::Registry::load(root)
     }
 
+    /// Load for a read-only command, which never follows a linked configuration.
+    pub fn load_unlinked(root: &Path) -> Result<Self> {
+        if !root
+            .join("workspace.config.yaml")
+            .symlink_metadata()
+            .map_err(Error::workspace_access)?
+            .is_file()
+        {
+            return Err(Error::Config);
+        }
+        Self::load(root)
+    }
+
     pub fn load(root: &Path) -> Result<Self> {
         let root = root.canonicalize().map_err(Error::workspace_access)?;
         let bytes =

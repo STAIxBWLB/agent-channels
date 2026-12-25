@@ -1,10 +1,72 @@
-use achan_core::delivery::{self, DeliveryError::*, Outcome};
+use achan_core::delivery::{self, DeliveryError::*, Evidence, Outcome, QueryError, queue::Status};
 use serde_json::{Value, json};
 use staix_cli_output::{MarkerName, Report};
 use std::path::Path;
 
 fn inspect(root: &Path, name: &Path) -> Option<Value> {
     serde_json::to_value(achan_sanitize::inspect(root, name).ok()?).ok()
+}
+
+/// Success means only that the query completed, whatever the evidence says.
+pub fn settlement(root: &Path, file: &str, report: &mut Report) -> (Value, bool) {
+    report.header("achan", "Settlement", None);
+    let found = match delivery::settlement(root, file) {
+        Ok(found) => found,
+        Err(query) => {
+            let guidance = match query {
+                QueryError::InvalidInput => "Check the workspace and local request file.",
+                QueryError::InvalidConfiguration => {
+                    "Settlement unknown. Check workspace.config.yaml and the operator queue_signers and queue_revoked files."
+                }
+                QueryError::Unavailable => {
+                    "Settlement unknown. Check access to the delivery state and ssh-keygen signature support."
+                }
+            };
+            report.bullet(MarkerName::Fail, guidance, false);
+            return (json!({"ok":false,"query":query,"error":guidance}), true);
+        }
+    };
+    let (marker, message) = match (found.evidence, found.outcome) {
+        (Evidence::Valid, Some(Status::Confirmed)) => {
+            (MarkerName::Ok, "Signed evidence confirms delivery.")
+        }
+        (Evidence::Valid, Some(Status::Refused)) => {
+            (MarkerName::Warn, "Signed evidence records a refusal.")
+        }
+        (Evidence::Valid, _) => (
+            MarkerName::Warn,
+            "Signed evidence leaves the outcome uncertain.",
+        ),
+        (Evidence::Missing, _) if found.intent => (
+            MarkerName::Warn,
+            "An attempt was recorded without settlement evidence.",
+        ),
+        (Evidence::Missing, _) => (MarkerName::Warn, "No attempt is recorded."),
+        (Evidence::Invalid, _) => (
+            MarkerName::Warn,
+            "Stored records or their signature cannot be verified.",
+        ),
+        (Evidence::Mismatched, _) => (
+            MarkerName::Warn,
+            "Signed evidence identifies another request.",
+        ),
+        (Evidence::Unsigned, _) => (
+            MarkerName::Warn,
+            "Only unsigned local simulation records exist.",
+        ),
+    };
+    report.bullet(marker, message, false);
+    if let Some(fingerprint) = &found.fingerprint {
+        report.kv(&[("Fingerprint", fingerprint)], 2, &Default::default());
+    }
+    let intent = if found.intent { "stored" } else { "missing" };
+    (
+        json!({
+            "ok":true, "query":"complete", "intent":intent, "evidence":found.evidence,
+            "outcome":found.outcome, "fingerprint":found.fingerprint
+        }),
+        false,
+    )
 }
 
 pub fn run(root: &Path, file: &str, send: bool, bound: bool, report: &mut Report) -> (Value, bool) {

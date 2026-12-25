@@ -5,10 +5,10 @@ mod bound;
 pub use bound::Launcher;
 pub mod queue;
 use crate::{
-    RequestError, Workspace,
+    Error, RequestError, Workspace,
     import::sync_dir,
     io::write::{Adapter, Plan, Response, Rule},
-    signature::{read_once, verify},
+    signature::{read_once, regular, verify},
     workspace::{check_path, single},
 };
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
-    io::{ErrorKind, Write},
-    path::Path,
+    io::{ErrorKind, Read, Write},
+    path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
 
@@ -67,6 +67,36 @@ pub enum Outcome {
     Simulated,
     Delegated,
     Replayed,
+}
+
+/// Why an inspection could not run. Never a statement about the delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryError {
+    InvalidInput,
+    InvalidConfiguration,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Evidence {
+    Missing,
+    Valid,
+    Invalid,
+    Mismatched,
+    /// Local simulation records. Nothing independent vouches for them.
+    Unsigned,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Settlement {
+    /// An attempt was recorded, whatever became of it.
+    pub intent: bool,
+    pub evidence: Evidence,
+    /// Present only with valid evidence.
+    pub outcome: Option<queue::Status>,
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -471,6 +501,54 @@ impl Transport for Simulation {
 
 type Clock<'a> = &'a dyn Fn() -> DateTime<Utc>;
 
+/// The exact local records of one simulated attempt.
+struct Trace<'a> {
+    operation_id: &'a str,
+    fingerprint: &'a str,
+}
+
+impl Trace<'_> {
+    fn record(&self, schema: &str, status: &str) -> Result<Vec<u8>> {
+        encode(&json!({
+            "schema":schema, "operation_id":self.operation_id, "fingerprint":self.fingerprint, "status":status
+        }))
+    }
+
+    fn intent(&self) -> Result<Vec<u8>> {
+        self.record("achan-delivery-intent/v1", "in_flight")
+    }
+
+    fn result(&self, status: &str) -> Result<Vec<u8>> {
+        self.record("achan-delivery-result/v1", status)
+    }
+
+    fn receipt(&self, status: &str) -> Result<Vec<u8>> {
+        self.record("achan-delivery-receipt/v1", status)
+    }
+}
+
+impl Delivery {
+    /// In a recording the operator policy pins the expected response.
+    fn expected(&self) -> Response {
+        self.plan.as_ref().map_or(Response::Success, |p| p.response)
+    }
+
+    /// The status that a finished attempt records. An unknown one records none.
+    fn final_status(&self) -> Option<&'static str> {
+        let adapter = self.plan.as_ref().map(|plan| plan.adapter);
+        match self.expected() {
+            Response::Success if adapter == Some(Adapter::Handoff) => Some("delegated"),
+            Response::Success => Some("simulated"),
+            Response::Rejected => Some("rejected"),
+            Response::Deferred if adapter == Some(Adapter::Notification) => {
+                Some("notification_deferred")
+            }
+            Response::Deferred => Some("deferred"),
+            Response::Unknown => None,
+        }
+    }
+}
+
 fn dispatch(
     state: &Path,
     delivery: &Delivery,
@@ -478,33 +556,15 @@ fn dispatch(
     authorize: impl Fn() -> Result<()>,
     transport: &mut dyn Transport,
 ) -> Result<Outcome> {
-    let record = |schema: &str, status: &str| {
-        encode(&json!({
-            "schema":schema, "operation_id":delivery.operation_id, "fingerprint":fingerprint, "status":status
-        }))
+    let trace = Trace {
+        operation_id: &delivery.operation_id,
+        fingerprint,
     };
-    let intent = record("achan-delivery-intent/v1", "in_flight")?;
-    let adapter = delivery.plan.as_ref().map(|plan| plan.adapter);
-    let success = if adapter == Some(Adapter::Handoff) {
-        "delegated"
-    } else {
-        "simulated"
-    };
-    let deferred = if adapter == Some(Adapter::Notification) {
-        "notification_deferred"
-    } else {
-        "deferred"
-    };
+    let intent = trace.intent()?;
     let intent_path = state.join("intent.json");
     let result_path = state.join("result.json");
     let receipt_path = state.join("receipt.json");
     let started = matches_record(&intent_path, &intent)?;
-    // In a recording the expected response is pinned by the operator
-    // policy. A changed result must never repair a receipt as success.
-    let expected = delivery
-        .plan
-        .as_ref()
-        .map_or(Response::Success, |p| p.response);
     if !started {
         if present(&receipt_path)? || present(&result_path)? {
             return Err(Held);
@@ -514,18 +574,14 @@ fn dispatch(
         publish(&intent_path, &intent)?;
         // The durable write can cross an expiry or quiet-hours boundary.
         authorize().map_err(|_| Held)?;
-        if transport.attempt(delivery).map_err(|_| Held)? != expected {
+        if transport.attempt(delivery).map_err(|_| Held)? != delivery.expected() {
             return Err(Held);
         }
     }
-    let status = match expected {
-        Response::Success => success,
-        Response::Rejected => "rejected",
-        Response::Deferred => deferred,
-        Response::Unknown => return Err(Held),
-    };
-    let result = record("achan-delivery-result/v1", status)?;
-    let receipt = record("achan-delivery-receipt/v1", status)?;
+    // A changed result must never repair a receipt as success.
+    let status = delivery.final_status().ok_or(Held)?;
+    let result = trace.result(status)?;
+    let receipt = trace.receipt(status)?;
     if started {
         if !matches_record(&result_path, &result)? {
             return Err(Held);
@@ -546,6 +602,215 @@ fn dispatch(
     }
 }
 
+fn request_name(name: &str) -> Result<()> {
+    if !single(name) || !valid(name) || !name.ends_with(".json") {
+        return Err(InvalidInput);
+    }
+    Ok(())
+}
+
+struct Operation {
+    raw: Vec<u8>,
+    id: String,
+    state: PathBuf,
+}
+
+impl Operation {
+    // Only the operation ID selects evidence. Later edits to the request or
+    // operator policy cannot establish whether an earlier attempt succeeded.
+    fn parse(dir: &Path, raw: Vec<u8>) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Selector {
+            operation_id: String,
+        }
+        let Selector { operation_id: id } = decode(&raw, InvalidInput)?;
+        if !valid(&id) {
+            return Err(InvalidInput);
+        }
+        let state = dir
+            .join("state")
+            .join(format!("{:x}", Sha256::digest(id.as_bytes())));
+        check_path(&state).map_err(|_| Held)?;
+        Ok(Self { raw, id, state })
+    }
+}
+
+#[derive(Deserialize)]
+struct Prepared {
+    delivery: Delivery,
+    fingerprint: String,
+}
+
+impl Prepared {
+    fn parse(bytes: &[u8], operation_id: &str) -> Result<Self> {
+        let saved: Self = decode(bytes, Held)?;
+        let Self {
+            delivery,
+            fingerprint,
+        } = &saved;
+        if delivery.operation_id != operation_id
+            || delivery.schema != "achan-prepared/v1"
+            || digest(&encode(&json!(delivery))?) != *fingerprint
+            || encode(&json!({"fingerprint":fingerprint,"delivery":delivery}))? != bytes
+            || delivery.plan.as_ref().is_some_and(|p| p.verified_queue)
+                != delivery.queue_id.is_some()
+            || delivery
+                .queue_id
+                .as_deref()
+                .is_some_and(|id| !queue::valid_id(id))
+        {
+            return Err(Held);
+        }
+        Ok(saved)
+    }
+}
+
+/// Read a record for inspection, or None when it is missing. An entry whose
+/// bytes cannot be read, such as a link or a directory, says nothing about
+/// delivery, so it fails the query and never counts as a damaged record.
+fn stored(path: &Path) -> std::result::Result<Option<Vec<u8>>, QueryError> {
+    use QueryError::Unavailable;
+    #[cfg(test)]
+    tests::OPENED.with_borrow_mut(|opened| opened.push(path.to_owned()));
+    // Check the parents first. No link may lead the read out of the workspace.
+    check_path(path).map_err(|_| Unavailable)?;
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        found => found.map_err(|_| Unavailable)?,
+    };
+    let mut bytes = Vec::new();
+    regular(path, RequestError::Io)
+        .map_err(|_| Unavailable)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Unavailable)?;
+    // A parent replaced by a link after the first check led somewhere else.
+    // ponytail: a link that is gone again by now goes unseen. Closing that needs
+    // directory handles, which the other file checks do not use either.
+    check_path(path).map_err(|_| Unavailable)?;
+    if bytes.len() as u64 > LIMIT {
+        // No check accepts an empty record.
+        bytes.clear();
+    }
+    Ok(Some(bytes))
+}
+
+/// Compare the records of a local simulation as a repeated `send` would,
+/// without storing a missing receipt.
+fn simulated(
+    saved: &Prepared,
+    intent: Option<&[u8]>,
+    result: Option<&[u8]>,
+    receipt: Option<&[u8]>,
+) -> Evidence {
+    let trace = Trace {
+        operation_id: &saved.delivery.operation_id,
+        fingerprint: &saved.fingerprint,
+    };
+    // None is a missing record and false a different one.
+    let exact = |found: Option<&[u8]>, expected: Option<Result<Vec<u8>>>| {
+        found.map(|bytes| matches!(expected, Some(Ok(own)) if own == bytes))
+    };
+    let status = saved.delivery.final_status();
+    match (
+        exact(intent, Some(trace.intent())),
+        exact(result, status.map(|s| trace.result(s))),
+        exact(receipt, status.map(|s| trace.receipt(s))),
+    ) {
+        (None | Some(true), None, None) => Evidence::Missing,
+        (Some(true), Some(true), None | Some(true)) => Evidence::Unsigned,
+        _ => Evidence::Invalid,
+    }
+}
+
+/// Report what the stored records prove about one operation. This takes no
+/// workspace lock because acquiring it creates files.
+pub fn settlement(root: &Path, name: &str) -> std::result::Result<Settlement, QueryError> {
+    settlement_checked(root, name, || {})
+}
+
+/// `during` runs once, after the last record was read and any trust files were
+/// loaded, but before the judgment.
+fn settlement_checked(
+    root: &Path,
+    name: &str,
+    during: impl FnOnce(),
+) -> std::result::Result<Settlement, QueryError> {
+    use QueryError::{InvalidConfiguration, Unavailable};
+    let input = |e| match e {
+        InvalidInput => QueryError::InvalidInput,
+        _ => Unavailable,
+    };
+    request_name(name).map_err(input)?;
+    let root = root.canonicalize().map_err(|_| QueryError::InvalidInput)?;
+    Workspace::load_unlinked(&root).map_err(|e| match e {
+        Error::Io | Error::DropPathIo { .. } => Unavailable,
+        _ => InvalidConfiguration,
+    })?;
+    let dir = root.join("delivery");
+    let raw = stored(&dir.join("requests").join(name))?.ok_or(QueryError::InvalidInput)?;
+    let Operation { id, state, .. } = Operation::parse(&dir, raw).map_err(input)?;
+    // Open each record at most once and judge only these bytes. The plan comes
+    // first because it names the bus records. An attempt stores its intent
+    // before anything else, so the intent comes last: a concurrent send then
+    // never looks like evidence without one.
+    // ponytail: a missing plan is not read again. If `prepare` and an approved
+    // `send` both finish before the last read, this one answer is `invalid`.
+    let local = |file: &str| stored(&state.join(file));
+    let saved = local("prepared.json")?.map(|plan| Prepared::parse(&plan, &id));
+    let receipt = local("receipt.json")?;
+    let result = local("result.json")?;
+    let published = local("published.json")?.is_some();
+    let recorded = receipt.is_some() || result.is_some() || published;
+    let saved = match saved {
+        Some(Ok(saved)) => saved,
+        plan => {
+            let intent = local("intent.json")?.is_some();
+            during();
+            let evidence = if plan.is_none() && !recorded && !intent {
+                Evidence::Missing
+            } else {
+                Evidence::Invalid
+            };
+            return Ok(Settlement {
+                intent,
+                evidence,
+                outcome: None,
+                fingerprint: None,
+            });
+        }
+    };
+    let (intent, evidence, outcome) = if let Some(id) = saved.delivery.queue_id.as_deref() {
+        let found = queue::Found::read(&root, &state, id, receipt, published)?;
+        let intent = local("intent.json")?;
+        let (evidence, outcome) = queue::settled(
+            &root,
+            id,
+            &saved.fingerprint,
+            &found,
+            intent.as_deref(),
+            during,
+        )?;
+        (intent, evidence, outcome)
+    } else {
+        let intent = local("intent.json")?;
+        during();
+        let evidence = simulated(
+            &saved,
+            intent.as_deref(),
+            result.as_deref(),
+            receipt.as_deref(),
+        );
+        (intent, evidence, None)
+    };
+    Ok(Settlement {
+        intent: intent.is_some(),
+        evidence,
+        outcome,
+        fingerprint: Some(saved.fingerprint),
+    })
+}
+
 fn run(
     root: &Path,
     name: &str,
@@ -554,56 +819,26 @@ fn run(
     send: bool,
     launch: Option<bound::Launch<'_>>,
 ) -> Result<(Outcome, String)> {
-    if !single(name) || !valid(name) || !name.ends_with(".json") {
-        return Err(InvalidInput);
-    }
+    request_name(name)?;
     let root = root.canonicalize().map_err(|_| InvalidInput)?;
     let _lock = Workspace::load(&root)
         .map_err(|_| InvalidInput)?
         .lock()
         .map_err(|_| Held)?;
     let dir = root.join("delivery");
-    let raw = read(&dir.join("requests").join(name), InvalidInput)?;
-    // Only the operation ID selects evidence. Later edits to the request or
-    // operator policy cannot establish whether an earlier attempt succeeded.
-    #[derive(Deserialize)]
-    struct Operation {
-        operation_id: String,
-    }
-    let Operation { operation_id } = decode(&raw, InvalidInput)?;
-    if !valid(&operation_id) {
-        return Err(InvalidInput);
-    }
-    let state = dir
-        .join("state")
-        .join(format!("{:x}", Sha256::digest(operation_id.as_bytes())));
-    check_path(&state).map_err(|_| Held)?;
+    let Operation {
+        raw,
+        id: operation_id,
+        state,
+    } = Operation::parse(&dir, read(&dir.join("requests").join(name), InvalidInput)?)?;
     let plan = state.join("prepared.json");
     let started = present(&state.join("intent.json"))?;
     if send && started {
-        #[derive(Deserialize)]
-        struct Prepared {
-            delivery: Delivery,
-            fingerprint: String,
-        }
-        let bytes = read(&plan, Held)?;
         let Prepared {
             delivery,
             fingerprint,
-        } = decode(&bytes, Held)?;
-        if delivery.operation_id != operation_id
-            || delivery.schema != "achan-prepared/v1"
-            || digest(&encode(&json!(delivery))?) != fingerprint
-            || encode(&json!({"fingerprint":fingerprint,"delivery":delivery}))? != bytes
-            || delivery.plan.as_ref().is_some_and(|p| p.verified_queue)
-                != delivery.queue_id.is_some()
-        {
-            return Err(Held);
-        }
+        } = Prepared::parse(&read(&plan, Held)?, &operation_id)?;
         let outcome = if let Some(id) = delivery.queue_id.as_deref() {
-            if !queue::valid_id(id) {
-                return Err(Held);
-            }
             queue::publish_or_reconcile(&root, name, &state, id, &fingerprint, clock)?
         } else {
             // Even if the intent disappears, this path cannot authorize a send.
@@ -721,7 +956,12 @@ pub fn send(root: &Path, name: &str, inspect: Inspector) -> Result<(Outcome, Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        /// Every path that an inspection on this thread tried to read.
+        pub(super) static OPENED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
 
     struct Counter<'a> {
         dir: &'a Path,
