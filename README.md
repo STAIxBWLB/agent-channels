@@ -6,7 +6,7 @@
 
 ### Standalone from a release
 
-This example uses GitHub CLI to download [achan v0.1.2](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.2),
+This example uses GitHub CLI to download [achan v0.1.3](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.3),
 verify the checksum and build provenance, and install `achan` in
 `$HOME/.local/bin`. Use macOS 13 or later or Linux with glibc 2.17 or later.
 Alternatively, [build from source](#standalone-from-source).
@@ -18,7 +18,7 @@ For the [Channels panel](#channel-status), uncomment the line that extracts
 (
   set -eu
   repo=STAIxBWLB/agent-channels
-  tag=v0.1.2
+  tag=v0.1.3
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target=aarch64-apple-darwin ;;
     Darwin-x86_64) target=x86_64-apple-darwin ;;
@@ -79,7 +79,7 @@ read-only MCP tools and console plugin declaration without a workspace.
 
 ## Discover IO providers
 
-Use a build from source for [provider discovery](https://github.com/STAIxBWLB/agent-channels/issues/42).
+Use v0.1.3 or later for [provider discovery](https://github.com/STAIxBWLB/agent-channels/issues/42).
 Discovery reads local configuration. In a
 [marked synthetic Kakao copy](tests/README.md#offline-kakao-relay-copy),
 the Kakao describe and doctor commands also read the recorded relay
@@ -169,7 +169,7 @@ then [Kakao reads](https://github.com/STAIxBWLB/agent-channels/issues/44),
 
 ## Replay recorded provider reads
 
-Use a current source build and a private copy of the
+Use v0.1.3 or later and a private copy of the
 [synthetic fixtures](tests/README.md#recorded-provider-reads) for Google
 Workspace, Microsoft 365 and Telegram. Only a marked `.achan-read` copy
 can run these commands. The CLI replays pages through a bounded child
@@ -209,6 +209,8 @@ starting Agent Console.
 Rerunning the standalone example with the plugin line uncommented overwrites
 `plugin.ts`. After each upgrade, recompute its SHA-256 and update `sha256`
 in `achan.json`. Agent Console refuses to load the module if the hashes differ.
+If the console already loaded the previous plugin, restart `acon` after the
+update. It cannot load a changed module from the same path twice.
 
 The read-only **Channels** panel runs the packaged CLI on each console
 snapshot. It accepts no workspace override from the browser. Keep the
@@ -239,7 +241,7 @@ The server cannot import, strip, prepare delivery copies, approve or send.
 
 ## Signed owner requests
 
-With a [source build](#standalone-from-source), use `request intake` to
+Use `request intake` to
 record a signed request or `request status` to answer a signed query once.
 Both commands run locally and require an explicit invocation. Neither
 executes request text, approves or sends a message, or admits an item.
@@ -350,7 +352,7 @@ paths and timestamps.
 
 ## Shadow classification report
 
-With a [source build](#standalone-from-source), compare labels from an
+From v0.1.3, compare labels from an
 external decision tool with the routing recorded in receipts.
 
 ```sh
