@@ -109,6 +109,8 @@ pub struct PendingDiagnostics {
     reasons: BTreeMap<PendingHold, usize>,
 }
 
+const LINKED: &str = "replace the symbolic link with the original item";
+
 pub(crate) fn single(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
 }
@@ -417,6 +419,34 @@ impl Workspace {
         id: &str,
         matches: impl Fn(&serde_norway::Value) -> Result<bool>,
     ) -> Result<bool> {
+        self.any_terminal(|name, item| {
+            let suffix = name.and_then(|s| s.strip_prefix(id));
+            if matches!(suffix, Some("" | "-copy"))
+                || suffix
+                    .and_then(|s| s.strip_prefix("-copy-"))
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Ok(true);
+            }
+            match self.terminal_doc(item)? {
+                Some(doc) => Ok(doc["id"].as_str() == Some(id) || matches(&doc)?),
+                None => Ok(false),
+            }
+        })
+    }
+
+    /// Read every terminal manifest by the import lookup's rules, without a
+    /// lock. A failure here is one that refuses every new import.
+    pub fn check_terminal(&self) -> Result<()> {
+        self.any_terminal(|_, item| self.terminal_doc(item).map(|_| false))
+            .map(drop)
+    }
+
+    // Visit terminal item directories until one matches.
+    fn any_terminal(
+        &self,
+        mut visit: impl FnMut(Option<&str>, &Path) -> Result<bool>,
+    ) -> Result<bool> {
         for dir in &self.terminal {
             if !dir.try_exists()? {
                 continue;
@@ -425,33 +455,38 @@ impl Workspace {
                 let entry = entry?;
                 let ty = entry.file_type()?;
                 if ty.is_symlink() {
-                    return Err(Error::Manifest);
+                    return Err(self.blocked(&entry.path(), LINKED));
                 }
-                if !ty.is_dir() {
-                    continue;
-                }
-                let name = entry.file_name();
-                let suffix = name.to_str().and_then(|s| s.strip_prefix(id));
-                if matches!(suffix, Some("" | "-copy"))
-                    || suffix
-                        .and_then(|s| s.strip_prefix("-copy-"))
-                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                {
-                    return Ok(true);
-                }
-                let file = entry.path().join(&self.manifest);
-                check_path(&file)?;
-                if !file.try_exists()? {
-                    continue;
-                }
-                let doc: serde_norway::Value =
-                    serde_norway::from_slice(&fs::read(file)?).map_err(|_| Error::Manifest)?;
-                if doc["id"].as_str() == Some(id) || matches(&doc)? {
+                if ty.is_dir() && visit(entry.file_name().to_str(), &entry.path())? {
                     return Ok(true);
                 }
             }
         }
         Ok(false)
+    }
+
+    fn terminal_doc(&self, item: &Path) -> Result<Option<serde_norway::Value>> {
+        let file = item.join(&self.manifest);
+        check_path(&file).map_err(|error| match error {
+            Error::Config => self.blocked(item, LINKED),
+            other => other,
+        })?;
+        match fs::read(file) {
+            Ok(bytes) => serde_norway::from_slice(&bytes)
+                .map(Some)
+                .map_err(|_| self.blocked(item, "correct the YAML syntax of its manifest")),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn blocked(&self, item: &Path, rule: &'static str) -> Error {
+        let path = item.strip_prefix(&self.root).unwrap_or(item);
+        let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+        Error::Terminal {
+            path: parts.join("/"),
+            rule,
+        }
     }
 
     pub(crate) fn read(&self, diagnostic: bool) -> Result<(Ledger, Ledger, Vec<Manifest>)> {

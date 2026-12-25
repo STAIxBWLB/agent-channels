@@ -653,6 +653,108 @@ fn settled_items_survive_missing_receipts_and_renamed_directories() {
     }
 }
 
+// A fresh drop, because a known one is settled before terminal items are read.
+fn refused_import(root: &Path) -> Value {
+    fs::write(root.join("fresh.txt"), "synthetic fresh drop").unwrap();
+    let before = snapshot(root);
+    let args = ["drop", "import", "fresh.txt", "--channel", "incoming"];
+    let out = achan(root).args(args).arg("--json").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stderr).replace(char::is_whitespace, "");
+    let result: Value = serde_json::from_str(&check(out, 1)).unwrap();
+    let path = result["terminal"]["path"].as_str().unwrap();
+    assert!(text.contains(path), "{text}");
+    assert!(
+        before == snapshot(root),
+        "refused import changed the workspace"
+    );
+    result
+}
+
+fn failed_doctor(root: &Path) -> Value {
+    let before = snapshot(root);
+    let run = |args: &[&str]| check(achan(root).arg("doctor").args(args).output().unwrap(), 1);
+    let result: Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    let path = result["terminal"]["path"].as_str().unwrap();
+    assert!(run(&[]).replace(char::is_whitespace, "").contains(path));
+    let receipts = run(&["--receipts", "--json"]);
+    assert!(receipts.contains("run achan doctor") && !receipts.contains(path));
+    assert!(before == snapshot(root), "doctor changed the workspace");
+    result
+}
+
+#[test]
+fn unreadable_terminal_manifest_is_named_by_doctor_and_import() {
+    for state in ["done", "failed", "duplicate", "rejected"] {
+        let tmp = fixture();
+        let root = tmp.path();
+        let item = root.join(format!("inbox/items/{state}/synthetic-item"));
+        fs::create_dir_all(&item).unwrap();
+        // Manifests of older tools: none, empty and partial.
+        for old in [None, Some(""), Some("status: done\n")] {
+            if let Some(text) = old {
+                fs::write(item.join("manifest.yaml"), text).unwrap();
+            }
+            check(achan(root).arg("doctor").output().unwrap(), 0);
+            assert!(!root.join("inbox/_state").exists(), "doctor took the lock");
+        }
+        fs::write(
+            item.join("manifest.yaml"),
+            format!("note: {BODY}: broken\n"),
+        )
+        .unwrap();
+        let found = failed_doctor(root);
+        assert!(!root.join("inbox/_state").exists(), "doctor took the lock");
+        let path = format!("items/{state}/synthetic-item");
+        assert_eq!(found["terminal"], serde_json::json!({"path":path}));
+        assert!(found["error"].as_str().unwrap().contains("YAML syntax"));
+        // A first import without state or ledger creates neither.
+        assert_eq!(refused_import(root), found);
+
+        fs::write(item.join("manifest.yaml"), "status: done\n").unwrap();
+        assert!(import_file(root).contains("imported"));
+        fs::write(
+            item.join("manifest.yaml"),
+            format!("note: {BODY}: broken\n"),
+        )
+        .unwrap();
+        assert_eq!(refused_import(root), found);
+        // A recorded item is a duplicate before terminal items are read.
+        assert!(import_file(root).contains("duplicate"));
+        fs::remove_file(root.join("inbox/_state/achan.lock")).unwrap();
+        assert!(import_file(root).contains("duplicate"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_terminal_item_is_named_by_doctor_and_import() {
+    use std::os::unix::fs::symlink;
+    for whole in [true, false] {
+        let tmp = fixture();
+        let root = tmp.path();
+        assert!(import_file(root).contains("imported"));
+        let done = root.join("inbox/items/done");
+        let other = root.join("elsewhere");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("manifest.yaml"), BODY).unwrap();
+        if whole {
+            fs::create_dir_all(&done).unwrap();
+            symlink(&other, done.join("linked")).unwrap();
+        } else {
+            fs::create_dir_all(done.join("linked")).unwrap();
+            let link = done.join("linked/manifest.yaml");
+            symlink(other.join("manifest.yaml"), link).unwrap();
+        }
+        let found = failed_doctor(root);
+        assert_eq!(
+            found["terminal"],
+            serde_json::json!({"path":"items/done/linked"})
+        );
+        assert!(found["error"].as_str().unwrap().contains("symbolic link"));
+        assert_eq!(refused_import(root), found);
+    }
+}
+
 #[test]
 fn keyless_legacy_intake_is_not_repaired_twice() {
     let tmp = fixture();

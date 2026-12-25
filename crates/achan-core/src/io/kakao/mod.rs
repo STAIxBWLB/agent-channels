@@ -62,7 +62,7 @@ impl From<crate::Error> for Error {
             Intake::Io | Intake::DropPathIo { .. } => Storage,
             Intake::Input => InvalidInput,
             Intake::Channel => InvalidChannel,
-            Intake::Manifest => InvalidManifest,
+            Intake::Manifest | Intake::Terminal { .. } => InvalidManifest,
             Intake::Receipt => InvalidReceipt,
             Intake::Cursor => InvalidCursor,
             Intake::MissingReceipt => MissingReceipt,

@@ -1013,9 +1013,10 @@ pub fn stage(root: &Path, handle: &str) -> Result<Report> {
                 | crate::Error::Config
                 | crate::Error::MissingWorkspaceConfig
                 | crate::Error::Channel => Error::Invalid,
-                crate::Error::Manifest | crate::Error::Receipt | crate::Error::Cursor => {
-                    Error::Digest
-                }
+                crate::Error::Manifest
+                | crate::Error::Terminal { .. }
+                | crate::Error::Receipt
+                | crate::Error::Cursor => Error::Digest,
                 _ => Error::Conflict,
             })
         })?;

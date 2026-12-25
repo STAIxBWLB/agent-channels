@@ -29,6 +29,11 @@ pub enum Error {
         index: usize,
     },
     Manifest,
+    /// A terminal item that blocks every import. The path is relative to the inbox.
+    Terminal {
+        path: String,
+        rule: &'static str,
+    },
     Receipt,
     Cursor,
     Input,

@@ -550,6 +550,9 @@ fn reason(error: Error) -> String {
         Error::Receipt => "invalid receipt log, check each JSONL row",
         Error::Cursor => "invalid cursor log, check each JSONL row",
         Error::Manifest => "invalid item manifest, check its schema and item ID",
+        Error::Terminal { path, rule } => {
+            return format!("Cannot read the settled item {path:?}. New imports stay refused. To continue, {rule}.");
+        }
         Error::Input => "invalid drop, check the input file and provider ID",
         Error::Channel => "unknown channel, check inbox.channels",
         Error::MissingManifest => "pending item has no manifest, check its directory",
@@ -633,6 +636,14 @@ fn held_pending(ws: &Workspace, error: &Error) -> Option<serde_json::Value> {
     (counts.held > 0).then(|| json!(counts))
 }
 
+// The one item that blocks every import, relative to the inbox.
+fn terminal_path(error: &Error) -> Option<String> {
+    match error {
+        Error::Terminal { path, .. } => Some(path.clone()),
+        _ => None,
+    }
+}
+
 fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
     let scan = read_workspace(root).and_then(|ws| {
         let counts = ws.receipt_diagnostics()?;
@@ -641,7 +652,7 @@ fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
         let error = if counts.held > 0 {
             Some(Error::Receipt)
         } else {
-            ws.inspect().err()
+            ws.inspect().and_then(|_| ws.check_terminal()).err()
         };
         let mut result = json!({"receipts":counts});
         if let Some(pending) = error.as_ref().and_then(|e| held_pending(&ws, e)) {
@@ -659,6 +670,9 @@ fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
                 "invalid workspace configuration, check inbox settings".to_owned()
             }
             Error::DropPathIo { .. } => reason(Error::Io),
+            Error::Terminal { .. } => {
+                "cannot read a settled item, run achan doctor to see which one".to_owned()
+            }
             e => reason(e),
         };
         result["error"] = message.into();
@@ -917,7 +931,15 @@ fn main() -> ExitCode {
             let outcome = match workspace().and_then(|ws| ws.import(input)) {
                 Ok(outcome) => outcome,
                 Err(e) => {
-                    diagnostic(Some(&args), &reason(e));
+                    let terminal = terminal_path(&e);
+                    let message = reason(e);
+                    diagnostic(Some(&args), &message);
+                    if let (true, Some(path)) = (args.json, terminal) {
+                        println!(
+                            "{}",
+                            json!({"ok":false, "error":message, "terminal":{"path":path}})
+                        );
+                    }
                     return ExitCode::FAILURE;
                 }
             };
@@ -998,6 +1020,12 @@ fn main() -> ExitCode {
             let mut held = None;
             let snapshot = workspace().and_then(|ws| {
                 ws.inspect()
+                    .and_then(|counts| {
+                        if doctor {
+                            ws.check_terminal()?;
+                        }
+                        Ok(counts)
+                    })
                     .inspect_err(|error| held = held_pending(&ws, error))
             });
             let failed = snapshot.is_err();
@@ -1015,10 +1043,14 @@ fn main() -> ExitCode {
                     json!({"ok":true, "counts": counts})
                 }
                 Err(e) => {
+                    let terminal = terminal_path(&e);
                     let message = reason(e);
                     let section = report.section("Attention", None);
                     section.bullet(MarkerName::Fail, &message, false);
                     let mut value = json!({"ok":false, "error": message});
+                    if let Some(path) = terminal {
+                        value["terminal"] = json!({"path":path});
+                    }
                     if let Some(pending) = held {
                         let rows: Vec<_> = pending["reasons"]
                             .as_object()
