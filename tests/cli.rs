@@ -696,6 +696,15 @@ fn unreadable_terminal_manifest_is_named_by_doctor_and_import() {
             }
             check(achan(root).arg("doctor").output().unwrap(), 0);
             assert!(!root.join("inbox/_state").exists(), "doctor took the lock");
+            let other = fixture();
+            let item = other
+                .path()
+                .join(format!("inbox/items/{state}/synthetic-item"));
+            fs::create_dir_all(&item).unwrap();
+            if let Some(text) = old {
+                fs::write(item.join("manifest.yaml"), text).unwrap();
+            }
+            assert!(import_file(other.path()).contains("imported"));
         }
         fs::write(
             item.join("manifest.yaml"),
@@ -723,6 +732,82 @@ fn unreadable_terminal_manifest_is_named_by_doctor_and_import() {
         fs::remove_file(root.join("inbox/_state/achan.lock")).unwrap();
         assert!(import_file(root).contains("duplicate"));
     }
+}
+
+fn break_terminal(root: &Path, name: &str) -> PathBuf {
+    let file = root.join(format!("inbox/items/done/{name}/manifest.yaml"));
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "note: synthetic: broken\n").unwrap();
+    file
+}
+
+#[test]
+fn pending_hold_does_not_hide_the_terminal_item_that_blocks_its_repair() {
+    let tmp = fixture();
+    let root = tmp.path();
+    import_file(root);
+    fs::remove_file(root.join("inbox/_state/index.jsonl")).unwrap();
+    let file = break_terminal(root, "synthetic-item");
+    let found = failed_doctor(root);
+    assert_eq!(found["pending"]["reasons"]["missing_receipt"], 1);
+    assert_eq!(found["terminal"]["path"], "items/done/synthetic-item");
+    let text = check(achan(root).arg("doctor").output().unwrap(), 1);
+    assert!(text.contains("YAML syntax"), "{text}");
+    // Both steps are needed: the replay is refused until the item is readable.
+    fs::remove_file(file).unwrap();
+    assert!(import_file(root).contains("recovered"));
+    check(achan(root).arg("doctor").output().unwrap(), 0);
+}
+
+#[test]
+fn first_unreadable_terminal_item_is_named_in_name_order() {
+    let tmp = fixture();
+    let root = tmp.path();
+    for name in ["f", "b", "h", "a", "g", "c", "e", "d"] {
+        break_terminal(root, name);
+    }
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        let found = failed_doctor(root);
+        assert_eq!(found["terminal"]["path"], format!("items/done/{name}"));
+        fs::remove_dir_all(root.join("inbox/items/done").join(name)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_manifest_that_is_a_pipe_is_refused_without_waiting() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let file = break_terminal(root, "synthetic-item");
+    fs::remove_file(&file).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let args = ["doctor", "--json"];
+    let found = check(achan(root).args(args).output().unwrap(), 1);
+    assert!(found.contains("regular file"), "{found}");
+    assert!(found.contains("items/done/synthetic-item"), "{found}");
+}
+
+// Other file systems may refuse such a name.
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_item_name_that_is_not_utf8_is_escaped() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = fixture();
+    let root = tmp.path();
+    let name = std::ffi::OsStr::from_bytes(b"item-\xff");
+    let item = root.join("inbox/items/done").join(name);
+    fs::create_dir_all(&item).unwrap();
+    fs::write(item.join("manifest.yaml"), "note: synthetic: broken\n").unwrap();
+    let args = ["doctor", "--json"];
+    let found = check(achan(root).args(args).output().unwrap(), 1);
+    let found: Value = serde_json::from_str(&found).unwrap();
+    assert_eq!(found["terminal"]["path"], r"items/done/item-\xff");
 }
 
 #[cfg(unix)]
@@ -763,6 +848,8 @@ fn keyless_legacy_intake_is_not_repaired_twice() {
     let log = root.join("inbox/_state/index.jsonl");
     let mut row: Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
     row.as_object_mut().unwrap().remove("dedupe_key");
+    // The recorded pending item settles it before terminal items are read.
+    let broken = break_terminal(root, "synthetic-item");
     for event in ["ingest", "intake"] {
         row["event"] = event.into();
         fs::write(&log, row.to_string()).unwrap();
@@ -770,6 +857,7 @@ fn keyless_legacy_intake_is_not_repaired_twice() {
         assert!(import_file(root).contains("duplicate"));
         assert_eq!(before, snapshot(root));
     }
+    fs::remove_file(broken).unwrap();
     fs::remove_file(&log).unwrap();
     let before = snapshot(root);
     let report = check(achan(root).args(["doctor", "--json"]).output().unwrap(), 1);

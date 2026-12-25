@@ -451,8 +451,10 @@ impl Workspace {
             if !dir.try_exists()? {
                 continue;
             }
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
+            // Sorted, so every command names the same item first.
+            let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+            entries.sort_by_key(fs::DirEntry::file_name);
+            for entry in entries {
                 let ty = entry.file_type()?;
                 if ty.is_symlink() {
                     return Err(self.blocked(&entry.path(), LINKED));
@@ -471,18 +473,29 @@ impl Workspace {
             Error::Config => self.blocked(item, LINKED),
             other => other,
         })?;
-        match fs::read(file) {
-            Ok(bytes) => serde_norway::from_slice(&bytes)
-                .map(Some)
-                .map_err(|_| self.blocked(item, "correct the YAML syntax of its manifest")),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+        match file.metadata() {
+            // Opening a pipe would wait for a writer.
+            Ok(meta) if !meta.is_file() => {
+                return Err(self.blocked(item, "replace its manifest with a regular file"));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            _ => {}
         }
+        serde_norway::from_slice(&fs::read(file)?)
+            .map(Some)
+            .map_err(|_| self.blocked(item, "correct the YAML syntax of its manifest"))
     }
 
     fn blocked(&self, item: &Path, rule: &'static str) -> Error {
         let path = item.strip_prefix(&self.root).unwrap_or(item);
-        let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+        // Escape a name that is not UTF-8, so it cannot name another item.
+        let parts: Vec<_> = path
+            .iter()
+            .map(|part| match part.to_str() {
+                Some(name) => name.to_owned(),
+                None => part.as_encoded_bytes().escape_ascii().to_string(),
+            })
+            .collect();
         Error::Terminal {
             path: parts.join("/"),
             rule,

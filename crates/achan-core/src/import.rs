@@ -338,6 +338,7 @@ impl Workspace {
                 })
         };
         // Whether a receipt or a terminal item already settles the candidate.
+        // Receipts come first, so an unreadable terminal item cannot hide them.
         let known = |receipts: &Ledger, items: &[Manifest], candidate: &Candidate| {
             if receipts.rows().iter().any(|r| {
                 r.get("event").is_some()
@@ -356,6 +357,18 @@ impl Workspace {
                 .any(|key| ambiguous(candidate, key))
             {
                 return Err(Error::AmbiguousIdentity);
+            }
+            // Legacy intake rows may lack a dedupe key. The one pending item
+            // they record needs no terminal lookup either.
+            let mut found = items.iter().filter(|item| candidate.matches_item(item));
+            if let (Some(item), None) = (found.next(), found.next())
+                && item.field("status") == "pending"
+                && receipts.rows().iter().any(|row| {
+                    row["item_id"] == item.field("id")
+                        && matches!(row["event"].as_str(), Some("intake" | "ingest"))
+                })
+            {
+                return Ok(true);
             }
             self.settled(&candidate.id, |doc| {
                 let key = doc["dedupe_key"].as_str().unwrap_or_default();
@@ -388,13 +401,6 @@ impl Workspace {
         let (item, outcome) = if let Some(item) = found.next() {
             if found.next().is_some() || item.field("status") != "pending" {
                 return Err(Error::Conflict);
-            }
-            // Legacy intake rows may lack a dedupe key.
-            if receipts.rows().iter().any(|row| {
-                row["item_id"] == item.field("id")
-                    && matches!(row["event"].as_str(), Some("intake" | "ingest"))
-            }) {
-                return Ok(Outcome::Duplicate);
             }
             // Restore the receipt from the published manifest, never from
             // a possibly renamed or modified second copy of a provider drop.

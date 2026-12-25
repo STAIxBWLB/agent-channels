@@ -644,6 +644,9 @@ fn terminal_path(error: &Error) -> Option<String> {
     }
 }
 
+// The receipt report names no item. The plain doctor does.
+const BLOCKED: &str = "cannot read a settled item, run achan doctor to see which one";
+
 fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
     let scan = read_workspace(root).and_then(|ws| {
         let counts = ws.receipt_diagnostics()?;
@@ -652,13 +655,18 @@ fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
         let error = if counts.held > 0 {
             Some(Error::Receipt)
         } else {
-            ws.inspect().and_then(|_| ws.check_terminal()).err()
+            ws.inspect().err()
         };
         let mut result = json!({"receipts":counts});
+        // The first problem must not hide an item that blocks its repair.
+        let terminal = ws.check_terminal().err();
+        if matches!(terminal, Some(Error::Terminal { .. })) {
+            result["terminal"] = json!({"error":BLOCKED});
+        }
         if let Some(pending) = error.as_ref().and_then(|e| held_pending(&ws, e)) {
             result["pending"] = pending;
         }
-        Ok((result, error))
+        Ok((result, error.or(terminal)))
     });
     let (mut result, error) = scan.unwrap_or_else(|e| (json!({}), Some(e)));
     let failed = error.is_some();
@@ -670,9 +678,7 @@ fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
                 "invalid workspace configuration, check inbox settings".to_owned()
             }
             Error::DropPathIo { .. } => reason(Error::Io),
-            Error::Terminal { .. } => {
-                "cannot read a settled item, run achan doctor to see which one".to_owned()
-            }
+            Error::Terminal { .. } => BLOCKED.to_owned(),
             e => reason(e),
         };
         result["error"] = message.into();
@@ -1018,15 +1024,19 @@ fn main() -> ExitCode {
             let doctor = matches!(cmd, Some(Command::Doctor { .. }));
             report.header("achan", if doctor { "Doctor" } else { "Status" }, None);
             let mut held = None;
+            let mut blocked = None;
             let snapshot = workspace().and_then(|ws| {
-                ws.inspect()
-                    .and_then(|counts| {
-                        if doctor {
-                            ws.check_terminal()?;
-                        }
-                        Ok(counts)
-                    })
-                    .inspect_err(|error| held = held_pending(&ws, error))
+                let counts = ws
+                    .inspect()
+                    .inspect_err(|error| held = held_pending(&ws, error));
+                match if doctor { ws.check_terminal() } else { Ok(()) } {
+                    Err(error) if counts.is_ok() => Err(error),
+                    // Name it too. It refuses the replay a held item needs.
+                    checked => {
+                        blocked = checked.err();
+                        counts
+                    }
+                }
             });
             let failed = snapshot.is_err();
             let value = match snapshot {
@@ -1043,9 +1053,12 @@ fn main() -> ExitCode {
                     json!({"ok":true, "counts": counts})
                 }
                 Err(e) => {
-                    let terminal = terminal_path(&e);
-                    let message = reason(e);
+                    let terminal = blocked.as_ref().or(Some(&e)).and_then(terminal_path);
                     let section = report.section("Attention", None);
+                    if let Some(first) = blocked {
+                        section.bullet(MarkerName::Fail, &reason(first), false);
+                    }
+                    let message = reason(e);
                     section.bullet(MarkerName::Fail, &message, false);
                     let mut value = json!({"ok":false, "error": message});
                     if let Some(path) = terminal {
