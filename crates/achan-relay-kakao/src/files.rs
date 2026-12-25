@@ -263,11 +263,20 @@ pub(crate) fn inspect_pinned(claims: Option<&Value>, manifest: &[u8]) -> Result<
     Ok(())
 }
 
+/// No relay writes a ledger with a Save that is both open and confirmed.
 fn parsed(claims: Option<&Value>) -> Result<Claims> {
-    claims
+    let claims = claims
         .map(|v| Claims::deserialize(v).map_err(|_| Error::Checkpoint))
-        .transpose()
-        .map(Option::unwrap_or_default)
+        .transpose()?
+        .unwrap_or_default();
+    if claims
+        .pending
+        .keys()
+        .any(|key| claims.completed.contains_key(key))
+    {
+        return Err(Error::Checkpoint);
+    }
+    Ok(claims)
 }
 
 /// Whether `capture` can have written `after` from `before` for one pinned
@@ -294,6 +303,7 @@ pub(crate) fn only_moved_by(
     let confirmed = |(key, proof): (&String, &String)| {
         before.completed.contains_key(key) || batch.get(key).is_some_and(|(_, p)| p == proof)
     };
+    // One run can withdraw the row of one room and announce that of another.
     let announced = after
         .publishing
         .as_ref()
@@ -324,7 +334,7 @@ pub(crate) fn sealed(claims: &Value) -> Result<Vec<u8>> {
 
 /// Every Save by key, with its proof and whether it was confirmed.
 pub(crate) fn saves(claims: &Value) -> Result<BTreeMap<String, (String, bool)>> {
-    let claims = Claims::deserialize(claims).map_err(|_| Error::Checkpoint)?;
+    let claims = parsed(Some(claims))?;
     let done = claims.completed.into_iter().map(|(k, p)| (k, (p, true)));
     let open = claims.pending.into_iter();
     Ok(done
@@ -640,6 +650,70 @@ mod tests {
             assert_eq!(pending(&session).unwrap(), 0);
             assert_eq!(fs::read_to_string(manifest).unwrap().lines().count(), 1);
         }
+    }
+
+    /// The gate sees the ledger only between runs. A run that starts with one
+    /// announced row can end with the row of another room.
+    #[test]
+    fn relay_can_withdraw_one_row_and_announce_another_in_one_run() {
+        let (_dir, session, alpha) = fixture();
+        let mut beta = alpha.clone();
+        beta.message_id = format!("sha256:{}", "b".repeat(64));
+        let envelope = json!({"schema":"kakao-msg/v1","message":{
+            "room_slug":"beta","chat":"Fixture B","id":beta.message_id,"sent_at":beta.sent_at,
+            "sender":"fixture","attachments":[{"type":"file","name":"sample.txt","path":null}]}});
+        let path = "messages/beta/2026-01-10/114000-bbbbbbbb.json";
+        session
+            .put(
+                &session.bus().join(path),
+                &encode(&envelope).unwrap(),
+                true,
+                &mut || Ok(()),
+            )
+            .unwrap();
+        let rooms = [("alpha", "Fixture A", &alpha), ("beta", "Fixture B", &beta)];
+        let batch = rooms
+            .iter()
+            .map(|(slug, chat, file)| {
+                let (key, proof) = file.claim(slug, chat).unwrap();
+                (key, (slug.to_string(), proof))
+            })
+            .collect();
+        let ledger = || export(&fs::read(session.local().join("file-claims.json")).unwrap());
+        // The batch goes through its rooms until the row of `stop` is announced.
+        let run = |stop: &str| {
+            let key = rooms.iter().find(|r| r.0 == stop).unwrap();
+            let key = key.2.claim(key.0, key.1).unwrap().0;
+            let mut started = false;
+            let result = rooms.iter().try_for_each(|(slug, chat, file)| {
+                capture(
+                    &session,
+                    slug,
+                    chat,
+                    AT,
+                    &Limits::default(),
+                    std::slice::from_ref(file),
+                    &mut || {
+                        let now = ledger()?;
+                        started |= now["publishing"].is_null();
+                        if started && now["publishing"][0] == json!(key) {
+                            return Err(Error::Expired);
+                        }
+                        Ok(())
+                    },
+                )
+            });
+            assert_eq!(result, Err(Error::Expired));
+            let now = ledger().unwrap();
+            assert_eq!(now["publishing"][0], json!(key));
+            now
+        };
+        let (before, after) = (run("alpha"), run("beta"));
+        assert_eq!(before["manifest_sha"], after["manifest_sha"]);
+        assert_eq!(after["pending"].as_object().unwrap().len(), 2);
+        assert!(!session.bus().join("media/captured.jsonl").exists());
+        assert!(only_moved_by(&batch, AT, Some(&before), Some(&after)));
+        inspect_pinned(Some(&after), b"").unwrap();
     }
 
     #[test]

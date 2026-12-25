@@ -51,12 +51,14 @@ journal without it is refused.
 - Remembered messages and retries are two lists of at most 200, newest first. An entry
   may leave only by the rule of its own list: the oldest ones when that list was full,
   and a retry also after its success. A full list says nothing about the other one. If
-  the remembered list turned over completely, a missing retry proves nothing. A list
-  that is too long or names a message twice is damaged evidence.
+  the remembered list turned over completely, a missing retry proves nothing. Entries
+  that left a full list may also come back in another order, because they can fail again.
+  A list that is too long or names a message twice is damaged evidence.
 - While a batch stays pinned at the same cycle, the batch and the message state must stay
   equal. Only Saves that this batch lists, with the same room and proof, may be added or
   confirmed, and the rest of the ledger may change only as the batch itself writes it.
-  Anything else holds as `forward_state`. The manifest must fit the ledger, apart from
+  Anything else holds as `forward_state`, and so does a ledger that lists one Save as
+  both open and confirmed. The manifest must fit the ledger, apart from
   one row that the ledger has announced. Otherwise it holds as `file_evidence`.
 - The same holds for every v1 send in the old checkpoint, whichever relay owns the bus.
   A matching completion file counts as done and is remembered. A send that is lost or

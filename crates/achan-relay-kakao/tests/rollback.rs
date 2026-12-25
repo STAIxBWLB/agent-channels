@@ -3663,13 +3663,15 @@ fn gate_lets_only_the_pinned_saves_move_on() {
 
 #[test]
 fn gate_holds_for_a_changed_ledger_or_manifest_of_a_pinned_batch() {
-    let sha = json!("c".repeat(64));
-    // The last case changes the published manifest instead of the ledger.
+    let other = json!("c".repeat(64));
+    // "completed" confirms the open Save without closing it, with a manifest
+    // that fits. The last case changes only the published manifest.
     for (field, value) in [
-        ("manifest_sha", sha.clone()),
-        ("publishing", json!(["d".repeat(64), sha])),
+        ("manifest_sha", other.clone()),
+        ("publishing", json!(["d".repeat(64), other])),
         ("slug", json!("beta")),
         ("stopped_at", json!(FIRST)),
+        ("completed", Value::Null),
         ("manifest", Value::Null),
     ] {
         for during in [true, false] {
@@ -3680,9 +3682,17 @@ fn gate_holds_for_a_changed_ledger_or_manifest_of_a_pinned_batch() {
             let paths = PROGRESS_FILES.map(|path| r.path(path));
             let manifest = r.path(MANIFEST);
             let damage = move || {
-                if field == "manifest" {
+                if matches!(field, "manifest" | "completed") {
                     fs::create_dir_all(manifest.parent().unwrap()).unwrap();
                     fs::write(&manifest, b"{}\n").unwrap();
+                }
+                if field == "completed" {
+                    let open = claims["pending"].as_object().unwrap().iter().next();
+                    let (key, save) = open.map(|(k, v)| (k.clone(), v.clone())).unwrap();
+                    claims["completed"][key] = save["proof"].clone();
+                    claims["manifest_sha"] = json!(sha(b"{}\n"));
+                } else if field == "manifest" {
+                    // The ledger stays as it was.
                 } else if matches!(field, "slug" | "stopped_at") {
                     let open = claims["pending"].as_object_mut().unwrap();
                     open.values_mut().next().unwrap()[field] = value;
@@ -3996,6 +4006,54 @@ fn gate_lets_an_entry_leave_only_by_the_rule_of_its_list() {
     lost.remove(5);
     // Below the most entries the list can have held.
     assert!(!open.reached(&list(&lost[..100])));
+}
+
+/// Two recorded retries can change places. Both left a full list, by a
+/// success or by a cut, and then failed again in the other order.
+#[test]
+fn gate_accepts_retries_that_failed_again_in_another_order() {
+    use crate::messages::{Row, normalize, record};
+    let config = Runtime::parse(Some(RUNTIME.to_vec())).unwrap();
+    let row = |text: &str, day: u32| -> Row {
+        serde_json::from_value(json!({"sender":"fixture-source","text":text,
+            "sent_at":format!("2026-01-{day}T11:40:00+09:00")}))
+        .unwrap()
+    };
+    let step = |state: &mut Progress, day: u32, texts: &[String], success: bool| {
+        let rows: Vec<_> = texts.iter().map(|text| row(text, day)).collect();
+        let now = format!("2026-01-{day}T11:45:00+09:00");
+        let dedupe = &mut state.dedupe;
+        let scan = normalize("Fixture A", "alpha", &now, &rows, dedupe, None).unwrap();
+        assert_eq!(scan.events.len(), texts.len());
+        for event in &scan.events {
+            record(dedupe, "Fixture A", event, success).unwrap();
+        }
+    };
+    let (a, b) = (["a".to_owned()], ["b".to_owned()]);
+    for turned_over in [true, false] {
+        let mut state = Progress::default();
+        state.health.cycles = 1;
+        step(&mut state, 10, &b, false);
+        step(&mut state, 10, &a, false);
+        let before = state.dedupe.retry["Fixture A"].clone();
+        let recorded = evidence(&state, None, &config);
+        if turned_over {
+            step(&mut state, 10, &b, true);
+        }
+        for part in 0..2 {
+            let more: Vec<_> = (0..100).map(|n| format!("more {part} {n}")).collect();
+            step(&mut state, 10, &more, turned_over);
+        }
+        if !turned_over {
+            step(&mut state, 11, &a, false);
+        }
+        step(&mut state, 11, &b, false);
+        state.health.cycles = 2;
+        let after = &state.dedupe.retry["Fixture A"];
+        assert_eq!(after[..2], [before[1].clone(), before[0].clone()]);
+        let found = evidence(&state, None, &config);
+        assert!(recorded.reached(&found), "{turned_over}");
+    }
 }
 
 #[test]
