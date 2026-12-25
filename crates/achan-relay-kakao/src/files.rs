@@ -123,7 +123,7 @@ impl Capture {
     }
 
     /// The one key and proof of a Save. The chat is the room's own name.
-    pub(crate) fn claim(&self, slug: &str, chat: &str) -> Result<(String, String)> {
+    fn claim(&self, slug: &str, chat: &str) -> Result<(String, String)> {
         let key = digest(&(slug, &self.message_id, &self.sent_at))?;
         let proof = digest(&(
             chat,
@@ -133,6 +133,16 @@ impl Capture {
             &self.sha256,
         ))?;
         Ok((key, proof))
+    }
+
+    pub(crate) fn listed(&self, slug: &str, chat: &str) -> Result<Listed> {
+        let (key, proof) = self.claim(slug, chat)?;
+        Ok(Listed {
+            key,
+            proof,
+            confirm: self.operation == Operation::Confirm,
+            confirmed: self.outcome == SaveOutcome::Confirmed,
+        })
     }
 
     fn record(&self, session: &Session, slug: &str, chat: &str, at: u64) -> Result<Value> {
@@ -164,7 +174,17 @@ impl Capture {
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+/// What a batch says about one file, as far as the ledger depends on it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Listed {
+    key: String,
+    proof: String,
+    confirm: bool,
+    confirmed: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Pending {
     slug: String,
@@ -172,7 +192,7 @@ struct Pending {
     stopped_at: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Claims {
     pending: BTreeMap<String, Pending>,
@@ -188,6 +208,24 @@ fn manifest_sha(bytes: &[u8]) -> Option<String> {
 }
 
 impl Claims {
+    /// No relay writes a ledger with a Save that is both open and confirmed.
+    fn sound(self) -> Result<Self> {
+        if self
+            .pending
+            .keys()
+            .any(|key| self.completed.contains_key(key))
+        {
+            return Err(Error::Checkpoint);
+        }
+        Ok(self)
+    }
+
+    fn read(claims: &Value) -> Result<Self> {
+        Self::deserialize(claims)
+            .map_err(|_| Error::Checkpoint)?
+            .sound()
+    }
+
     fn commit_row(&mut self) -> Result<()> {
         let (key, sha) = self.publishing.take().ok_or(Error::Checkpoint)?;
         let pending = self.pending.remove(&key).ok_or(Error::Checkpoint)?;
@@ -206,7 +244,7 @@ impl Claims {
                 if digest(&claims)? != checksum {
                     return Err(Error::Checkpoint);
                 }
-                Ok(claims)
+                claims.sound()
             }
             None => Err(Error::Checkpoint),
         }
@@ -263,27 +301,17 @@ pub(crate) fn inspect_pinned(claims: Option<&Value>, manifest: &[u8]) -> Result<
     Ok(())
 }
 
-/// No relay writes a ledger with a Save that is both open and confirmed.
 fn parsed(claims: Option<&Value>) -> Result<Claims> {
-    let claims = claims
-        .map(|v| Claims::deserialize(v).map_err(|_| Error::Checkpoint))
-        .transpose()?
-        .unwrap_or_default();
-    if claims
-        .pending
-        .keys()
-        .any(|key| claims.completed.contains_key(key))
-    {
-        return Err(Error::Checkpoint);
-    }
-    Ok(claims)
+    Ok(claims.map(Claims::read).transpose()?.unwrap_or_default())
 }
 
-/// Whether `capture` can have written `after` from `before` for one pinned
-/// batch, whose files are given as key, slug and proof. The caller has
-/// checked that no known Save is lost, reopened or has another proof.
+/// Whether runs of one pinned batch, each interrupted anywhere, can lead from
+/// `before` to `after`. The batch gives its rooms in the order of a run. This
+/// walks the same steps as `capture`. Only the hash of a row that was not
+/// announced before is unknown here. `inspect_pinned` checks it once the row
+/// is on the bus.
 pub(crate) fn only_moved_by(
-    batch: &BTreeMap<String, (String, String)>,
+    batch: &[(String, Vec<Listed>)],
     at: u64,
     before: Option<&Value>,
     after: Option<&Value>,
@@ -291,29 +319,143 @@ pub(crate) fn only_moved_by(
     let (Ok(before), Ok(after)) = (parsed(before), parsed(after)) else {
         return false;
     };
-    let pending = after.pending.iter().all(|(key, now)| {
-        let known = before.pending.get(key);
-        let stopped = now.stopped_at == Some(at) || known.is_none() && now.stopped_at.is_none();
-        known == Some(now)
-            || stopped
-                && batch
-                    .get(key)
-                    .is_some_and(|(slug, proof)| (slug, proof) == (&now.slug, &now.proof))
-    });
-    let confirmed = |(key, proof): (&String, &String)| {
-        before.completed.contains_key(key) || batch.get(key).is_some_and(|(_, p)| p == proof)
-    };
-    // One run can withdraw the row of one room and announce that of another.
-    let announced = after
-        .publishing
-        .as_ref()
-        .is_none_or(|(key, _)| batch.contains_key(key) && after.pending.contains_key(key));
-    pending
-        && after.completed.iter().all(confirmed)
-        && (announced || after.publishing == before.publishing)
-        // Only a confirmed row moves the manifest, and it always does.
-        && (after.manifest_sha != before.manifest_sha)
-            == (after.completed.len() > before.completed.len())
+    if before == after {
+        return true;
+    }
+    // An announced row can be on the bus or not.
+    let mut open = vec![(before.clone(), false)];
+    if before.publishing.is_some() {
+        open.push((before.clone(), true));
+    }
+    let mut next = 0;
+    while let Some((mut claims, on_bus)) = open.get(next).cloned() {
+        next += 1;
+        let announced = claims.publishing.as_ref().map(|(_, sha)| sha.clone());
+        let mut walk = Walk {
+            batch,
+            before: &before,
+            after: &after,
+            bus: announced
+                .filter(|_| on_bus)
+                .or_else(|| claims.manifest_sha.clone()),
+            row: None,
+            saved: claims.clone(),
+            open: &mut open,
+            found: false,
+        };
+        for (slug, files) in batch.iter().filter(|(_, files)| !files.is_empty()) {
+            if advance(&mut claims, slug, at, files, &mut walk).is_err() {
+                break;
+            }
+        }
+        if walk.found {
+            return true;
+        }
+    }
+    false
+}
+
+/// A run without a bus. It collects every state an interruption can leave.
+struct Walk<'a> {
+    batch: &'a [(String, Vec<Listed>)],
+    before: &'a Claims,
+    after: &'a Claims,
+    bus: Option<String>,
+    row: Option<String>,
+    saved: Claims,
+    open: &'a mut Vec<(Claims, bool)>,
+    found: bool,
+}
+
+impl Walk<'_> {
+    /// A hash that is not known yet names the rows it stands for.
+    fn fits(&self, sha: Option<&String>, found: Option<&String>) -> bool {
+        match (sha, found) {
+            (Some(sha), Some(found)) if sha.contains('+') => {
+                let known = self.before.publishing.as_ref().map(|(_, sha)| sha);
+                valid_hash(found)
+                    && Some(found) != self.before.manifest_sha.as_ref()
+                    && Some(found) != known
+            }
+            _ => sha == found,
+        }
+    }
+
+    fn arrived(&self) -> bool {
+        let (now, after) = (&self.saved, self.after);
+        let split = |claims: &Claims| claims.publishing.clone().unzip();
+        let ((key, sha), (after_key, after_sha)) = (split(now), split(after));
+        now.pending == after.pending
+            && now.completed == after.completed
+            && key == after_key
+            && self.fits(sha.as_ref(), after_sha.as_ref())
+            && self.fits(now.manifest_sha.as_ref(), after.manifest_sha.as_ref())
+            && (after_sha.is_none() || after_sha != after.manifest_sha)
+    }
+
+    /// No Save is ever lost or opened again.
+    fn possible(&self) -> bool {
+        let (now, after) = (&self.saved, self.after);
+        now.completed
+            .iter()
+            .all(|(key, proof)| after.completed.get(key) == Some(proof))
+            && now
+                .pending
+                .keys()
+                .all(|key| after.pending.contains_key(key) || after.completed.contains_key(key))
+    }
+
+    /// Continue from here after an interruption. Of the open Saves, only one
+    /// with a Confirm can still be closed.
+    fn stop(&mut self) {
+        let closes = |key: &String| {
+            let mut files = self.batch.iter().flat_map(|(_, files)| files);
+            files.any(|file| file.key == *key && file.confirm && file.confirmed)
+        };
+        let mut open = self.saved.pending.keys();
+        let state = (self.saved.clone(), false);
+        if open.all(|key| self.after.pending.contains_key(key) || closes(key))
+            && !self.open.contains(&state)
+        {
+            self.open.push(state);
+        }
+    }
+}
+
+impl Output for Walk<'_> {
+    fn check(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn published(&self) -> Option<String> {
+        self.bus.clone()
+    }
+    fn prepare(&mut self, _: usize) -> Result<()> {
+        Ok(())
+    }
+    fn append(&mut self, key: &str) -> Result<String> {
+        // The same row after the same rows has the same hash.
+        let sha = match &self.before.publishing {
+            Some((row, sha)) if row == key && self.bus == self.before.manifest_sha => sha.clone(),
+            _ => format!("{}+{key}", self.bus.as_deref().unwrap_or_default()),
+        };
+        self.row = Some(sha.clone());
+        Ok(sha)
+    }
+    fn save(&mut self, claims: &Claims) -> Result<()> {
+        self.saved = claims.clone();
+        self.found = self.arrived();
+        if self.found || !self.possible() {
+            return Err(Error::Expired);
+        }
+        self.stop();
+        Ok(())
+    }
+    fn publish(&mut self) -> Result<()> {
+        // A run that stops here leaves the row for the next one to commit.
+        // That is the state which this run saves next.
+        self.bus = self.row.take();
+        Ok(())
+    }
 }
 
 pub(crate) fn import(
@@ -321,20 +463,25 @@ pub(crate) fn import(
     claims: &Value,
     guard: &mut impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    Claims::deserialize(claims)
-        .map_err(|_| Error::Checkpoint)?
-        .save(session, guard)
+    Claims::read(claims)?.save(session, guard)
 }
 
 /// The exact bytes that import writes.
 pub(crate) fn sealed(claims: &Value) -> Result<Vec<u8>> {
-    let claims = Claims::deserialize(claims).map_err(|_| Error::Checkpoint)?;
+    let claims = Claims::read(claims)?;
     encode(&(digest(&claims)?, &claims))
+}
+
+/// A ledger file with a valid checksum, even if no relay would write it.
+#[cfg(test)]
+pub(crate) fn sealed_unchecked(claims: &Value) -> Vec<u8> {
+    let claims = Claims::deserialize(claims).unwrap();
+    encode(&(digest(&claims).unwrap(), &claims)).unwrap()
 }
 
 /// Every Save by key, with its proof and whether it was confirmed.
 pub(crate) fn saves(claims: &Value) -> Result<BTreeMap<String, (String, bool)>> {
-    let claims = parsed(Some(claims))?;
+    let claims = Claims::read(claims)?;
     let done = claims.completed.into_iter().map(|(k, p)| (k, (p, true)));
     let open = claims.pending.into_iter();
     Ok(done
@@ -344,7 +491,7 @@ pub(crate) fn saves(claims: &Value) -> Result<BTreeMap<String, (String, bool)>> 
 
 /// The one written form, so equal ledgers compare equal.
 pub(crate) fn normal(claims: &Value) -> Result<Value> {
-    let claims = Claims::deserialize(claims).map_err(|_| Error::Checkpoint)?;
+    let claims = Claims::read(claims)?;
     Ok(json!(claims))
 }
 
@@ -354,11 +501,65 @@ pub(crate) fn export(bytes: &[u8]) -> Result<Value> {
     if digest(&claims)? != checksum {
         return Err(Error::Checkpoint);
     }
-    Ok(json!(claims))
+    Ok(json!(claims.sound()?))
 }
 
 pub(crate) fn pending(session: &Session) -> Result<usize> {
     Ok(Claims::load(session)?.pending.len())
+}
+
+/// Where a run reads and writes. The gate walks the same steps without a bus.
+trait Output {
+    fn check(&mut self) -> Result<()>;
+    /// The hash of the manifest as it is now.
+    fn published(&self) -> Option<String>;
+    /// Check one file against its message and keep its row.
+    fn prepare(&mut self, file: usize) -> Result<()>;
+    /// Add that row to the manifest in memory and return the new hash.
+    fn append(&mut self, key: &str) -> Result<String>;
+    fn save(&mut self, claims: &Claims) -> Result<()>;
+    /// Write the manifest.
+    fn publish(&mut self) -> Result<()>;
+}
+
+struct Bus<'a, G> {
+    session: &'a Session,
+    slug: &'a str,
+    chat: &'a str,
+    at: u64,
+    files: &'a [Capture],
+    manifest: std::path::PathBuf,
+    bytes: Vec<u8>,
+    row: Vec<u8>,
+    guard: &'a mut G,
+}
+
+impl<G: FnMut() -> Result<()>> Output for Bus<'_, G> {
+    fn check(&mut self) -> Result<()> {
+        (self.guard)()
+    }
+    fn published(&self) -> Option<String> {
+        manifest_sha(&self.bytes)
+    }
+    fn prepare(&mut self, file: usize) -> Result<()> {
+        let row = self.files[file].record(self.session, self.slug, self.chat, self.at)?;
+        self.row = encode(&row)?;
+        Ok(())
+    }
+    fn append(&mut self, _: &str) -> Result<String> {
+        self.bytes.append(&mut self.row);
+        if self.bytes.len() > 8 * 1024 * 1024 {
+            return Err(Error::Invalid);
+        }
+        manifest_sha(&self.bytes).ok_or(Error::Invalid)
+    }
+    fn save(&mut self, claims: &Claims) -> Result<()> {
+        claims.save(self.session, self.guard)
+    }
+    fn publish(&mut self) -> Result<()> {
+        self.session
+            .put(&self.manifest, &self.bytes, false, self.guard)
+    }
 }
 
 pub(crate) fn capture(
@@ -374,10 +575,36 @@ pub(crate) fn capture(
         return Ok(());
     }
     limits.check(files, at)?;
+    let listed: Vec<_> = files
+        .iter()
+        .map(|file| file.listed(slug, chat))
+        .collect::<Result<_>>()?;
     let mut claims = Claims::load(session)?;
     let manifest = session.bus().join("media/captured.jsonl");
-    let mut bytes = session.output(&manifest)?.unwrap_or_default();
-    let observed = manifest_sha(&bytes);
+    let mut bus = Bus {
+        session,
+        slug,
+        chat,
+        at,
+        files,
+        bytes: session.output(&manifest)?.unwrap_or_default(),
+        manifest,
+        row: Vec::new(),
+        guard,
+    };
+    advance(&mut claims, slug, at, &listed, &mut bus)
+}
+
+/// The steps of one room. The gate accepts only what they can write, so every
+/// change of the ledger belongs here.
+fn advance(
+    claims: &mut Claims,
+    slug: &str,
+    at: u64,
+    files: &[Listed],
+    out: &mut impl Output,
+) -> Result<()> {
+    let observed = out.published();
     if observed != claims.manifest_sha {
         // Only the exact write pinned before a crash can advance the ledger.
         if observed.is_none() || claims.publishing.as_ref().map(|(_, sha)| sha) != observed.as_ref()
@@ -385,10 +612,10 @@ pub(crate) fn capture(
             return Err(Error::Conflict);
         }
         claims.commit_row()?;
-        claims.save(session, guard)?;
+        out.save(claims)?;
     } else if claims.publishing.take().is_some() {
         // No row reached the bus. Keep the original claim for confirmation.
-        claims.save(session, guard)?;
+        out.save(claims)?;
     }
     if claims
         .pending
@@ -397,58 +624,55 @@ pub(crate) fn capture(
     {
         return Ok(());
     }
-    for file in files {
-        guard()?;
-        let (key, proof) = file.claim(slug, chat)?;
-        if let Some(saved) = claims.completed.get(&key) {
-            if saved != &proof {
+    for (n, file) in files.iter().enumerate() {
+        out.check()?;
+        let (key, proof) = (&file.key, &file.proof);
+        if let Some(saved) = claims.completed.get(key) {
+            if saved != proof {
                 return Err(Error::Conflict);
             }
-            file.record(session, slug, chat, at)?;
+            out.prepare(n)?;
             continue;
         }
-        let existing = claims.pending.get(&key);
-        if existing.is_some_and(|p| p.slug != slug || p.proof != proof) {
+        let existing = claims.pending.get(key);
+        if existing.is_some_and(|p| p.slug != slug || p.proof != *proof) {
             return Err(Error::Conflict);
         }
-        if file.operation == Operation::Save && claims.pending.values().any(|p| p.slug == slug) {
+        if !file.confirm && claims.pending.values().any(|p| p.slug == slug) {
             continue;
         }
-        let row = file.record(session, slug, chat, at)?;
-        if existing.is_none() {
-            if file.operation == Operation::Confirm {
+        let known = existing.is_some();
+        out.prepare(n)?;
+        if !known {
+            if file.confirm {
                 return Err(Error::Conflict);
             }
             claims.pending.insert(
                 key.clone(),
                 Pending {
                     slug: slug.into(),
-                    proof,
-                    stopped_at: (file.outcome != SaveOutcome::Confirmed).then_some(at),
+                    proof: proof.clone(),
+                    stopped_at: (!file.confirmed).then_some(at),
                 },
             );
-            claims.save(session, guard)?;
-            if file.outcome != SaveOutcome::Confirmed {
+            out.save(claims)?;
+            if !file.confirmed {
                 return Ok(());
             }
-            guard()?;
-        } else if file.outcome != SaveOutcome::Confirmed {
+            out.check()?;
+        } else if !file.confirmed {
             claims
                 .pending
-                .get_mut(&key)
+                .get_mut(key)
                 .ok_or(Error::Checkpoint)?
                 .stopped_at = Some(at);
-            return claims.save(session, guard);
+            return out.save(claims);
         }
-        bytes.extend(encode(&row)?);
-        if bytes.len() > 8 * 1024 * 1024 {
-            return Err(Error::Invalid);
-        }
-        claims.publishing = Some((key, manifest_sha(&bytes).ok_or(Error::Invalid)?));
-        claims.save(session, guard)?;
-        session.put(&manifest, &bytes, false, guard)?;
+        claims.publishing = Some((key.clone(), out.append(key)?));
+        out.save(claims)?;
+        out.publish()?;
         claims.commit_row()?;
-        claims.save(session, guard)?;
+        out.save(claims)?;
     }
     Ok(())
 }
@@ -456,7 +680,7 @@ pub(crate) fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{collections::HashSet, fs};
 
     const AT: u64 = 1768013101000;
     fn fixture() -> (tempfile::TempDir, Session, Capture) {
@@ -674,11 +898,8 @@ mod tests {
         let rooms = [("alpha", "Fixture A", &alpha), ("beta", "Fixture B", &beta)];
         let batch = rooms
             .iter()
-            .map(|(slug, chat, file)| {
-                let (key, proof) = file.claim(slug, chat).unwrap();
-                (key, (slug.to_string(), proof))
-            })
-            .collect();
+            .map(|(slug, chat, file)| (slug.to_string(), vec![file.listed(slug, chat).unwrap()]))
+            .collect::<Vec<_>>();
         let ledger = || export(&fs::read(session.local().join("file-claims.json")).unwrap());
         // The batch goes through its rooms until the row of `stop` is announced.
         let run = |stop: &str| {
@@ -714,6 +935,272 @@ mod tests {
         assert!(!session.bus().join("media/captured.jsonl").exists());
         assert!(only_moved_by(&batch, AT, Some(&before), Some(&after)));
         inspect_pinned(Some(&after), b"").unwrap();
+    }
+
+    /// Ledger and manifest on disk.
+    type Disk = (Vec<u8>, Option<Vec<u8>>);
+
+    /// `only_moved_by` accepts exactly the ledgers that `capture` can leave
+    /// behind for a batch, from every ledger it can start with.
+    #[test]
+    fn relay_gate_accepts_exactly_what_capture_can_write() {
+        let next = AT + 60_000;
+        let names = ["alpha", "beta", "gamma"];
+        let chats = ["Fixture A", "Fixture B", "Fixture C"];
+        // Room, message, Confirm, confirmed. Messages 1 of alpha and beta
+        // are open from an earlier batch.
+        type Plan = &'static [(usize, char, bool, bool)];
+        let plans: [Plan; 4] = [
+            &[
+                (0, '1', true, true),
+                (0, '2', false, true),
+                (1, '1', true, true),
+                (2, '3', false, true),
+                (2, '4', false, true),
+            ],
+            &[
+                (0, '2', false, true),
+                (1, '1', true, false),
+                (1, '2', false, true),
+                (2, '3', false, true),
+                (2, '4', false, false),
+            ],
+            &[
+                (0, '1', false, true),
+                (1, '1', true, true),
+                (1, '2', false, false),
+                (2, '3', false, false),
+            ],
+            // The gate must not depend on the order of the rooms.
+            &[
+                (2, '3', false, true),
+                (1, '1', true, true),
+                (1, '2', false, true),
+                (0, '1', true, true),
+            ],
+        ];
+        let (mut accepted, mut refused) = (0, 0);
+        for plan in plans {
+            let (_dir, session, base) = fixture();
+            let file = |room: usize, id: char, confirm: bool, confirmed: bool| {
+                let mut file = base.clone();
+                file.message_id = format!("sha256:{}", id.to_string().repeat(64));
+                file.name = format!("{id}.txt");
+                if confirm {
+                    file.operation = Operation::Confirm;
+                }
+                if !confirmed {
+                    file.outcome = SaveOutcome::Timeout;
+                    file.content = None;
+                }
+                let envelope = json!({"schema":"kakao-msg/v1","message":{
+                    "room_slug":names[room],"chat":chats[room],"id":file.message_id,
+                    "sent_at":file.sent_at,"sender":"fixture",
+                    "attachments":[{"type":"file","name":file.name,"path":null}]}});
+                let path = format!(
+                    "messages/{}/2026-01-10/114000-{}.json",
+                    names[room],
+                    id.to_string().repeat(8)
+                );
+                session
+                    .put(
+                        &session.bus().join(path),
+                        &encode(&envelope).unwrap(),
+                        true,
+                        &mut || Ok(()),
+                    )
+                    .unwrap();
+                file
+            };
+            let write = |room: usize, at, files: &[Capture], guard: &mut dyn FnMut()| {
+                let limits = Limits::default();
+                let mut check = || {
+                    guard();
+                    Ok(())
+                };
+                capture(
+                    &session,
+                    names[room],
+                    chats[room],
+                    at,
+                    &limits,
+                    files,
+                    &mut check,
+                )
+                .unwrap();
+            };
+            for room in [0, 1] {
+                write(room, AT, &[file(room, '1', false, false)], &mut || {});
+            }
+            let mut rooms: Vec<(usize, Vec<Capture>)> = Vec::new();
+            for &(room, id, confirm, confirmed) in plan {
+                if rooms.last().is_none_or(|(last, _)| *last != room) {
+                    rooms.push((room, Vec::new()));
+                }
+                let files = &mut rooms.last_mut().unwrap().1;
+                files.push(file(room, id, confirm, confirmed));
+            }
+            let batch: Vec<(String, Vec<Listed>)> = rooms
+                .iter()
+                .map(|(room, files)| {
+                    let listed = |file: &Capture| file.listed(names[*room], chats[*room]).unwrap();
+                    (names[*room].to_owned(), files.iter().map(listed).collect())
+                })
+                .collect();
+
+            // Every state on disk at any check, and where a rerun leads.
+            let ledger = session.local().join("file-claims.json");
+            let manifest = session.bus().join("media/captured.jsonl");
+            let disk = || -> Disk { (fs::read(&ledger).unwrap(), fs::read(&manifest).ok()) };
+            let mut states = vec![disk()];
+            let mut leads: Vec<BTreeSet<usize>> = Vec::new();
+            while leads.len() < states.len() {
+                let start = states[leads.len()].clone();
+                fs::write(&ledger, &start.0).unwrap();
+                match &start.1 {
+                    Some(bytes) => fs::write(&manifest, bytes).unwrap(),
+                    None => drop(fs::remove_file(&manifest)),
+                }
+                let mut seen = vec![start];
+                for (room, files) in &rooms {
+                    write(*room, next, files, &mut || seen.push(disk()));
+                    seen.push(disk());
+                }
+                let mut to = BTreeSet::new();
+                for state in seen {
+                    let known = states.iter().position(|s| *s == state);
+                    to.insert(known.unwrap_or_else(|| {
+                        states.push(state);
+                        states.len() - 1
+                    }));
+                }
+                leads.push(to);
+            }
+            loop {
+                let more: Vec<BTreeSet<usize>> = leads
+                    .iter()
+                    .map(|to| to.iter().flat_map(|n| leads[*n].clone()).collect())
+                    .collect();
+                if more == leads {
+                    break;
+                }
+                leads = more;
+            }
+            let ledgers: Vec<Value> = states.iter().map(|s| export(&s.0).unwrap()).collect();
+
+            // Change every field of every ledger in every way.
+            let mut keys: BTreeMap<String, (String, String)> = BTreeMap::new();
+            for (slug, files) in &batch {
+                for file in files {
+                    keys.insert(file.key.clone(), (slug.clone(), file.proof.clone()));
+                }
+            }
+            for (key, save) in ledgers[0]["pending"].as_object().unwrap() {
+                let text = |name: &str| save[name].as_str().unwrap().to_owned();
+                keys.insert(key.clone(), (text("slug"), text("proof")));
+            }
+            keys.insert("f".repeat(64), ("alpha".into(), "e".repeat(64)));
+            let mut shas = HashSet::from([json!("c".repeat(64)), Value::Null]);
+            for value in &ledgers {
+                shas.insert(value["manifest_sha"].clone());
+                shas.insert(value["publishing"][1].clone());
+            }
+            let mut found: HashSet<Value> = ledgers.iter().cloned().collect();
+            for value in &ledgers {
+                for (key, (slug, proof)) in &keys {
+                    let mut change = |open: Option<Value>, done: Option<&str>| {
+                        let mut value = value.clone();
+                        for (list, new) in [("pending", open), ("completed", done.map(Value::from))]
+                        {
+                            let list = value[list].as_object_mut().unwrap();
+                            list.remove(key);
+                            if let Some(new) = new {
+                                list.insert(key.clone(), new);
+                            }
+                        }
+                        found.insert(value);
+                    };
+                    change(None, None);
+                    change(None, Some(proof));
+                    change(None, Some("other"));
+                    for stopped in [None, Some(AT), Some(next), Some(next + 1)] {
+                        let other = if slug == "beta" { "alpha" } else { "beta" };
+                        for (slug, proof) in [
+                            (slug.as_str(), proof.as_str()),
+                            (other, proof),
+                            (slug, "other"),
+                        ] {
+                            let open = json!({"slug":slug,"proof":proof,"stopped_at":stopped});
+                            change(Some(open.clone()), None);
+                            change(Some(open), Some(proof));
+                        }
+                    }
+                }
+                for sha in &shas {
+                    let mut other = value.clone();
+                    other["manifest_sha"] = sha.clone();
+                    found.insert(other);
+                    for key in keys.keys().filter(|_| !sha.is_null()) {
+                        let mut other = value.clone();
+                        other["publishing"] = json!([key, sha]);
+                        found.insert(other);
+                    }
+                }
+                let mut other = value.clone();
+                other["publishing"] = Value::Null;
+                found.insert(other);
+            }
+
+            for (n, before) in ledgers.iter().enumerate() {
+                // The same ledger can be there with and without its row.
+                let reached: Vec<&Value> = (0..ledgers.len())
+                    .filter(|m| ledgers[*m] == ledgers[n])
+                    .flat_map(|m| leads[m].iter().map(|to| &ledgers[*to]))
+                    .collect();
+                for after in &found {
+                    let moved = only_moved_by(&batch, next, Some(before), Some(after));
+                    if reached.contains(&after) {
+                        assert!(moved, "refused: {before}\n{after}");
+                        accepted += 1;
+                    } else if moved {
+                        // Only a hash that the first ledger does not hold is
+                        // unknown to the gate. The rest must be reachable.
+                        let shape = |value: &Value| {
+                            let known = [&before["manifest_sha"], &before["publishing"][1]];
+                            let hide = |sha: &Value| {
+                                let new = !sha.is_null() && !known.contains(&sha);
+                                if new { json!("new") } else { sha.clone() }
+                            };
+                            let mut other = value.clone();
+                            // A row always changes the hash.
+                            other["same"] = json!(value["publishing"][1] == value["manifest_sha"]);
+                            other["manifest_sha"] = hide(&value["manifest_sha"]);
+                            if !value["publishing"].is_null() {
+                                other["publishing"][1] = hide(&value["publishing"][1]);
+                            }
+                            other
+                        };
+                        let mut like = (0..ledgers.len()).filter(|m| {
+                            reached.contains(&&ledgers[*m]) && shape(&ledgers[*m]) == shape(after)
+                        });
+                        let first = like.next();
+                        assert!(first.is_some(), "accepted: {before}\n{after}");
+                        // The manifest shows a wrong hash. Only that of a row
+                        // which is not there stays open, and a run drops it.
+                        for m in first.into_iter().chain(like) {
+                            let rows = states[m].1.as_deref().unwrap_or_default();
+                            if inspect_pinned(Some(after), rows).is_ok() {
+                                assert_eq!(after["manifest_sha"], json!(manifest_sha(rows)));
+                                assert!(!after["publishing"].is_null());
+                            }
+                        }
+                    } else {
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        assert!(accepted > 100 && refused > 10_000, "{accepted} {refused}");
     }
 
     #[test]

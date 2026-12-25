@@ -782,13 +782,13 @@ pub enum Phase {
     RolledBack,
 }
 
-/// A pinned batch and the Saves it lists, by key with their slug and proof.
+/// A pinned batch and the files it lists, by room in the order of a run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Batch {
     sha: String,
     at: u64,
-    files: BTreeMap<String, (String, String)>,
+    files: Vec<(String, Vec<files::Listed>)>,
 }
 
 /// What one copy knows. Pause and heartbeat changes are left out, because
@@ -821,11 +821,11 @@ impl Evidence {
         let mut claims = state.claims.clone();
         claims.paused = false;
         let batch = state.pending.as_ref().map(|intent| {
-            let mut files = BTreeMap::new();
-            for room in &config.rooms {
-                for file in intent.files.get(&room.slug).into_iter().flatten() {
-                    let (key, proof) = file.claim(&room.slug, &room.name)?;
-                    files.insert(key, (room.slug.clone(), proof));
+            let mut files = Vec::new();
+            for room in config.managed_rooms() {
+                if let Some(captures) = intent.files.get(&room.slug) {
+                    let listed = captures.iter().map(|c| c.listed(&room.slug, &room.name));
+                    files.push((room.slug.clone(), listed.collect::<Result<_>>()?));
                 }
             }
             Ok::<_, Error>(Batch {

@@ -3518,146 +3518,47 @@ fn gate_holds_for_another_pinned_batch_at_the_same_counters() {
     }
 }
 
+/// The gate hands the pinned batch over as `capture` gets it. What a batch can
+/// write is tested in `files.rs`, against `capture` itself.
 #[test]
 fn gate_lets_only_the_pinned_saves_move_on() {
-    let r = pinned();
+    let r = pinned_open();
     let (config, state) = loaded(&r.path("relay"));
-    let files: Value = serde_json::from_slice(FILES).unwrap();
-    let file = &files[0];
-    let key = digest(&("alpha", &file["message_id"], &file["sent_at"])).unwrap();
-    let proof = digest(&(
-        "Fixture A",
-        &file["sent_at"],
-        &file["name"],
-        &file["size_bytes"],
-        &file["sha256"],
-    ))
-    .unwrap();
-    let (known, stray) = ("a".repeat(64), "b".repeat(64));
-    let at = state.pending.as_ref().unwrap().at_ms;
-    let raw = |pending: &[(&str, &str)], completed: &[(&str, &str)]| {
-        let mut value = json!({"pending":{},"completed":{},"manifest_sha":null,"publishing":null});
-        for (known, proof) in pending {
-            // The batch stops its own Saves at its own time.
-            let stopped = if *known == "a".repeat(64) { FIRST } else { at };
-            value["pending"][known] = json!({"slug":"alpha","proof":proof,"stopped_at":stopped});
-        }
-        for (key, proof) in completed {
-            value["completed"][key] = json!(proof);
-            // Every confirmed row moves the manifest.
-            value["manifest_sha"] = json!("e".repeat(64));
-        }
+    let open = ledger(&r);
+    let empty = json!({"pending":{},"completed":{},"manifest_sha":null,"publishing":null});
+    let (key, save) = open["pending"].as_object().unwrap().iter().next().unwrap();
+    let change = |pointer: &str, new: Value| {
+        let mut value = open.clone();
+        *value.pointer_mut(pointer).unwrap() = new;
         value
     };
-    let seal = |value: Value| evidence(&state, Some(&value), &config);
-    let claims = |pending: &[_], completed: &[_]| seal(raw(pending, completed));
-    let (key, proof) = (key.as_str(), proof.as_str());
-    let old = (known.as_str(), "p");
-    let start = claims(&[old], &[]);
-    let open = claims(&[old, (key, proof)], &[]);
-    let done = claims(&[old], &[(key, proof)]);
+    let mut unlisted = open.clone();
+    unlisted["pending"][&"b".repeat(64)] = save.clone();
+    let mut confirmed = empty.clone();
+    confirmed["completed"][key] = save["proof"].clone();
+    confirmed["manifest_sha"] = json!("c".repeat(64));
+    let seal = |value: &Value| evidence(&state, Some(value), &config);
     for (name, from, to, kept) in [
-        ("same", &start, &start, true),
-        ("listed", &start, &open, true),
-        ("listed and confirmed", &start, &done, true),
-        ("confirmed", &open, &done, true),
-        ("reopened", &done, &open, false),
-        ("listed is lost", &open, &start, false),
-        (
-            "known is lost",
-            &start,
-            &claims(&[(key, proof)], &[]),
-            false,
-        ),
-        ("known is confirmed", &start, &claims(&[], &[old]), false),
+        ("same", &open, &open, true),
+        ("claimed", &empty, &open, true),
+        ("lost", &open, &empty, false),
+        ("unlisted", &empty, &unlisted, false),
+        // The Save timed out, so this batch cannot confirm it.
+        ("confirmed", &open, &confirmed, false),
         (
             "other proof",
-            &start,
-            &claims(&[old, (key, "q")], &[]),
+            &empty,
+            &change(&format!("/pending/{key}/proof"), json!("q")),
             false,
         ),
         (
-            "unlisted",
-            &start,
-            &claims(&[old, (&stray, proof)], &[]),
+            "announced",
+            &open,
+            &change("/publishing", json!([key, "c".repeat(64)])),
             false,
         ),
     ] {
-        assert_eq!(from.reached(to), kept, "{name}");
-    }
-
-    // The rest of the ledger moves only as the batch itself writes it.
-    let sha = "c".repeat(64);
-    let of_known = format!("/pending/{known}");
-    let of_batch = format!("/pending/{key}");
-    let change = |value: &Value, edits: &[(&str, Value)]| {
-        let mut value = value.clone();
-        for (pointer, new) in edits {
-            *value.pointer_mut(pointer).unwrap() = new.clone();
-        }
-        value
-    };
-    let (open, done) = (raw(&[old, (key, proof)], &[]), raw(&[old], &[(key, proof)]));
-    let stopped = format!("{of_batch}/stopped_at");
-    let earlier = change(&open, &[(&stopped, json!(FIRST))]);
-    let announced = change(&open, &[("/publishing", json!([key, sha]))]);
-    let manifest = ("/manifest_sha", json!(sha));
-    for (name, from, to, kept) in [
-        ("announced", &open, announced.clone(), true),
-        ("withdrawn", &announced, open.clone(), true),
-        (
-            "committed",
-            &announced,
-            change(&done, std::slice::from_ref(&manifest)),
-            true,
-        ),
-        ("stopped again", &earlier, open.clone(), true),
-        (
-            "confirmed without a row",
-            &open,
-            change(&done, &[("/manifest_sha", Value::Null)]),
-            false,
-        ),
-        ("manifest alone", &open, change(&open, &[manifest]), false),
-        (
-            "another Save announced",
-            &open,
-            change(&open, &[("/publishing", json!([known, sha]))]),
-            false,
-        ),
-        (
-            "announced and already confirmed",
-            &open,
-            change(&done, &[("/publishing", json!([key, sha]))]),
-            false,
-        ),
-        ("stopped at another time", &open, earlier.clone(), false),
-        (
-            "no longer stopped",
-            &open,
-            change(&open, &[(&stopped, Value::Null)]),
-            false,
-        ),
-        (
-            "another room",
-            &open,
-            change(&open, &[(&format!("{of_batch}/slug"), json!("beta"))]),
-            false,
-        ),
-        (
-            "known Save stopped again",
-            &open,
-            change(&open, &[(&format!("{of_known}/stopped_at"), json!(at))]),
-            false,
-        ),
-        (
-            "known Save in another room",
-            &open,
-            change(&open, &[(&format!("{of_known}/slug"), json!("beta"))]),
-            false,
-        ),
-    ] {
-        assert_eq!(seal(from.clone()).reached(&seal(to)), kept, "{name}");
+        assert_eq!(seal(from).reached(&seal(to)), kept, "{name}");
     }
 }
 
@@ -3701,7 +3602,7 @@ fn gate_holds_for_a_changed_ledger_or_manifest_of_a_pinned_batch() {
                 }
                 // The same batch and counters as in the record.
                 fs::write(&paths[0], &saved[0]).unwrap();
-                fs::write(&paths[1], files::sealed(&claims).unwrap()).unwrap();
+                fs::write(&paths[1], files::sealed_unchecked(&claims)).unwrap();
             };
             let mut damage = Some(damage);
             if !during {
@@ -3715,7 +3616,8 @@ fn gate_holds_for_a_changed_ledger_or_manifest_of_a_pinned_batch() {
             });
             assert!(result.is_err(), "{field} {during}");
             assert_eq!(r.preview().phase, Phase::Held, "{field} {during}");
-            r.blocked(if field == "manifest" {
+            // A ledger no relay writes is damaged, whatever the record says.
+            r.blocked(if matches!(field, "manifest" | "completed") {
                 "file_evidence"
             } else {
                 "forward_state"
