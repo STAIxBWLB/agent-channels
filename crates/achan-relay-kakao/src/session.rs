@@ -1,11 +1,14 @@
 //! Directory locks and device numbers are session-local. Persistent identity
 //! must survive a remount without accepting a replacement at the same path.
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    storage::{absent, descend, empty, fetch, open_file},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, Metadata, TryLockError},
-    io::{self, ErrorKind, Read},
+    io::{ErrorKind, Read},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
     time::UNIX_EPOCH,
@@ -78,24 +81,6 @@ fn observed_directory(path: &Path) -> Result<(Identity, Persistent)> {
     Ok((identity(&meta), persistent))
 }
 
-pub(crate) fn exact(path: &Path, expected: &[u8]) -> io::Result<bool> {
-    let meta = path.symlink_metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.len() != expected.len() as u64 {
-        return Ok(false);
-    }
-    let file = File::open(path)?;
-    if identity(&meta) != identity(&file.metadata()?) {
-        return Ok(false);
-    }
-    let mut bytes = Vec::new();
-    file.take(meta.len() + 1).read_to_end(&mut bytes)?;
-    Ok(bytes == expected)
-}
-
-fn absent(path: &Path) -> bool {
-    matches!(path.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
-}
-
 fn absolute(root: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(root)?;
     if path.components().any(|c| c == Component::ParentDir) {
@@ -104,16 +89,66 @@ fn absolute(root: &Path) -> Result<PathBuf> {
     Ok(path.components().collect())
 }
 
-fn inspect(root: &Path) -> Result<Observation> {
-    let observed = observe(root)?;
-    // Even a dangling link or an unreadable status leaves ownership uncertain.
-    if !absent(&root.join("local/incumbent.running")) {
-        return Err(Error::Incumbent);
-    }
-    Ok(observed)
+/// The directories of one relay. Their content is only read through these.
+pub(crate) struct Opened {
+    pub(crate) root: File,
+    pub(crate) local: File,
+    pub(crate) bus: File,
 }
 
-fn observe(root: &Path) -> Result<Observation> {
+impl Opened {
+    /// Open each directory once. The path must lead to them without a link.
+    pub(crate) fn at(root: &Path) -> Result<Self> {
+        Self::observed(&absolute(root)?).map(|(opened, _)| opened)
+    }
+
+    fn observed(root: &Path) -> Result<(Self, Observation)> {
+        let ids = locate(root)?;
+        let dir = File::open(root)?;
+        let below = |name| {
+            descend(dir.try_clone()?, Path::new(name), false)?.ok_or(Error::MissingDirectory)
+        };
+        let opened = Self {
+            local: below("local")?,
+            bus: below("bus")?,
+            root: dir,
+        };
+        opened.is(&ids)?;
+        Ok((opened, ids))
+    }
+
+    fn is(&self, ids: &Observation) -> Result<()> {
+        for (dir, expected) in [&self.root, &self.local, &self.bus]
+            .into_iter()
+            .zip(&ids.runtime)
+        {
+            if identity(&dir.metadata()?) != *expected {
+                return Err(Error::Binding);
+            }
+        }
+        Ok(())
+    }
+
+    fn marked(&self) -> Result<()> {
+        match fetch(&self.root, ".achan-relay".as_ref()) {
+            Ok(Some(bytes)) if bytes == MARKER => Ok(()),
+            Err(error @ (Error::Storage | Error::Isolation)) => Err(error),
+            _ => Err(Error::Marker),
+        }
+    }
+
+    // Even a dangling link or an unreadable status leaves ownership uncertain.
+    fn vacant(&self) -> Result<()> {
+        if absent(&self.local, "incumbent.running") {
+            Ok(())
+        } else {
+            Err(Error::Incumbent)
+        }
+    }
+}
+
+/// Where the path leads now. This compares identities and reads no content.
+fn locate(root: &Path) -> Result<Observation> {
     for parent in root
         .ancestors()
         .skip(1)
@@ -123,28 +158,23 @@ fn observe(root: &Path) -> Result<Observation> {
     {
         directory(parent, true)?;
     }
-    let local = root.join("local");
     let (a, first) = observed_directory(root)?;
-    let (b, second) = observed_directory(&local)?;
+    let (b, second) = observed_directory(&root.join("local"))?;
     let (c, third) = observed_directory(&root.join("bus"))?;
     if a == b || b == c || a == c {
         return Err(Error::IdentityUnavailable);
-    }
-    let marker = root.join(".achan-relay");
-    match marker.symlink_metadata() {
-        Ok(m) if m.is_symlink() || m.is_file() && m.nlink() != 1 => return Err(Error::Isolation),
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(Error::Storage),
-        _ => {}
-    }
-    match exact(&marker, MARKER) {
-        Ok(true) => {}
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(Error::Storage),
-        _ => return Err(Error::Marker),
     }
     Ok(Observation {
         runtime: [a, b, c],
         persistent: [first, second, third],
     })
+}
+
+fn inspect(root: &Path) -> Result<(Opened, Observation)> {
+    let (opened, ids) = Opened::observed(root)?;
+    opened.marked()?;
+    opened.vacant()?;
+    Ok((opened, ids))
 }
 
 fn binding(ids: &[Persistent; 3]) -> Result<Vec<u8>> {
@@ -162,43 +192,32 @@ enum Existing {
 
 // A missing binding is only a fresh start if no previous publication is visible.
 // In particular, runtime.json is a fixture input, not a commit record.
-fn existing(root: &Path, observed: &Observation) -> Result<Existing> {
-    existing_or(root, observed, false)
+fn existing(dirs: &Opened, observed: &Observation) -> Result<Existing> {
+    existing_or(dirs, observed, false)
 }
 
 // An explicit import may bind a bus that the old relay already filled. Local
 // relay state without its binding stays lost evidence in both cases.
-fn existing_or(root: &Path, observed: &Observation, import: bool) -> Result<Existing> {
-    let local = root.join("local");
-    let path = local.join("binding.json");
-    let meta = match path.symlink_metadata() {
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            if [
-                "dedupe.json",
-                "snapshot.sha256",
-                "pending.json",
-                "progress.json",
-                "file-claims.json",
-            ]
-            .iter()
-            .any(|file| !absent(&local.join(file)))
-                || !import && std::fs::read_dir(root.join("bus"))?.next().is_some()
-            {
-                return Err(Error::Binding);
-            }
-            return Ok(Existing::Empty);
+fn existing_or(dirs: &Opened, observed: &Observation, import: bool) -> Result<Existing> {
+    let local = &dirs.local;
+    if absent(local, "binding.json") {
+        if [
+            "dedupe.json",
+            "snapshot.sha256",
+            "pending.json",
+            "progress.json",
+            "file-claims.json",
+        ]
+        .iter()
+        .any(|file| !absent(local, file))
+            || !import && !empty(&dirs.bus)?
+        {
+            return Err(Error::Binding);
         }
-        Err(_) => return Err(Error::Storage),
-        Ok(meta) => meta,
-    };
-    if !meta.is_file() || meta.nlink() != 1 {
-        return Err(Error::Isolation);
+        return Ok(Existing::Empty);
     }
-    let file = File::open(&path)?;
+    let file = open_file(local, "binding.json".as_ref())?;
     let opened = file.metadata()?;
-    if identity(&meta) != identity(&opened) || opened.nlink() != 1 {
-        return Err(Error::Isolation);
-    }
     let mut bytes = Vec::new();
     file.take(4097).read_to_end(&mut bytes)?;
     if bytes.len() > 4096 {
@@ -248,12 +267,12 @@ impl Drop for Lock {
     }
 }
 
-fn lock(path: &Path, expected: Identity) -> Result<Lock> {
-    let dir = File::open(path)?;
-    if identity(&dir.metadata()?) != expected {
-        return Err(Error::Binding);
-    }
-    Lock::acquire(dir)
+fn opened(root: &File, [local, bus]: &[Lock; 2]) -> Result<Opened> {
+    Ok(Opened {
+        root: root.try_clone()?,
+        local: local.0.try_clone()?,
+        bus: bus.0.try_clone()?,
+    })
 }
 
 pub struct Session {
@@ -261,6 +280,7 @@ pub struct Session {
     local: PathBuf,
     bus: PathBuf,
     ids: Observation,
+    dir: File,
     pub(crate) locks: [Lock; 2],
 }
 
@@ -269,14 +289,18 @@ impl Session {
     /// taking ownership, creating a binding, or upgrading a v1 binding.
     pub(crate) fn inspect_only(root: &Path) -> Result<()> {
         let root = absolute(root)?;
-        existing(&root, &inspect(&root)?)?;
+        let (dirs, ids) = inspect(&root)?;
+        existing(&dirs, &ids)?;
         Ok(())
     }
 
-    /// Read-only prerequisites of an import. The old relay may still run.
-    pub(crate) fn inspect_import(root: &Path) -> Result<()> {
-        let root = absolute(root)?;
-        existing_or(&root, &observe(&root)?, true)?;
+    /// Read-only prerequisites of an import. The old relay may still run. The
+    /// path only has to lead to the directories the caller already opened.
+    pub(crate) fn inspect_import(root: &Path, dirs: &Opened) -> Result<()> {
+        let ids = locate(&absolute(root)?)?;
+        dirs.is(&ids)?;
+        dirs.marked()?;
+        existing_or(dirs, &ids, true)?;
         Ok(())
     }
 
@@ -289,20 +313,20 @@ impl Session {
     /// bus that the old relay filled.
     pub(crate) fn adopt(
         root: &Path,
+        dir: &File,
         locks: [Lock; 2],
         import: bool,
     ) -> std::result::Result<Self, (Error, [Lock; 2])> {
-        let ids = || {
-            let root = absolute(root)?;
-            let ids = inspect(&root)?;
-            for (lock, expected) in locks.iter().zip(&ids.runtime[1..]) {
-                if identity(&lock.0.metadata()?) != *expected {
-                    return Err(Error::Binding);
-                }
-            }
-            Ok((root, ids))
-        };
-        let (root, ids) = match ids() {
+        let found = (|| {
+            let (root, dir) = (absolute(root)?, dir.try_clone()?);
+            let ids = locate(&root)?;
+            let dirs = opened(&dir, &locks)?;
+            dirs.is(&ids)?;
+            dirs.marked()?;
+            dirs.vacant()?;
+            Ok((root, ids, dir))
+        })();
+        let (root, ids, dir) = match found {
             Ok(found) => found,
             Err(e) => return Err((e, locks)),
         };
@@ -311,6 +335,7 @@ impl Session {
             bus: root.join("bus"),
             root,
             ids,
+            dir,
             locks,
         };
         match session.bind(import, |_| Ok(())) {
@@ -330,16 +355,14 @@ impl Session {
         ready: impl FnOnce(&Self) -> Result<T>,
     ) -> Result<(Self, T)> {
         let root = absolute(root)?;
-        let ids = inspect(&root)?;
-        let local = root.join("local");
-        let bus = root.join("bus");
-        let locks = [lock(&local, ids.runtime[1])?, lock(&bus, ids.runtime[2])?];
+        let (dirs, ids) = inspect(&root)?;
         let session = Self {
+            local: root.join("local"),
+            bus: root.join("bus"),
             root,
-            local,
-            bus,
             ids,
-            locks,
+            dir: dirs.root,
+            locks: [Lock::acquire(dirs.local)?, Lock::acquire(dirs.bus)?],
         };
         let value = session.bind(false, ready)?;
         Ok((session, value))
@@ -367,10 +390,15 @@ impl Session {
     }
 
     fn check_or(&self, import: bool) -> Result<Existing> {
-        if inspect(&self.root)? != self.ids {
+        // The path is only compared. Everything is read from the directories
+        // that were locked.
+        if locate(&self.root)? != self.ids {
             return Err(Error::Binding);
         }
-        existing_or(&self.root, &self.ids, import)
+        let dirs = self.opened()?;
+        dirs.marked()?;
+        dirs.vacant()?;
+        existing_or(&dirs, &self.ids, import)
     }
 
     pub fn verify_binding(&self) -> Result<()> {
@@ -379,6 +407,15 @@ impl Session {
         } else {
             Err(Error::Binding)
         }
+    }
+
+    /// Whether this session owns exactly these directories.
+    pub(crate) fn owns(&self, dirs: &Opened) -> Result<()> {
+        dirs.is(&self.ids)
+    }
+
+    pub(crate) fn opened(&self) -> Result<Opened> {
+        opened(&self.dir, &self.locks)
     }
 
     pub(crate) fn bus(&self) -> &Path {
@@ -423,7 +460,7 @@ mod tests {
             *device ^= 1;
         }
         assert!(matches!(
-            existing(&root, &session.ids),
+            existing(&session.opened().unwrap(), &session.ids),
             Ok(Existing::Current)
         ));
         assert_eq!(session.verify_binding(), Err(Error::Binding));
@@ -438,7 +475,7 @@ mod tests {
     fn only_the_exact_v1_binding_can_upgrade_under_both_locks() {
         let (_tmp, root) = fixture();
         let file = root.join("local/binding.json");
-        let ids = inspect(&root).unwrap();
+        let (_, ids) = inspect(&root).unwrap();
         let legacy = serde_json::to_vec(&("achan-relay-binding/v1", ids.runtime)).unwrap();
         fs::write(&file, &legacy).unwrap();
         let bus = Lock::acquire(File::open(root.join("bus")).unwrap()).unwrap();
@@ -508,7 +545,7 @@ mod tests {
     #[test]
     fn an_identical_inode_at_a_new_location_or_with_a_different_birth_is_not_rebound() {
         let (_tmp, root) = fixture();
-        let mut ids = inspect(&root).unwrap().persistent;
+        let mut ids = inspect(&root).unwrap().1.persistent;
         let file = root.join("local/binding.json");
         ids[2].birth.0 += 1;
         let different = binding(&ids).unwrap();

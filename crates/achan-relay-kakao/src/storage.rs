@@ -9,8 +9,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
-    fs::{File, Metadata},
-    io::{ErrorKind, Read, Write},
+    fs::File,
+    io::{Read, Write},
     os::unix::fs::MetadataExt,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -29,30 +29,6 @@ pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
 
 pub(crate) fn digest(value: &impl Serialize) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(encode(value)?)))
-}
-
-fn file_meta(path: &Path) -> Result<Option<Metadata>> {
-    match path.symlink_metadata() {
-        Ok(m) if m.is_file() && m.nlink() == 1 => Ok(Some(m)),
-        Ok(_) => Err(Error::Isolation),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(Error::Storage),
-    }
-}
-
-pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
-    let Some(meta) = file_meta(path)? else {
-        return Ok(None);
-    };
-    if meta.len() > LIMIT {
-        return Err(Error::Invalid);
-    }
-    let file = File::open(path)?;
-    let opened = file.metadata()?;
-    if (opened.dev(), opened.ino(), opened.nlink()) != (meta.dev(), meta.ino(), 1) {
-        return Err(Error::Isolation);
-    }
-    read_bytes(file, meta.len())
 }
 
 fn read_bytes(file: File, len: u64) -> Result<Option<Vec<u8>>> {
@@ -86,7 +62,7 @@ fn regular(dir: &File, name: &OsStr) -> Result<bool> {
     }
 }
 
-fn open_file(dir: &File, name: &OsStr) -> Result<File> {
+pub(crate) fn open_file(dir: &File, name: &OsStr) -> Result<File> {
     let file = File::from(
         fs::openat(
             dir,
@@ -215,6 +191,25 @@ pub(crate) fn names(dir: &File) -> Result<Vec<String>> {
         (names, None) => Ok(names),
         (_, Some(error)) => Err(error),
     }
+}
+
+/// Whether nothing at all has this name. Even a dangling link counts, and so
+/// does an entry whose status cannot be read.
+pub(crate) fn absent(dir: &File, name: &str) -> bool {
+    matches!(
+        fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW),
+        Err(Errno::NOENT)
+    )
+}
+
+pub(crate) fn empty(dir: &File) -> Result<bool> {
+    for entry in fs::Dir::read_from(dir).map_err(isolation)? {
+        let entry = entry.map_err(isolation)?;
+        if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The plain files, and the first error of an entry that is something else.
