@@ -980,16 +980,24 @@ No key or provider credential ships with the fixture.
    Do not restore revoked keys or repeat the send.
 
 `achan settlement <file.json>` reads the same evidence without a retry. It
-takes no workspace lock and writes nothing, so it never stores the receipt
-that `send` would keep. Exit 0 means only that the query completed. Read
+takes no workspace lock and writes nothing, not even temporary copies, so
+it never stores the receipt that `send` would keep. OpenSSH reads the
+signature through `/dev/fd`, so a system without it (Windows) reports
+`unavailable` for a stored relay result. Exit 0 means only that the query completed. Read
 these fields separately:
 
 - `query`: `complete`, or on failure `invalid_input`,
   `invalid_configuration` or `unavailable`. A failed query says nothing
-  about delivery and returns no other settlement field.
+  about delivery and returns no other settlement field. A record that
+  exists but cannot be read is `unavailable`. A plan for the verified queue
+  needs usable `queue_signers` and `queue_revoked` even while its result is
+  missing, and a revocation list that OpenSSH cannot parse is
+  `invalid_configuration`.
 - `intent`: `stored` once an attempt is recorded, otherwise `missing`.
 - `evidence`: `missing`, `valid`, `invalid`, `mismatched` or `unsigned`.
   Local simulations are `unsigned` because nothing independent signs them.
+  Their records must still match the plan, or they are `invalid`. A result
+  without its receipt stays `unsigned` until `send` repairs it.
 - `outcome`: `confirmed`, `refused` or `uncertain` with valid evidence,
   otherwise null.
 

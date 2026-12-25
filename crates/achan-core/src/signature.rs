@@ -123,6 +123,77 @@ fn queue_keys(signers: &[u8]) -> Result<(), RequestError> {
     Ok(())
 }
 
+/// Read the operator's queue trust files, or say that they are unusable.
+pub(crate) fn queue_trust(
+    allowed_signers: &Path,
+    revoked: &Path,
+) -> Result<(Vec<u8>, Vec<u8>), RequestError> {
+    if allowed_signers == revoked {
+        return Err(Configuration);
+    }
+    let signers = read_once(allowed_signers, 64 * 1024, Configuration)?;
+    queue_keys(&signers)?;
+    // Empty means no revocations. A missing or unreadable file never does.
+    let revocations = read_bounded(revoked, 1024 * 1024, Configuration)?;
+    Ok((signers, revocations))
+}
+
+fn queue_arguments(identity: &str, signature: &[u8]) -> Result<(), RequestError> {
+    if !matches!(identity, "human" | "relay") {
+        return Err(Configuration);
+    }
+    if signature.is_empty() || signature.len() > 64 * 1024 {
+        return Err(Unattributed);
+    }
+    Ok(())
+}
+
+/// The checks of `verify_queue` for a diagnostic command, which writes no file.
+/// OpenSSH reads the trust files in place, so a change to them during the check
+/// yields no answer. Use `verify_queue` wherever the answer permits an action.
+pub(crate) fn inspect_queue(
+    namespace: &str,
+    identity: &str,
+    allowed_signers: &Path,
+    revoked: &Path,
+    signature: &[u8],
+    bytes: &[u8],
+) -> Result<(), RequestError> {
+    queue_arguments(identity, signature)?;
+    let trust = queue_trust(allowed_signers, revoked)?;
+    let check = |deny: Option<&Path>| {
+        verify_with(
+            namespace,
+            identity,
+            allowed_signers,
+            deny,
+            Signature::Piped(signature),
+            bytes,
+        )
+    };
+    let mut verdict = check(Some(revoked));
+    // OpenSSH reports a malformed text list like a revoked key. Such a list is
+    // at fault when the signature passes without it and it never names the key.
+    // ponytail: a malformed binary KRL still counts as a revocation. Check it
+    // with `ssh-keygen -Q` if operators start to use KRL files.
+    if verdict == Err(Unauthorized) && !trust.1.starts_with(b"SSHKRL\n\0") {
+        let signers = String::from_utf8_lossy(&trust.0);
+        let key = signers
+            .lines()
+            .map(|line| line.split_ascii_whitespace().collect::<Vec<_>>())
+            .find(|fields| fields.first() == Some(&identity))
+            .and_then(|fields| fields.get(2).copied())
+            .ok_or(Configuration)?;
+        if !String::from_utf8_lossy(&trust.1).contains(key) && check(None).is_ok() {
+            verdict = Err(Configuration);
+        }
+    }
+    if queue_trust(allowed_signers, revoked)? != trust {
+        return Err(Io);
+    }
+    verdict
+}
+
 pub(crate) fn verify_queue(
     namespace: &str,
     identity: &str,
@@ -131,16 +202,8 @@ pub(crate) fn verify_queue(
     signature: &[u8],
     bytes: &[u8],
 ) -> Result<(), RequestError> {
-    if !matches!(identity, "human" | "relay") || allowed_signers == revoked {
-        return Err(Configuration);
-    }
-    if signature.is_empty() || signature.len() > 64 * 1024 {
-        return Err(Unattributed);
-    }
-    let signers = read_once(allowed_signers, 64 * 1024, Configuration)?;
-    queue_keys(&signers)?;
-    // Empty means no revocations. A missing or unreadable file never does.
-    let revocations = read_bounded(revoked, 1024 * 1024, Configuration)?;
+    queue_arguments(identity, signature)?;
+    let (signers, revocations) = queue_trust(allowed_signers, revoked)?;
     let trust = snapshot(&signers)?;
     let deny = snapshot(&revocations)?;
     verify_snapshot(
@@ -162,11 +225,49 @@ fn verify_snapshot(
     bytes: &[u8],
 ) -> Result<(), RequestError> {
     let copy = snapshot(signature)?;
+    verify_with(
+        namespace,
+        identity,
+        allowed_signers,
+        revoked,
+        Signature::Copied(copy.path()),
+        bytes,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Signature<'a> {
+    Copied(&'a Path),
+    /// Handed to OpenSSH through a pipe on its unused standard output.
+    Piped(&'a [u8]),
+}
+
+fn verify_with(
+    namespace: &str,
+    identity: &str,
+    allowed_signers: &Path,
+    revoked: Option<&Path>,
+    signature: Signature<'_>,
+    bytes: &[u8],
+) -> Result<(), RequestError> {
+    let pipe = Path::new("/dev/fd/1");
+    if matches!(signature, Signature::Piped(_)) && !pipe.parent().is_some_and(Path::exists) {
+        return Err(VerifierUnavailable);
+    }
     let run = |mode: &str| -> Result<bool, RequestError> {
         let mut command = keygen();
-        command
-            .args(["-Y", mode, "-n", namespace, "-s"])
-            .arg(copy.path());
+        command.args(["-Y", mode, "-n", namespace, "-s"]);
+        let feed = match signature {
+            Signature::Copied(path) => {
+                command.arg(path);
+                None
+            }
+            Signature::Piped(data) => {
+                let (reader, writer) = std::io::pipe().map_err(|_| Io)?;
+                command.arg(pipe).stdout(reader);
+                Some((writer, data))
+            }
+        };
         if mode == "verify" {
             command
                 .arg("-f")
@@ -181,9 +282,13 @@ fn verify_snapshot(
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|_| VerifierUnavailable)?;
+        // Close our copy of the pipe's read end, then the write end, so that
+        // neither side can wait for the other.
+        drop(command);
+        let fed = feed.is_none_or(|(mut writer, data)| writer.write_all(data).is_ok());
         let written = child.stdin.take().unwrap().write_all(bytes);
         let status = child.wait().map_err(|_| VerifierUnavailable)?;
-        Ok(status.success() && written.is_ok())
+        Ok(status.success() && fed && written.is_ok())
     };
     // Check support independently of the exit status for a particular file.
     let usage = keygen()

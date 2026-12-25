@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -501,6 +501,54 @@ impl Transport for Simulation {
 
 type Clock<'a> = &'a dyn Fn() -> DateTime<Utc>;
 
+/// The exact local records of one simulated attempt.
+struct Trace<'a> {
+    operation_id: &'a str,
+    fingerprint: &'a str,
+}
+
+impl Trace<'_> {
+    fn record(&self, schema: &str, status: &str) -> Result<Vec<u8>> {
+        encode(&json!({
+            "schema":schema, "operation_id":self.operation_id, "fingerprint":self.fingerprint, "status":status
+        }))
+    }
+
+    fn intent(&self) -> Result<Vec<u8>> {
+        self.record("achan-delivery-intent/v1", "in_flight")
+    }
+
+    fn result(&self, status: &str) -> Result<Vec<u8>> {
+        self.record("achan-delivery-result/v1", status)
+    }
+
+    fn receipt(&self, status: &str) -> Result<Vec<u8>> {
+        self.record("achan-delivery-receipt/v1", status)
+    }
+}
+
+impl Delivery {
+    /// In a recording the operator policy pins the expected response.
+    fn expected(&self) -> Response {
+        self.plan.as_ref().map_or(Response::Success, |p| p.response)
+    }
+
+    /// The status that a finished attempt records. An unknown one records none.
+    fn final_status(&self) -> Option<&'static str> {
+        let adapter = self.plan.as_ref().map(|plan| plan.adapter);
+        match self.expected() {
+            Response::Success if adapter == Some(Adapter::Handoff) => Some("delegated"),
+            Response::Success => Some("simulated"),
+            Response::Rejected => Some("rejected"),
+            Response::Deferred if adapter == Some(Adapter::Notification) => {
+                Some("notification_deferred")
+            }
+            Response::Deferred => Some("deferred"),
+            Response::Unknown => None,
+        }
+    }
+}
+
 fn dispatch(
     state: &Path,
     delivery: &Delivery,
@@ -508,33 +556,15 @@ fn dispatch(
     authorize: impl Fn() -> Result<()>,
     transport: &mut dyn Transport,
 ) -> Result<Outcome> {
-    let record = |schema: &str, status: &str| {
-        encode(&json!({
-            "schema":schema, "operation_id":delivery.operation_id, "fingerprint":fingerprint, "status":status
-        }))
+    let trace = Trace {
+        operation_id: &delivery.operation_id,
+        fingerprint,
     };
-    let intent = record("achan-delivery-intent/v1", "in_flight")?;
-    let adapter = delivery.plan.as_ref().map(|plan| plan.adapter);
-    let success = if adapter == Some(Adapter::Handoff) {
-        "delegated"
-    } else {
-        "simulated"
-    };
-    let deferred = if adapter == Some(Adapter::Notification) {
-        "notification_deferred"
-    } else {
-        "deferred"
-    };
+    let intent = trace.intent()?;
     let intent_path = state.join("intent.json");
     let result_path = state.join("result.json");
     let receipt_path = state.join("receipt.json");
     let started = matches_record(&intent_path, &intent)?;
-    // In a recording the expected response is pinned by the operator
-    // policy. A changed result must never repair a receipt as success.
-    let expected = delivery
-        .plan
-        .as_ref()
-        .map_or(Response::Success, |p| p.response);
     if !started {
         if present(&receipt_path)? || present(&result_path)? {
             return Err(Held);
@@ -544,18 +574,14 @@ fn dispatch(
         publish(&intent_path, &intent)?;
         // The durable write can cross an expiry or quiet-hours boundary.
         authorize().map_err(|_| Held)?;
-        if transport.attempt(delivery).map_err(|_| Held)? != expected {
+        if transport.attempt(delivery).map_err(|_| Held)? != delivery.expected() {
             return Err(Held);
         }
     }
-    let status = match expected {
-        Response::Success => success,
-        Response::Rejected => "rejected",
-        Response::Deferred => deferred,
-        Response::Unknown => return Err(Held),
-    };
-    let result = record("achan-delivery-result/v1", status)?;
-    let receipt = record("achan-delivery-receipt/v1", status)?;
+    // A changed result must never repair a receipt as success.
+    let status = delivery.final_status().ok_or(Held)?;
+    let result = trace.result(status)?;
+    let receipt = trace.receipt(status)?;
     if started {
         if !matches_record(&result_path, &result)? {
             return Err(Held);
@@ -641,6 +667,47 @@ impl Prepared {
     }
 }
 
+/// Whether a record exists, provided that it can be read. A failed read says
+/// nothing about the record, so it must not count as a damaged one.
+fn readable(path: &Path) -> std::result::Result<bool, QueryError> {
+    let read = || match path.symlink_metadata() {
+        // Links and special files are never opened. The checks refuse them.
+        Ok(meta) if !meta.is_file() => Ok(true),
+        Ok(_) => {
+            io::copy(&mut fs::File::open(path)?.take(LIMIT + 1), &mut io::sink()).map(|_| true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    read().map_err(|_| QueryError::Unavailable)
+}
+
+/// Compare the records of a local simulation as a repeated `send` would,
+/// without storing a missing receipt.
+fn simulated(state: &Path, saved: &Prepared) -> std::result::Result<Evidence, QueryError> {
+    let trace = Trace {
+        operation_id: &saved.delivery.operation_id,
+        fingerprint: &saved.fingerprint,
+    };
+    // None is a missing record and false a different one.
+    let exact = |file: &str, expected: Option<Result<Vec<u8>>>| {
+        let path = state.join(file);
+        Ok(readable(&path)?.then(
+            || matches!(expected, Some(Ok(bytes)) if matches_record(&path, &bytes) == Ok(true)),
+        ))
+    };
+    let status = saved.delivery.final_status();
+    // Read in the opposite order of the writer.
+    let receipt = exact("receipt.json", status.map(|s| trace.receipt(s)))?;
+    let result = exact("result.json", status.map(|s| trace.result(s)))?;
+    let intent = exact("intent.json", Some(trace.intent()))?;
+    Ok(match (intent, result, receipt) {
+        (None | Some(true), None, None) => Evidence::Missing,
+        (Some(true), Some(true), None | Some(true)) => Evidence::Unsigned,
+        _ => Evidence::Invalid,
+    })
+}
+
 /// Report what the stored records prove about one operation. This takes no
 /// workspace lock because acquiring it creates files.
 pub fn settlement(root: &Path, name: &str) -> std::result::Result<Settlement, QueryError> {
@@ -651,26 +718,26 @@ pub fn settlement(root: &Path, name: &str) -> std::result::Result<Settlement, Qu
     };
     request_name(name).map_err(input)?;
     let root = root.canonicalize().map_err(|_| QueryError::InvalidInput)?;
-    Workspace::load(&root).map_err(|e| match e {
-        Error::Io => Unavailable,
+    Workspace::load_unlinked(&root).map_err(|e| match e {
+        Error::Io | Error::DropPathIo { .. } => Unavailable,
         _ => InvalidConfiguration,
     })?;
-    let Operation { id, state, .. } =
-        Operation::load(&root.join("delivery"), name).map_err(input)?;
-    let any = |files: &[&str]| -> std::result::Result<bool, QueryError> {
-        for file in files {
-            if present(&state.join(file)).map_err(|_| Unavailable)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
+    let dir = root.join("delivery");
+    readable(&dir.join("requests").join(name))?;
+    let Operation { id, state, .. } = Operation::load(&dir, name).map_err(input)?;
     // Writers store the plan, the intent and then the evidence. Read them in
     // the opposite order so that a concurrent send never looks inconsistent.
-    let settled = any(&["result.json", "receipt.json"])?;
-    let recorded = settled || any(&["intent.json", "published.json"])?;
+    let mut recorded = false;
+    for file in [
+        "receipt.json",
+        "result.json",
+        "published.json",
+        "intent.json",
+    ] {
+        recorded |= readable(&state.join(file))?;
+    }
     let plan = state.join("prepared.json");
-    let (evidence, outcome, fingerprint) = if !present(&plan).map_err(|_| Unavailable)? {
+    let (evidence, outcome, fingerprint) = if !readable(&plan)? {
         let evidence = if recorded {
             Evidence::Invalid
         } else {
@@ -678,21 +745,16 @@ pub fn settlement(root: &Path, name: &str) -> std::result::Result<Settlement, Qu
         };
         (evidence, None, None)
     } else if let Ok(saved) = Prepared::load(&plan, &id) {
-        let (evidence, outcome) = if let Some(id) = saved.delivery.queue_id.as_deref() {
-            queue::settled(&root, &state, id, &saved.fingerprint)?
-        } else if !settled {
-            (Evidence::Missing, None)
-        } else if any(&["intent.json"])? {
-            (Evidence::Unsigned, None)
-        } else {
-            (Evidence::Invalid, None)
+        let (evidence, outcome) = match saved.delivery.queue_id.as_deref() {
+            Some(id) => queue::settled(&root, &state, id, &saved.fingerprint)?,
+            None => (simulated(&state, &saved)?, None),
         };
         (evidence, outcome, Some(saved.fingerprint))
     } else {
         (Evidence::Invalid, None, None)
     };
     Ok(Settlement {
-        intent: any(&["intent.json"])?,
+        intent: readable(&state.join("intent.json"))?,
         evidence,
         outcome,
         fingerprint,

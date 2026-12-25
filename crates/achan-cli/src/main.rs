@@ -618,15 +618,7 @@ fn request_reason(error: RequestError) -> &'static str {
 
 // The core loader checks paths inside the config. Also check the config itself.
 fn read_workspace(root: &Path) -> achan_core::Result<Workspace> {
-    if !root
-        .join("workspace.config.yaml")
-        .symlink_metadata()
-        .map_err(Error::workspace_access)?
-        .is_file()
-    {
-        return Err(Error::Config);
-    }
-    Workspace::load(root)
+    Workspace::load_unlinked(root)
 }
 
 // Counts by cause for a failure that pending items explain. No ID or path.

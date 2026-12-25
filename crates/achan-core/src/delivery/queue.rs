@@ -1,7 +1,7 @@
 //! Synthetic, signed exchange. Only the two packet directories are shared.
 //! Neither endpoint loads trust settings from the bus.
 use super::*;
-use crate::signature::verify_queue;
+use crate::signature::{inspect_queue, queue_trust, verify_queue};
 use uuid::Uuid;
 
 pub const QUEUE: &str = "verified-v1";
@@ -140,15 +140,19 @@ struct SignedResult {
 pub struct VerifiedResult(Completion);
 
 fn verify_result(local: &Path, bytes: &[u8]) -> Result<VerifiedResult> {
-    authenticate(local, bytes).map_err(|_| InvalidResult)
+    authenticate(local, bytes, verify_queue).map_err(|_| InvalidResult)
 }
 
 /// Keep local trust faults apart from faults in the evidence itself.
-fn authenticate(local: &Path, bytes: &[u8]) -> std::result::Result<VerifiedResult, RequestError> {
+fn authenticate(
+    local: &Path,
+    bytes: &[u8],
+    verify: impl Fn(&str, &str, &Path, &Path, &[u8], &[u8]) -> std::result::Result<(), RequestError>,
+) -> std::result::Result<VerifiedResult, RequestError> {
     let malformed = |_| RequestError::Unattributed;
     let packet: SignedResult = decode(bytes, InvalidResult).map_err(malformed)?;
     let result = packet.result.as_bytes();
-    verify_queue(
+    verify(
         RESULT_NAMESPACE,
         "relay",
         &local.join("queue_signers"),
@@ -257,27 +261,36 @@ pub(super) fn settled(
     id: &str,
     fingerprint: &str,
 ) -> std::result::Result<(Evidence, Option<Status>), QueryError> {
+    let refuse = |e| match e {
+        RequestError::Configuration => QueryError::InvalidConfiguration,
+        _ => QueryError::Unavailable,
+    };
+    let local = root.join("operator");
+    // Without usable trust files, no result could count when it arrives.
+    queue_trust(&local.join("queue_signers"), &local.join("queue_revoked")).map_err(refuse)?;
     let records = Records::new(root, state, id);
     // An attempt stores its intent first. Read the intent last so that a
     // concurrent send cannot look like evidence without one.
-    let stray = records.stray().map_err(|_| QueryError::Unavailable)?;
+    let found = readable(&records.receipt)? || readable(&records.result)?;
     let evidence = records.evidence();
-    let intent = match records.intent(id, fingerprint) {
-        Ok(Some(intent)) => intent,
-        Ok(None) if !stray => return Ok((Evidence::Missing, None)),
-        _ => return Ok((Evidence::Invalid, None)),
+    let stray = found || readable(&records.published)? || readable(&records.request)?;
+    let intent = match readable(&records.started)? {
+        true => records.intent(id, fingerprint),
+        false if !stray => return Ok((Evidence::Missing, None)),
+        false => return Ok((Evidence::Invalid, None)),
     };
-    let bytes = match evidence {
-        Ok(Some((_, bytes))) => bytes,
-        Ok(None) => return Ok((Evidence::Missing, None)),
-        Err(_) => return Ok((Evidence::Invalid, None)),
+    let (Ok(Some(intent)), Ok(evidence)) = (intent, evidence) else {
+        return Ok((Evidence::Invalid, None));
     };
-    let result = match authenticate(&root.join("operator"), &bytes) {
+    let Some((_, bytes)) = evidence else {
+        return Ok((Evidence::Missing, None));
+    };
+    let result = match authenticate(&local, &bytes, inspect_queue) {
         Ok(result) => result,
-        Err(RequestError::Configuration) => return Err(QueryError::InvalidConfiguration),
-        Err(RequestError::VerifierUnavailable | RequestError::Io) => {
-            return Err(QueryError::Unavailable);
-        }
+        Err(
+            e
+            @ (RequestError::Configuration | RequestError::VerifierUnavailable | RequestError::Io),
+        ) => return Err(refuse(e)),
         Err(_) => return Ok((Evidence::Invalid, None)),
     };
     Ok(match reconcile(&intent, &result) {
