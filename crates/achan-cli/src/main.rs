@@ -618,6 +618,18 @@ fn read_workspace(root: &Path) -> achan_core::Result<Workspace> {
     Workspace::load(root)
 }
 
+// Counts by cause for a failure that pending items explain. No ID or path.
+fn held_pending(ws: &Workspace, error: &Error) -> Option<serde_json::Value> {
+    if !matches!(
+        error,
+        Error::Manifest | Error::MissingManifest | Error::MissingReceipt
+    ) {
+        return None;
+    }
+    let counts = ws.pending_diagnostics().ok()?;
+    (counts.held > 0).then(|| json!(counts))
+}
+
 fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
     let scan = read_workspace(root).and_then(|ws| {
         let counts = ws.receipt_diagnostics()?;
@@ -628,7 +640,11 @@ fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
         } else {
             ws.inspect().err()
         };
-        Ok((json!({"receipts":counts}), error))
+        let mut result = json!({"receipts":counts});
+        if let Some(pending) = error.as_ref().and_then(|e| held_pending(&ws, e)) {
+            result["pending"] = pending;
+        }
+        Ok((result, error))
     });
     let (mut result, error) = scan.unwrap_or_else(|e| (json!({}), Some(e)));
     let failed = error.is_some();
@@ -972,7 +988,11 @@ fn main() -> ExitCode {
         ) => {
             let doctor = matches!(cmd, Some(Command::Doctor { .. }));
             report.header("achan", if doctor { "Doctor" } else { "Status" }, None);
-            let snapshot = workspace().and_then(|ws| ws.inspect());
+            let mut held = None;
+            let snapshot = workspace().and_then(|ws| {
+                ws.inspect()
+                    .inspect_err(|error| held = held_pending(&ws, error))
+            });
             let failed = snapshot.is_err();
             let value = match snapshot {
                 Ok(counts) => {
@@ -989,10 +1009,20 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     let message = reason(e);
-                    report
-                        .section("Attention", None)
-                        .bullet(MarkerName::Fail, &message, false);
-                    json!({"ok":false, "error": message})
+                    let section = report.section("Attention", None);
+                    section.bullet(MarkerName::Fail, &message, false);
+                    let mut value = json!({"ok":false, "error": message});
+                    if let Some(pending) = held {
+                        let rows: Vec<_> = pending["reasons"]
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .map(|(cause, count)| (cause.as_str(), count.to_string()))
+                            .collect();
+                        section.kv(&rows, 2, &Default::default());
+                        value["pending"] = pending;
+                    }
+                    value
                 }
             };
             if doctor {
