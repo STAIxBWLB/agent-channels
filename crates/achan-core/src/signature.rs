@@ -145,9 +145,11 @@ fn queue_arguments(identity: &str, signature: &[u8]) -> Result<(), RequestError>
     Ok(())
 }
 
-/// Whether OpenSSH can read piped input here. Windows has no `/dev/fd`.
+/// Whether OpenSSH can read piped input here. Windows has no `/dev/fd`, but an
+/// ordinary directory can have that name. `parsed_revocations` finds a
+/// `/dev/fd` that exists and does not work.
 pub(crate) fn pipes() -> bool {
-    Path::new("/dev/fd").exists()
+    cfg!(not(windows)) && Path::new("/dev/fd").exists()
 }
 
 /// Judge stored evidence for a diagnostic command. Every answer leaves through
@@ -207,7 +209,9 @@ wsUpmWByc0sGwyJau9jYp5yIK2yCPYGkKqOnu9TlQGtQcD
             Input::Piped(signature),
             b"",
         ) {
-            Err(Unauthorized | Edited) => continue,
+            Err(Unauthorized) => continue,
+            // The signature failed on its own, before any list mattered.
+            Err(Edited) => return Err(VerifierUnavailable),
             other => return other,
         }
     }
