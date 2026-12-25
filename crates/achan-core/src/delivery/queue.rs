@@ -1,7 +1,7 @@
 //! Synthetic, signed exchange. Only the two packet directories are shared.
 //! Neither endpoint loads trust settings from the bus.
 use super::*;
-use crate::signature::{inspect_queue, queue_trust, verify_queue};
+use crate::signature::{inspect_queue, inspect_trust, queue_trust, verify_queue};
 use uuid::Uuid;
 
 pub const QUEUE: &str = "verified-v1";
@@ -187,6 +187,16 @@ pub struct Intent {
     deadline: Option<String>,
 }
 
+impl Intent {
+    fn parse(bytes: &[u8], id: &str, fingerprint: &str) -> Result<Self> {
+        let intent: Self = decode(bytes, Held)?;
+        if intent.id != id || intent.fingerprint != fingerprint {
+            return Err(Held);
+        }
+        Ok(intent)
+    }
+}
+
 pub fn reconcile(intent: &Intent, result: &VerifiedResult) -> Result<Outcome> {
     if result.0.id != intent.id || result.0.fingerprint != intent.fingerprint {
         return Err(MismatchedResult);
@@ -233,11 +243,7 @@ impl Records {
         if !present(&self.started)? {
             return Ok(None);
         }
-        let intent: Intent = decode(&read(&self.started, Held)?, Held)?;
-        if intent.id != id || intent.fingerprint != fingerprint {
-            return Err(Held);
-        }
-        Ok(Some(intent))
+        Intent::parse(&read(&self.started, Held)?, id, fingerprint).map(Some)
     }
 
     /// Local evidence wins over disappearance or substitution on the bus.
@@ -266,26 +272,39 @@ pub(super) fn settled(
         _ => QueryError::Unavailable,
     };
     let local = root.join("operator");
+    let (signers, revoked) = (local.join("queue_signers"), local.join("queue_revoked"));
     // Without usable trust files, no result could count when it arrives.
-    queue_trust(&local.join("queue_signers"), &local.join("queue_revoked")).map_err(refuse)?;
+    let trust = inspect_trust(&signers, &revoked).map_err(refuse)?;
     let records = Records::new(root, state, id);
     // An attempt stores its intent first. Read the intent last so that a
     // concurrent send cannot look like evidence without one.
-    let found = readable(&records.receipt)? || readable(&records.result)?;
-    let evidence = records.evidence();
-    let stray = found || readable(&records.published)? || readable(&records.request)?;
-    let intent = match readable(&records.started)? {
-        true => records.intent(id, fingerprint),
-        false if !stray => return Ok((Evidence::Missing, None)),
-        false => return Ok((Evidence::Invalid, None)),
+    let mut evidence = stored(&records.receipt)?;
+    if evidence.is_none() {
+        evidence = stored(&records.result)?;
+    }
+    let stray = evidence.is_some()
+        || stored(&records.published)?.is_some()
+        || stored(&records.request)?.is_some();
+    let Some(started) = stored(&records.started)? else {
+        let evidence = if stray {
+            Evidence::Invalid
+        } else {
+            Evidence::Missing
+        };
+        return Ok((evidence, None));
     };
-    let (Ok(Some(intent)), Ok(evidence)) = (intent, evidence) else {
+    let Ok(intent) = Intent::parse(&started, id, fingerprint) else {
         return Ok((Evidence::Invalid, None));
     };
-    let Some((_, bytes)) = evidence else {
+    let Some(bytes) = evidence else {
         return Ok((Evidence::Missing, None));
     };
-    let result = match authenticate(&local, &bytes, inspect_queue) {
+    let result = authenticate(&local, &bytes, inspect_queue);
+    // A verdict made while the trust files changed is no answer.
+    if queue_trust(&signers, &revoked).map_err(refuse)? != trust {
+        return Err(QueryError::Unavailable);
+    }
+    let result = match result {
         Ok(result) => result,
         Err(
             e

@@ -8,7 +8,7 @@ use crate::{
     Error, RequestError, Workspace,
     import::sync_dir,
     io::write::{Adapter, Plan, Response, Rule},
-    signature::{read_once, verify},
+    signature::{read_once, regular, verify},
     workspace::{check_path, single},
 };
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
-    io::{self, ErrorKind, Read, Write},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -618,12 +618,11 @@ struct Operation {
 impl Operation {
     // Only the operation ID selects evidence. Later edits to the request or
     // operator policy cannot establish whether an earlier attempt succeeded.
-    fn load(dir: &Path, name: &str) -> Result<Self> {
+    fn parse(dir: &Path, raw: Vec<u8>) -> Result<Self> {
         #[derive(Deserialize)]
         struct Selector {
             operation_id: String,
         }
-        let raw = read(&dir.join("requests").join(name), InvalidInput)?;
         let Selector { operation_id: id } = decode(&raw, InvalidInput)?;
         if !valid(&id) {
             return Err(InvalidInput);
@@ -643,9 +642,8 @@ struct Prepared {
 }
 
 impl Prepared {
-    fn load(path: &Path, operation_id: &str) -> Result<Self> {
-        let bytes = read(path, Held)?;
-        let saved: Self = decode(&bytes, Held)?;
+    fn parse(bytes: &[u8], operation_id: &str) -> Result<Self> {
+        let saved: Self = decode(bytes, Held)?;
         let Self {
             delivery,
             fingerprint,
@@ -667,19 +665,28 @@ impl Prepared {
     }
 }
 
-/// Whether a record exists, provided that it can be read. A failed read says
-/// nothing about the record, so it must not count as a damaged one.
-fn readable(path: &Path) -> std::result::Result<bool, QueryError> {
-    let read = || match path.symlink_metadata() {
-        // Links and special files are never opened. The checks refuse them.
-        Ok(meta) if !meta.is_file() => Ok(true),
-        Ok(_) => {
-            io::copy(&mut fs::File::open(path)?.take(LIMIT + 1), &mut io::sink()).map(|_| true)
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+/// Read a record for inspection, or None when it is missing. An entry whose
+/// bytes cannot be read, such as a link or a directory, says nothing about
+/// delivery, so it fails the query and never counts as a damaged record.
+fn stored(path: &Path) -> std::result::Result<Option<Vec<u8>>, QueryError> {
+    use QueryError::Unavailable;
+    // Check the parents first. No link may lead the read out of the workspace.
+    check_path(path).map_err(|_| Unavailable)?;
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        found => found.map_err(|_| Unavailable)?,
     };
-    read().map_err(|_| QueryError::Unavailable)
+    let mut bytes = Vec::new();
+    regular(path, RequestError::Io)
+        .map_err(|_| Unavailable)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Unavailable)?;
+    if bytes.len() as u64 > LIMIT {
+        // No check accepts an empty record.
+        bytes.clear();
+    }
+    Ok(Some(bytes))
 }
 
 /// Compare the records of a local simulation as a repeated `send` would,
@@ -691,10 +698,8 @@ fn simulated(state: &Path, saved: &Prepared) -> std::result::Result<Evidence, Qu
     };
     // None is a missing record and false a different one.
     let exact = |file: &str, expected: Option<Result<Vec<u8>>>| {
-        let path = state.join(file);
-        Ok(readable(&path)?.then(
-            || matches!(expected, Some(Ok(bytes)) if matches_record(&path, &bytes) == Ok(true)),
-        ))
+        let found = stored(&state.join(file))?;
+        Ok(found.map(|bytes| matches!(expected, Some(Ok(own)) if own == bytes)))
     };
     let status = saved.delivery.final_status();
     // Read in the opposite order of the writer.
@@ -723,8 +728,8 @@ pub fn settlement(root: &Path, name: &str) -> std::result::Result<Settlement, Qu
         _ => InvalidConfiguration,
     })?;
     let dir = root.join("delivery");
-    readable(&dir.join("requests").join(name))?;
-    let Operation { id, state, .. } = Operation::load(&dir, name).map_err(input)?;
+    let raw = stored(&dir.join("requests").join(name))?.ok_or(QueryError::InvalidInput)?;
+    let Operation { id, state, .. } = Operation::parse(&dir, raw).map_err(input)?;
     // Writers store the plan, the intent and then the evidence. Read them in
     // the opposite order so that a concurrent send never looks inconsistent.
     let mut recorded = false;
@@ -734,27 +739,22 @@ pub fn settlement(root: &Path, name: &str) -> std::result::Result<Settlement, Qu
         "published.json",
         "intent.json",
     ] {
-        recorded |= readable(&state.join(file))?;
+        recorded |= stored(&state.join(file))?.is_some();
     }
-    let plan = state.join("prepared.json");
-    let (evidence, outcome, fingerprint) = if !readable(&plan)? {
-        let evidence = if recorded {
-            Evidence::Invalid
-        } else {
-            Evidence::Missing
-        };
-        (evidence, None, None)
-    } else if let Ok(saved) = Prepared::load(&plan, &id) {
-        let (evidence, outcome) = match saved.delivery.queue_id.as_deref() {
-            Some(id) => queue::settled(&root, &state, id, &saved.fingerprint)?,
-            None => (simulated(&state, &saved)?, None),
-        };
-        (evidence, outcome, Some(saved.fingerprint))
-    } else {
-        (Evidence::Invalid, None, None)
+    let plan = stored(&state.join("prepared.json"))?;
+    let (evidence, outcome, fingerprint) = match plan.map(|plan| Prepared::parse(&plan, &id)) {
+        None if !recorded => (Evidence::Missing, None, None),
+        None | Some(Err(_)) => (Evidence::Invalid, None, None),
+        Some(Ok(saved)) => {
+            let (evidence, outcome) = match saved.delivery.queue_id.as_deref() {
+                Some(id) => queue::settled(&root, &state, id, &saved.fingerprint)?,
+                None => (simulated(&state, &saved)?, None),
+            };
+            (evidence, outcome, Some(saved.fingerprint))
+        }
     };
     Ok(Settlement {
-        intent: readable(&state.join("intent.json"))?,
+        intent: stored(&state.join("intent.json"))?.is_some(),
         evidence,
         outcome,
         fingerprint,
@@ -780,14 +780,14 @@ fn run(
         raw,
         id: operation_id,
         state,
-    } = Operation::load(&dir, name)?;
+    } = Operation::parse(&dir, read(&dir.join("requests").join(name), InvalidInput)?)?;
     let plan = state.join("prepared.json");
     let started = present(&state.join("intent.json"))?;
     if send && started {
         let Prepared {
             delivery,
             fingerprint,
-        } = Prepared::load(&plan, &operation_id)?;
+        } = Prepared::parse(&read(&plan, Held)?, &operation_id)?;
         let outcome = if let Some(id) = delivery.queue_id.as_deref() {
             queue::publish_or_reconcile(&root, name, &state, id, &fingerprint, clock)?
         } else {

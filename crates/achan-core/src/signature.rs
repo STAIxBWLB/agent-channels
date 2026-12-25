@@ -148,9 +148,44 @@ fn queue_arguments(identity: &str, signature: &[u8]) -> Result<(), RequestError>
     Ok(())
 }
 
+/// `queue_trust` for a diagnostic command, which also proves that OpenSSH can
+/// parse the revocation list. Its verdict on a real signature cannot tell a
+/// malformed list from a revoked key.
+pub(crate) fn inspect_trust(
+    allowed_signers: &Path,
+    revoked: &Path,
+) -> Result<(Vec<u8>, Vec<u8>), RequestError> {
+    // A signature over no bytes by a discarded key, which no trust file names.
+    const NAMESPACE: &str = "achan-revocation-probe";
+    const SIGNER: &[u8] =
+        b"probe ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKfFiD/sSdwaaD3x3dQuPkbvJ9rLyVyv+rA0PL8DIXZh\n";
+    const SIGNATURE: &[u8] = b"-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgp8WIP+xJ3BpoPfHd1C4+Ru8n2s
+vJXK/6sDQ8vwMhdmEAAAAWYWNoYW4tcmV2b2NhdGlvbi1wcm9iZQAAAAAAAAAGc2hhNTEy
+AAAAUwAAAAtzc2gtZWQyNTUxOQAAAEBeY0lvaYvrghr/OCRh2VKmCqXPqW6wq9EMOnOgmo
+kKSUqMMpEju6VTwg5wQkY5IShYU7aBfD078HIXKGkfnjcG
+-----END SSH SIGNATURE-----
+";
+    let trust = queue_trust(allowed_signers, revoked)?;
+    verify_with(
+        NAMESPACE,
+        "probe",
+        Input::Piped(SIGNER),
+        Some(revoked),
+        Input::Piped(SIGNATURE),
+        b"",
+    )
+    .map_err(|e| match e {
+        Unauthorized | Edited => Configuration,
+        other => other,
+    })?;
+    Ok(trust)
+}
+
 /// The checks of `verify_queue` for a diagnostic command, which writes no file.
-/// OpenSSH reads the trust files in place, so a change to them during the check
-/// yields no answer. Use `verify_queue` wherever the answer permits an action.
+/// OpenSSH reads the trust files in place, so the caller must compare them with
+/// `inspect_trust` afterwards. Use `verify_queue` wherever the answer permits an
+/// action.
 pub(crate) fn inspect_queue(
     namespace: &str,
     identity: &str,
@@ -160,38 +195,14 @@ pub(crate) fn inspect_queue(
     bytes: &[u8],
 ) -> Result<(), RequestError> {
     queue_arguments(identity, signature)?;
-    let trust = queue_trust(allowed_signers, revoked)?;
-    let check = |deny: Option<&Path>| {
-        verify_with(
-            namespace,
-            identity,
-            allowed_signers,
-            deny,
-            Signature::Piped(signature),
-            bytes,
-        )
-    };
-    let mut verdict = check(Some(revoked));
-    // OpenSSH reports a malformed text list like a revoked key. Such a list is
-    // at fault when the signature passes without it and it never names the key.
-    // ponytail: a malformed binary KRL still counts as a revocation. Check it
-    // with `ssh-keygen -Q` if operators start to use KRL files.
-    if verdict == Err(Unauthorized) && !trust.1.starts_with(b"SSHKRL\n\0") {
-        let signers = String::from_utf8_lossy(&trust.0);
-        let key = signers
-            .lines()
-            .map(|line| line.split_ascii_whitespace().collect::<Vec<_>>())
-            .find(|fields| fields.first() == Some(&identity))
-            .and_then(|fields| fields.get(2).copied())
-            .ok_or(Configuration)?;
-        if !String::from_utf8_lossy(&trust.1).contains(key) && check(None).is_ok() {
-            verdict = Err(Configuration);
-        }
-    }
-    if queue_trust(allowed_signers, revoked)? != trust {
-        return Err(Io);
-    }
-    verdict
+    verify_with(
+        namespace,
+        identity,
+        Input::Stored(allowed_signers),
+        Some(revoked),
+        Input::Piped(signature),
+        bytes,
+    )
 }
 
 pub(crate) fn verify_queue(
@@ -228,52 +239,59 @@ fn verify_snapshot(
     verify_with(
         namespace,
         identity,
-        allowed_signers,
+        Input::Stored(allowed_signers),
         revoked,
-        Signature::Copied(copy.path()),
+        Input::Stored(copy.path()),
         bytes,
     )
 }
 
 #[derive(Clone, Copy)]
-enum Signature<'a> {
-    Copied(&'a Path),
-    /// Handed to OpenSSH through a pipe on its unused standard output.
+enum Input<'a> {
+    Stored(&'a Path),
+    /// Handed to OpenSSH through a pipe on an unused output descriptor.
     Piped(&'a [u8]),
 }
 
 fn verify_with(
     namespace: &str,
     identity: &str,
-    allowed_signers: &Path,
+    allowed_signers: Input<'_>,
     revoked: Option<&Path>,
-    signature: Signature<'_>,
+    signature: Input<'_>,
     bytes: &[u8],
 ) -> Result<(), RequestError> {
-    let pipe = Path::new("/dev/fd/1");
-    if matches!(signature, Signature::Piped(_)) && !pipe.parent().is_some_and(Path::exists) {
+    let piped = |input: &Input| matches!(input, Input::Piped(_));
+    if (piped(&signature) || piped(&allowed_signers)) && !Path::new("/dev/fd").exists() {
         return Err(VerifierUnavailable);
     }
     let run = |mode: &str| -> Result<bool, RequestError> {
         let mut command = keygen();
+        let mut feeds = Vec::new();
         command.args(["-Y", mode, "-n", namespace, "-s"]);
-        let feed = match signature {
-            Signature::Copied(path) => {
+        match signature {
+            Input::Stored(path) => {
                 command.arg(path);
-                None
             }
-            Signature::Piped(data) => {
+            Input::Piped(data) => {
                 let (reader, writer) = std::io::pipe().map_err(|_| Io)?;
-                command.arg(pipe).stdout(reader);
-                Some((writer, data))
+                command.arg("/dev/fd/1").stdout(reader);
+                feeds.push((writer, data));
             }
-        };
+        }
         if mode == "verify" {
-            command
-                .arg("-f")
-                .arg(allowed_signers)
-                .arg("-I")
-                .arg(identity);
+            command.arg("-f");
+            match allowed_signers {
+                Input::Stored(path) => {
+                    command.arg(path);
+                }
+                Input::Piped(data) => {
+                    let (reader, writer) = std::io::pipe().map_err(|_| Io)?;
+                    command.arg("/dev/fd/2").stderr(reader);
+                    feeds.push((writer, data));
+                }
+            }
+            command.arg("-I").arg(identity);
             if let Some(path) = revoked {
                 command.arg("-r").arg(path);
             }
@@ -282,10 +300,13 @@ fn verify_with(
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|_| VerifierUnavailable)?;
-        // Close our copy of the pipe's read end, then the write end, so that
+        // Close our copies of the read ends, then each write end, so that
         // neither side can wait for the other.
         drop(command);
-        let fed = feed.is_none_or(|(mut writer, data)| writer.write_all(data).is_ok());
+        let mut fed = true;
+        for (mut writer, data) in feeds {
+            fed &= writer.write_all(data).is_ok();
+        }
         let written = child.stdin.take().unwrap().write_all(bytes);
         let status = child.wait().map_err(|_| VerifierUnavailable)?;
         Ok(status.success() && fed && written.is_ok())

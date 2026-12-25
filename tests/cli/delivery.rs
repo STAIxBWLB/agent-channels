@@ -885,9 +885,15 @@ fn settlement(f: &Fixture, code: i32) -> Value {
 }
 
 /// Inspect twice, require identical answers and no change anywhere in the workspace.
-/// No temporary directory exists, so an attempt to use one fails.
 fn inspect(f: &Fixture, file: &str, code: i32) -> Value {
     let before = snapshot(f.work.path());
+    let reply = inspect_twice(f, file, code);
+    assert_eq!(snapshot(f.work.path()), before, "inspection wrote a file");
+    reply
+}
+
+/// No temporary directory exists, so an attempt to use one fails.
+fn inspect_twice(f: &Fixture, file: &str, code: i32) -> Value {
     let query = || {
         let mut command = f.command("settlement", file);
         command.env("TMPDIR", f.keys.path().join("absent"));
@@ -895,7 +901,6 @@ fn inspect(f: &Fixture, file: &str, code: i32) -> Value {
     };
     let reply = query();
     assert_eq!(query(), reply);
-    assert_eq!(snapshot(f.work.path()), before, "inspection wrote a file");
     let text = reply.to_string();
     for private in [BODY, "fixture", f.work.path().to_str().unwrap()] {
         assert!(!text.contains(private), "private output");
@@ -915,7 +920,10 @@ fn settled(f: &Fixture, intent: &str, evidence: &str, outcome: Value) {
 
 /// Require a failed query, which says nothing about the delivery.
 fn failed(f: &Fixture, query: &str) {
-    let reply = settlement(f, 1);
+    no_verdict(&settlement(f, 1), query);
+}
+
+fn no_verdict(reply: &Value, query: &str) {
     assert_eq!(reply["query"], query);
     for field in ["intent", "evidence", "outcome", "fingerprint"] {
         assert!(reply.get(field).is_none(), "{field}");
@@ -924,26 +932,69 @@ fn failed(f: &Fixture, query: &str) {
 
 /// Broken local trust is not a verdict on the evidence, present or not.
 fn broken_trust(f: &Fixture) {
+    let operator = f.work.path().join("operator");
     for file in ["queue_signers", "queue_revoked"] {
-        let path = f.work.path().join("operator").join(file);
+        let path = operator.join(file);
         let saved = fs::read(&path).unwrap();
         fs::remove_file(&path).unwrap();
         failed(f, "invalid_configuration");
         fs::write(path, saved).unwrap();
     }
+    // OpenSSH cannot parse these lists, whatever they say about the relay key.
+    let revoked = operator.join("queue_revoked");
+    let saved = fs::read(&revoked).unwrap();
+    let relay = fs::read_to_string(f.keys.path().join("result.pub")).unwrap();
+    for list in [
+        "not a key\n".to_owned(),
+        format!("# {relay}not a key\n"),
+        format!("{relay}not a key\n"),
+        "SSHKRL\n\0truncated".to_owned(),
+    ] {
+        fs::write(&revoked, list).unwrap();
+        failed(f, "invalid_configuration");
+    }
+    fs::write(revoked, saved).unwrap();
 }
 
-#[cfg(unix)]
+/// An entry that cannot be read is not a verdict on the record it stands for.
 fn unreadable(f: &Fixture, path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = |bits| fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
-    // The snapshot reads every file, so compare the answers alone here.
-    mode(0o000);
-    // Root reads the file anyway.
-    if fs::read(path).is_err() {
-        assert_eq!(f.run("settlement", 1)["query"], "unavailable", "{path:?}");
+    let aside = f.keys.path().join("aside");
+    fs::rename(path, &aside).unwrap();
+    fs::create_dir(path).unwrap();
+    failed(f, "unavailable");
+    fs::remove_dir(path).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&aside, path).unwrap();
+        failed(f, "unavailable");
+        fs::remove_file(path).unwrap();
     }
-    mode(0o600);
+    fs::rename(&aside, path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |bits| fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+        let before = snapshot(f.work.path());
+        mode(0o000);
+        // Root reads the file anyway.
+        let reply = fs::read(path).is_err().then(|| inspect_twice(f, FILE, 1));
+        mode(0o600);
+        assert_eq!(snapshot(f.work.path()), before, "inspection wrote a file");
+        if let Some(reply) = reply {
+            no_verdict(&reply, "unavailable");
+        }
+    }
+}
+
+/// A linked directory is not followed, even to intact records.
+#[cfg(unix)]
+fn linked(f: &Fixture, dir: &Path) {
+    let aside = f.keys.path().join("aside");
+    fs::rename(dir, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, dir).unwrap();
+    failed(f, "unavailable");
+    fs::remove_file(dir).unwrap();
+    fs::rename(&aside, dir).unwrap();
 }
 
 fn completion(f: &Fixture, value: &Value, key: &str) -> Vec<u8> {
@@ -979,6 +1030,7 @@ fn settlement_separates_query_evidence_and_outcome_without_writing() {
     assert_eq!(f.run("send", 1)["reason"], "pending");
     settled(&f, "stored", "missing", Value::Null);
     broken_trust(&f);
+    settled(&f, "stored", "missing", Value::Null);
 
     let plan: Value =
         serde_json::from_slice(&fs::read(f.state().join("prepared.json")).unwrap()).unwrap();
@@ -1021,11 +1073,8 @@ fn settlement_separates_query_evidence_and_outcome_without_writing() {
 
     broken_trust(&f);
     let operator = f.work.path().join("operator");
-    // Only a revoked relay key speaks against the evidence. A list that
-    // OpenSSH cannot parse is a local fault, and other keys do not matter.
+    // Only a revoked relay key speaks against the evidence.
     let revoked = operator.join("queue_revoked");
-    fs::write(&revoked, "not a key\n").unwrap();
-    failed(&f, "invalid_configuration");
     fs::copy(f.keys.path().join("owner.pub"), &revoked).unwrap();
     settled(&f, "stored", "valid", json!("confirmed"));
     fs::write(&revoked, b"").unwrap();
@@ -1041,8 +1090,12 @@ fn settlement_separates_query_evidence_and_outcome_without_writing() {
     }
     fs::rename(&moved, &results).unwrap();
     #[cfg(unix)]
+    for dir in [results.clone(), f.path("requests"), f.state()] {
+        linked(&f, &dir);
+    }
     for path in [
         packet.clone(),
+        f.path("requests").join(FILE),
         f.state().join("prepared.json"),
         f.state().join("intent.json"),
     ] {
@@ -1055,12 +1108,15 @@ fn settlement_separates_query_evidence_and_outcome_without_writing() {
     settled(&f, "stored", "valid", json!("confirmed"));
     let receipt = f.state().join("receipt.json");
     let original = fs::read(&receipt).unwrap();
-    #[cfg(unix)]
     unreadable(&f, &receipt);
     // The bus cannot override a damaged local receipt.
     fs::write(&packet, &original).unwrap();
-    fs::write(&receipt, b"{}").unwrap();
-    settled(&f, "stored", "invalid", Value::Null);
+    let mut oversized = original.clone();
+    oversized.resize(1024 * 1024 + 1, b' ');
+    for bytes in [b"{}".to_vec(), vec![], oversized] {
+        fs::write(&receipt, bytes).unwrap();
+        settled(&f, "stored", "invalid", Value::Null);
+    }
     fs::write(&receipt, original).unwrap();
     fs::copy(
         f.keys.path().join("result.pub"),
@@ -1100,6 +1156,7 @@ fn settlement_never_confirms_unsigned_simulations_or_damaged_plans() {
                 fs::write(&path, bytes).unwrap();
                 settled(&f, "stored", "invalid", Value::Null);
             }
+            unreadable(&f, &path);
             match saved {
                 Some(bytes) => fs::write(&path, bytes).unwrap(),
                 None => fs::remove_file(&path).unwrap(),
