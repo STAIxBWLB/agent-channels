@@ -180,6 +180,21 @@ rows in a single pass or damaged committed bytes block publication.
 An explicit stage still deduplicates by native identity, so staging a
 different version neither replaces the first intake nor creates a second.
 
+A staged mail message is also compared with the keys another collector may
+have recorded for it, in receipts, pending items and settled items:
+
+| Recorded key | Compared with |
+| --- | --- |
+| `gws:`, `mso:`, `message-id:` or `msgid:` + Message-ID | the Message-ID, without brackets, white space or case, from either mailbox |
+| `gws:` or `mso:` + native ID | the exact native ID in that mailbox |
+| `gmail:` + native ID | the exact Gmail ID |
+| `gmail-thread:` + thread ID | the Gmail thread, which only holds the message |
+
+Any message key makes the stage report `replayed` and writes nothing. A
+thread key alone, or a message key only in a status row, stops the stage with
+`conflict`. An attachment staged on its own carries no Message-ID and is not
+compared with these keys.
+
 ### Receipt history and recovery
 
 Small checkpoints retain the original format. When a scope exceeds
