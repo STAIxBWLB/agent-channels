@@ -3911,18 +3911,21 @@ fn gate_lets_an_entry_leave_only_by_the_rule_of_its_list() {
 }
 
 /// Two recorded retries can change places. Both left a full list, by a
-/// success or by a cut, and then failed again in the other order.
+/// success or by a cut, and then failed again in the other order. A list that
+/// was full before can even end with the same entries and nothing else changed.
 #[test]
 fn gate_accepts_retries_that_failed_again_in_another_order() {
-    use crate::messages::{Row, normalize, record};
+    use crate::messages::{Row, WINDOW, normalize, record};
     let config = Runtime::parse(Some(RUNTIME.to_vec())).unwrap();
-    let row = |text: &str, day: u32| -> Row {
-        serde_json::from_value(json!({"sender":"fixture-source","text":text,
-            "sent_at":format!("2026-01-{day}T11:40:00+09:00")}))
-        .unwrap()
-    };
+    // Each step is one cycle, with no more messages than a cycle takes.
     let step = |state: &mut Progress, day: u32, texts: &[String], success: bool| {
-        let rows: Vec<_> = texts.iter().map(|text| row(text, day)).collect();
+        assert!(texts.len() <= WINDOW);
+        let row = |text: &String| -> Row {
+            serde_json::from_value(json!({"sender":"fixture-source","text":text,
+                "sent_at":format!("2026-01-{day}T11:40:00+09:00")}))
+            .unwrap()
+        };
+        let rows: Vec<_> = texts.iter().map(row).collect();
         let now = format!("2026-01-{day}T11:45:00+09:00");
         let dedupe = &mut state.dedupe;
         let scan = normalize("Fixture A", "alpha", &now, &rows, dedupe, None).unwrap();
@@ -3930,31 +3933,44 @@ fn gate_accepts_retries_that_failed_again_in_another_order() {
         for event in &scan.events {
             record(dedupe, "Fixture A", event, success).unwrap();
         }
+        state.health.cycles += 1;
     };
-    let (a, b) = (["a".to_owned()], ["b".to_owned()]);
-    for turned_over in [true, false] {
+    let texts =
+        |name: &str, n: usize| -> Vec<String> { (0..n).map(|i| format!("{name} {i}")).collect() };
+    for (recorded, turned_over) in [(2, true), (2, false), (HISTORY, false)] {
         let mut state = Progress::default();
-        state.health.cycles = 1;
-        step(&mut state, 10, &b, false);
-        step(&mut state, 10, &a, false);
-        let before = state.dedupe.retry["Fixture A"].clone();
-        let recorded = evidence(&state, None, &config);
+        let old = texts("old", recorded);
+        for part in old.chunks(WINDOW) {
+            step(&mut state, 10, part, false);
+        }
+        let retries = |state: &Progress| state.dedupe.retry["Fixture A"].clone();
+        let (before, first) = (retries(&state), evidence(&state, None, &config));
+        assert_eq!(before.len(), recorded);
+        let (last, rest) = old.split_last().unwrap();
+        let (previous, rest) = rest.split_last().unwrap();
         if turned_over {
-            step(&mut state, 10, &b, true);
+            step(&mut state, 10, std::slice::from_ref(previous), true);
         }
-        for part in 0..2 {
-            let more: Vec<_> = (0..100).map(|n| format!("more {part} {n}")).collect();
-            step(&mut state, 10, &more, turned_over);
+        for part in texts("more", HISTORY).chunks(WINDOW) {
+            step(&mut state, 10, part, turned_over);
         }
+        // The recorded messages come again, and fail again.
+        let mut again = rest.to_vec();
         if !turned_over {
-            step(&mut state, 11, &a, false);
+            again.push(last.clone());
         }
-        step(&mut state, 11, &b, false);
-        state.health.cycles = 2;
-        let after = &state.dedupe.retry["Fixture A"];
+        again.push(previous.clone());
+        for part in again.chunks(WINDOW) {
+            step(&mut state, 11, part, false);
+        }
+        let after = retries(&state);
         assert_eq!(after[..2], [before[1].clone(), before[0].clone()]);
+        if recorded == HISTORY {
+            assert_eq!(after[2..], before[2..]);
+            assert!(state.dedupe.rings.is_empty());
+        }
         let found = evidence(&state, None, &config);
-        assert!(recorded.reached(&found), "{turned_over}");
+        assert!(first.reached(&found), "{recorded} {turned_over}");
     }
 }
 
