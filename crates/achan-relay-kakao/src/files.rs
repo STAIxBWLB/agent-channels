@@ -301,9 +301,9 @@ pub(crate) fn only_moved_by(
     pending
         && after.completed.iter().all(confirmed)
         && (announced || after.publishing == before.publishing)
-        // Only a confirmed row moves the manifest.
-        && (after.manifest_sha == before.manifest_sha
-            || after.completed.len() > before.completed.len())
+        // Only a confirmed row moves the manifest, and it always does.
+        && (after.manifest_sha != before.manifest_sha)
+            == (after.completed.len() > before.completed.len())
 }
 
 pub(crate) fn import(

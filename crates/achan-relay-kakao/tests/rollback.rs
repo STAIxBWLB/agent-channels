@@ -3396,8 +3396,9 @@ fn pinned() -> Rehearsal {
     pinned_with(&files[0])
 }
 
-fn pinned_with(file: &Value) -> Rehearsal {
-    let (mut r, _) = Command::Collect.story();
+/// Before that run. Its clock runs out after the batch is saved.
+fn unpinned_with(file: &Value) -> Rehearsal {
+    let (r, _) = Command::Collect.story();
     let mut envelope = get(&r.path(MESSAGE));
     envelope["message"]["attachments"] = json!([{"type":"file","name":"sample.txt","path":null}]);
     set(&r.path(MESSAGE), &envelope);
@@ -3412,10 +3413,64 @@ fn pinned_with(file: &Value) -> Rehearsal {
     // The clock runs out after the batch is saved, before it is published.
     tick["checks_ms"] = json!([at, at, at, at, at, at + 5000]);
     set(&r.path(SETTINGS), &doc);
+    r
+}
+
+fn pinned_with(file: &Value) -> Rehearsal {
+    let mut r = unpinned_with(file);
     assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Expired));
     let (_, state) = loaded(&r.path("relay"));
     assert!(state.pending.is_some() && state.file_ledger);
     assert_eq!(r.preview().phase, Phase::Active);
+    r
+}
+
+/// The clock of one tick runs out after `n` checks.
+fn expire_after(r: &Rehearsal, tick: usize, n: usize) {
+    let at = get(&r.path(SETTINGS))["ticks"][tick]["at_ms"]
+        .as_u64()
+        .unwrap();
+    let checks = [vec![at; n], vec![at + 5000]].concat();
+    r.edit(SETTINGS, &format!("/ticks/{tick}/checks_ms"), json!(checks));
+}
+
+/// An earlier batch left an open Save, and the pinned one confirms it.
+fn pinned_confirm() -> Rehearsal {
+    let files: Value = serde_json::from_slice(FILES).unwrap();
+    let mut r = pinned_with(&files[0]);
+    r.edit(SETTINGS, "/ticks/1/checks_ms", json!([]));
+    assert_eq!(collect(&r.root, &mut r.manager).unwrap().pending_files, 1);
+    r.add_tick(11);
+    r.edit(SETTINGS, "/ticks/2/scans/0/files", json!([files[1]]));
+    let start = tree(&r.root);
+    for n in 1.. {
+        r.rewind(&start);
+        expire_after(&r, 2, n);
+        assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Expired));
+        if loaded(&r.path("relay")).1.pending.is_some() {
+            break;
+        }
+    }
+    r
+}
+
+fn ledger(r: &Rehearsal) -> Value {
+    files::export(&fs::read(r.path(LEDGER)).unwrap()).unwrap()
+}
+
+/// The pinned batch has claimed its Save, and the record knows that.
+fn pinned_open() -> Rehearsal {
+    let mut r = pinned();
+    let start = tree(&r.root);
+    for n in 1.. {
+        r.rewind(&start);
+        expire_after(&r, 1, n);
+        assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Expired));
+        if ledger(&r)["pending"].as_object().unwrap().len() == 1 {
+            break;
+        }
+    }
+    assert!(loaded(&r.path("relay")).1.pending.is_some());
     r
 }
 
@@ -3489,6 +3544,8 @@ fn gate_lets_only_the_pinned_saves_move_on() {
         }
         for (key, proof) in completed {
             value["completed"][key] = json!(proof);
+            // Every confirmed row moves the manifest.
+            value["manifest_sha"] = json!("e".repeat(64));
         }
         value
     };
@@ -3555,6 +3612,12 @@ fn gate_lets_only_the_pinned_saves_move_on() {
             true,
         ),
         ("stopped again", &earlier, open.clone(), true),
+        (
+            "confirmed without a row",
+            &open,
+            change(&done, &[("/manifest_sha", Value::Null)]),
+            false,
+        ),
         ("manifest alone", &open, change(&open, &[manifest]), false),
         (
             "another Save announced",
@@ -3600,46 +3663,83 @@ fn gate_lets_only_the_pinned_saves_move_on() {
 
 #[test]
 fn gate_holds_for_a_changed_ledger_or_manifest_of_a_pinned_batch() {
-    let announced = |r: &Rehearsal, sha: Value| {
-        let mut claims = files::export(&fs::read(r.path(LEDGER)).unwrap()).unwrap();
-        claims["manifest_sha"] = sha;
-        fs::write(r.path(LEDGER), files::sealed(&claims).unwrap()).unwrap();
-    };
-    for (reason, during) in [
-        ("forward_state", true),
-        ("forward_state", false),
-        ("file_evidence", true),
-        ("file_evidence", false),
+    let sha = json!("c".repeat(64));
+    // The last case changes the published manifest instead of the ledger.
+    for (field, value) in [
+        ("manifest_sha", sha.clone()),
+        ("publishing", json!(["d".repeat(64), sha])),
+        ("slug", json!("beta")),
+        ("stopped_at", json!(FIRST)),
+        ("manifest", Value::Null),
     ] {
-        let mut r = pinned();
-        let other = Rehearsal {
-            _dir: tempfile::tempdir().unwrap(),
-            root: r.root.clone(),
-            manager: FakeManager::open(&r.root).unwrap(),
-        };
-        let damage = || {
-            if reason == "forward_state" {
-                announced(&other, json!("c".repeat(64)));
+        for during in [true, false] {
+            let mut r = pinned_open();
+            let before = json!(r.record().unwrap());
+            let saved = PROGRESS_FILES.map(|path| fs::read(r.path(path)).unwrap());
+            let (mut claims, value) = (ledger(&r), value.clone());
+            let paths = PROGRESS_FILES.map(|path| r.path(path));
+            let manifest = r.path(MANIFEST);
+            let damage = move || {
+                if field == "manifest" {
+                    fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+                    fs::write(&manifest, b"{}\n").unwrap();
+                    return;
+                }
+                if matches!(field, "slug" | "stopped_at") {
+                    let open = claims["pending"].as_object_mut().unwrap();
+                    open.values_mut().next().unwrap()[field] = value;
+                } else {
+                    claims[field] = value;
+                }
+                // The same batch and counters as in the record.
+                fs::write(&paths[0], &saved[0]).unwrap();
+                fs::write(&paths[1], files::sealed(&claims).unwrap()).unwrap();
+            };
+            let mut damage = Some(damage);
+            if !during {
+                damage.take().unwrap()();
+            }
+            let result = collect_checked(&r.root, &mut r.manager, &mut |step| {
+                if step == "ran" && during {
+                    damage.take().unwrap()();
+                }
+                Ok(())
+            });
+            assert!(result.is_err(), "{field} {during}");
+            assert_eq!(r.preview().phase, Phase::Held, "{field} {during}");
+            r.blocked(if field == "manifest" {
+                "file_evidence"
             } else {
-                fs::create_dir_all(other.path("relay/bus/media")).unwrap();
-                fs::write(other.path(MANIFEST), b"{}\n").unwrap();
+                "forward_state"
+            });
+            for role in [Role::Legacy, Role::Achan] {
+                assert!(r.manager.status(role).unwrap().quiet(), "{field} {during}");
             }
-        };
-        if !during {
-            damage();
+            assert_eq!(json!(r.record().unwrap()), before, "{field} {during}");
         }
-        let result = collect_checked(&r.root, &mut r.manager, &mut |step| {
-            if step == "ran" && during {
-                damage();
-            }
-            Ok(())
-        });
-        assert!(result.is_err(), "{reason} {during}");
-        assert_eq!(r.preview().phase, Phase::Held, "{reason} {during}");
-        r.blocked(reason);
-        for role in [Role::Legacy, Role::Achan] {
-            assert!(r.manager.status(role).unwrap().quiet(), "{reason} {during}");
+    }
+}
+
+/// The record has no batch yet, so the pinned one is newer.
+#[test]
+fn gate_holds_for_a_changed_manifest_under_a_newer_pinned_batch() {
+    let files: Value = serde_json::from_slice(FILES).unwrap();
+    let mut r = unpinned_with(&files[0]);
+    let manifest = r.path(MANIFEST);
+    let result = collect_checked(&r.root, &mut r.manager, &mut |step| {
+        if step == "ran" {
+            fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+            fs::write(&manifest, b"{}\n").unwrap();
         }
+        Ok(())
+    });
+    assert_eq!(result.err(), Some(Error::Expired));
+    assert!(loaded(&r.path("relay")).1.pending.is_some());
+    assert_eq!(r.preview().phase, Phase::Held);
+    r.blocked("file_evidence");
+    assert!(r.record().unwrap().batch.is_none());
+    for role in [Role::Legacy, Role::Achan] {
+        assert!(r.manager.status(role).unwrap().quiet());
     }
 }
 
@@ -3650,29 +3750,45 @@ fn gate_never_holds_for_a_recovery_that_failed_again() {
     let files: Value = serde_json::from_slice(FILES).unwrap();
     let mut confirmed = files[1].clone();
     confirmed["operation"] = json!("save");
-    for file in [&files[0], &confirmed] {
-        let mut r = pinned_with(file);
+    // Open Saves, an announced row, a published row and confirmed Saves.
+    let row = [
+        (1, false, false, 0),
+        (1, true, false, 0),
+        (1, true, true, 0),
+        (0, false, true, 1),
+    ];
+    for (name, mut r, tick, expected) in [
+        ("unconfirmed", pinned_with(&files[0]), 1, &row[..1]),
+        ("confirmed", pinned_with(&confirmed), 1, &row[..]),
+        ("older Save confirmed", pinned_confirm(), 2, &row[..]),
+    ] {
         let start = tree(&r.root);
-        let first = fs::read(r.path(LEDGER)).unwrap();
-        let at = get(&r.path(SETTINGS))["ticks"][1]["at_ms"]
-            .as_u64()
-            .unwrap();
-        let (mut failed, mut moved) = (0, 0);
+        let mut states = BTreeSet::new();
         for n in 1.. {
             r.rewind(&start);
-            let checks = [vec![at; n], vec![at + 5000]].concat();
-            r.edit(SETTINGS, "/ticks/1/checks_ms", json!(checks));
+            expire_after(&r, tick, n);
             if collect(&r.root, &mut r.manager).is_ok() {
                 break;
             }
-            failed += 1;
-            assert_eq!(r.preview().phase, Phase::Active, "{n}: {:?}", r.preview());
-            moved += usize::from(fs::read(r.path(LEDGER)).unwrap() != first);
-            r.edit(SETTINGS, "/ticks/1/checks_ms", json!([]));
+            assert_eq!(r.preview().phase, Phase::Active, "{name} {n}");
+            if loaded(&r.path("relay")).1.pending.is_some() {
+                let claims = ledger(&r);
+                let count = |list: &str| claims[list].as_object().unwrap().len();
+                states.insert((
+                    count("pending"),
+                    !claims["publishing"].is_null(),
+                    r.path(MANIFEST).exists(),
+                    count("completed"),
+                ));
+            }
+            r.edit(SETTINGS, &format!("/ticks/{tick}/checks_ms"), json!([]));
             collect(&r.root, &mut r.manager).unwrap();
+            assert!(loaded(&r.path("relay")).1.pending.is_none(), "{name} {n}");
         }
-        // The clock ran out before and after the ledger moved.
-        assert!(moved > 0 && moved < failed, "{moved} of {failed}");
+        // The clock ran out after each write of the ledger and the manifest.
+        for state in expected {
+            assert!(states.contains(state), "{name}: {state:?} of {states:?}");
+        }
     }
 }
 
