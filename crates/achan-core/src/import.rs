@@ -2,7 +2,7 @@ use crate::{
     Error, Ledger, Manifest, Result, Workspace,
     workspace::{check_path, single},
 };
-use chrono::Local;
+use chrono::{DateTime, Local};
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -139,6 +139,7 @@ impl<'a> Candidate<'a> {
         input: &Bundle<'a>,
         provider: &'a str,
         template: &str,
+        now: &DateTime<Local>,
     ) -> Result<(Self, Box<dyn Read + 'a>)> {
         // Reuse the opened file for ordinary drops. A bounded recording
         // goes straight to the locked writer without a plaintext input file.
@@ -159,7 +160,6 @@ impl<'a> Candidate<'a> {
             Some(id) => format!("{provider}:{id}"),
             None => digest_key.clone(),
         };
-        let now = Local::now();
         let id = template
             .replace("{date}", &now.format("%y%m%d").to_string())
             .replace("{channel}", input.channel)
@@ -307,9 +307,12 @@ impl Workspace {
         {
             return Err(Error::Input);
         }
+        // One time for both reads, so midnight cannot change the item ID.
+        let now = Local::now();
         let read = || -> Result<_> {
             let (receipts, _, items) = self.read(false)?;
-            let (candidate, reader) = Candidate::read(&input, &channel.provider, &self.template)?;
+            let (candidate, reader) =
+                Candidate::read(&input, &channel.provider, &self.template, &now)?;
             let pending = items.iter().find(|item| candidate.matches_item(item));
             if receipts
                 .rows()
@@ -361,13 +364,18 @@ impl Workspace {
             // Legacy intake rows may lack a dedupe key. The one pending item
             // they record needs no terminal lookup either.
             let mut found = items.iter().filter(|item| candidate.matches_item(item));
-            if let (Some(item), None) = (found.next(), found.next())
-                && item.field("status") == "pending"
-                && receipts.rows().iter().any(|row| {
-                    row["item_id"] == item.field("id")
-                        && matches!(row["event"].as_str(), Some("intake" | "ingest"))
-                })
-            {
+            let pending = match (found.next(), found.next()) {
+                (Some(item), None) => {
+                    item.field("status") == "pending"
+                        && receipts.rows().iter().any(|row| {
+                            row["item_id"] == item.field("id")
+                                && matches!(row["event"].as_str(), Some("intake" | "ingest"))
+                        })
+                }
+                (None, _) => items.iter().any(|item| carried(candidate, item.data())),
+                _ => false,
+            };
+            if pending {
                 return Ok(true);
             }
             self.settled(&candidate.id, |doc| {
@@ -408,9 +416,6 @@ impl Workspace {
             sync_dir(&self.pending)?;
             (item, Outcome::Recovered)
         } else {
-            if items.iter().any(|item| carried(&candidate, item.data())) {
-                return Ok(Outcome::Duplicate);
-            }
             if !single(id)
                 || self.pending.join(id).try_exists()?
                 || receipts.rows().iter().any(|row| row["item_id"] == id)

@@ -636,16 +636,29 @@ fn held_pending(ws: &Workspace, error: &Error) -> Option<serde_json::Value> {
     (counts.held > 0).then(|| json!(counts))
 }
 
-// The one item that blocks every import, relative to the inbox.
-fn terminal_path(error: &Error) -> Option<String> {
-    match error {
-        Error::Terminal { path, .. } => Some(path.clone()),
-        _ => None,
+// What stops the settled items from being read, and so every new import. The
+// path is relative to the inbox. A plain file error has none.
+fn terminal_report(error: &Error) -> serde_json::Value {
+    let mut value = json!({"error":reason(error.clone())});
+    if let Error::Terminal { path, .. } = error {
+        value["path"] = json!(path);
     }
+    value
 }
 
-// The receipt report names no item. The plain doctor does.
-const BLOCKED: &str = "cannot read a settled item, run achan doctor to see which one";
+// The receipt report names no channel, item or path. The plain doctor does.
+fn redacted(error: Error) -> String {
+    match error {
+        Error::DropPath { .. } | Error::NonAsciiPath(_) => {
+            "invalid workspace configuration, check inbox settings".to_owned()
+        }
+        Error::DropPathIo { .. } => reason(Error::Io),
+        Error::Terminal { .. } => {
+            "cannot read a settled item, run achan doctor to see which one".to_owned()
+        }
+        e => reason(e),
+    }
+}
 
 fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
     let scan = read_workspace(root).and_then(|ws| {
@@ -660,8 +673,8 @@ fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
         let mut result = json!({"receipts":counts});
         // The first problem must not hide an item that blocks its repair.
         let terminal = ws.check_terminal().err();
-        if matches!(terminal, Some(Error::Terminal { .. })) {
-            result["terminal"] = json!({"error":BLOCKED});
+        if let Some(error) = &terminal {
+            result["terminal"] = json!({"error":redacted(error.clone())});
         }
         if let Some(pending) = error.as_ref().and_then(|e| held_pending(&ws, e)) {
             result["pending"] = pending;
@@ -672,16 +685,7 @@ fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
     let failed = error.is_some();
     result["ok"] = (!failed).into();
     if let Some(error) = error {
-        // Redact only errors whose normal guidance names a channel or path.
-        let message = match error {
-            Error::DropPath { .. } | Error::NonAsciiPath(_) => {
-                "invalid workspace configuration, check inbox settings".to_owned()
-            }
-            Error::DropPathIo { .. } => reason(Error::Io),
-            Error::Terminal { .. } => BLOCKED.to_owned(),
-            e => reason(e),
-        };
-        result["error"] = message.into();
+        result["error"] = redacted(error).into();
     }
     (result, failed)
 }
@@ -937,13 +941,12 @@ fn main() -> ExitCode {
             let outcome = match workspace().and_then(|ws| ws.import(input)) {
                 Ok(outcome) => outcome,
                 Err(e) => {
-                    let terminal = terminal_path(&e);
-                    let message = reason(e);
+                    let message = reason(e.clone());
                     diagnostic(Some(&args), &message);
-                    if let (true, Some(path)) = (args.json, terminal) {
+                    if args.json && matches!(e, Error::Terminal { .. }) {
                         println!(
                             "{}",
-                            json!({"ok":false, "error":message, "terminal":{"path":path}})
+                            json!({"ok":false, "error":message, "terminal":terminal_report(&e)})
                         );
                     }
                     return ExitCode::FAILURE;
@@ -1029,13 +1032,12 @@ fn main() -> ExitCode {
                 let counts = ws
                     .inspect()
                     .inspect_err(|error| held = held_pending(&ws, error));
-                match if doctor { ws.check_terminal() } else { Ok(()) } {
-                    Err(error) if counts.is_ok() => Err(error),
-                    // Name it too. It refuses the replay a held item needs.
-                    checked => {
-                        blocked = checked.err();
-                        counts
-                    }
+                if doctor {
+                    blocked = ws.check_terminal().err();
+                }
+                match &blocked {
+                    Some(error) if counts.is_ok() => Err(error.clone()),
+                    _ => counts,
                 }
             });
             let failed = snapshot.is_err();
@@ -1053,16 +1055,16 @@ fn main() -> ExitCode {
                     json!({"ok":true, "counts": counts})
                 }
                 Err(e) => {
-                    let terminal = blocked.as_ref().or(Some(&e)).and_then(terminal_path);
                     let section = report.section("Attention", None);
-                    if let Some(first) = blocked {
-                        section.bullet(MarkerName::Fail, &reason(first), false);
+                    // First, because it refuses the replay a held item needs.
+                    if let Some(first) = blocked.as_ref().filter(|first| **first != e) {
+                        section.bullet(MarkerName::Fail, &reason(first.clone()), false);
                     }
                     let message = reason(e);
                     section.bullet(MarkerName::Fail, &message, false);
                     let mut value = json!({"ok":false, "error": message});
-                    if let Some(path) = terminal {
-                        value["terminal"] = json!({"path":path});
+                    if let Some(first) = &blocked {
+                        value["terminal"] = terminal_report(first);
                     }
                     if let Some(pending) = held {
                         let rows: Vec<_> = pending["reasons"]

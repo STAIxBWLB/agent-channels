@@ -442,14 +442,16 @@ directories before it can call an item new. A manifest with broken YAML or a
 symbolic link therefore refuses every new import. `doctor` reads the same
 files by the same rules and exits 1. Both commands name the first such item
 directory in name order, relative to the inbox, and the step that clears it.
-JSON carries it as `terminal.path`. Bytes that are not UTF-8 appear as `\xNN`.
-A manifest that is not a regular file is refused the same way, and one that
-cannot be opened is refused as a plain file error. When a pending item is held
-too, `doctor` reports both, because the replay a held item needs would be
-refused. `drop import --json` prints an object on failure only for this case.
-`doctor --receipts` reports the failure without the path. A drop that the
-receipt log already records stays a duplicate. `status` does not read these directories. Empty, partial
-and missing manifests stay accepted. No command repairs a manifest.
+JSON carries them as `terminal.path` and `terminal.error`. In the path, a
+backslash is doubled and bytes of a name that is not UTF-8 appear as `\xNN`.
+A manifest that is not a regular file is refused the same way. One that cannot
+be opened is a plain file error, so `terminal` then has no path. When a pending
+item is held too, `doctor` reports both, because the replay a held item needs
+would be refused. `drop import --json` prints an object on failure only when it
+can name the item. `doctor --receipts` reports `terminal.error` without the
+path. A drop that the receipt log or a pending item already records stays a
+duplicate. `status` does not read these directories. Empty, partial and missing
+manifests stay accepted. No command repairs a manifest.
 
 ## Private pre-cutover check
 

@@ -483,16 +483,17 @@ impl Workspace {
         }
         serde_norway::from_slice(&fs::read(file)?)
             .map(Some)
-            .map_err(|_| self.blocked(item, "correct the YAML syntax of its manifest"))
+            .map_err(|_| self.blocked(item, "make its manifest one valid YAML document"))
     }
 
     fn blocked(&self, item: &Path, rule: &'static str) -> Error {
         let path = item.strip_prefix(&self.root).unwrap_or(item);
-        // Escape a name that is not UTF-8, so it cannot name another item.
+        // Escape a name that is not UTF-8. A backslash is doubled everywhere,
+        // so an escaped name cannot equal the name of another item.
         let parts: Vec<_> = path
             .iter()
             .map(|part| match part.to_str() {
-                Some(name) => name.to_owned(),
+                Some(name) => name.replace('\\', r"\\"),
                 None => part.as_encoded_bytes().escape_ascii().to_string(),
             })
             .collect();

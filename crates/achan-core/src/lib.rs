@@ -1,4 +1,6 @@
 //! Local intake only. Errors intentionally carry no paths, payloads or parser text.
+//! One exception: `Error::Terminal` names an item directory, relative to the
+//! inbox. Remove it before writing that error where no path may appear.
 mod classify;
 mod codec;
 pub mod delivery;
