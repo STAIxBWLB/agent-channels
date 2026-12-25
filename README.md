@@ -209,6 +209,8 @@ starting Agent Console.
 Rerunning the standalone example with the plugin line uncommented overwrites
 `plugin.ts`. After each upgrade, recompute its SHA-256 and update `sha256`
 in `achan.json`. Agent Console refuses to load the module if the hashes differ.
+If the console already loaded the previous plugin, restart `acon` after the
+update. It cannot load a changed module from the same path twice.
 
 The read-only **Channels** panel runs the packaged CLI on each console
 snapshot. It accepts no workspace override from the browser. Keep the

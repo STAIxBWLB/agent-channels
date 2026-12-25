@@ -87,8 +87,8 @@ The [CLI tests](cli/read.rs) use synthetic pages and grants only. The
 seven-day window ending at `2026-01-10T12:00:00+09:00`, the independent
 proofs and the Telegram and legacy Teams index expectations.
 
-Run this example from the repository root with a current source build
-of `achan` on `PATH` and Python 3. It uses the expected handle from the
+Run this example from the repository root with `achan` v0.1.3 or later
+on `PATH` and Python 3. It uses the expected handle from the
 Drive proof. Keep the temporary directory private and its files stable.
 Use no real logs, credentials or services.
 
