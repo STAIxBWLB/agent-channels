@@ -684,6 +684,10 @@ fn stored(path: &Path) -> std::result::Result<Option<Vec<u8>>, QueryError> {
         .take(LIMIT + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Unavailable)?;
+    // A parent replaced by a link after the first check led somewhere else.
+    // ponytail: a link that is gone again by now goes unseen. Closing that needs
+    // directory handles, which the other file checks do not use either.
+    check_path(path).map_err(|_| Unavailable)?;
     if bytes.len() as u64 > LIMIT {
         // No check accepts an empty record.
         bytes.clear();

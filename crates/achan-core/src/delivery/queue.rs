@@ -534,6 +534,12 @@ mod tests {
             });
             assert_eq!(runs, 1, "stopped early: {:?}", found.err());
             let mut opened = super::super::tests::OPENED.take();
+            // After the request, the plan comes first and the intent last.
+            assert!(opened[1].ends_with("prepared.json"));
+            assert!(opened.last().unwrap().ends_with("intent.json"));
+            let receipt = |path: &PathBuf| path.ends_with("receipt.json") && path.exists();
+            let result = |path: &PathBuf| path.parent().unwrap().ends_with("results");
+            assert!(!opened.iter().any(receipt) || !opened.iter().any(result));
             let total = opened.len();
             opened.sort();
             opened.dedup();

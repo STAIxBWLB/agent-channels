@@ -337,6 +337,10 @@ fn verify_with(
         }
         let written = child.stdin.take().unwrap().write_all(bytes);
         let status = child.wait().map_err(|_| VerifierUnavailable)?;
+        // A verifier that a signal stopped refused nothing.
+        if status.code().is_none() {
+            return Err(VerifierUnavailable);
+        }
         Ok(status.success() && fed && written.is_ok())
     };
     // Check support independently of the exit status for a particular file.

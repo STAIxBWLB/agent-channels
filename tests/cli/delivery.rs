@@ -992,6 +992,29 @@ fn revoked_probes(f: &Fixture) {
     fs::write(revoked, saved).unwrap();
 }
 
+/// A verifier that dies on the evidence has not refused it.
+#[cfg(unix)]
+fn killed_verifier(f: &Fixture) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH").unwrap();
+    let real = std::env::split_paths(&path)
+        .map(|dir| dir.join("ssh-keygen"))
+        .find(|file| file.is_file())
+        .unwrap();
+    let dir = f.keys.path().join("bin");
+    fs::create_dir(&dir).unwrap();
+    let shim = dir.join("ssh-keygen");
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *'verify -n achan-kakao-result'*) kill -9 $$;; esac\nexec '{}' \"$@\"\n",
+        real.display()
+    );
+    fs::write(&shim, script).unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = f.command("settlement", FILE);
+    command.env("PATH", dir);
+    no_verdict(&result(command.output().unwrap(), 1), "unavailable");
+}
+
 /// An entry that cannot be read is not a verdict on the record it stands for.
 fn unreadable(f: &Fixture, path: &Path) {
     let aside = f.keys.path().join("aside");
@@ -1109,6 +1132,8 @@ fn settlement_separates_query_evidence_and_outcome_without_writing() {
 
     broken_trust(&f);
     revoked_probes(&f);
+    #[cfg(unix)]
+    killed_verifier(&f);
     let operator = f.work.path().join("operator");
     // Only a revoked relay key speaks against the evidence.
     let revoked = operator.join("queue_revoked");
@@ -1244,6 +1269,10 @@ fn settlement_reports_bad_input_and_configuration_apart() {
         fs::remove_dir_all(blocked).unwrap();
     }
     fs::write(&config, saved).unwrap();
+    // The refused names lead to a valid request.
+    for copy in ["sample.json", "requests/sample.txt"] {
+        fs::copy(f.path("requests").join(FILE), f.path(copy)).unwrap();
+    }
     for file in ["missing.json", "../sample.json", "sample.txt"] {
         assert_eq!(inspect(&f, file, 1)["query"], "invalid_input", "{file}");
     }
