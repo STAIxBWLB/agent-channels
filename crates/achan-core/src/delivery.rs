@@ -748,7 +748,19 @@ fn settlement_checked(
         _ => InvalidConfiguration,
     })?;
     let dir = root.join("delivery");
-    let raw = stored(&dir.join("requests").join(name))?.ok_or(QueryError::InvalidInput)?;
+    let request = dir.join("requests").join(name);
+    let raw = match stored(&request) {
+        // No request can have a name that the file system does not accept.
+        Err(_)
+            if request
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == ErrorKind::InvalidFilename) =>
+        {
+            None
+        }
+        found => found?,
+    }
+    .ok_or(QueryError::InvalidInput)?;
     let Operation { id, state, .. } = Operation::parse(&dir, raw).map_err(input)?;
     // Open each record at most once and judge only these bytes. The plan comes
     // first because it names the bus records. An attempt stores its intent

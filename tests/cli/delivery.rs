@@ -887,16 +887,20 @@ fn settlement(f: &Fixture, code: i32) -> Value {
 /// Inspect twice, require identical answers and no change anywhere in the workspace.
 fn inspect(f: &Fixture, file: &str, code: i32) -> Value {
     let before = snapshot(f.work.path());
-    let reply = inspect_twice(f, file, code);
+    let reply = inspect_twice(f, file, code, None);
     assert_eq!(snapshot(f.work.path()), before, "inspection wrote a file");
     reply
 }
 
-/// No temporary directory exists, so an attempt to use one fails.
-fn inspect_twice(f: &Fixture, file: &str, code: i32) -> Value {
+/// No temporary directory exists, so an attempt to use one fails. `path`
+/// replaces PATH.
+fn inspect_twice(f: &Fixture, file: &str, code: i32, path: Option<&Path>) -> Value {
     let query = || {
         let mut command = f.command("settlement", file);
         command.env("TMPDIR", f.keys.path().join("absent"));
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
         result(command.output().unwrap(), code)
     };
     let reply = query();
@@ -992,9 +996,10 @@ fn revoked_probes(f: &Fixture) {
     fs::write(revoked, saved).unwrap();
 }
 
-/// A verifier that dies on the evidence has not refused it.
+/// A verifier that dies on the evidence has not refused it. One that cannot
+/// check achan's own signature says nothing about the revocation list.
 #[cfg(unix)]
-fn killed_verifier(f: &Fixture) {
+fn broken_verifier(f: &Fixture) {
     use std::os::unix::fs::PermissionsExt;
     let path = std::env::var_os("PATH").unwrap();
     let real = std::env::split_paths(&path)
@@ -1004,15 +1009,21 @@ fn killed_verifier(f: &Fixture) {
     let dir = f.keys.path().join("bin");
     fs::create_dir(&dir).unwrap();
     let shim = dir.join("ssh-keygen");
-    let script = format!(
-        "#!/bin/sh\ncase \"$*\" in *'verify -n achan-kakao-result'*) kill -9 $$;; esac\nexec '{}' \"$@\"\n",
-        real.display()
-    );
-    fs::write(&shim, script).unwrap();
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut command = f.command("settlement", FILE);
-    command.env("PATH", dir);
-    no_verdict(&result(command.output().unwrap(), 1), "unavailable");
+    for (call, failure) in [
+        ("verify -n achan-kakao-result", "kill -9 $$"),
+        ("-n achan-revocation-probe", "exit 255"),
+    ] {
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *'{call}'*) {failure};; esac\nexec '{}' \"$@\"\n",
+            real.display()
+        );
+        fs::write(&shim, script).unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+        let before = snapshot(f.work.path());
+        let reply = inspect_twice(f, FILE, 1, Some(&dir));
+        assert_eq!(snapshot(f.work.path()), before, "inspection wrote a file");
+        no_verdict(&reply, "unavailable");
+    }
 }
 
 /// An entry that cannot be read is not a verdict on the record it stands for.
@@ -1036,7 +1047,9 @@ fn unreadable(f: &Fixture, path: &Path) {
         let before = snapshot(f.work.path());
         mode(0o000);
         // Root reads the file anyway.
-        let reply = fs::read(path).is_err().then(|| inspect_twice(f, FILE, 1));
+        let reply = fs::read(path)
+            .is_err()
+            .then(|| inspect_twice(f, FILE, 1, None));
         mode(0o600);
         assert_eq!(snapshot(f.work.path()), before, "inspection wrote a file");
         if let Some(reply) = reply {
@@ -1133,7 +1146,7 @@ fn settlement_separates_query_evidence_and_outcome_without_writing() {
     broken_trust(&f);
     revoked_probes(&f);
     #[cfg(unix)]
-    killed_verifier(&f);
+    broken_verifier(&f);
     let operator = f.work.path().join("operator");
     // Only a revoked relay key speaks against the evidence.
     let revoked = operator.join("queue_revoked");
@@ -1273,7 +1286,9 @@ fn settlement_reports_bad_input_and_configuration_apart() {
     for copy in ["sample.json", "requests/sample.txt"] {
         fs::copy(f.path("requests").join(FILE), f.path(copy)).unwrap();
     }
-    for file in ["missing.json", "../sample.json", "sample.txt"] {
+    // Within the limit of achan, but longer than a file name can be.
+    let overlong = format!("{}.json", "a".repeat(295));
+    for file in ["missing.json", "../sample.json", "sample.txt", &overlong] {
         assert_eq!(inspect(&f, file, 1)["query"], "invalid_input", "{file}");
     }
     fs::write(f.path("requests").join(FILE), "{").unwrap();

@@ -982,8 +982,8 @@ No key or provider credential ships with the fixture.
 `achan settlement <file.json>` reads the same evidence without a retry. It
 takes no workspace lock and writes nothing, not even temporary copies, so
 it never stores the receipt that `send` would keep. OpenSSH reads
-signatures through `/dev/fd`, so a system without it (Windows) reports
-`unavailable` for every plan for the verified queue. Exit 0 means only that
+signatures through `/dev/fd`, so a system where it is missing (Windows) or
+does not work reports `unavailable` for every plan for the verified queue. Exit 0 means only that
 the query completed. It opens each record at most once, so all fields
 describe the same bytes. If `prepare` and an approved `send` both finish
 while the query runs, it can report `invalid` once; repeat it then. Read
