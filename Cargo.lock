@@ -23,6 +23,7 @@ dependencies = [
  "staix-cli-output",
  "tempfile",
  "terminal_size",
+ "unicode-normalization",
  "zip",
 ]
 
@@ -36,6 +37,7 @@ dependencies = [
  "serde_norway",
  "sha2",
  "tempfile",
+ "unicode-normalization",
  "uuid",
 ]
 

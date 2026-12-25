@@ -37,6 +37,7 @@ lopdf.workspace = true
 zip.workspace = true
 sha2 = "0.10"
 tempfile.workspace = true
+unicode-normalization = "0.1"
 
 [[test]]
 name = "cli"

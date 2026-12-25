@@ -413,6 +413,28 @@ Omitting `--json` with `--receipts` gives usage exit 2. Ordinary
 `status --json` still reports `ok: false` with exit 0 on inspection failure,
 and `doctor --json` exits 1. A partial scan never authorizes a write.
 
+### Read-only pending diagnostics
+
+When pending items explain a failed inbox check, `doctor`, `status` and
+`doctor --receipts` add the same counts. In JSON the `pending` object
+reports `total`, `accepted`, `held` and `reasons`. Each held entry counts
+once, under the first cause that applies:
+
+- `linked`: the entry or its manifest is a symbolic link.
+- `name_collision`: another pending directory has the same name after
+  Unicode normalization (NFC). All of them are held.
+- `missing_manifest`: the directory has no manifest.
+- `invalid_manifest`: the manifest cannot be read or parsed.
+- `id_mismatch`: the directory name is not the item ID. A name that differs
+  only in Unicode form (NFC or NFD) is accepted when the ID opens that same
+  directory, which is checked on Unix only.
+- `missing_receipt`: the ledger has no intake receipt for the ID.
+
+No ID, name or path appears. The command changes nothing: compare the
+original source before restoring a manifest or renaming a directory.
+A file system holds either both Unicode forms or one, so the CLI tests
+check the case the current one allows and a unit test covers the rule.
+
 ## Private pre-cutover check
 
 This separate check requires authorization and a frozen copy. It is outside C1.

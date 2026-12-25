@@ -12,7 +12,7 @@ pub use classify::{ClassifyCounts, ClassifyError, ClassifyReport, LabelCounts};
 pub use codec::{Ledger, Log, Manifest};
 pub use import::{Drop, Outcome};
 pub use request::{RequestError, RequestStatus};
-pub use workspace::{Report, Workspace};
+pub use workspace::{PendingDiagnostics, Report, Workspace};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
