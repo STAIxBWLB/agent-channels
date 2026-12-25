@@ -2,11 +2,12 @@ use crate::{Error, Ledger, Log, Manifest, Result, request::RequestPolicy};
 use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Deserialize)]
 struct Config {
@@ -76,6 +77,38 @@ pub struct Report {
     pub cursors: usize,
 }
 
+/// Why a pending entry is not accepted. An entry counts once, under the
+/// first cause that applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PendingHold {
+    Linked,
+    NameCollision,
+    MissingManifest,
+    InvalidManifest,
+    IdMismatch,
+    MissingReceipt,
+}
+
+impl From<PendingHold> for Error {
+    fn from(hold: PendingHold) -> Self {
+        match hold {
+            PendingHold::MissingManifest => Self::MissingManifest,
+            PendingHold::MissingReceipt => Self::MissingReceipt,
+            _ => Self::Manifest,
+        }
+    }
+}
+
+/// Counts only. No ID, directory name or path of a held entry.
+#[derive(Default, Serialize)]
+pub struct PendingDiagnostics {
+    total: usize,
+    accepted: usize,
+    pub held: usize,
+    reasons: BTreeMap<PendingHold, usize>,
+}
+
 pub(crate) fn single(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
 }
@@ -89,6 +122,46 @@ pub(crate) fn overlaps(left: &Path, right: &Path) -> bool {
     left.components()
         .zip(right.components())
         .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+}
+
+// The ID is used as a path below pending. A name in another Unicode form is
+// the same item only when that path opens the same directory.
+fn names_item(name: &str, id: &str, same_dir: impl FnOnce() -> bool) -> bool {
+    name == id || (name.nfc().eq(id.nfc()) && same_dir())
+}
+
+// Normalized names that more than one directory carries.
+fn collisions<'a>(names: impl Iterator<Item = &'a str>) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    names
+        .map(|name| name.nfc().collect::<String>())
+        .filter(|name| !seen.insert(name.clone()))
+        .collect()
+}
+
+#[cfg(unix)]
+fn same_dir(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(left), Ok(right)) = (left.symlink_metadata(), right.symlink_metadata()) else {
+        return false;
+    };
+    left.is_dir() && (left.dev(), left.ino()) == (right.dev(), right.ino())
+}
+
+// ponytail: only an exact name is accepted here, because std has no stable
+// file identity on this platform. Compare file IDs if intake runs on it.
+#[cfg(not(unix))]
+fn same_dir(_: &Path, _: &Path) -> bool {
+    false
+}
+
+fn intake_ids(receipts: &Ledger) -> HashSet<&str> {
+    receipts
+        .rows()
+        .iter()
+        .filter(|r| matches!(r["event"].as_str(), Some("ingest" | "intake")))
+        .filter_map(|r| r["item_id"].as_str())
+        .collect()
 }
 
 // Reject links in output paths, including a dangling link at the leaf.
@@ -372,34 +445,94 @@ impl Workspace {
         let receipts = log(&self.receipts, Log::Receipts)?;
         let cursors = log(&self.cursors, Log::Cursors)?;
         let mut items = Vec::new();
-        if self.pending.try_exists()? {
-            for entry in fs::read_dir(&self.pending)? {
-                let entry = entry?;
-                let ty = entry.file_type()?;
-                if ty.is_symlink() {
-                    return Err(Error::Manifest);
-                }
-                if !ty.is_dir() {
-                    continue;
-                }
-                let file = entry.path().join(&self.manifest);
-                check_path(&file)?;
-                if !file.try_exists()? {
-                    if diagnostic {
-                        return Err(Error::MissingManifest);
-                    }
-                    // An unrelated orphan cannot match a key. Staging still
-                    // checks the destination exists before publishing.
-                    continue;
-                }
-                let item = Manifest::parse(&fs::read(file).map_err(|_| Error::Manifest)?)?;
-                if entry.file_name() != std::ffi::OsStr::new(item.field("id")) {
-                    return Err(Error::Manifest);
-                }
-                items.push(item);
+        for entry in self.scan_pending()? {
+            match entry {
+                Ok(item) => items.push(item),
+                // An unrelated orphan cannot match a key. Staging still
+                // checks the destination exists before publishing.
+                Err(PendingHold::MissingManifest) if !diagnostic => {}
+                Err(hold) => return Err(hold.into()),
             }
         }
         Ok((receipts, cursors, items))
+    }
+
+    // Judge every entry, so a diagnostic can count the causes. Callers that
+    // need the items must stop at the first hold.
+    fn scan_pending(&self) -> Result<Vec<std::result::Result<Manifest, PendingHold>>> {
+        if !self.pending.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&self.pending)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            if ty.is_symlink() || ty.is_dir() {
+                entries.push((entry, ty));
+            }
+        }
+        let names: Vec<_> = entries.iter().map(|(entry, _)| entry.file_name()).collect();
+        let collisions = collisions(names.iter().filter_map(|name| name.to_str()));
+        entries
+            .iter()
+            .zip(&names)
+            .map(|((entry, ty), name)| {
+                let name = name.to_str();
+                let file = entry.path().join(&self.manifest);
+                if ty.is_symlink() || file.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                    return Ok(Err(PendingHold::Linked));
+                }
+                check_path(&file)?;
+                if name.is_some_and(|name| collisions.contains(&name.nfc().collect::<String>())) {
+                    return Ok(Err(PendingHold::NameCollision));
+                }
+                if !file.try_exists()? {
+                    return Ok(Err(PendingHold::MissingManifest));
+                }
+                let Some(item) = fs::read(file)
+                    .ok()
+                    .and_then(|bytes| Manifest::parse(&bytes).ok())
+                else {
+                    return Ok(Err(PendingHold::InvalidManifest));
+                };
+                let id = item.field("id");
+                let named = name.is_some_and(|name| {
+                    names_item(name, id, || same_dir(&entry.path(), &self.pending.join(id)))
+                });
+                Ok(if named {
+                    Ok(item)
+                } else {
+                    Err(PendingHold::IdMismatch)
+                })
+            })
+            .collect()
+    }
+
+    /// Count held pending items by cause, after an inspection failed. The
+    /// counts never authorize a write.
+    pub fn pending_diagnostics(&self) -> Result<PendingDiagnostics> {
+        // Intake publishes the item before its receipt. Read in that order,
+        // so a finished import is never counted as a missing receipt.
+        let entries = self.scan_pending()?;
+        let receipts = log(&self.receipts, Log::Receipts)?;
+        let ids = intake_ids(&receipts);
+        let mut counts = PendingDiagnostics {
+            total: entries.len(),
+            ..Default::default()
+        };
+        for entry in entries {
+            let hold = match entry {
+                Ok(item) if ids.contains(item.field("id")) => {
+                    counts.accepted += 1;
+                    continue;
+                }
+                Ok(_) => PendingHold::MissingReceipt,
+                Err(hold) => hold,
+            };
+            counts.held += 1;
+            *counts.reasons.entry(hold).or_default() += 1;
+        }
+        Ok(counts)
     }
 
     /// A publish may land between reading the ledger and scanning pending.
@@ -500,18 +633,42 @@ impl Workspace {
 
     fn inspect_once(&self) -> Result<(Ledger, Ledger, Vec<Manifest>)> {
         let (receipts, cursors, items) = self.read(true)?;
-        let intake_ids: std::collections::HashSet<_> = receipts
-            .rows()
-            .iter()
-            .filter(|r| matches!(r["event"].as_str(), Some("ingest" | "intake")))
-            .filter_map(|r| r["item_id"].as_str())
-            .collect();
-        if items
-            .iter()
-            .any(|item| !intake_ids.contains(item.field("id")))
-        {
+        let ids = intake_ids(&receipts);
+        if items.iter().any(|item| !ids.contains(item.field("id"))) {
             return Err(Error::MissingReceipt);
         }
         Ok((receipts, cursors, items))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // One test file system cannot produce both an alias and a collision.
+    // These cases cover the rule itself on every platform.
+    #[test]
+    fn pending_name_needs_the_same_form_or_the_same_directory() {
+        let nfc: String = "합성-항목-é".nfc().collect();
+        let nfd: String = nfc.nfd().collect();
+        assert_ne!(nfc, nfd);
+        for name in ["synthetic-001", &nfc, &nfd] {
+            let unused = || panic!("an exact name needs no second check");
+            assert!(names_item(name, name, unused));
+        }
+        for (name, id) in [(&nfd, &nfc), (&nfc, &nfd)] {
+            assert!(names_item(name, id, || true));
+            assert!(!names_item(name, id, || false));
+        }
+        // The same directory never excuses a different ID.
+        let unused = || panic!("a different ID needs no second check");
+        assert!(!names_item(&nfd, "synthetic-001", unused));
+        assert!(!names_item("Synthetic-001", "synthetic-001", unused));
+
+        // Normalization can merge names. Compatibility forms stay apart.
+        assert!(collisions([nfc.as_str(), "synthetic-001"].into_iter()).is_empty());
+        assert!(collisions(["ﬁ", "fi"].into_iter()).is_empty());
+        let names = [nfd.as_str(), "synthetic-001", nfc.as_str()];
+        assert_eq!(collisions(names.into_iter()), HashSet::from([nfc.clone()]));
     }
 }
