@@ -3608,7 +3608,7 @@ fn gate_lets_only_the_pinned_saves_move_on() {
         (
             "committed",
             &announced,
-            change(&done, &[manifest.clone()]),
+            change(&done, std::slice::from_ref(&manifest)),
             true,
         ),
         ("stopped again", &earlier, open.clone(), true),
@@ -3683,9 +3683,7 @@ fn gate_holds_for_a_changed_ledger_or_manifest_of_a_pinned_batch() {
                 if field == "manifest" {
                     fs::create_dir_all(manifest.parent().unwrap()).unwrap();
                     fs::write(&manifest, b"{}\n").unwrap();
-                    return;
-                }
-                if matches!(field, "slug" | "stopped_at") {
+                } else if matches!(field, "slug" | "stopped_at") {
                     let open = claims["pending"].as_object_mut().unwrap();
                     open.values_mut().next().unwrap()[field] = value;
                 } else {
