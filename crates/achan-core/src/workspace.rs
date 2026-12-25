@@ -472,7 +472,12 @@ impl Workspace {
             }
         }
         let names: Vec<_> = entries.iter().map(|(entry, _)| entry.file_name()).collect();
-        let collisions = collisions(names.iter().filter_map(|name| name.to_str()));
+        // A link is held on its own and cannot make a directory ambiguous.
+        let dirs = entries
+            .iter()
+            .zip(&names)
+            .filter(|((_, ty), _)| ty.is_dir());
+        let collisions = collisions(dirs.filter_map(|(_, name)| name.to_str()));
         entries
             .iter()
             .zip(&names)

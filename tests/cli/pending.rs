@@ -213,14 +213,48 @@ fn pending_holds_are_counted_by_cause() {
 
 #[test]
 fn settled_item_in_another_unicode_form_is_still_a_duplicate() {
-    let (nfc, nfd) = forms();
     let tmp = fixture();
     let root = tmp.path();
-    imported_as(root, &nfc, &nfd);
-    let done = root.join("inbox/items/done");
-    fs::create_dir_all(&done).unwrap();
-    fs::rename(root.join(PENDING).join(&nfd), done.join(&nfd)).unwrap();
-    let before = snapshot(root);
-    assert!(import_file(root).contains("duplicate"));
-    assert_eq!(before, snapshot(root));
+    let (nfc, _) = forms();
+    let config = CONFIG.replace("{date}-{channel}", &nfc);
+    assert_ne!(config, CONFIG);
+    fs::write(root.join("workspace.config.yaml"), config).unwrap();
+    assert!(import_file(root).contains("imported"));
+    let pending = root.join(PENDING);
+    let item = fs::read_dir(&pending).unwrap().next().unwrap().unwrap();
+    let id = item.file_name().into_string().unwrap();
+    assert!(id.starts_with(&nfc));
+
+    // The manifest ID is the only evidence left: no receipt, key or digest.
+    for (settled, outcome) in [(id.as_str(), "duplicate"), ("other-1", "imported")] {
+        fs::remove_dir_all(root.join("inbox")).unwrap();
+        fs::create_dir_all(&pending).unwrap();
+        place(root, "moved", settled);
+        let done = root.join("inbox/items/done");
+        fs::create_dir_all(&done).unwrap();
+        let name: String = id.nfd().collect();
+        fs::rename(pending.join("moved"), done.join(name)).unwrap();
+        assert!(import_file(root).contains(outcome), "{outcome}");
+        let count = fs::read_dir(&pending).unwrap().count();
+        assert_eq!(count, usize::from(outcome == "imported"));
+    }
+}
+
+/// A link is held on its own and does not make a directory ambiguous.
+#[cfg(unix)]
+#[test]
+fn link_named_like_a_pending_directory_holds_only_itself() {
+    let tmp = fixture();
+    let root = tmp.path();
+    if folds(root) {
+        return; // Both names are one entry here.
+    }
+    let (nfc, nfd) = forms();
+    place(root, &nfc, &nfc);
+    receipt(root, &nfc);
+    let outside = root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(outside, root.join(PENDING).join(nfd)).unwrap();
+    held(root, 2, serde_json::json!({"linked":1}));
+    import_refused(root);
 }
