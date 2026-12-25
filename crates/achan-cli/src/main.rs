@@ -112,6 +112,9 @@ enum Command {
         #[arg(long)]
         bound: bool,
     },
+    Settlement {
+        file: Option<String>,
+    },
     Drop {
         #[command(subcommand)]
         action: Option<Action>,
@@ -248,6 +251,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         ),
         ("prepare", "Fingerprint an offline delivery request."),
         ("send", "Run a separately approved delivery plan."),
+        ("settlement", "Read stored delivery evidence. No attempt."),
         ("drop import", "Copy a local file into the pending inbox."),
         ("meeting", "Import and inspect meeting source reviews."),
         ("ocr", "Extract local PDF or image lines on macOS."),
@@ -319,7 +323,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             )
         } else if topic == "request" {
             (" <intake|status> <file.json>", " status sample.json --json")
-        } else if matches!(topic, "prepare" | "send") {
+        } else if matches!(topic, "prepare" | "send" | "settlement") {
             (" <file.json>", " sample.json --json")
         } else if topic == "drop import" {
             (
@@ -412,6 +416,13 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             flags.push(
                 "  --bound                     Run a fixture in a marked .achan-delivery workspace",
             );
+        }
+        if topic == "settlement" {
+            flags.extend([
+                "  <file.json>                 Basename in delivery/requests",
+                "  Reads stored records only. Never sends, retries or writes.",
+                "  Exit 0 means the query completed, not that delivery succeeded.",
+            ]);
         }
         if topic == "sanitize" {
             flags.extend([
@@ -734,6 +745,7 @@ fn main() -> ExitCode {
                 Some(Command::Doctor { .. }) => "doctor",
                 Some(Command::Prepare { .. }) => "prepare",
                 Some(Command::Send { .. }) => "send",
+                Some(Command::Settlement { .. }) => "settlement",
                 Some(Command::Drop { .. }) => "drop import",
                 _ => "",
             },
@@ -894,6 +906,9 @@ fn main() -> ExitCode {
             file: Some(file),
             bound,
         }) => delivery::run(&args.workspace, file, true, *bound, &mut report),
+        Some(Command::Settlement { file: Some(file) }) => {
+            delivery::settlement(&args.workspace, file, &mut report)
+        }
         Some(Command::Drop {
             action:
                 Some(Action::Import {

@@ -140,7 +140,13 @@ struct SignedResult {
 pub struct VerifiedResult(Completion);
 
 fn verify_result(local: &Path, bytes: &[u8]) -> Result<VerifiedResult> {
-    let packet: SignedResult = decode(bytes, InvalidResult)?;
+    authenticate(local, bytes).map_err(|_| InvalidResult)
+}
+
+/// Keep local trust faults apart from faults in the evidence itself.
+fn authenticate(local: &Path, bytes: &[u8]) -> std::result::Result<VerifiedResult, RequestError> {
+    let malformed = |_| RequestError::Unattributed;
+    let packet: SignedResult = decode(bytes, InvalidResult).map_err(malformed)?;
     let result = packet.result.as_bytes();
     verify_queue(
         RESULT_NAMESPACE,
@@ -149,11 +155,10 @@ fn verify_result(local: &Path, bytes: &[u8]) -> Result<VerifiedResult> {
         &local.join("queue_revoked"),
         packet.signature.as_bytes(),
         result,
-    )
-    .map_err(|_| InvalidResult)?;
-    let value: Completion = decode(result, InvalidResult)?;
+    )?;
+    let value: Completion = decode(result, InvalidResult).map_err(malformed)?;
     if value.schema != "achan-kakao-result/v1" {
-        return Err(InvalidResult);
+        return Err(RequestError::Unattributed);
     }
     Ok(VerifiedResult(value))
 }
@@ -189,6 +194,98 @@ pub fn reconcile(intent: &Intent, result: &VerifiedResult) -> Result<Outcome> {
     }
 }
 
+struct Records {
+    request: PathBuf,
+    result: PathBuf,
+    receipt: PathBuf,
+    started: PathBuf,
+    published: PathBuf,
+}
+
+impl Records {
+    fn new(root: &Path, state: &Path, id: &str) -> Self {
+        let queue = root.join("delivery/bus").join(QUEUE);
+        let file = format!("{id}.json");
+        Self {
+            request: queue.join("requests").join(&file),
+            result: queue.join("results").join(&file),
+            receipt: state.join("receipt.json"),
+            started: state.join("intent.json"),
+            published: state.join("published.json"),
+        }
+    }
+
+    /// Without an intent, any of these is evidence of an unexplained attempt.
+    fn stray(&self) -> Result<bool> {
+        for path in [&self.receipt, &self.published, &self.result, &self.request] {
+            if present(path)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn intent(&self, id: &str, fingerprint: &str) -> Result<Option<Intent>> {
+        if !present(&self.started)? {
+            return Ok(None);
+        }
+        let intent: Intent = decode(&read(&self.started, Held)?, Held)?;
+        if intent.id != id || intent.fingerprint != fingerprint {
+            return Err(Held);
+        }
+        Ok(Some(intent))
+    }
+
+    /// Local evidence wins over disappearance or substitution on the bus.
+    /// The flag is true for the local receipt.
+    fn evidence(&self) -> Result<Option<(bool, Vec<u8>)>> {
+        if present(&self.receipt)? {
+            return Ok(Some((true, read(&self.receipt, Held)?)));
+        }
+        if present(&self.result)? {
+            return Ok(Some((false, read(&self.result, InvalidResult)?)));
+        }
+        Ok(None)
+    }
+}
+
+/// Read stored evidence through the same checks as reconciliation. Write
+/// nothing, not even the receipt that `send` would keep.
+pub(super) fn settled(
+    root: &Path,
+    state: &Path,
+    id: &str,
+    fingerprint: &str,
+) -> std::result::Result<(Evidence, Option<Status>), QueryError> {
+    let records = Records::new(root, state, id);
+    // An attempt stores its intent first. Read the intent last so that a
+    // concurrent send cannot look like evidence without one.
+    let stray = records.stray().map_err(|_| QueryError::Unavailable)?;
+    let evidence = records.evidence();
+    let intent = match records.intent(id, fingerprint) {
+        Ok(Some(intent)) => intent,
+        Ok(None) if !stray => return Ok((Evidence::Missing, None)),
+        _ => return Ok((Evidence::Invalid, None)),
+    };
+    let bytes = match evidence {
+        Ok(Some((_, bytes))) => bytes,
+        Ok(None) => return Ok((Evidence::Missing, None)),
+        Err(_) => return Ok((Evidence::Invalid, None)),
+    };
+    let result = match authenticate(&root.join("operator"), &bytes) {
+        Ok(result) => result,
+        Err(RequestError::Configuration) => return Err(QueryError::InvalidConfiguration),
+        Err(RequestError::VerifierUnavailable | RequestError::Io) => {
+            return Err(QueryError::Unavailable);
+        }
+        Err(_) => return Ok((Evidence::Invalid, None)),
+    };
+    Ok(match reconcile(&intent, &result) {
+        Err(MismatchedResult) => (Evidence::Mismatched, None),
+        _ => (Evidence::Valid, Some(result.0.status)),
+    })
+}
+
 fn text(path: &Path, error: DeliveryError) -> Result<String> {
     String::from_utf8(read(path, error)?).map_err(|_| error)
 }
@@ -206,27 +303,16 @@ pub(super) fn publish_or_reconcile(
     let bus = dir.join("bus");
     let queue = bus.join(QUEUE);
     let requests = queue.join("requests");
-    let request = requests.join(format!("{id}.json"));
-    let result = queue.join("results").join(format!("{id}.json"));
-    let receipt = state.join("receipt.json");
-    let started = state.join("intent.json");
-    let published = state.join("published.json");
-    let prior = if present(&started)? {
-        let intent: Intent = decode(&read(&started, Held)?, Held)?;
-        if intent.id != id || intent.fingerprint != fingerprint {
-            return Err(Held);
-        }
-        // Local evidence wins over disappearance or substitution on the bus.
-        if present(&receipt)? {
-            let signed = verify_result(&local, &read(&receipt, Held)?)?;
-            return reconcile(&intent, &signed).map(|_| Outcome::Replayed);
-        }
-        if present(&result)? {
-            let bytes = read(&result, InvalidResult)?;
+    let records = Records::new(root, state, id);
+    let prior = if let Some(intent) = records.intent(id, fingerprint)? {
+        if let Some((settled, bytes)) = records.evidence()? {
             let verified = verify_result(&local, &bytes)?;
             let decision = reconcile(&intent, &verified);
+            if settled {
+                return decision.map(|_| Outcome::Replayed);
+            }
             if decision != Err(MismatchedResult) {
-                publish(&receipt, &bytes)?;
+                publish(&records.receipt, &bytes)?;
             }
             return decision;
         }
@@ -235,12 +321,12 @@ pub(super) fn publish_or_reconcile(
         {
             return Err(WindowElapsed);
         }
-        if matches_record(&published, &encode(&intent)?)? {
+        if matches_record(&records.published, &encode(&intent)?)? {
             return Err(Pending);
         }
         Some(intent)
     } else {
-        if present(&receipt)? || present(&published)? || present(&result)? || present(&request)? {
+        if records.stray()? {
             return Err(Held);
         }
         None
@@ -279,17 +365,17 @@ pub(super) fn publish_or_reconcile(
                 packet_digest: digest(&packet),
                 deadline: Some(check()?.to_rfc3339()),
             };
-            publish(&started, &encode(&new)?)?;
+            publish(&records.started, &encode(&new)?)?;
             new
         };
-        if !matches_record(&request, &packet)? {
+        if !matches_record(&records.request, &packet)? {
             for path in [&bus, &queue, &requests] {
                 ensure_dir(path)?;
             }
             check().map_err(|_| Held)?;
-            publish(&request, &packet)?;
+            publish(&records.request, &packet)?;
         }
-        publish(&published, &encode(&intent)?)
+        publish(&records.published, &encode(&intent)?)
     };
     publish_packet().map_err(|e| if recovering { Held } else { e })?;
     Err(Pending)

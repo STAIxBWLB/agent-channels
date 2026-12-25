@@ -979,6 +979,20 @@ No key or provider credential ships with the fixture.
    relay marker and signed outcome using the historical trust record.
    Do not restore revoked keys or repeat the send.
 
+`achan settlement <file.json>` reads the same evidence without a retry. It
+takes no workspace lock and writes nothing, so it never stores the receipt
+that `send` would keep. Exit 0 means only that the query completed. Read
+these fields separately:
+
+- `query`: `complete`, or on failure `invalid_input`,
+  `invalid_configuration` or `unavailable`. A failed query says nothing
+  about delivery and returns no other settlement field.
+- `intent`: `stored` once an attempt is recorded, otherwise `missing`.
+- `evidence`: `missing`, `valid`, `invalid`, `mismatched` or `unsigned`.
+  Local simulations are `unsigned` because nothing independent signs them.
+- `outcome`: `confirmed`, `refused` or `uncertain` with valid evidence,
+  otherwise null.
+
 The legacy `outbox/pending` and `outbox/done` trees stay separate.
 `legacy_evidence` reports only presence for reconciliation. It never
 promotes an old request or treats an old done file as authenticated.

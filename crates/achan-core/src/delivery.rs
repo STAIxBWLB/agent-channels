@@ -5,7 +5,7 @@ mod bound;
 pub use bound::Launcher;
 pub mod queue;
 use crate::{
-    RequestError, Workspace,
+    Error, RequestError, Workspace,
     import::sync_dir,
     io::write::{Adapter, Plan, Response, Rule},
     signature::{read_once, verify},
@@ -19,7 +19,7 @@ use std::{
     collections::HashSet,
     fs,
     io::{ErrorKind, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
 
@@ -67,6 +67,36 @@ pub enum Outcome {
     Simulated,
     Delegated,
     Replayed,
+}
+
+/// Why an inspection could not run. Never a statement about the delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryError {
+    InvalidInput,
+    InvalidConfiguration,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Evidence {
+    Missing,
+    Valid,
+    Invalid,
+    Mismatched,
+    /// Local simulation records. Nothing independent vouches for them.
+    Unsigned,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Settlement {
+    /// An attempt was recorded, whatever became of it.
+    pub intent: bool,
+    pub evidence: Evidence,
+    /// Present only with valid evidence.
+    pub outcome: Option<queue::Status>,
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -546,6 +576,129 @@ fn dispatch(
     }
 }
 
+fn request_name(name: &str) -> Result<()> {
+    if !single(name) || !valid(name) || !name.ends_with(".json") {
+        return Err(InvalidInput);
+    }
+    Ok(())
+}
+
+struct Operation {
+    raw: Vec<u8>,
+    id: String,
+    state: PathBuf,
+}
+
+impl Operation {
+    // Only the operation ID selects evidence. Later edits to the request or
+    // operator policy cannot establish whether an earlier attempt succeeded.
+    fn load(dir: &Path, name: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Selector {
+            operation_id: String,
+        }
+        let raw = read(&dir.join("requests").join(name), InvalidInput)?;
+        let Selector { operation_id: id } = decode(&raw, InvalidInput)?;
+        if !valid(&id) {
+            return Err(InvalidInput);
+        }
+        let state = dir
+            .join("state")
+            .join(format!("{:x}", Sha256::digest(id.as_bytes())));
+        check_path(&state).map_err(|_| Held)?;
+        Ok(Self { raw, id, state })
+    }
+}
+
+#[derive(Deserialize)]
+struct Prepared {
+    delivery: Delivery,
+    fingerprint: String,
+}
+
+impl Prepared {
+    fn load(path: &Path, operation_id: &str) -> Result<Self> {
+        let bytes = read(path, Held)?;
+        let saved: Self = decode(&bytes, Held)?;
+        let Self {
+            delivery,
+            fingerprint,
+        } = &saved;
+        if delivery.operation_id != operation_id
+            || delivery.schema != "achan-prepared/v1"
+            || digest(&encode(&json!(delivery))?) != *fingerprint
+            || encode(&json!({"fingerprint":fingerprint,"delivery":delivery}))? != bytes
+            || delivery.plan.as_ref().is_some_and(|p| p.verified_queue)
+                != delivery.queue_id.is_some()
+            || delivery
+                .queue_id
+                .as_deref()
+                .is_some_and(|id| !queue::valid_id(id))
+        {
+            return Err(Held);
+        }
+        Ok(saved)
+    }
+}
+
+/// Report what the stored records prove about one operation. This takes no
+/// workspace lock because acquiring it creates files.
+pub fn settlement(root: &Path, name: &str) -> std::result::Result<Settlement, QueryError> {
+    use QueryError::{InvalidConfiguration, Unavailable};
+    let input = |e| match e {
+        InvalidInput => QueryError::InvalidInput,
+        _ => Unavailable,
+    };
+    request_name(name).map_err(input)?;
+    let root = root.canonicalize().map_err(|_| QueryError::InvalidInput)?;
+    Workspace::load(&root).map_err(|e| match e {
+        Error::Io => Unavailable,
+        _ => InvalidConfiguration,
+    })?;
+    let Operation { id, state, .. } =
+        Operation::load(&root.join("delivery"), name).map_err(input)?;
+    let any = |files: &[&str]| -> std::result::Result<bool, QueryError> {
+        for file in files {
+            if present(&state.join(file)).map_err(|_| Unavailable)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    // Writers store the plan, the intent and then the evidence. Read them in
+    // the opposite order so that a concurrent send never looks inconsistent.
+    let settled = any(&["result.json", "receipt.json"])?;
+    let recorded = settled || any(&["intent.json", "published.json"])?;
+    let plan = state.join("prepared.json");
+    let (evidence, outcome, fingerprint) = if !present(&plan).map_err(|_| Unavailable)? {
+        let evidence = if recorded {
+            Evidence::Invalid
+        } else {
+            Evidence::Missing
+        };
+        (evidence, None, None)
+    } else if let Ok(saved) = Prepared::load(&plan, &id) {
+        let (evidence, outcome) = if let Some(id) = saved.delivery.queue_id.as_deref() {
+            queue::settled(&root, &state, id, &saved.fingerprint)?
+        } else if !settled {
+            (Evidence::Missing, None)
+        } else if any(&["intent.json"])? {
+            (Evidence::Unsigned, None)
+        } else {
+            (Evidence::Invalid, None)
+        };
+        (evidence, outcome, Some(saved.fingerprint))
+    } else {
+        (Evidence::Invalid, None, None)
+    };
+    Ok(Settlement {
+        intent: any(&["intent.json"])?,
+        evidence,
+        outcome,
+        fingerprint,
+    })
+}
+
 fn run(
     root: &Path,
     name: &str,
@@ -554,56 +707,26 @@ fn run(
     send: bool,
     launch: Option<bound::Launch<'_>>,
 ) -> Result<(Outcome, String)> {
-    if !single(name) || !valid(name) || !name.ends_with(".json") {
-        return Err(InvalidInput);
-    }
+    request_name(name)?;
     let root = root.canonicalize().map_err(|_| InvalidInput)?;
     let _lock = Workspace::load(&root)
         .map_err(|_| InvalidInput)?
         .lock()
         .map_err(|_| Held)?;
     let dir = root.join("delivery");
-    let raw = read(&dir.join("requests").join(name), InvalidInput)?;
-    // Only the operation ID selects evidence. Later edits to the request or
-    // operator policy cannot establish whether an earlier attempt succeeded.
-    #[derive(Deserialize)]
-    struct Operation {
-        operation_id: String,
-    }
-    let Operation { operation_id } = decode(&raw, InvalidInput)?;
-    if !valid(&operation_id) {
-        return Err(InvalidInput);
-    }
-    let state = dir
-        .join("state")
-        .join(format!("{:x}", Sha256::digest(operation_id.as_bytes())));
-    check_path(&state).map_err(|_| Held)?;
+    let Operation {
+        raw,
+        id: operation_id,
+        state,
+    } = Operation::load(&dir, name)?;
     let plan = state.join("prepared.json");
     let started = present(&state.join("intent.json"))?;
     if send && started {
-        #[derive(Deserialize)]
-        struct Prepared {
-            delivery: Delivery,
-            fingerprint: String,
-        }
-        let bytes = read(&plan, Held)?;
         let Prepared {
             delivery,
             fingerprint,
-        } = decode(&bytes, Held)?;
-        if delivery.operation_id != operation_id
-            || delivery.schema != "achan-prepared/v1"
-            || digest(&encode(&json!(delivery))?) != fingerprint
-            || encode(&json!({"fingerprint":fingerprint,"delivery":delivery}))? != bytes
-            || delivery.plan.as_ref().is_some_and(|p| p.verified_queue)
-                != delivery.queue_id.is_some()
-        {
-            return Err(Held);
-        }
+        } = Prepared::load(&plan, &operation_id)?;
         let outcome = if let Some(id) = delivery.queue_id.as_deref() {
-            if !queue::valid_id(id) {
-                return Err(Held);
-            }
             queue::publish_or_reconcile(&root, name, &state, id, &fingerprint, clock)?
         } else {
             // Even if the intent disappears, this path cannot authorize a send.

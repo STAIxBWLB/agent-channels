@@ -880,6 +880,171 @@ fn verified_kakao_publication_is_pending_without_exposing_text_or_paths() {
     assert_eq!(snapshot(&requests), original);
 }
 
+/// Inspect twice, require identical answers and no change anywhere in the workspace.
+fn settlement(f: &Fixture, code: i32) -> Value {
+    let before = snapshot(f.work.path());
+    let reply = f.run("settlement", code);
+    assert_eq!(f.run("settlement", code), reply);
+    assert_eq!(snapshot(f.work.path()), before, "inspection wrote a file");
+    let text = reply.to_string();
+    for private in [BODY, "fixture", f.work.path().to_str().unwrap()] {
+        assert!(!text.contains(private), "private output");
+    }
+    reply
+}
+
+fn settled(f: &Fixture, intent: &str, evidence: &str, outcome: Value) {
+    let reply = settlement(f, 0);
+    assert_eq!(reply["query"], "complete");
+    assert_eq!(
+        [&reply["intent"], &reply["evidence"], &reply["outcome"]],
+        [&json!(intent), &json!(evidence), &outcome]
+    );
+    assert_eq!(reply.as_object().unwrap().len(), 6);
+}
+
+fn completion(f: &Fixture, value: &Value, key: &str) -> Vec<u8> {
+    let doc = f.keys.path().join("completion.json");
+    let signature = f.keys.path().join("completion.json.sig");
+    let _ = fs::remove_file(&signature);
+    fs::write(&doc, value.to_string()).unwrap();
+    assert!(
+        keygen(f.keys.path())
+            .args(["-Y", "sign", "-f", key, "-n", "achan-kakao-result"])
+            .arg(&doc)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let signature = fs::read_to_string(signature).unwrap();
+    json!({"result":value.to_string(), "signature":signature})
+        .to_string()
+        .into_bytes()
+}
+
+#[test]
+fn settlement_separates_query_evidence_and_outcome_without_writing() {
+    let mut f = named("kakao", "message.send", "success");
+    f.policy["principal"] = json!("human");
+    f.policy["rules"][0]["verified_queue"] = json!(true);
+    queue_signers(&f);
+    f.save();
+    settled(&f, "missing", "missing", Value::Null);
+    assert!(!f.path("state").exists());
+    f.approved();
+    settled(&f, "missing", "missing", Value::Null);
+    assert_eq!(f.run("send", 1)["reason"], "pending");
+    settled(&f, "stored", "missing", Value::Null);
+
+    let plan: Value =
+        serde_json::from_slice(&fs::read(f.state().join("prepared.json")).unwrap()).unwrap();
+    let id = plan["delivery"]["queue_id"].as_str().unwrap();
+    let results = f.path("bus/verified-v1/results");
+    fs::create_dir_all(&results).unwrap();
+    let packet = results.join(format!("{id}.json"));
+    let base = json!({
+        "schema":"achan-kakao-result/v1", "id":id,
+        "fingerprint":plan["fingerprint"], "status":"confirmed"
+    });
+    for (field, value) in [
+        ("id", json!("abcdef12-1234-4123-8123-0123456789ab")),
+        ("fingerprint", json!(format!("sha256:{}", "0".repeat(64)))),
+    ] {
+        let mut other = base.clone();
+        other[field] = value;
+        fs::write(&packet, completion(&f, &other, "result")).unwrap();
+        settled(&f, "stored", "mismatched", Value::Null);
+    }
+    // A readable claim of success proves nothing without the relay's signature.
+    for bytes in [
+        completion(&f, &base, "owner"),
+        json!({"result":base.to_string(), "signature":"invalid"})
+            .to_string()
+            .into_bytes(),
+        b"{".to_vec(),
+    ] {
+        fs::write(&packet, bytes).unwrap();
+        settled(&f, "stored", "invalid", Value::Null);
+    }
+    for status in ["refused", "uncertain", "confirmed"] {
+        let mut value = base.clone();
+        value["status"] = json!(status);
+        fs::write(&packet, completion(&f, &value, "result")).unwrap();
+        settled(&f, "stored", "valid", json!(status));
+        assert!(!f.state().join("receipt.json").exists());
+    }
+    assert_eq!(settlement(&f, 0)["fingerprint"], plan["fingerprint"]);
+
+    // Broken local trust is not a verdict on the evidence.
+    let operator = f.work.path().join("operator");
+    for file in ["queue_signers", "queue_revoked"] {
+        let saved = fs::read(operator.join(file)).unwrap();
+        fs::remove_file(operator.join(file)).unwrap();
+        let reply = settlement(&f, 1);
+        assert_eq!(reply["query"], "invalid_configuration", "{file}");
+        assert!(reply.get("evidence").is_none() && reply.get("outcome").is_none());
+        fs::write(operator.join(file), saved).unwrap();
+    }
+
+    // Send alone keeps the receipt, which outlives the bus copy.
+    assert_eq!(f.run("send", 0)["outcome"], "simulated");
+    fs::remove_file(&packet).unwrap();
+    settled(&f, "stored", "valid", json!("confirmed"));
+    let receipt = f.state().join("receipt.json");
+    let original = fs::read(&receipt).unwrap();
+    // The bus cannot override a damaged local receipt.
+    fs::write(&packet, &original).unwrap();
+    fs::write(&receipt, b"{}").unwrap();
+    settled(&f, "stored", "invalid", Value::Null);
+    fs::write(&receipt, original).unwrap();
+    fs::copy(
+        f.keys.path().join("result.pub"),
+        operator.join("queue_revoked"),
+    )
+    .unwrap();
+    settled(&f, "stored", "invalid", Value::Null);
+    fs::write(operator.join("queue_revoked"), b"").unwrap();
+    // Evidence without the intent that explains it is not a confirmation.
+    fs::remove_file(f.state().join("intent.json")).unwrap();
+    settled(&f, "missing", "invalid", Value::Null);
+}
+
+#[test]
+fn settlement_never_confirms_unsigned_simulations_or_damaged_plans() {
+    for (response, evidence) in [
+        ("success", "unsigned"),
+        ("rejected", "unsigned"),
+        ("unknown", "missing"),
+    ] {
+        let f = named("telegram", "message.send", response);
+        f.approved();
+        settled(&f, "missing", "missing", Value::Null);
+        f.run("send", i32::from(response != "success"));
+        settled(&f, "stored", evidence, Value::Null);
+        let plan = f.state().join("prepared.json");
+        let mut edited: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
+        edited["delivery"]["body"] = json!("edited");
+        fs::write(&plan, edited.to_string()).unwrap();
+        settled(&f, "stored", "invalid", Value::Null);
+    }
+}
+
+#[test]
+fn settlement_reports_bad_input_and_configuration_apart() {
+    let f = named("telegram", "message.send", "success");
+    let config = f.work.path().join("workspace.config.yaml");
+    let saved = fs::read(&config).unwrap();
+    fs::write(&config, "inbox: [").unwrap();
+    assert_eq!(settlement(&f, 1)["query"], "invalid_configuration");
+    fs::write(&config, saved).unwrap();
+    for file in ["missing.json", "../sample.json", "sample.txt"] {
+        let out = f.command("settlement", file).output().unwrap();
+        assert_eq!(result(out, 1)["query"], "invalid_input", "{file}");
+    }
+    fs::write(f.path("requests").join(FILE), "{").unwrap();
+    assert_eq!(settlement(&f, 1)["query"], "invalid_input");
+}
+
 #[test]
 fn queue_prepare_edits_never_suggest_a_duplicate_after_intent() {
     for queued in [false, true] {
