@@ -79,7 +79,7 @@ applies to both kinds except these two points.
 | Time for one page | 5 seconds | 30 seconds |
 
 - `HOME` is taken from the caller and must be an absolute path. Without it the
-  binding reports `unsupported_runtime`.
+  binding reports `unsupported_runtime`, and the message names `HOME`.
 - Name the provider command and its interpreter by absolute path in the adapter.
   Commands outside the system `PATH` are not found otherwise.
 - The digest pins those paths, not the bytes of the command behind them. An
@@ -129,7 +129,8 @@ existing format.
 
 ## Read program contract
 
-Each page is one launch of a private copy of the verified bytes, with the single
+Each page is one launch of a copy of the verified bytes, in a directory only the
+caller can open, with the single
 argument `--achan-transport-v1` and the environment of its kind. One JSON line on stdin
 holds `schema`, `provider`, `account`, `operation`, `resource`, `team`, `token`,
 `since` and `until`. The program writes one `achan-read-page/v1` document to

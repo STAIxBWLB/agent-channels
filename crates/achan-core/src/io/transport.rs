@@ -201,8 +201,13 @@ pub fn resolve(root: &Path, provider: &str, account: &str, operation: &str) -> R
 
 fn snapshot(bytes: &[u8], binding: &Binding) -> Result<Program> {
     let (timeout, env) = binding.runtime.limits()?;
+    let mut dir = tempfile::Builder::new();
+    // Private from the start, whatever the umask, so no other account can read
+    // or replace the bytes between this write and the launch.
+    #[cfg(unix)]
+    dir.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
     let program = Program {
-        dir: tempfile::tempdir().map_err(|_| Refusal::Unsafe)?,
+        dir: dir.tempdir().map_err(|_| Refusal::Unsafe)?,
         identity: compare::digest(binding),
         timeout,
         env,

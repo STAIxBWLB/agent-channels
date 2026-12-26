@@ -176,28 +176,40 @@ fn a_provider_command_reads_with_only_a_home_and_a_system_path() {
     fs::write(&provider, body).unwrap();
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
     // Longer than a fixture may take.
-    f.program(&format!("/bin/sleep 6\nexec '{}'", provider.display()));
+    f.program(&format!(
+        "/bin/ls -ld \"${{0%/*}}\" > '{}'\n/bin/sleep 6\nexec '{}'",
+        f.logged("mode").display(),
+        provider.display()
+    ));
     let mut row = f.row();
     row["runtime"]["kind"] = json!("provider-command");
     f.bind(&[row]);
+    // What the copy took over from its source must survive a read.
+    let state = f.root().join("inbox/_state");
+    fs::create_dir_all(state.join("reads")).unwrap();
+    for name in ["index.jsonl", "sync-cursors.jsonl"] {
+        fs::write(state.join(name), "{\"synthetic\":true}\n").unwrap();
+    }
     let before = snapshot(f.root());
-    let read = |home: Option<&str>, code| {
-        let mut command = command(f.root(), &f.args());
+    let with_home = |mut command: Command, home: Option<&str>| {
         match home {
             Some(home) => command.env("HOME", home),
             None => command.env_remove("HOME"),
         };
-        report(
-            command.env("PRIVATE_TOKEN", "secret").output().unwrap(),
-            code,
-        )
+        command.env("PRIVATE_TOKEN", "secret").output().unwrap()
     };
+    let read = |home, code| report(with_home(command(f.root(), &f.args()), home), code);
     for home in [None, Some(""), Some("relative")] {
         let result = read(home, 1);
         assert_eq!(result["error"], "unsupported_runtime", "{home:?}");
         assert_eq!(result["launches"], 0);
+        let mut human = achan(f.root());
+        human.args(f.args());
+        let text = check(with_home(human, home), 1);
+        assert!(text.contains("HOME"), "{text}");
+        assert!(!text.contains("fixture") && !text.contains("relative"));
     }
-    assert_eq!((f.launches(), snapshot(f.root())), (0, before));
+    assert_eq!((f.launches(), snapshot(f.root())), (0, before.clone()));
     let result = read(Some("/fixture/home"), 0);
     assert_eq!((result["launches"].clone(), f.launches()), (json!(1), 1));
     let expected = [
@@ -207,8 +219,11 @@ fn a_provider_command_reads_with_only_a_home_and_a_system_path() {
     ];
     assert_eq!(environment(&f), expected.map(str::to_owned).into());
     assert_eq!(fs::read(f.logged("request")).unwrap(), fixture);
-    // A read takes nothing in.
-    assert!(!f.root().join("inbox/_state/index.jsonl").exists());
+    let mode = fs::read_to_string(f.logged("mode")).unwrap();
+    assert!(mode.starts_with("drwx------"), "{mode}");
+    // A read takes nothing in and changes nothing that was there.
+    let after = snapshot(f.root());
+    assert!(before.iter().all(|(path, bytes)| after[path] == *bytes));
     assert!(!f.root().join("inbox/items/pending").exists());
 }
 
@@ -229,6 +244,19 @@ fn a_provider_command_is_never_bound_to_a_mutation() {
         write["runtime"]["kind"] = json!("fixture");
         f.bind(&[read.clone(), write]);
         assert_eq!(run(f.root(), &f.args(), 0)["launches"], 1);
+    }
+    // Telegram imports through its helper, but never notifies.
+    let telegram = Fixture::new(&case("export.import"));
+    let mut import = telegram.row();
+    import["runtime"]["kind"] = json!("provider-command");
+    telegram.bind(&[import.clone()]);
+    assert_eq!(run(telegram.root(), &telegram.args(), 0)["launches"], 1);
+    for enabled in [true, false] {
+        let mut notify = import.clone();
+        notify["operation"] = json!("bot.notify");
+        notify["enabled"] = json!(enabled);
+        telegram.bind(&[import.clone(), notify]);
+        telegram.refused(&telegram.args(), "invalid");
     }
     for (pointer, value, reason) in [
         ("/sha256", json!("0".repeat(64)), "program_digest"),
