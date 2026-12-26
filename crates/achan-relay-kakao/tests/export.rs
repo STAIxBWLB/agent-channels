@@ -64,7 +64,10 @@ impl Source {
                 &json!({"schema":"kakao-send/v1","id":id,"text":"PRIVATE_TEXT","result":result}),
             );
         };
-        done("sent", json!({"ok":true,"error":null}));
+        done(
+            "sent",
+            json!({"ok":true,"error":null,"sent_at":"PRIVATE_TIME"}),
+        );
         done("stopped", json!({"ok":false,"error":"PRIVATE_ERROR"}));
         fs::set_permissions(r.path("copy"), fs::Permissions::from_mode(0o700)).unwrap();
         Self { r }
@@ -420,6 +423,11 @@ fn export_refuses_unfinished_work_and_every_difference() {
         (
             "copy/bus/outbox/done/x.json",
             r#"{"schema":"kakao-send/v1","id":"y","result":{"ok":true}}"#,
+            "request_unreadable",
+        ),
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"schema":"kakao-send/v1","id":"x","result":{"ok":true,"other":1}}"#,
             "request_unreadable",
         ),
     ];

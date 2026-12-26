@@ -284,6 +284,20 @@ fn a_missing_home_is_explained_after_another_source_failed_first() {
     let text = check(human.output().unwrap(), 1);
     assert_eq!(text.matches("HOME").count(), 1, "{text}");
     assert_eq!(f.launches(), 0);
+
+    // The same advice follows when the missing home is the first failure.
+    let f = Fixture::new(&case("drive.download"));
+    let mut row = f.row();
+    row["runtime"]["kind"] = json!("provider-command");
+    f.bind(&[row]);
+    let mut json = command(f.root(), &args);
+    let result = report(json.env_remove("HOME").output().unwrap(), 1);
+    assert_eq!(result["error"], "unsupported_runtime");
+    let mut human = achan(f.root());
+    human.args(args).env_remove("HOME");
+    let text = check(human.output().unwrap(), 1);
+    assert_eq!(text.matches("HOME").count(), 1, "{text}");
+    assert_eq!(f.launches(), 0);
 }
 
 #[test]

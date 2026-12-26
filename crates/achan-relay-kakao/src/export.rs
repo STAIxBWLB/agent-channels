@@ -223,8 +223,13 @@ struct Finished {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Outcome {
     ok: bool,
+    #[serde(rename = "error")]
+    _error: Option<IgnoredAny>,
+    #[serde(rename = "sent_at")]
+    _sent_at: Option<IgnoredAny>,
 }
 
 #[derive(Default)]

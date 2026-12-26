@@ -776,6 +776,8 @@ fn pending_hold_does_not_hide_the_terminal_item_that_blocks_its_repair() {
     assert!(text.contains("YAML document"), "{text}");
     // The summary counts every failure line.
     assert!(text.contains("2 failed"), "{text}");
+    let failures = text.lines().filter(|line| line.starts_with("  x  "));
+    assert_eq!(failures.count(), 2, "{text}");
     // Both steps are needed: the replay is refused until the item is readable.
     fs::remove_file(file).unwrap();
     assert!(import_file(root).contains("recovered"));
