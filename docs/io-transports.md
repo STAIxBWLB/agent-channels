@@ -8,8 +8,10 @@ synthetic programs. A live read still needs its own approval, as stage 2 of
 By default `achan` starts no provider program. `io read`, `collect` and
 `compare --source` replay recorded pages. Adding `--bound` selects the program
 named in `operator/transports.json`, inside the same marked `.achan-read` copy. A
-binding never replaces a grant. Capabilities, scopes, exclusions and the exact
-resource grant are still checked, before each page and before results are saved.
+binding never replaces a grant. Capabilities, scopes and the exact resource grant
+are still checked, before each page and before results are saved. `io collect` also
+checks the managed selection and its exclusions. An explicit `io read` or
+`io compare --source` names its source, so it needs the resource grant alone.
 
 ## Binding
 

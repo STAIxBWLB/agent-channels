@@ -10,6 +10,7 @@ impl Runner for Replay<'_> {
             "gws-drive-download" => ("gws", "drive.download"),
             "gws-tasks-list" => ("gws", "tasks.list"),
             "gws-gmail-read" => ("gws", "gmail.read"),
+            "gws-gmail-attachment-download" => ("gws", "gmail.attachment_download"),
             "mso-mail-read" => ("mso", "mail.read"),
             "teams-chat" => ("mso", "teams.chat.read"),
             "teams-channel" => ("mso", "teams.channel.read"),
@@ -529,6 +530,10 @@ fn changed_task_does_not_hide_tampering_or_bypass_revocation() {
 
 /// A collected message whose IDs carry upper case, ready to stage.
 fn collected_mail(provider: &str) -> (tempfile::TempDir, String) {
+    collected(provider, json!("<Sample.A@Fixture.Invalid>"))
+}
+
+fn collected(provider: &str, message_id: Value) -> (tempfile::TempDir, String) {
     let (operation, source) = match provider {
         "gws" => ("gmail.read", "gws-gmail-read"),
         _ => ("mail.read", "mso-mail-read"),
@@ -538,7 +543,7 @@ fn collected_mail(provider: &str) -> (tempfile::TempDir, String) {
     let input = root.join("pages").join(source).join("0.json");
     let mut page: Value = load_json(&input).unwrap();
     page["rows"][0]["id"] = json!("NativeId1");
-    page["rows"][0]["internet_message_id"] = json!("<Sample.A@Fixture.Invalid>");
+    page["rows"][0]["internet_message_id"] = message_id;
     save(&input, &page);
     let report = read(root, provider, operation, source, &Replay(root)).unwrap();
     let handle = report.sources[0].handles[0].clone();
@@ -611,6 +616,25 @@ fn mail_recorded_under_another_collectors_key_is_not_staged_again() {
 }
 
 #[test]
+fn mail_without_a_message_id_is_compared_by_its_native_id() {
+    for (provider, key, outcome) in [
+        ("gws", "gws:NativeId1", "replayed"),
+        ("gws", "gmail:NativeId1", "replayed"),
+        ("mso", "mso:NativeId1", "replayed"),
+        ("gws", "gws:sample.a@fixture.invalid", "staged"),
+        ("mso", "mso:sample.a@fixture.invalid", "staged"),
+    ] {
+        let (dir, handle) = collected(provider, Value::Null);
+        let root = dir.path();
+        record(root, "done", "recorded", key);
+        let before = intake(root);
+        let report = stage(root, &handle).unwrap();
+        assert_eq!(report.outcome, Some(outcome), "{key}");
+        assert_eq!(intake(root) == before, outcome == "replayed", "{key}");
+    }
+}
+
+#[test]
 fn a_key_of_another_message_does_not_stop_mail() {
     for (provider, key) in [
         ("gws", "gws:nativeid1"),
@@ -670,6 +694,17 @@ fn only_mail_is_compared_with_other_keys() {
         let dir = fixture_for("tasks.list");
         let root = dir.path();
         let report = tasks(root, false);
+        record(root, "done", "recorded", key);
+        let handle = &report.sources[0].handles[0];
+        assert_eq!(stage(root, handle).unwrap().outcome, Some("staged"));
+    }
+    // An attachment is a file. The key of its message does not cover it.
+    for key in ["gmail:gmail-1", "gws:gmail-1", "gmail:part-1", "gws:part-1"] {
+        let operation = "gmail.attachment_download";
+        let dir = fixture_for(operation);
+        let root = dir.path();
+        let source = "gws-gmail-attachment-download";
+        let report = read(root, "gws", operation, source, &Replay(root)).unwrap();
         record(root, "done", "recorded", key);
         let handle = &report.sources[0].handles[0];
         assert_eq!(stage(root, handle).unwrap().outcome, Some("staged"));

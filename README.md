@@ -125,8 +125,11 @@ Here `mail.send` is declared and reports `missing_scope`. `mail.read` reports
 negative evidence only. It cannot verify an account, consent or resource
 access. A scope hint is checked against every `required_scopes` entry
 and at least one alternative in a nonempty `any_of_scopes` list.
-An inferred scope is marked `inferred_scopes`. No configuration can
-enable live execution in this build.
+An inferred scope is marked `inferred_scopes`. No configuration makes
+discovery or the default replay run a provider program. The exception is
+explicit: `io read`, `io collect` or `io compare --source` with `--bound`
+runs the program that the operator bound in a marked copy. A live read
+needs its own approval. See [Opt-in transports](docs/io-transports.md).
 
 - Each missing top-level section falls back to the same key in
   `_meta/config/io.yaml`, `_meta/config/inbox.yaml` or

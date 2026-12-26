@@ -662,16 +662,21 @@ fn redacted(error: Error) -> String {
 }
 
 fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
-    let scan = read_workspace(root).and_then(|ws| {
-        let counts = ws.receipt_diagnostics()?;
-        // A complete scan is not a health check. A clean receipt log still
-        // needs the normal cursor, manifest and pending receipt checks.
-        let error = if counts.held > 0 {
-            Some(Error::Receipt)
-        } else {
-            ws.inspect().err()
+    let scan = read_workspace(root).map(|ws| {
+        let (mut result, error) = match ws.receipt_diagnostics() {
+            // A complete scan is not a health check. A clean receipt log still
+            // needs the normal cursor, manifest and pending receipt checks.
+            Ok(counts) => {
+                let error = if counts.held > 0 {
+                    Some(Error::Receipt)
+                } else {
+                    ws.inspect().err()
+                };
+                (json!({"receipts":counts}), error)
+            }
+            // A log that cannot be read has no counts to report.
+            Err(e) => (json!({}), Some(e)),
         };
-        let mut result = json!({"receipts":counts});
         // The first problem must not hide an item that blocks its repair.
         let terminal = ws.check_terminal().err();
         if let Some(error) = &terminal {
@@ -680,7 +685,7 @@ fn receipt_report(root: &Path) -> (serde_json::Value, bool) {
         if let Some(pending) = error.as_ref().and_then(|e| held_pending(&ws, e)) {
             result["pending"] = pending;
         }
-        Ok((result, error.or(terminal)))
+        (result, error.or(terminal))
     });
     let (mut result, error) = scan.unwrap_or_else(|e| (json!({}), Some(e)));
     let failed = error.is_some();
@@ -1042,6 +1047,7 @@ fn main() -> ExitCode {
                 }
             });
             let failed = snapshot.is_err();
+            let mut failures = i64::from(failed);
             let value = match snapshot {
                 Ok(counts) => {
                     report.section("Inbox", None).kv(
@@ -1059,6 +1065,7 @@ fn main() -> ExitCode {
                     let section = report.section("Attention", None);
                     // First, because it refuses the replay a held item needs.
                     if let Some(first) = blocked.as_ref().filter(|first| **first != e) {
+                        failures += 1;
                         section.bullet(MarkerName::Fail, &reason(first.clone()), false);
                     }
                     let message = reason(e);
@@ -1082,7 +1089,7 @@ fn main() -> ExitCode {
             };
             if doctor {
                 report.summary(&Counts {
-                    failed: i64::from(failed),
+                    failed: failures,
                     ok: i64::from(!failed),
                     ..Default::default()
                 });

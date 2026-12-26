@@ -26,7 +26,12 @@ struct Fixture {
 
 impl Fixture {
     fn new(case: &Value) -> Self {
-        let dir = isolated(std::slice::from_ref(case));
+        Self::after(&[], case)
+    }
+
+    /// Only the source of `case` is bound. The `unbound` ones come first.
+    fn after(unbound: &[Value], case: &Value) -> Self {
+        let dir = isolated(&[unbound, std::slice::from_ref(case)].concat());
         let log = tempfile::tempdir().unwrap();
         let source = case["source"].clone();
         fs::create_dir_all(dir.path().join("operator/transports")).unwrap();
@@ -186,10 +191,19 @@ fn a_provider_command_reads_with_only_a_home_and_a_system_path() {
     f.bind(&[row]);
     // What the copy took over from its source must survive a read.
     let state = f.root().join("inbox/_state");
-    fs::create_dir_all(state.join("reads")).unwrap();
-    for name in ["index.jsonl", "sync-cursors.jsonl"] {
-        fs::write(state.join(name), "{\"synthetic\":true}\n").unwrap();
+    let source = tempfile::tempdir().unwrap();
+    for file in [
+        "_state/index.jsonl",
+        "_state/sync-cursors.jsonl",
+        "items/done/a/raw.txt",
+    ] {
+        for root in [source.path(), f.root()] {
+            let file = root.join("inbox").join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "{\"synthetic\":true}\n").unwrap();
+        }
     }
+    let seeded = snapshot(source.path());
     let before = snapshot(f.root());
     let with_home = |mut command: Command, home: Option<&str>| {
         match home {
@@ -222,9 +236,35 @@ fn a_provider_command_reads_with_only_a_home_and_a_system_path() {
     let mode = fs::read_to_string(f.logged("mode")).unwrap();
     assert!(mode.starts_with("drwx------"), "{mode}");
     // A read takes nothing in and changes nothing that was there.
-    let after = snapshot(f.root());
+    assert_eq!(snapshot(source.path()), seeded);
+    let mut after = snapshot(f.root());
     assert!(before.iter().all(|(path, bytes)| after[path] == *bytes));
-    assert!(!f.root().join("inbox/items/pending").exists());
+    // It adds its lock and its own evidence, and nothing else.
+    after.retain(|path, _| !before.contains_key(path));
+    assert!(after.remove(&state.join("achan.lock")).is_some());
+    assert!(!after.is_empty());
+    for path in after.keys() {
+        assert!(path.starts_with(state.join("reads")), "{path:?}");
+    }
+}
+
+#[test]
+fn a_missing_home_is_explained_after_another_source_failed_first() {
+    let f = Fixture::after(&[case("drive.download")], &case("tasks.list"));
+    let mut row = f.row();
+    row["runtime"]["kind"] = json!("provider-command");
+    f.bind(&[row]);
+    let args = ["collect", "all", "--bound"];
+    let mut json = command(f.root(), &args);
+    let result = report(json.env_remove("HOME").output().unwrap(), 1);
+    assert_eq!(result["error"], "unbound");
+    assert_eq!(result["sources"][0]["error"], "unbound");
+    assert_eq!(result["sources"][1]["error"], "unsupported_runtime");
+    let mut human = achan(f.root());
+    human.args(args).env_remove("HOME");
+    let text = check(human.output().unwrap(), 1);
+    assert_eq!(text.matches("HOME").count(), 1, "{text}");
+    assert_eq!(f.launches(), 0);
 }
 
 #[test]

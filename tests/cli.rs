@@ -774,10 +774,40 @@ fn pending_hold_does_not_hide_the_terminal_item_that_blocks_its_repair() {
     assert!(!found["error"].as_str().unwrap().contains("YAML"));
     let text = check(achan(root).arg("doctor").output().unwrap(), 1);
     assert!(text.contains("YAML document"), "{text}");
+    // The summary counts every failure line.
+    assert!(text.contains("2 failed"), "{text}");
     // Both steps are needed: the replay is refused until the item is readable.
     fs::remove_file(file).unwrap();
     assert!(import_file(root).contains("recovered"));
     check(achan(root).arg("doctor").output().unwrap(), 0);
+}
+
+#[test]
+fn unreadable_receipt_log_does_not_hide_the_terminal_item() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("inbox/_state/index.jsonl")).unwrap();
+    let report = |code| {
+        let before = snapshot(root);
+        let out = achan(root)
+            .args(["doctor", "--receipts", "--json"])
+            .output();
+        let text = check(out.unwrap(), code);
+        assert!(before == snapshot(root), "doctor changed the workspace");
+        assert!(!text.contains("synthetic"), "{text}");
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let alone = report(1);
+    assert!(alone["error"].is_string() && alone.get("terminal").is_none());
+    break_terminal(root, "synthetic-item");
+    let both = report(1);
+    assert_eq!(both["error"], alone["error"]);
+    // No counts stand in for a log that was not read.
+    assert!(both.get("receipts").is_none(), "{both}");
+    let terminal = both["terminal"]["error"].as_str().unwrap();
+    assert!(terminal.contains("run achan doctor"), "{both}");
+    assert_ne!(both["terminal"]["error"], both["error"]);
+    assert!(both["terminal"].get("path").is_none(), "{both}");
 }
 
 #[cfg(unix)]
