@@ -2,7 +2,7 @@ use crate::{
     Error, Ledger, Manifest, Result, Workspace,
     workspace::{check_path, single},
 };
-use chrono::Local;
+use chrono::{DateTime, Local};
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -139,6 +139,7 @@ impl<'a> Candidate<'a> {
         input: &Bundle<'a>,
         provider: &'a str,
         template: &str,
+        now: &DateTime<Local>,
     ) -> Result<(Self, Box<dyn Read + 'a>)> {
         // Reuse the opened file for ordinary drops. A bounded recording
         // goes straight to the locked writer without a plaintext input file.
@@ -159,7 +160,6 @@ impl<'a> Candidate<'a> {
             Some(id) => format!("{provider}:{id}"),
             None => digest_key.clone(),
         };
-        let now = Local::now();
         let id = template
             .replace("{date}", &now.format("%y%m%d").to_string())
             .replace("{channel}", input.channel)
@@ -307,9 +307,12 @@ impl Workspace {
         {
             return Err(Error::Input);
         }
+        // One time for both reads, so midnight cannot change the item ID.
+        let now = Local::now();
         let read = || -> Result<_> {
             let (receipts, _, items) = self.read(false)?;
-            let (candidate, reader) = Candidate::read(&input, &channel.provider, &self.template)?;
+            let (candidate, reader) =
+                Candidate::read(&input, &channel.provider, &self.template, &now)?;
             let pending = items.iter().find(|item| candidate.matches_item(item));
             if receipts
                 .rows()
@@ -320,43 +323,14 @@ impl Workspace {
             }
             Ok((receipts, items, candidate, reader))
         };
-        // A historical ledger may predate even the writer lock. Reject a
-        // conflict without creating it. This preflight never authorizes a
-        // write: reload and recheck everything under the exclusive lock.
-        if !self.state.join("achan.lock").try_exists()? && self.receipts.try_exists()? {
-            read()?;
-        }
-        let _lock = self.lock_checked(|| step("state"))?;
-        step("lock")?;
-        recheck()?;
-        let (receipts, items, candidate, reader) = read()?;
-        let id = candidate.id.as_str();
-        if receipts.rows().iter().any(|r| {
-            r.get("event").is_some()
-                && candidate.matches(
-                    r["dedupe_key"].as_str().unwrap_or_default(),
-                    r["provider"].as_str().unwrap_or_default(),
-                )
-        }) {
-            return Ok(Outcome::Duplicate);
-        }
         // Only a digest *identity* is ambiguous. A matching attachment hash
         // on a different provider event does not identify this native drop.
-        let ambiguous = |key: &str| {
+        let ambiguous = |candidate: &Candidate, key: &str| {
             input.provider_id.is_some() && key.eq_ignore_ascii_case(&candidate.digest_key)
         };
-        if receipts
-            .rows()
-            .iter()
-            .any(|r| r["dedupe_key"].as_str().is_some_and(ambiguous))
-            || items.iter().any(|m| ambiguous(m.field("dedupe_key")))
-        {
-            return Err(Error::AmbiguousIdentity);
-        }
-        let mut found = items.iter().filter(|item| candidate.matches_item(item));
         // A standalone file may already be part of a provider-keyed bundle.
         // Prefer exact pending keys below so replay can still repair a receipt.
-        let carried = |doc: &serde_norway::Value| {
+        let carried = |candidate: &Candidate, doc: &serde_norway::Value| {
             input.provider_id.is_none()
                 && doc["files"].as_sequence().is_some_and(|files| {
                     files.iter().any(|file| {
@@ -366,29 +340,75 @@ impl Workspace {
                     })
                 })
         };
-        if self.settled(id, |doc| {
-            let key = doc["dedupe_key"].as_str().unwrap_or_default();
-            if ambiguous(key) {
+        // Whether a receipt or a terminal item already settles the candidate.
+        // Receipts come first, so an unreadable terminal item cannot hide them.
+        let known = |receipts: &Ledger, items: &[Manifest], candidate: &Candidate| {
+            if receipts.rows().iter().any(|r| {
+                r.get("event").is_some()
+                    && candidate.matches(
+                        r["dedupe_key"].as_str().unwrap_or_default(),
+                        r["provider"].as_str().unwrap_or_default(),
+                    )
+            }) {
+                return Ok(true);
+            }
+            if receipts
+                .rows()
+                .iter()
+                .filter_map(|r| r["dedupe_key"].as_str())
+                .chain(items.iter().map(|m| m.field("dedupe_key")))
+                .any(|key| ambiguous(candidate, key))
+            {
                 return Err(Error::AmbiguousIdentity);
             }
-            Ok(
-                candidate.matches(key, doc["provider"].as_str().unwrap_or_default())
-                    || carried(doc),
-            )
-        })? {
+            // Legacy intake rows may lack a dedupe key. The one pending item
+            // they record needs no terminal lookup either.
+            let mut found = items.iter().filter(|item| candidate.matches_item(item));
+            let pending = match (found.next(), found.next()) {
+                (Some(item), None) => {
+                    item.field("status") == "pending"
+                        && receipts.rows().iter().any(|row| {
+                            row["item_id"] == item.field("id")
+                                && matches!(row["event"].as_str(), Some("intake" | "ingest"))
+                        })
+                }
+                (None, _) => items.iter().any(|item| carried(candidate, item.data())),
+                _ => false,
+            };
+            if pending {
+                return Ok(true);
+            }
+            self.settled(&candidate.id, |doc| {
+                let key = doc["dedupe_key"].as_str().unwrap_or_default();
+                if ambiguous(candidate, key) {
+                    return Err(Error::AmbiguousIdentity);
+                }
+                Ok(
+                    candidate.matches(key, doc["provider"].as_str().unwrap_or_default())
+                        || carried(candidate, doc),
+                )
+            })
+        };
+        // Without a writer lock yet, refuse a conflict or an unreadable item
+        // before creating one. This preflight never authorizes a write:
+        // reload and recheck everything under the exclusive lock.
+        if !self.state.join("achan.lock").try_exists()? {
+            let (receipts, items, candidate, _) = read()?;
+            known(&receipts, &items, &candidate)?;
+        }
+        let _lock = self.lock_checked(|| step("state"))?;
+        step("lock")?;
+        recheck()?;
+        let (receipts, items, candidate, reader) = read()?;
+        let id = candidate.id.as_str();
+        if known(&receipts, &items, &candidate)? {
             return Ok(Outcome::Duplicate);
         }
+        let mut found = items.iter().filter(|item| candidate.matches_item(item));
         let staged;
         let (item, outcome) = if let Some(item) = found.next() {
             if found.next().is_some() || item.field("status") != "pending" {
                 return Err(Error::Conflict);
-            }
-            // Legacy intake rows may lack a dedupe key.
-            if receipts.rows().iter().any(|row| {
-                row["item_id"] == item.field("id")
-                    && matches!(row["event"].as_str(), Some("intake" | "ingest"))
-            }) {
-                return Ok(Outcome::Duplicate);
             }
             // Restore the receipt from the published manifest, never from
             // a possibly renamed or modified second copy of a provider drop.
@@ -396,9 +416,6 @@ impl Workspace {
             sync_dir(&self.pending)?;
             (item, Outcome::Recovered)
         } else {
-            if items.iter().any(|item| carried(item.data())) {
-                return Ok(Outcome::Duplicate);
-            }
             if !single(id)
                 || self.pending.join(id).try_exists()?
                 || receipts.rows().iter().any(|row| row["item_id"] == id)

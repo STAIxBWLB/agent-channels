@@ -435,6 +435,24 @@ original source before restoring a manifest or renaming a directory.
 A file system holds either both Unicode forms or one, so the CLI tests
 check the case the current one allows and a unit test covers the rule.
 
+### Unreadable settled items
+
+An import must read the manifest of every item in the four terminal
+directories before it can call an item new. A manifest with broken YAML or a
+symbolic link therefore refuses every new import. `doctor` reads the same
+files by the same rules and exits 1. Both commands name the first such item
+directory in name order, relative to the inbox, and the step that clears it.
+JSON carries them as `terminal.path` and `terminal.error`. In the path, a
+backslash is doubled and bytes of a name that is not UTF-8 appear as `\xNN`.
+A manifest that is not a regular file is refused the same way. One that cannot
+be opened is a plain file error, so `terminal` then has no path. When a pending
+item is held too, `doctor` reports both, because the replay a held item needs
+would be refused. `drop import --json` prints an object on failure only when it
+can name the item. `doctor --receipts` reports `terminal.error` without the
+path. A drop that the receipt log or a pending item already records stays a
+duplicate. `status` does not read these directories. Empty, partial and missing
+manifests stay accepted. No command repairs a manifest.
+
 ## Private pre-cutover check
 
 This separate check requires authorization and a frozen copy. It is outside C1.

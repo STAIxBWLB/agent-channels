@@ -1,4 +1,6 @@
 //! Local intake only. Errors intentionally carry no paths, payloads or parser text.
+//! One exception: `Error::Terminal` names an item directory, relative to the
+//! inbox. Remove it before writing that error where no path may appear.
 mod classify;
 mod codec;
 pub mod delivery;
@@ -29,6 +31,11 @@ pub enum Error {
         index: usize,
     },
     Manifest,
+    /// A terminal item that blocks every import. The path is relative to the inbox.
+    Terminal {
+        path: String,
+        rule: &'static str,
+    },
     Receipt,
     Cursor,
     Input,

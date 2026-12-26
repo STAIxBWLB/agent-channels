@@ -653,6 +653,242 @@ fn settled_items_survive_missing_receipts_and_renamed_directories() {
     }
 }
 
+// A fresh drop, because a known one is settled before terminal items are read.
+fn refused_import(root: &Path) -> Value {
+    fs::write(root.join("fresh.txt"), "synthetic fresh drop").unwrap();
+    let before = snapshot(root);
+    let args = ["drop", "import", "fresh.txt", "--channel", "incoming"];
+    let out = achan(root).args(args).arg("--json").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stderr).replace(char::is_whitespace, "");
+    let result: Value = serde_json::from_str(&check(out, 1)).unwrap();
+    let path = result["terminal"]["path"].as_str().unwrap();
+    assert!(text.contains(path), "{text}");
+    assert!(
+        before == snapshot(root),
+        "refused import changed the workspace"
+    );
+    result
+}
+
+fn failed_doctor(root: &Path) -> Value {
+    let before = snapshot(root);
+    let run = |args: &[&str]| check(achan(root).arg("doctor").args(args).output().unwrap(), 1);
+    let result: Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    let path = result["terminal"]["path"].as_str().unwrap();
+    assert!(run(&[]).replace(char::is_whitespace, "").contains(path));
+    let receipts = run(&["--receipts", "--json"]);
+    assert!(receipts.contains("run achan doctor") && !receipts.contains(path));
+    assert!(before == snapshot(root), "doctor changed the workspace");
+    result
+}
+
+#[test]
+fn unreadable_terminal_manifest_is_named_by_doctor_and_import() {
+    for state in ["done", "failed", "duplicate", "rejected"] {
+        let tmp = fixture();
+        let root = tmp.path();
+        let item = root.join(format!("inbox/items/{state}/synthetic-item"));
+        fs::create_dir_all(&item).unwrap();
+        // Manifests of older tools: none, empty and partial.
+        for old in [None, Some(""), Some("status: done\n")] {
+            if let Some(text) = old {
+                fs::write(item.join("manifest.yaml"), text).unwrap();
+            }
+            check(achan(root).arg("doctor").output().unwrap(), 0);
+            assert!(!root.join("inbox/_state").exists(), "doctor took the lock");
+            let other = fixture();
+            let item = other
+                .path()
+                .join(format!("inbox/items/{state}/synthetic-item"));
+            fs::create_dir_all(&item).unwrap();
+            if let Some(text) = old {
+                fs::write(item.join("manifest.yaml"), text).unwrap();
+            }
+            assert!(import_file(other.path()).contains("imported"));
+        }
+        fs::write(
+            item.join("manifest.yaml"),
+            format!("note: {BODY}: broken\n"),
+        )
+        .unwrap();
+        let found = failed_doctor(root);
+        assert!(!root.join("inbox/_state").exists(), "doctor took the lock");
+        let path = format!("items/{state}/synthetic-item");
+        assert_eq!(found["terminal"]["path"], path);
+        assert_eq!(found["terminal"]["error"], found["error"]);
+        assert!(found["error"].as_str().unwrap().contains("YAML document"));
+        // A first import without state or ledger creates neither.
+        assert_eq!(refused_import(root), found);
+
+        fs::write(item.join("manifest.yaml"), "status: done\n").unwrap();
+        assert!(import_file(root).contains("imported"));
+        fs::write(
+            item.join("manifest.yaml"),
+            format!("note: {BODY}: broken\n"),
+        )
+        .unwrap();
+        assert_eq!(refused_import(root), found);
+        // A recorded item is a duplicate before terminal items are read.
+        assert!(import_file(root).contains("duplicate"));
+        fs::remove_file(root.join("inbox/_state/achan.lock")).unwrap();
+        assert!(import_file(root).contains("duplicate"));
+    }
+}
+
+#[test]
+fn file_of_a_pending_provider_item_is_a_duplicate_before_terminal_items() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let args = ["drop", "import", SECRET, "--channel", "incoming"];
+    let named = achan(root)
+        .args(args)
+        .args(["--provider-id", "A", "--json"])
+        .output();
+    assert!(check(named.unwrap(), 0).contains("imported"));
+    break_terminal(root, "synthetic-item");
+    let before = snapshot(root);
+    assert!(import_file(root).contains("duplicate"));
+    assert!(before == snapshot(root), "duplicate changed the workspace");
+}
+
+fn break_terminal(root: &Path, name: &str) -> PathBuf {
+    let file = root.join(format!("inbox/items/done/{name}/manifest.yaml"));
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "note: synthetic: broken\n").unwrap();
+    file
+}
+
+#[test]
+fn pending_hold_does_not_hide_the_terminal_item_that_blocks_its_repair() {
+    let tmp = fixture();
+    let root = tmp.path();
+    import_file(root);
+    fs::remove_file(root.join("inbox/_state/index.jsonl")).unwrap();
+    let file = break_terminal(root, "synthetic-item");
+    let found = failed_doctor(root);
+    assert_eq!(found["pending"]["reasons"]["missing_receipt"], 1);
+    assert_eq!(found["terminal"]["path"], "items/done/synthetic-item");
+    // Each cause keeps its own step, in JSON and in text.
+    let step = found["terminal"]["error"].as_str().unwrap();
+    assert!(step.contains("YAML document"), "{found}");
+    assert!(!found["error"].as_str().unwrap().contains("YAML"));
+    let text = check(achan(root).arg("doctor").output().unwrap(), 1);
+    assert!(text.contains("YAML document"), "{text}");
+    // Both steps are needed: the replay is refused until the item is readable.
+    fs::remove_file(file).unwrap();
+    assert!(import_file(root).contains("recovered"));
+    check(achan(root).arg("doctor").output().unwrap(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_hold_does_not_hide_a_terminal_file_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = fixture();
+    let root = tmp.path();
+    import_file(root);
+    fs::remove_file(root.join("inbox/_state/index.jsonl")).unwrap();
+    let file = break_terminal(root, "synthetic-item");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&file).is_ok() {
+        return; // The superuser can read it.
+    }
+    for args in [&["--json"][..], &["--receipts", "--json"]] {
+        let out = check(achan(root).arg("doctor").args(args).output().unwrap(), 1);
+        let found: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(found["pending"]["reasons"]["missing_receipt"], 1);
+        assert!(found["terminal"]["error"].is_string(), "{found}");
+        assert_ne!(found["terminal"]["error"], found["error"]);
+        assert!(found["terminal"].get("path").is_none(), "{found}");
+    }
+}
+
+#[test]
+fn first_unreadable_terminal_item_is_named_in_name_order() {
+    let tmp = fixture();
+    let root = tmp.path();
+    for name in ["f", "b", "h", "a", "g", "c", "e", "d"] {
+        break_terminal(root, name);
+    }
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        let found = failed_doctor(root);
+        assert_eq!(found["terminal"]["path"], format!("items/done/{name}"));
+        fs::remove_dir_all(root.join("inbox/items/done").join(name)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_manifest_that_is_a_pipe_is_refused_without_waiting() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let file = break_terminal(root, "synthetic-item");
+    fs::remove_file(&file).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let args = ["doctor", "--json"];
+    let found = check(achan(root).args(args).output().unwrap(), 1);
+    assert!(found.contains("regular file"), "{found}");
+    assert!(found.contains("items/done/synthetic-item"), "{found}");
+}
+
+// Other file systems may refuse such a name.
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_item_name_that_is_not_utf8_is_escaped() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = fixture();
+    let root = tmp.path();
+    // The second name is what the first one is escaped to.
+    for (name, shown) in [
+        (&b"item-\xff"[..], r"items/done/item-\xff"),
+        (br"item-\xff", r"items/done/item-\\xff"),
+    ] {
+        let item = root
+            .join("inbox/items/done")
+            .join(std::ffi::OsStr::from_bytes(name));
+        fs::create_dir_all(&item).unwrap();
+        fs::write(item.join("manifest.yaml"), "note: synthetic: broken\n").unwrap();
+        let args = ["doctor", "--json"];
+        let found = check(achan(root).args(args).output().unwrap(), 1);
+        let found: Value = serde_json::from_str(&found).unwrap();
+        assert_eq!(found["terminal"]["path"], shown);
+        fs::remove_dir_all(item).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_terminal_item_is_named_by_doctor_and_import() {
+    use std::os::unix::fs::symlink;
+    for whole in [true, false] {
+        let tmp = fixture();
+        let root = tmp.path();
+        assert!(import_file(root).contains("imported"));
+        let done = root.join("inbox/items/done");
+        let other = root.join("elsewhere");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("manifest.yaml"), BODY).unwrap();
+        if whole {
+            fs::create_dir_all(&done).unwrap();
+            symlink(&other, done.join("linked")).unwrap();
+        } else {
+            fs::create_dir_all(done.join("linked")).unwrap();
+            let link = done.join("linked/manifest.yaml");
+            symlink(other.join("manifest.yaml"), link).unwrap();
+        }
+        let found = failed_doctor(root);
+        assert_eq!(found["terminal"]["path"], "items/done/linked");
+        assert!(found["error"].as_str().unwrap().contains("symbolic link"));
+        assert_eq!(refused_import(root), found);
+    }
+}
+
 #[test]
 fn keyless_legacy_intake_is_not_repaired_twice() {
     let tmp = fixture();
@@ -661,6 +897,8 @@ fn keyless_legacy_intake_is_not_repaired_twice() {
     let log = root.join("inbox/_state/index.jsonl");
     let mut row: Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
     row.as_object_mut().unwrap().remove("dedupe_key");
+    // The recorded pending item settles it before terminal items are read.
+    let broken = break_terminal(root, "synthetic-item");
     for event in ["ingest", "intake"] {
         row["event"] = event.into();
         fs::write(&log, row.to_string()).unwrap();
@@ -668,6 +906,7 @@ fn keyless_legacy_intake_is_not_repaired_twice() {
         assert!(import_file(root).contains("duplicate"));
         assert_eq!(before, snapshot(root));
     }
+    fs::remove_file(broken).unwrap();
     fs::remove_file(&log).unwrap();
     let before = snapshot(root);
     let report = check(achan(root).args(["doctor", "--json"]).output().unwrap(), 1);
