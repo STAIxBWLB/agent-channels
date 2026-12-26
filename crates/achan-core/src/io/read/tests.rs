@@ -9,6 +9,8 @@ impl Runner for Replay<'_> {
         let expected = match plan.source() {
             "gws-drive-download" => ("gws", "drive.download"),
             "gws-tasks-list" => ("gws", "tasks.list"),
+            "gws-gmail-read" => ("gws", "gmail.read"),
+            "mso-mail-read" => ("mso", "mail.read"),
             "teams-chat" => ("mso", "teams.chat.read"),
             "teams-channel" => ("mso", "teams.channel.read"),
             "telegram" => ("telegram", "session.read"),
@@ -50,6 +52,7 @@ fn recorded_case(case: &Value) -> tempfile::TempDir {
     let scopes = match operation {
         "teams.chat.read" => json!(["ChatMessage.Read"]),
         "teams.channel.read" => json!(["ChannelMessage.Read.All"]),
+        "mail.read" => json!(["Mail.Read", "Mail.ReadBasic"]),
         _ => json!([]),
     };
     let kind = if provider == "gws" { "file" } else { "message" };
@@ -521,5 +524,154 @@ fn changed_task_does_not_hide_tampering_or_bypass_revocation() {
         assert_eq!(fs::read(&index).ok(), prior_index);
         assert_eq!(fs::read_dir(artifacts).unwrap().count(), 1);
         assert!(!root.join("inbox/_state/index.jsonl").exists());
+    }
+}
+
+/// A collected message whose IDs carry upper case, ready to stage.
+fn collected_mail(provider: &str) -> (tempfile::TempDir, String) {
+    let (operation, source) = match provider {
+        "gws" => ("gmail.read", "gws-gmail-read"),
+        _ => ("mail.read", "mso-mail-read"),
+    };
+    let dir = fixture_for(operation);
+    let root = dir.path();
+    let input = root.join("pages").join(source).join("0.json");
+    let mut page: Value = load_json(&input).unwrap();
+    page["rows"][0]["id"] = json!("NativeId1");
+    page["rows"][0]["internet_message_id"] = json!("<Sample.A@Fixture.Invalid>");
+    save(&input, &page);
+    let report = read(root, provider, operation, source, &Replay(root)).unwrap();
+    let handle = report.sources[0].handles[0].clone();
+    (dir, handle)
+}
+
+/// Record `key` the way the incumbent collector or a person would.
+fn record(root: &Path, place: &str, name: &str, key: &str) {
+    if let "receipt" | "status" = place {
+        let row = if place == "receipt" {
+            json!({"schema":"inbox-receipt/v1","event":"intake","item_id":name,
+                "channel":"other","provider":"other","dedupe_key":key})
+        } else {
+            json!({"ts":"2026-01-10T12:00:00+09:00","status":"done","channel":"other","item_id":name,
+                "provider":"other","dedupe_key":key})
+        };
+        let log = root.join("inbox/_state/index.jsonl");
+        let mut rows = fs::read_to_string(&log).unwrap_or_default();
+        rows.push_str(&format!("{row}\n"));
+        return fs::write(log, rows).unwrap();
+    }
+    let item = root.join("inbox/items").join(place).join(name);
+    fs::create_dir_all(&item).unwrap();
+    save(
+        &item.join("manifest.yaml"),
+        &json!({"schema":"inbox-item/v1","id":name,"status":place,"channel":"other",
+            "provider":"other","kind":"message","received_at":"2026-01-10T12:00:00+09:00",
+            "dedupe_key":key,"files":[]}),
+    );
+}
+
+fn intake(root: &Path) -> (usize, String) {
+    let items = fs::read_dir(root.join("inbox/items/pending")).map_or(0, Iterator::count);
+    let log = fs::read_to_string(root.join("inbox/_state/index.jsonl")).unwrap_or_default();
+    (items, log)
+}
+
+#[test]
+fn mail_recorded_under_another_collectors_key_is_not_staged_again() {
+    const FORMS: &[(&str, &str)] = &[
+        ("gws", "gws:sample.a@fixture.invalid"),
+        ("gws", "mso:sample.a@fixture.invalid"),
+        ("gws", "message-id:<Sample.A@Fixture.Invalid>"),
+        ("gws", "msgid:< sample.a@FIXTURE.invalid >"),
+        ("gws", "gws:NativeId1"),
+        ("gws", "gmail:NativeId1"),
+        ("mso", "gws:sample.a@fixture.invalid"),
+        ("mso", "mso:NativeId1"),
+    ];
+    for (provider, key) in FORMS {
+        for place in ["pending", "done", "receipt"] {
+            let (dir, handle) = collected_mail(provider);
+            let root = dir.path();
+            record(root, place, "recorded", key);
+            let before = intake(root);
+            let report = stage(root, &handle).unwrap();
+            assert_eq!(report.outcome, Some("replayed"), "{key} in {place}");
+            assert_eq!(intake(root), before, "{key} in {place}");
+        }
+        // A status row alone contradicts the write without proving intake.
+        let (dir, handle) = collected_mail(provider);
+        record(dir.path(), "status", "recorded", key);
+        let before = intake(dir.path());
+        assert_eq!(stage(dir.path(), &handle).unwrap_err(), Error::Conflict);
+        assert_eq!(intake(dir.path()), before);
+        record(dir.path(), "done", "settled", key);
+        let report = stage(dir.path(), &handle).unwrap();
+        assert_eq!(report.outcome, Some("replayed"), "{key}");
+    }
+}
+
+#[test]
+fn a_key_of_another_message_does_not_stop_mail() {
+    for (provider, key) in [
+        ("gws", "gws:nativeid1"),
+        ("gws", "gmail:nativeid1"),
+        ("gws", "mso:NativeId1"),
+        ("gws", "message-id:NativeId1"),
+        ("gws", "sample.a@fixture.invalid"),
+        ("gws", "telegram:sample.a@fixture.invalid"),
+        ("gws", "gmail-thread:thread-2"),
+        ("mso", "gmail:NativeId1"),
+        ("mso", "gmail-thread:thread-1"),
+    ] {
+        for place in ["pending", "done", "receipt", "status"] {
+            let (dir, handle) = collected_mail(provider);
+            record(dir.path(), place, "recorded", key);
+            let report = stage(dir.path(), &handle).unwrap();
+            assert_eq!(report.outcome, Some("staged"), "{key} in {place}");
+        }
+    }
+}
+
+#[test]
+fn a_thread_key_holds_mail_unless_a_message_key_settles_it() {
+    let thread = "gmail-thread:thread-1";
+    for place in ["pending", "done", "receipt", "status"] {
+        let (dir, handle) = collected_mail("gws");
+        let root = dir.path();
+        record(root, place, "a-thread", thread);
+        let before = intake(root);
+        assert_eq!(stage(root, &handle).unwrap_err(), Error::Conflict);
+        assert_eq!(intake(root), before, "{place}");
+        // Several message keys agree, wherever they are recorded.
+        record(root, "done", "b-message", "gmail:NativeId1");
+        record(root, "done", "c-message", "gws:sample.a@fixture.invalid");
+        let report = stage(root, &handle).unwrap();
+        assert_eq!(report.outcome, Some("replayed"), "{place}");
+        assert_eq!(intake(root), before, "{place}");
+    }
+}
+
+#[test]
+fn mail_already_published_recovers_its_receipt_beside_another_key() {
+    let (dir, handle) = collected_mail("gws");
+    let root = dir.path();
+    assert_eq!(stage(root, &handle).unwrap().outcome, Some("staged"));
+    let log = root.join("inbox/_state/index.jsonl");
+    fs::remove_file(&log).unwrap();
+    record(root, "done", "recorded", "gmail:NativeId1");
+    assert_eq!(stage(root, &handle).unwrap().outcome, Some("staged"));
+    let (items, rows) = intake(root);
+    assert_eq!((items, rows.lines().count()), (1, 1));
+}
+
+#[test]
+fn only_mail_is_compared_with_other_keys() {
+    for key in ["gws:record-1", "gmail:record-1"] {
+        let dir = fixture_for("tasks.list");
+        let root = dir.path();
+        let report = tasks(root, false);
+        record(root, "done", "recorded", key);
+        let handle = &report.sources[0].handles[0];
+        assert_eq!(stage(root, handle).unwrap().outcome, Some("staged"));
     }
 }

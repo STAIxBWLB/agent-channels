@@ -1,7 +1,10 @@
 //! Immutable files first, source index second, receipt/checkpoint last.
 //! Only a committed receipt authorizes a selection, including after a crash.
 use super::*;
-use crate::{Drop, Outcome, import::create_dir};
+use crate::{
+    Outcome,
+    import::{Bundle, Mail, Primary, create_dir},
+};
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, rc::Rc, time::SystemTime};
 
@@ -919,6 +922,7 @@ struct Selection {
     binding: Binding,
     channel: String,
     identity: String,
+    mail: Option<Mail>,
     message: PathBuf,
     attachment: Option<Vec<u8>>,
 }
@@ -962,9 +966,19 @@ fn selected(session: &Session, handle: &str) -> Result<Selection> {
         &envelope["schema"],
         id,
     ));
+    let text = |field: &str| envelope["message"][field].as_str();
+    let mail = (envelope["schema"] == "mail-msg/v1").then(|| {
+        Mail::new(
+            source.provider.as_str(),
+            id,
+            text("internet_message_id"),
+            text("thread_id"),
+        )
+    });
     Ok(Selection {
         binding,
         identity,
+        mail,
         channel: source.channel.clone(),
         message,
         attachment,
@@ -977,10 +991,11 @@ pub fn stage(root: &Path, handle: &str) -> Result<Report> {
     }
     let session = Session::open(root)?;
     let choice = selected(&session, handle)?;
-    let input = Drop {
-        file: &choice.message,
+    let input = Bundle {
+        primary: Primary::File(&choice.message),
         channel: &choice.channel,
         provider_id: Some(&choice.identity),
+        mail: choice.mail.as_ref(),
     };
     // Use the committed immutable file directly. The intake writer owns the
     // only lock and rechecks authorization, receipts and bytes before use.

@@ -753,6 +753,7 @@ fn stage_checked(root: &Path, selection: &str, on_locked: impl FnOnce()) -> Resu
         },
         channel: &bus.channel,
         provider_id: (!selection.starts_with("export-")).then_some(selection),
+        mail: None,
     };
     let recheck = || -> Result<()> {
         on_locked();

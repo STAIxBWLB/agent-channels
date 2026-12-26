@@ -7,6 +7,7 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     fs::{self, File},
     io::{Read, Seek, Write},
     path::Path,
@@ -28,6 +29,62 @@ pub(crate) struct Bundle<'a> {
     pub primary: Primary<'a>,
     pub channel: &'a str,
     pub provider_id: Option<&'a str>,
+    pub mail: Option<&'a Mail>,
+}
+
+/// The keys under which another collector may have recorded this mail
+/// message. They only stop a write. The candidate's own key stays the one
+/// that identifies, recovers and records it.
+pub(crate) struct Mail {
+    native: Vec<String>,
+    internet: Option<String>,
+    thread: Option<String>,
+}
+
+enum Named {
+    Message,
+    Thread,
+}
+
+impl Mail {
+    pub fn new(provider: &str, id: &str, internet: Option<&str>, thread: Option<&str>) -> Self {
+        let gmail = provider == "gws";
+        let mut native = vec![format!("{provider}:{id}")];
+        if gmail {
+            native.push(format!("gmail:{id}"));
+        }
+        Self {
+            native,
+            internet: internet.map(message_id).filter(|s| !s.is_empty()),
+            thread: thread
+                .filter(|_| gmail)
+                .map(|id| format!("gmail-thread:{id}")),
+        }
+    }
+
+    // Native IDs compare exactly and belong to one mailbox. A Message-ID
+    // names the same message in every mailbox. A thread key names a
+    // conversation, so it cannot prove that this message was taken in.
+    fn named(&self, key: &str) -> Option<Named> {
+        let internet = || {
+            let (prefix, id) = key.split_once(':')?;
+            (matches!(prefix, "gws" | "mso" | "message-id" | "msgid")
+                && self.internet.as_ref() == Some(&message_id(id)))
+            .then_some(())
+        };
+        if self.native.iter().any(|native| native == key) || internet().is_some() {
+            Some(Named::Message)
+        } else {
+            (self.thread.as_deref() == Some(key)).then_some(Named::Thread)
+        }
+    }
+}
+
+fn message_id(raw: &str) -> String {
+    let id: String = raw.split_whitespace().collect();
+    id.trim_start_matches('<')
+        .trim_end_matches('>')
+        .to_lowercase()
 }
 
 impl<'a> From<Drop<'a>> for Bundle<'a> {
@@ -36,6 +93,7 @@ impl<'a> From<Drop<'a>> for Bundle<'a> {
             primary: Primary::File(input.file),
             channel: input.channel,
             provider_id: input.provider_id,
+            mail: None,
         }
     }
 }
@@ -121,6 +179,23 @@ fn matches_published_digest(item: &Manifest, value: &str) -> bool {
         })
 }
 
+fn identities(row: &serde_json::Value) -> impl Iterator<Item = &str> {
+    [
+        row["id"].as_str(),
+        row["item_id"].as_str(),
+        row["dedupe_key"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        row["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str()),
+    )
+}
+
 // Compute both forms of identity. A native drop can match historical
 // digest evidence even when its new receipt would use a provider key.
 struct Candidate<'a> {
@@ -193,21 +268,7 @@ impl<'a> Candidate<'a> {
     // A status or action can contradict a proposed write, but cannot prove
     // intake. In particular, never return Duplicate on this evidence alone.
     fn legacy_overlap(&self, row: &serde_json::Value, pending: Option<&Manifest>) -> bool {
-        let mut identities = [
-            row["id"].as_str(),
-            row["item_id"].as_str(),
-            row["dedupe_key"].as_str(),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(
-            row["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str()),
-        )
-        .peekable();
+        let mut identities = identities(row).peekable();
         // Routing evidence without any identity cannot disambiguate writes
         // on that channel. Neither filenames nor file counts identify items.
         if identities.peek().is_none() {
@@ -343,6 +404,22 @@ impl Workspace {
         // Whether a receipt or a terminal item already settles the candidate.
         // Receipts come first, so an unreadable terminal item cannot hide them.
         let known = |receipts: &Ledger, items: &[Manifest], candidate: &Candidate| {
+            // This item is already published, so another key cannot prevent
+            // it. Replay must still be able to repair its receipt.
+            let mail = input
+                .mail
+                .filter(|_| !items.iter().any(|item| candidate.matches_item(item)));
+            // Any key that names the message settles it, in any place. A
+            // thread key counts only if none does.
+            let held = Cell::new(false);
+            let named = |key: &str| match mail.and_then(|mail| mail.named(key)) {
+                Some(Named::Message) => true,
+                Some(Named::Thread) => {
+                    held.set(true);
+                    false
+                }
+                None => false,
+            };
             if receipts.rows().iter().any(|r| {
                 r.get("event").is_some()
                     && candidate.matches(
@@ -350,6 +427,16 @@ impl Workspace {
                         r["provider"].as_str().unwrap_or_default(),
                     )
             }) {
+                return Ok(true);
+            }
+            if receipts
+                .rows()
+                .iter()
+                .filter(|r| r.get("event").is_some())
+                .filter_map(|r| r["dedupe_key"].as_str())
+                .chain(items.iter().map(|m| m.field("dedupe_key")))
+                .any(named)
+            {
                 return Ok(true);
             }
             if receipts
@@ -378,16 +465,34 @@ impl Workspace {
             if pending {
                 return Ok(true);
             }
-            self.settled(&candidate.id, |doc| {
+            if self.settled(&candidate.id, |doc| {
                 let key = doc["dedupe_key"].as_str().unwrap_or_default();
                 if ambiguous(candidate, key) {
                     return Err(Error::AmbiguousIdentity);
                 }
                 Ok(
                     candidate.matches(key, doc["provider"].as_str().unwrap_or_default())
-                        || carried(candidate, doc),
+                        || carried(candidate, doc)
+                        || named(key),
                 )
-            })
+            })? {
+                return Ok(true);
+            }
+            // As in legacy_overlap, a status row contradicts a write but
+            // cannot prove intake.
+            if receipts
+                .rows()
+                .iter()
+                .filter(|row| row.get("event").is_none())
+                .flat_map(identities)
+                .any(named)
+            {
+                return Err(Error::Conflict);
+            }
+            if held.get() {
+                return Err(Error::AmbiguousIdentity);
+            }
+            Ok(false)
         };
         // Without a writer lock yet, refuse a conflict or an unreadable item
         // before creating one. This preflight never authorizes a write:
@@ -600,6 +705,7 @@ fn kakao_recorded_bytes_stay_under_the_lock_and_are_removed_on_refusal() {
             primary: Primary::Recorded { name, bytes },
             channel: "incoming",
             provider_id: (name == "message.json").then_some("fixture"),
+            mail: None,
         };
         let result = ws.import_transaction(
             input,
