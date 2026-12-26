@@ -1,8 +1,9 @@
-# Opt-in fixture transports
+# Opt-in transports
 
-Status: fixture programs only. No live provider has been contacted or verified
-through this path. A live runtime kind does not exist yet and needs its own
-acceptance under #48.
+Status: two runtime kinds exist, `fixture` and `provider-command`. No live
+provider has been contacted or verified through this path. The checks use only
+synthetic programs. A live read still needs its own approval, as stage 2 of
+[relay-takeover.md](relay-takeover.md) says.
 
 By default `achan` starts no provider program. `io read`, `collect` and
 `compare --source` replay recorded pages. Adding `--bound` selects the program
@@ -39,14 +40,16 @@ resource grant are still checked, before each page and before results are saved.
   directories. Links are refused. It is limited to 1 MiB.
 - `program` is a file name directly inside `operator/transports/`. Links are
   refused. The path is never searched for provider tools.
+- `kind` is `fixture` or `provider-command`. See "Provider commands" below.
 - `os` and `arch` must match the running `achan` build. Unix only.
 - Telegram requires `"helper": "telegram-helper/v1"`. Others require null.
 - The program must be a script whose first line is exactly `#!/bin/sh`. Everything
   else, native executables included, is refused before launch, because the system
-  can hand a file it cannot start to a shell. A live kind needs its own launch path.
+  can hand a file it cannot start to a shell.
 - Read and write rows can coexist. Each uses the exact catalog operation name.
   Unknown operations, aliases and direct Kakao rows invalidate the whole file
-  even when disabled. Kakao keeps its separate verified queue.
+  even when disabled. So does a write, send or notification row of the kind
+  `provider-command`, which also stops bound delivery. Kakao keeps its separate verified queue.
 
 Read commands report the following binding errors.
 
@@ -61,6 +64,29 @@ A malformed file reports `invalid`, and an unreadable or linked one `unsafe`.
 All are refused with zero launches when found before a read. If a binding
 is withdrawn or replaced while its program runs, even by another valid one, the
 result is discarded. One command keeps the binding it first resolved.
+
+## Provider commands
+
+The kind `provider-command` is for read and import operations. The bound
+program is an adapter: a small reviewed script that reads the request, starts the
+real provider command and writes the page. `achan` builds no provider command
+line, and the stock commands do not speak this protocol. Everything on this page
+applies to both kinds except these two points.
+
+| | `fixture` | `provider-command` |
+| --- | --- | --- |
+| Environment | empty | `HOME`, `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and `LC_ALL=C` |
+| Time for one page | 5 seconds | 30 seconds |
+
+- `HOME` is taken from the caller and must be an absolute path. Without it the
+  binding reports `unsupported_runtime`, and the message names `HOME`.
+- Name the provider command and its interpreter by absolute path in the adapter.
+  Commands outside the system `PATH` are not found otherwise.
+- The digest pins those paths, not the bytes of the command behind them. An
+  upgrade of the command does not change the digest. Record its version with the
+  evidence of a live read.
+- Credentials stay with the provider command. Never put one in the adapter, the
+  binding or a page. `achan` never logs in.
 
 ## Write and send fixtures
 
@@ -103,13 +129,14 @@ existing format.
 
 ## Read program contract
 
-Each page is one launch of a private copy of the verified bytes, with the single
-argument `--achan-transport-v1` and an empty environment. One JSON line on stdin
+Each page is one launch of a copy of the verified bytes, in a directory only the
+caller can open, with the single
+argument `--achan-transport-v1` and the environment of its kind. One JSON line on stdin
 holds `schema`, `provider`, `account`, `operation`, `resource`, `team`, `token`,
 `since` and `until`. The program writes one `achan-read-page/v1` document to
 stdout. The page must repeat the requested identity and token.
 
-A call is limited to five seconds, 1 MiB of output and 8 KiB of diagnostics. Any
+A call is limited to the time of its kind, 1 MiB of output and 8 KiB of diagnostics. Any
 stderr output fails the call and is never shown. Exit codes 20, 21 and 22 mean
 resource denied, session expired and invalid request. There is no retry and no
 login. When the program exits or times out, its process group is stopped.

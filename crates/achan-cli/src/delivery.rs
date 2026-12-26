@@ -76,7 +76,7 @@ pub fn run(root: &Path, file: &str, send: bool, bound: bool, report: &mut Report
     let result = if bound {
         delivery::send_bound(root, file, inspect, |program, request| {
             launched = true;
-            crate::provider_io::runner::launch(&program.path(), request, true).ok()
+            crate::provider_io::runner::launch(program, request, true).ok()
         })
     } else if send {
         delivery::send(root, file, inspect)

@@ -1,5 +1,5 @@
-//! Launch one bound fixture program per page. It receives no arguments beyond
-//! the protocol, no inherited environment and no workspace path.
+//! Launch one bound program per page. It receives no arguments beyond the
+//! protocol, no workspace path and only the environment its kind allows.
 use super::{DENIED, EXPIRED, INVALID, PAGE, STDERR, bounded, named_read};
 use achan_core::io::{
     read::{Error, ReadPlan, Result},
@@ -54,17 +54,17 @@ impl Bound {
 
     pub(super) fn run(&self, plan: &ReadPlan) -> Result<Vec<u8>> {
         let program = self.program.take().ok_or(Error::Unbound)?;
-        launch(&program.path(), plan.request(), false)
+        launch(&program, plan.request(), false)
     }
 }
 
 #[cfg(not(unix))]
-pub(crate) fn launch(_: &Path, _: Vec<u8>, _: bool) -> Result<Vec<u8>> {
+pub(crate) fn launch(_: &Program, _: Vec<u8>, _: bool) -> Result<Vec<u8>> {
     Err(Error::UnsupportedRuntime)
 }
 
 #[cfg(unix)]
-pub(crate) fn launch(program: &Path, request: Vec<u8>, require_input: bool) -> Result<Vec<u8>> {
+pub(crate) fn launch(program: &Program, request: Vec<u8>, require_input: bool) -> Result<Vec<u8>> {
     use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
     use std::{
         io::Write,
@@ -74,12 +74,12 @@ pub(crate) fn launch(program: &Path, request: Vec<u8>, require_input: bool) -> R
         thread,
         time::{Duration, Instant},
     };
-    const TIMEOUT: Duration = Duration::from_secs(5);
 
-    let deadline = Instant::now() + TIMEOUT;
-    let mut child = Command::new(program)
+    let deadline = Instant::now() + program.timeout();
+    let mut child = Command::new(program.path())
         .arg("--achan-transport-v1")
         .env_clear()
+        .envs(program.env().iter().map(|(key, value)| (key, value)))
         .current_dir("/")
         .process_group(0)
         .stdin(Stdio::piped())

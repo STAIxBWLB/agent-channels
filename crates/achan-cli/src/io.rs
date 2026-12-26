@@ -30,7 +30,7 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
         query,
         Query::Read(.., true) | Query::Collect(_, true) | Query::Compare(_, true)
     );
-    let label = if bound { "bound fixture" } else { "offline" };
+    let label = if bound { "bound program" } else { "offline" };
     report.header("achan", "IO", Some(label));
     let transport = runner::Transport::select(root, bound);
     let selected = match query {
@@ -212,7 +212,7 @@ fn recorded(result: read::Result<read::Report>, bound: bool, report: &mut Report
                 "Check the provider capabilities and managed sources."
             }
             Some(Timeout | OutputLimit | Runner) if bound => {
-                "Check the bound program. Each page allows 5 seconds, 1 MiB of output, exit code 0 and nothing on stderr."
+                "Check the bound program. Each page allows 5 seconds (30 seconds for a provider command), 1 MiB of output, exit code 0 and nothing on stderr."
             }
             Some(InvalidBinding) => {
                 "Invalid operator/transports.json. Check the schema, operation names and duplicate enabled rows."
@@ -227,7 +227,7 @@ fn recorded(result: read::Result<read::Report>, bound: bool, report: &mut Report
                 "No enabled transport for this account and operation. Check operator/transports.json in the copy."
             }
             Some(UnsupportedRuntime) => {
-                "Unsupported transport runtime. Check its kind, platform, protocol, helper version and program format."
+                "Unsupported transport runtime. Check its kind, platform, protocol, helper version and program format. A provider command also needs HOME set to an absolute path."
             }
             Some(ProgramDigest) => {
                 "The bound program changed. Verify it and its SHA-256 before retrying."

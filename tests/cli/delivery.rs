@@ -1587,10 +1587,16 @@ mod bound {
         let file = f.work.path().join(CONFIG);
         let mut forbidden = row.clone();
         forbidden["provider"] = json!("kakao");
+        // A live write row stops delivery even when it is disabled.
+        let mut live = row.clone();
+        live["account"] = json!("other");
+        live["enabled"] = json!(false);
+        live["runtime"]["kind"] = json!("provider-command");
         for data in [
             "{".to_string(),
             json!({"schema":"achan-transports/v1","transports":[row,row]}).to_string(),
             json!({"schema":"achan-transports/v1","transports":[row,forbidden]}).to_string(),
+            json!({"schema":"achan-transports/v1","transports":[row,live]}).to_string(),
         ] {
             fs::write(&file, data).unwrap();
             let out = send(&f, 1);
