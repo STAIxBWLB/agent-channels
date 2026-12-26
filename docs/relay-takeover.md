@@ -210,7 +210,9 @@ All three paths are absolute and free of links. Making the copy needs its own ap
   the copy. It does not follow a bus path from the settings.
 - `--rooms` is the runtime file of the new relay. Its rooms and schedule decide what is
   exported, in that order. A difference in name, slug, chat ID, send permission or
-  priority is a blocker, not a silent choice.
+  priority is a blocker, not a silent choice. So is another daily time or another
+  number of seconds between cycles. The old relay uses 300 seconds without a setting
+  and never fewer than 60.
 - `--out` is a new file outside the copy. An existing file is never replaced.
 
 The output has only counts and blocker names. A blocked export writes nothing.
@@ -240,7 +242,9 @@ What the export leaves out, or cannot know:
   and the last cycle are kept, but not the nights or the escalation.
 - The counts of messages and content differences start at zero.
 - A finished request without a confirmed send becomes `unconfirmed`
-  (`sends_unconfirmed`). It is never sent again.
+  (`sends_unconfirmed`). It is never sent again. A finished request that is not a
+  `kakao-send/v1` record with its own name as ID is `request_unreadable`. The old relay
+  archives a request like that when it could not read it.
 - Unknown top-level and room fields are kept, so they survive a rollback. An unknown
   field inside evidence is a blocker.
 

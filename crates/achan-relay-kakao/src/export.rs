@@ -4,12 +4,16 @@
 //! and a blocked export writes nothing.
 use super::*;
 use crate::storage::{absent, create, entries};
-use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::de::{DeserializeOwned, Deserializer, IgnoredAny};
 use std::os::unix::fs::PermissionsExt;
 
 /// The prefix of the incumbent's daily markers, and its older single file.
 const CLAIMED_DAY: &str = "daily-claimed-";
 const CLAIMED_LAST: &str = "daily-claimed-kst-date";
+/// The seconds between cycles that the incumbent uses without a setting, and
+/// the fewest it accepts. It raises a smaller number.
+const INTERVAL: u64 = 300;
+const INTERVAL_MIN: u64 = 60;
 
 /// Counts and fixed names only. No room, account, path or message content.
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
@@ -38,7 +42,12 @@ type Lists = BTreeMap<String, Vec<String>>;
 /// ignored, because that file also holds a secret.
 #[derive(Deserialize)]
 struct Settings {
+    /// Without this block the incumbent collects at an interval. It refuses
+    /// an empty one.
+    #[serde(default, deserialize_with = "present")]
     schedule: Option<Daily>,
+    #[serde(default = "interval")]
+    poll_interval_seconds: u64,
     #[serde(default)]
     files: Saving,
     #[serde(default)]
@@ -70,6 +79,14 @@ struct Chat {
     _kind: Option<IgnoredAny>,
     #[serde(flatten)]
     extra: Map<String, Value>,
+}
+
+fn present<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<Daily>, D::Error> {
+    Daily::deserialize(value).map(Some)
+}
+
+fn interval() -> u64 {
+    INTERVAL
 }
 
 fn medium() -> String {
@@ -194,7 +211,8 @@ struct Ended {
 /// One finished request. Its text is never read into anything.
 #[derive(Deserialize)]
 struct Finished {
-    id: Option<String>,
+    schema: String,
+    id: String,
     result: Option<Outcome>,
 }
 
@@ -285,14 +303,22 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
     let settings = fetch(source, "config.yaml".as_ref())?
         .and_then(|bytes| serde_norway::from_slice::<Settings>(&bytes).ok());
     blockers.when(settings.is_none(), "settings_unreadable");
-    let slot = match (&config.schedule, settings.as_ref().map(|s| &s.schedule)) {
-        (Schedule::Daily { at }, Some(Some(daily))) if *at == daily.time => Some(at),
-        (_, Some(_)) => {
-            blockers.when(true, "schedule_difference");
-            None
-        }
-        (_, None) => None,
+    let slot = match &config.schedule {
+        Schedule::Daily { at } => Some(at),
+        Schedule::Interval { .. } => None,
     };
+    blockers.when(
+        settings
+            .as_ref()
+            .is_some_and(|s| match (&config.schedule, &s.schedule) {
+                (Schedule::Daily { at }, Some(daily)) => *at != daily.time,
+                (Schedule::Interval { seconds }, None) => {
+                    *seconds != s.poll_interval_seconds.max(INTERVAL_MIN)
+                }
+                _ => true,
+            }),
+        "schedule_difference",
+    );
     blockers.when(
         settings.as_ref().is_some_and(|s| s.files.enabled),
         "file_saving_on",
@@ -330,13 +356,14 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
     blockers.when(finished.is_none(), "cycle_missing");
     let day = at.map(|at| at.date_naive());
 
-    let claimed = claimed(&state, &mut blockers)?;
-    let daily = match (claimed, slot) {
-        (Some(date), Some(slot)) => Some(
-            crate::bus::timestamp(&format!("{date}T{slot}:00+09:00")).map_err(|_| Error::Clock)?,
-        ),
-        _ => None,
+    // Daily markers say nothing about an interval.
+    let claimed = match slot {
+        Some(slot) => claimed(&state, &mut blockers)?.map(|date| format!("{date}T{slot}:00+09:00")),
+        None => None,
     };
+    let daily = claimed
+        .map(|slot| crate::bus::timestamp(&slot).map_err(|_| Error::Clock))
+        .transpose()?;
     blockers.when(at.is_some() && at < daily, "cycle_unfinished");
 
     // Rooms, in the order of achan's own configuration.
@@ -432,6 +459,9 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
 
     let ms = |at: i64| u64::try_from(at).map_err(|_| Error::Clock);
     let daily = daily.map(|t| ms(t.timestamp_millis())).transpose()?;
+    // The incumbent counts an interval from the end of a cycle.
+    let last = ms(at.timestamp_millis())?;
+    let interval = slot.is_none().then_some(last);
     let mut extra = Map::new();
     if !unknown.is_empty() {
         extra.insert("incumbent".into(), unknown.into());
@@ -441,11 +471,11 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
         protocol: "kakao-relay/v1".into(),
         rooms,
         claims: serde_json::from_value(json!({
-            "paused":paused, "last_ms":daily.unwrap_or(0), "daily_ms":daily,
-            "interval_ms":null, "blocks":0
+            "paused":paused, "last_ms":daily.or(interval).unwrap_or(0),
+            "daily_ms":daily, "interval_ms":interval, "blocks":0
         }))
         .map_err(|_| Error::Checkpoint)?,
-        last_tick_ms: ms(at.timestamp_millis())?,
+        last_tick_ms: last,
         last_cycle_finished: finished,
         // The incumbent counts no cycles. The gate only needs a number that
         // rises with each one, and its end time in seconds does. It keeps no
@@ -585,9 +615,10 @@ fn sends(
             continue;
         };
         let record: Option<Finished> = blockers.json(&done, &name, "request_unreadable")?;
-        let confirmed = record.is_some_and(|r| {
-            r.id.as_deref() == Some(id) && r.result.is_some_and(|result| result.ok)
-        });
+        // The takeover accepts nothing else as the evidence of a v1 send.
+        let record = record.filter(|r| r.schema == "kakao-send/v1" && r.id == id);
+        blockers.when(record.is_none(), "request_unreadable");
+        let confirmed = record.is_some_and(|r| r.result.is_some_and(|result| result.ok));
         found.sends_unconfirmed += usize::from(!confirmed);
         let status = if confirmed { "done" } else { "unconfirmed" };
         sends.insert(id.to_owned(), status.to_owned());

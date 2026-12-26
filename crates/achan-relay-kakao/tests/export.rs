@@ -127,6 +127,48 @@ fn export_passes_the_takeover_and_survives_the_rollback() {
 }
 
 #[test]
+fn export_carries_a_matching_interval() {
+    let mut s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    // The incumbent uses 300 seconds without a setting and 60 at the least.
+    for (set, seconds, fits) in [
+        ("", 300, true),
+        ("", 299, false),
+        ("poll_interval_seconds: 5\n", 60, true),
+        ("poll_interval_seconds: 5\n", 5, false),
+        ("poll_interval_seconds: 900\n", 300, false),
+        ("poll_interval_seconds: 900\n", 900, true),
+    ] {
+        let text = SETTINGS_YAML.replace("schedule:\n  time: \"11:45\"\n", set);
+        fs::write(s.r.path("copy/config.yaml"), text).unwrap();
+        let schedule = json!({"mode":"interval","seconds":seconds});
+        s.r.edit(SETTINGS, "/schedule", schedule);
+        if fits {
+            let _ = fs::remove_file(s.r.path(CHECKPOINT));
+            assert!(s.export(CHECKPOINT).unwrap().written, "{set}{seconds}");
+        } else {
+            s.blocked(&["schedule_difference"]);
+        }
+    }
+    // The daily markers in the copy count for nothing here.
+    fs::write(s.r.path("copy/state/daily-claimed-2026-01-11"), "").unwrap();
+    s.export("again.json").unwrap();
+    let saved = get(&s.r.path(CHECKPOINT));
+    assert_eq!(get(&s.r.path("again.json")), saved);
+    assert_eq!(
+        saved["claims"],
+        json!({"paused":false,"last_ms":FIRST,"daily_ms":null,"interval_ms":FIRST,"blocks":0})
+    );
+
+    let r = &mut s.r;
+    assert!(r.preview().compatible, "{:?}", r.preview());
+    takeover(&r.root, &mut r.manager).unwrap();
+    assert_eq!(collect(&r.root, &mut r.manager).unwrap().messages, 2);
+    rollback(&r.root, &mut r.manager).unwrap();
+    assert!(hashes(&get(&r.path(CHECKPOINT))).is_superset(&hashes(&saved)));
+}
+
+#[test]
 fn export_is_repeatable_and_a_later_one_is_newer() {
     let s = Source::new();
     s.export("a.json").unwrap();
@@ -325,6 +367,22 @@ fn export_refuses_unfinished_work_and_every_difference() {
             "claim_unreadable",
         ),
         ("copy/bus/outbox/done/x.json", "{", "request_unreadable"),
+        // The incumbent archives a request that it cannot read like this.
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"id":"x","result":{"ok":false}}"#,
+            "request_unreadable",
+        ),
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"schema":"kakao-send/v2","id":"x","result":{"ok":false}}"#,
+            "request_unreadable",
+        ),
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"schema":"kakao-send/v1","id":"y","result":{"ok":true}}"#,
+            "request_unreadable",
+        ),
     ];
     for (file, text, expected) in texts {
         let s = Source::new();
@@ -341,6 +399,7 @@ fn export_refuses_unfinished_work_and_every_difference() {
         ("ui:", "files:\n  enabled: true\nui:", "file_saving_on"),
         ("11:45", "11:44", "schedule_difference"),
         ("schedule:\n  time: \"11:45\"\n", "", "schedule_difference"),
+        ("  time: \"11:45\"\n", "", "settings_unreadable"),
         (
             "chats:",
             "chats:\n  - name: New\n    enabled: true",

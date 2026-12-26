@@ -279,15 +279,39 @@ fn watched(name: &OsStr) {
 
 /// Replace one file in an open directory through an exclusive staging file.
 pub(crate) fn place(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
-    put(dir, name, bytes, false)
+    put(dir, name, bytes, false)?;
+    dir.sync_all()?;
+    Ok(())
 }
 
-/// Write a new file the same way. A file that is already there stays.
+/// Write a new file the same way. A file that is already there stays. After
+/// an error the new file is gone, or the error is a conflict.
 pub(crate) fn create(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
-    put(dir, name, bytes, true)
+    settle(dir, name, bytes, File::sync_all)
 }
 
-fn put(dir: &File, name: &str, bytes: &[u8], immutable: bool) -> Result<()> {
+fn settle(
+    dir: &File,
+    name: &str,
+    bytes: &[u8],
+    sync: impl Fn(&File) -> std::io::Result<()>,
+) -> Result<()> {
+    let file = put(dir, name, bytes, true)?;
+    let Err(error) = sync(dir) else {
+        return Ok(());
+    };
+    let ours = open_file(dir, name.as_ref()).and_then(|f| same(&file, &f));
+    if ours == Ok(true) && fs::unlinkat(dir, name, AtFlags::empty()).is_ok() {
+        let _ = sync(dir);
+    }
+    Err(if absent(dir, name) {
+        error.into()
+    } else {
+        Error::Conflict
+    })
+}
+
+fn put(dir: &File, name: &str, bytes: &[u8], immutable: bool) -> Result<File> {
     let (temp, mut file) = stage(dir)?;
     let result = (|| {
         file.write_all(bytes)?;
@@ -306,8 +330,7 @@ fn put(dir: &File, name: &str, bytes: &[u8], immutable: bool) -> Result<()> {
         let _ = fs::unlinkat(dir, temp.as_str(), AtFlags::empty());
     }
     result?;
-    dir.sync_all()?;
-    Ok(())
+    Ok(file)
 }
 
 /// Move one entry between open directories. The caller owns the target.
@@ -477,4 +500,46 @@ fn staging_uses_the_open_directory_even_if_its_name_changes() {
         .unwrap();
     assert_eq!(fs::read(path).unwrap(), b"fixture");
     assert!(fs::read_dir(other.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn a_new_file_that_cannot_be_kept_is_taken_back() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::{fs, io};
+    let fixture = tempfile::tempdir().unwrap();
+    let dir = File::open(fixture.path()).unwrap();
+    let path = fixture.path().join("new.json");
+    let failing = |_: &File| Err(io::Error::other("sync"));
+    assert_eq!(settle(&dir, "new.json", b"1", failing), Err(Error::Storage));
+    assert!(fs::read_dir(fixture.path()).unwrap().next().is_none());
+    // Nothing is in the way of a second try.
+    create(&dir, "new.json", b"2").unwrap();
+    assert_eq!(create(&dir, "new.json", b"3"), Err(Error::Conflict));
+    assert_eq!(fs::read(&path).unwrap(), b"2");
+
+    // Another file under the name stays, and the error says that it is there.
+    fs::remove_file(&path).unwrap();
+    let replaced = |_: &File| {
+        fs::remove_file(&path)?;
+        fs::write(&path, b"other")?;
+        Err(io::Error::other("sync"))
+    };
+    assert_eq!(
+        settle(&dir, "new.json", b"4", replaced),
+        Err(Error::Conflict)
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"other");
+
+    // The same is said of a file that cannot be taken back.
+    fs::remove_file(&path).unwrap();
+    let mode = |bits| fs::set_permissions(fixture.path(), fs::Permissions::from_mode(bits));
+    let closed = |_: &File| {
+        mode(0o500)?;
+        Err(io::Error::other("sync"))
+    };
+    let result = settle(&dir, "new.json", b"5", closed);
+    mode(0o700).unwrap();
+    // Root ignores the mode, so there the file is gone.
+    assert_eq!(result == Err(Error::Conflict), path.exists());
+    assert!(result.is_err());
 }
