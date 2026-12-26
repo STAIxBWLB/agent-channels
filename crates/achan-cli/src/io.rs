@@ -142,6 +142,8 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
     (value, false)
 }
 
+const RUNTIME: &str = "Unsupported transport runtime. Check its kind, platform, protocol, helper version and program format. A provider command also needs HOME set to an absolute path.";
+
 fn recorded(result: read::Result<read::Report>, bound: bool, report: &mut Report) -> (Value, bool) {
     use read::Error::*;
     let (value, failed, reason) = match result {
@@ -226,9 +228,7 @@ fn recorded(result: read::Result<read::Report>, bound: bool, report: &mut Report
             Some(Unbound) => {
                 "No enabled transport for this account and operation. Check operator/transports.json in the copy."
             }
-            Some(UnsupportedRuntime) => {
-                "Unsupported transport runtime. Check its kind, platform, protocol, helper version and program format. A provider command also needs HOME set to an absolute path."
-            }
+            Some(UnsupportedRuntime) => RUNTIME,
             Some(ProgramDigest) => {
                 "The bound program changed. Verify it and its SHA-256 before retrying."
             }
@@ -250,6 +250,17 @@ fn recorded(result: read::Result<read::Report>, bound: bool, report: &mut Report
             false,
         );
         report.note(advice, None);
+        // The advice above is for the first failed source only. A missing HOME
+        // stops every provider command, so a later source must not hide it.
+        if reason != Some(UnsupportedRuntime)
+            && value["sources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|source| source["error"] == json!(UnsupportedRuntime))
+        {
+            report.note(RUNTIME, None);
+        }
     }
     (value, failed)
 }

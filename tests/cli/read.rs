@@ -663,6 +663,12 @@ fn two_collectors_and_selection_retries_produce_one_file_receipt_even_after_sett
     assert!(!text.contains(handle) && !text.contains("attachment.bin"));
     assert!(!root.join("inbox/_state/index.jsonl").exists());
     fs::write(&attachment, b"fixture bytes").unwrap();
+    // A broken terminal item refuses the write without naming the item.
+    let terminal = root.join("inbox/items/done/PRIVATE_ITEM/manifest.yaml");
+    fs::create_dir_all(terminal.parent().unwrap()).unwrap();
+    fs::write(&terminal, "note: PRIVATE_NOTE: broken\n").unwrap();
+    denied(root, &["stage", handle], "digest", 0);
+    fs::remove_dir_all(root.join("inbox/items")).unwrap();
     let stage = || run(root, &["stage", handle], 0)["outcome"].clone();
     assert_eq!(stage(), "staged");
     assert_eq!(stage(), "replayed");

@@ -466,7 +466,8 @@ be opened is a plain file error, so `terminal` then has no path. When a pending
 item is held too, `doctor` reports both, because the replay a held item needs
 would be refused. `drop import --json` prints an object on failure only when it
 can name the item. `doctor --receipts` reports `terminal.error` without the
-path. A drop that the receipt log or a pending item already records stays a
+path, also when the receipt log is unreadable. It needs a workspace that
+loads: a configured path that cannot be checked gives that error alone. A drop that the receipt log or a pending item already records stays a
 duplicate. `status` does not read these directories. Empty, partial and missing
 manifests stay accepted. No command repairs a manifest.
 
