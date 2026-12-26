@@ -146,8 +146,9 @@ person has settled where it comes from.
   in it, such as
   `<boolean>true</boolean>`, a key without a value or one that its dictionary repeats.
   Numbers are finite and written in decimal, a date as `2026-01-02T03:04:05Z`, and data
-  is not empty and has its full padding. These four hold no entity. At most about 500
-  arrays and dictionaries may stand inside each other.
+  is not empty and has its full padding. These four hold no entity. A dictionary whose
+  only key is `CF$UID` does not hold a number, because the system reads that as another
+  type of value. At most about 500 arrays and dictionaries may stand inside each other.
 - What the system could read in another way than the check is refused as well: an encoding
   other than UTF-8, a CDATA section, a character written by its number (`&#38;`; `&amp;`
   is fine), an attribute other than `version="1.0"` of the `plist`, a carriage return, a
@@ -160,7 +161,9 @@ person has settled where it comes from.
   a rollback, because that started the old relay again. New digests for the same files
   are accepted, so a repaired or updated file does not prevent the next step. The preview
   of a rehearsal has no binding, so it is refused in such a directory too. Use the
-  bound command without `--apply` there.
+  bound command without `--apply` there. The same refusal meets a rehearsal that an older
+  version began without recording its services. Start a new synthetic rehearsal in another
+  directory instead.
 - The domain is always the login session of the user who runs the command. Root is refused.
 
 What the commands do to a service:
@@ -181,8 +184,9 @@ What the commands do to a service:
   unfinished, and `next` says how to look. For a takeover and a rollback, `false` means
   that no call was made that can change a service. The record of the takeover can still
   have new entries, and the same command goes on from there. For a collection, `false`
-  means that no file was changed either. Only one that is refused at the beginning, as
-  `blocked`, `busy` or `service_binding`, writes it. Its other errors leave `null`.
+  means that no file was changed either. That is so for every error before its first
+  possible change, such as a service tool that does not answer at the first look. Any
+  error after that point leaves `null`.
 - A hold stops both services, also during a collection. Those calls are listed too.
 - Stopping disables the service first, so that it does not come back with the next login.
   No process is sent a signal. The removal and the end of the processes share one wait of

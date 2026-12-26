@@ -457,6 +457,8 @@ fn service_definition_starts_exactly_the_bound_program() {
         "<true />",
         "<true></true>",
         "<dict><key>A</key><true/><key>B</key><true/></dict>",
+        "<dict><key>CF$UID</key><string>1</string></dict>",
+        "<dict><key>CF$UID</key><integer>1</integer><key>B</key><true/></dict>",
         "<!-- note --><true/>",
         "<!-- - --><true/>",
         "<dict>\n<key>A</key><array><!-- note --><dict><key/><true/></dict></array>\n</dict>",
@@ -518,6 +520,8 @@ fn service_definition_starts_exactly_the_bound_program() {
         "<array><![CDATA[ ]]><true/></array>",
         "<array>&#32;<true/></array>",
         "<dict><![CDATA[ ]]></dict>",
+        "<dict><key>CF$UID</key><integer>1</integer></dict>",
+        "<dict><!-- note --><key>CF$UID</key> <real>1.5</real></dict>",
     ] {
         for bad in [
             value.to_owned(),
@@ -631,6 +635,10 @@ fn service_definition_with_one_wrong_value_stops_nothing() {
         ("<true/>", "<date>2026- 1-02T03:04:05Z</date>"),
         ("<true/>", "<real>+NaN</real>"),
         ("<true/>", "<data>é</data>"),
+        (
+            "<true/>",
+            "<dict><key>CF$UID</key><integer>1</integer></dict>",
+        ),
         ("<plist", "<!----><plist"),
         ("</string><string>run", "/</string><string>run"),
         ("<string>run</string>", "<integer>1</integer>"),
@@ -949,13 +957,15 @@ fn service_that_never_runs_its_program_is_a_start_timeout() {
     }
 }
 
-/// These two errors tell a caller that a collection has changed nothing.
+/// The note tells a caller that a collection has changed nothing.
 #[test]
 fn service_collection_refused_at_the_beginning_changes_no_file() {
     let refused = |r: &mut Rehearsal, error| {
         r.manager.machine.changes.borrow_mut().clear();
         let before = tree(&r.root);
-        assert_eq!(COLLECT(r), Err(error));
+        let mut began = false;
+        let result = collect_noted(&r.root, &mut r.manager, &mut began);
+        assert_eq!((result.err(), began), (Some(error), false));
         assert_eq!(tree(&r.root), before);
         assert!(r.manager.machine.changes.borrow().is_empty());
     };
@@ -971,6 +981,20 @@ fn service_collection_refused_at_the_beginning_changes_no_file() {
         refused(&mut r, Error::Busy);
         drop(lock);
     }
+    // The first look at each service fails.
+    for call in 0..2 {
+        let at = r.manager.machine.calls.get() + call;
+        r.manager.machine.fault.set(Some((at, Fault::Before)));
+        refused(&mut r, Error::Service);
+        r.manager.machine.fault.set(None);
+    }
+    // From the first reading on nothing is certain.
+    let progress = fs::read(r.path(PROGRESS)).unwrap();
+    let mut began = false;
+    fs::write(r.path(PROGRESS), "damaged").unwrap();
+    assert!(collect_noted(&r.root, &mut r.manager, &mut began).is_err());
+    assert!(began);
+    fs::write(r.path(PROGRESS), progress).unwrap();
     r.edit(JOURNAL, "/services", json!("other"));
     refused(&mut r, Error::ServiceBinding);
 }

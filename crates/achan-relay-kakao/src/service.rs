@@ -261,7 +261,12 @@ fn valid(node: Node) -> bool {
         && match tag.name() {
             "dict" => {
                 let mut names = BTreeSet::new();
-                spaced(node)
+                // The system reads a number alone under this key as another
+                // type of value, and no longer as a dictionary.
+                let special = matches!(inside[..], [a, b] if a.text() == Some("CF$UID")
+                    && matches!(b.tag_name().name(), "integer" | "real"));
+                !special
+                    && spaced(node)
                     && inside.chunks(2).all(|pair| {
                         matches!(pair, [a, b] if key(a) && !key(b) && names.insert(a.text()))
                     })

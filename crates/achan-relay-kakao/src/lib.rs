@@ -19,7 +19,7 @@ mod queue_tests;
 pub use cycle::rollback::Host;
 pub use cycle::rollback::{
     BoundManager, Export, FakeManager, Machine, Phase, Preview, Process, Role, ServiceManager,
-    Status, collect, export, preview, preview_collection, rollback, takeover,
+    Status, collect, collect_noted, export, preview, preview_collection, rollback, takeover,
 };
 pub use cycle::{Health, RelayAction, run};
 pub use driver::{Driver, FakeDriver, Observation, Target};
