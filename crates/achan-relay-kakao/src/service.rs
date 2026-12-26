@@ -176,6 +176,7 @@ fn defines(bytes: &[u8], bound: &Bound) -> bool {
     // an instruction, a CDATA section, a character by its number, an empty
     // prefix, a carriage return, a byte order mark that is not the first
     // character, and a document type with declarations or a `>` in a name.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let body = match text.split_once("?>") {
         Some((head, body)) if text.starts_with("<?xml") => {
             let head = head.to_ascii_lowercase();
@@ -185,7 +186,7 @@ fn defines(bytes: &[u8], bound: &Bound) -> bool {
             }
             body
         }
-        _ => text.strip_prefix('\u{feff}').unwrap_or(text),
+        _ => text,
     };
     let known = |rest: &str| {
         let kind = rest.split('>').next().unwrap_or_default();

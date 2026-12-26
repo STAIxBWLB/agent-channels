@@ -577,6 +577,7 @@ fn service_definition_starts_exactly_the_bound_program() {
             "\u{feff}<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>",
             false,
         ),
+        ("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>", true),
     ] {
         assert_eq!(trusted(head(new).as_bytes()), fits, "{new}");
         assert_eq!(trusted(named(head(new)).as_bytes()), fits, "{new}");
