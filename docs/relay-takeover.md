@@ -375,8 +375,10 @@ The release smoke test runs it on the packaged bytes.
   reports `respawn` only for a program that runs without its service. Check the
   definition by hand.
 - The bound manager knows that the old relay cannot send only for the one process that a
-  rollback started with sending off. If the service restarts that process, it counts as
-  sending, and the next check blocks as `sending_on`. A rollback starts it again.
+  rollback started with sending off, as long as the setting stays readable and off. If the
+  service restarts that process while the rollback still checks, it counts as sending and
+  the rollback holds as `sending_on`. After a finished rollback the old relay is in charge
+  again, and whether it may send is no blocker.
 - `collect` runs the new relay's recording itself. Beside a real relay that holds its own
   locks it returns `busy`.
 - Between the last check and the old relay's start, another program could turn

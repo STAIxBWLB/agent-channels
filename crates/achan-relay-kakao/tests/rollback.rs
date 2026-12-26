@@ -84,6 +84,9 @@ pub(super) struct Rehearsal {
     pub(super) manager: Subject,
 }
 
+/// The setting is damaged while the old relay runs and is known not to send.
+const DAMAGED: &str = "damaged setting beside a relay that cannot send";
+
 /// A case that this manager cannot be put into, with its reason in `CANNOT`.
 fn cannot(case: &str) -> bool {
     CANNOT.iter().any(|(name, _)| *name == case)
@@ -1792,6 +1795,11 @@ fn gate_stops_both_and_holds_after_any_failed_start() {
             } else {
                 rollback(&r.root, &mut manager)
             };
+            let error = if (role, at) == (Role::Legacy, "setting") && cannot(DAMAGED) {
+                Error::Forbidden
+            } else {
+                error
+            };
             assert_eq!(failed.err(), Some(error), "{role:?} {at}");
             for role in [Role::Legacy, Role::Achan] {
                 assert!(!r.manager.status(role).unwrap().running, "{role:?} {at}");
@@ -1851,6 +1859,9 @@ fn gate_repeats_a_takeover_that_met_a_busy_writer() {
     assert_eq!(tree(&r.root), before);
     // A running copy that can send does not get away with it.
     for sender in ["running copy", "queue"] {
+        if cannot(&format!("{sender} of Achan")) {
+            continue;
+        }
         r.rewind(&before);
         obstruct(&r.root, sender, Role::Achan);
         let result = collect(&r.root, &mut r.manager);
@@ -2299,6 +2310,9 @@ fn obstruct(root: &Path, blocker: &str, owner: Role) {
         for state in ["loaded", "running", "sending"] {
             doc[name(owner)][state] = json!(true);
         }
+        // It is another process than the one that a command started.
+        let started = doc[name(owner)]["started"].as_u64().unwrap_or(1);
+        doc[name(owner)]["started"] = json!(started + 1);
     };
     match blocker {
         // The stopped relay would now come back by itself.

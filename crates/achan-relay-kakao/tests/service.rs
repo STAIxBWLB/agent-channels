@@ -10,7 +10,7 @@ use std::{
 type Subject = BoundManager<FakeTool>;
 const FILE: &str = "it is no part of a binding, which is read once and has no such field";
 const RESPAWN: &str = "the tool cannot tell a policy, only that a program outlived its service";
-const CANNOT: [(&str, &str); 6] = [
+const CANNOT: [(&str, &str); 7] = [
     ("respawn", RESPAWN),
     ("services.json/legacy/respawn", RESPAWN),
     ("services.json/achan/respawn", RESPAWN),
@@ -19,6 +19,10 @@ const CANNOT: [(&str, &str); 6] = [
     (
         "running copy of Achan",
         "achan has no send state besides its switch, which is off here",
+    ),
+    (
+        "damaged setting beside a relay that cannot send",
+        "only a setting that is readable and off shows that it cannot",
     ),
 ];
 
@@ -87,7 +91,7 @@ impl FakeTool {
         let role = roles[role.unwrap_or_else(|| panic!("unbound action {args:?}"))];
         let service = services.role(role);
         match args[0] {
-            "print" => return Ok(if service.loaded { 0 } else { UNKNOWN }),
+            "print" => return Ok(if service.loaded { 0 } else { 113 }),
             "disable" => drop(service.extra.insert("disabled".into(), json!(true))),
             "enable" => drop(service.extra.remove("disabled")),
             "bootout" if !service.loaded => return Ok(3),
@@ -183,7 +187,7 @@ impl Subject {
         self.machine.relay.borrow().sends()
     }
 
-    fn poll(&self) -> Result<()> {
+    fn poll(&mut self) -> Result<()> {
         self.machine.relay.borrow_mut().poll()
     }
 }
@@ -200,7 +204,7 @@ fn verified(root: &Path) -> Value {
             "program":program.0,"program_sha256":program.1,
             "driver":driver.0,"driver_sha256":driver.1})
     };
-    json!({"schema":BINDING,"legacy":bound("legacy", NAMES[0]),"achan":bound("achan", NAMES[1])})
+    json!({"schema":"achan-service-binding/v1","legacy":bound("legacy", NAMES[0]),"achan":bound("achan", NAMES[1])})
 }
 
 fn manage(root: &Path) -> Result<Subject> {
@@ -407,10 +411,6 @@ fn service_counts_an_old_relay_that_came_back_by_itself_as_sending() {
     let started = get(&r.path(SERVICES))["legacy"]["started"].as_u64();
     r.edit(SERVICES, "/legacy/started", json!(started.unwrap() + 1));
     assert!(r.manager.status(Role::Legacy).unwrap().sending);
-    r.blocked("sending_on");
-    // The rollback starts it once more, with sending off.
-    ROLL(&mut r).unwrap();
-    assert!(!r.manager.status(Role::Legacy).unwrap().sending);
 }
 
 #[test]

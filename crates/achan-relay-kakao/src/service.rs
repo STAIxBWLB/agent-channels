@@ -2,7 +2,7 @@
 //! tool that the caller passes in. No source file names that tool, and no
 //! action reaches a service that the binding does not name.
 use super::*;
-use std::{ffi::OsStr, io, os::unix::fs::OpenOptionsExt};
+use std::{ffi::OsStr, fs, io, os::unix::fs::OpenOptionsExt};
 
 #[cfg(target_os = "macos")]
 #[path = "host.rs"]
