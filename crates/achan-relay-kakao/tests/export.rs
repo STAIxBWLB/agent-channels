@@ -150,6 +150,22 @@ fn export_carries_a_matching_interval() {
             s.blocked(&["schedule_difference"]);
         }
     }
+    // A failing room carries its cycle as nanoseconds, not as a date.
+    let failing = |cycle: &str| {
+        let rooms = json!({"rooms":{"alpha":{"count":2,"cycle":cycle}}});
+        set(&s.r.path(FAILING), &rooms);
+    };
+    for (cycle, reason) in [
+        ("2026-01-10", "failures_unreadable"),
+        ("-1", "failures_unreadable"),
+        ("1768013102000000000", "cycle_unfinished"),
+    ] {
+        failing(cycle);
+        s.blocked(&[reason]);
+    }
+    failing("1768013100999999999");
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    assert_eq!(s.export(CHECKPOINT).unwrap().failed_rooms, 1);
     // The daily markers in the copy count for nothing here.
     fs::write(s.r.path("copy/state/daily-claimed-2026-01-11"), "").unwrap();
     s.export("again.json").unwrap();
@@ -159,6 +175,9 @@ fn export_carries_a_matching_interval() {
         saved["claims"],
         json!({"paused":false,"last_ms":FIRST,"daily_ms":null,"interval_ms":FIRST,"blocks":0})
     );
+    assert_eq!(saved["failures"], json!({"alpha":2}));
+    let cycles = json!({"alpha":"1768013100999999999"});
+    assert_eq!(saved["failure_cycles"], cycles);
 
     let r = &mut s.r;
     assert!(r.preview().compatible, "{:?}", r.preview());
@@ -349,6 +368,11 @@ fn export_refuses_unfinished_work_and_every_difference() {
         (
             FAILING,
             r#"{"rooms":{"alpha":{"count":1,"cycle":"x"}}}"#,
+            "failures_unreadable",
+        ),
+        (
+            FAILING,
+            r#"{"rooms":{"alpha":{"count":1,"cycle":"1768013100000000000"}}}"#,
             "failures_unreadable",
         ),
         (

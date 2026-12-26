@@ -436,9 +436,19 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
             continue;
         }
         if !failed.cycle.is_empty() {
-            let date = date(&failed.cycle);
-            blockers.when(date.is_none(), "failures_unreadable");
-            blockers.when(day.is_some() && date > day, "cycle_unfinished");
+            // A daily cycle is a date, any other one its start in nanoseconds.
+            let (known, late) = if slot.is_some() {
+                let date = date(&failed.cycle);
+                (date.is_some(), day.is_some() && date > day)
+            } else {
+                let started = nanos(&failed.cycle);
+                (
+                    started.is_some(),
+                    at.is_some_and(|at| started > Some(at.timestamp())),
+                )
+            };
+            blockers.when(!known, "failures_unreadable");
+            blockers.when(late, "cycle_unfinished");
             failure_cycles.insert(slug.clone(), failed.cycle);
         }
         failures.insert(slug, failed.count);
@@ -510,6 +520,12 @@ fn keep(unknown: &mut Map<String, Value>, file: &str, extra: Map<String, Value>)
 fn date(text: &str) -> Option<chrono::NaiveDate> {
     let date = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
     (date.to_string() == text).then_some(date)
+}
+
+/// Whole seconds. The end of a cycle is not known any closer.
+fn nanos(text: &str) -> Option<i64> {
+    let at = text.parse::<i64>().ok().filter(|at| *at > 0)?;
+    (at.to_string() == text).then_some(at / 1_000_000_000)
 }
 
 /// The newest claimed day. A marker is one exact name; copies and backups
