@@ -1,0 +1,500 @@
+//! The incumbent's files, invented here, turned into a checkpoint.
+use super::{super::export, *};
+use std::os::unix::fs::PermissionsExt;
+
+const SLOT: u64 = 1_768_013_100_000;
+const DAY: u64 = 86_400_000;
+const HISTORY_FILE: &str = "copy/state/dedupe.json";
+const CYCLE: &str = "copy/bus/status/last-cycle.json";
+const ROOMS: &str = "copy/bus/rooms/rooms.json";
+const FAILING: &str = "copy/state/rooms-failing.json";
+const SETTINGS_YAML: &str = "schedule:\n  time: \"11:45\"\nui:\n  token: PRIVATE_TOKEN\n\
+    chats:\n  - name: Fixture A\n    enabled: true\n    priority: high\n    note: kept\n";
+
+/// The incumbent records two IDs per message. The older one has no date.
+fn id(time: &str, text: &str) -> String {
+    sha(format!("Fixture A|{time}|fixture-source|{text}").as_bytes())
+}
+
+fn cycle(finished: &str) -> Value {
+    json!({"schema":"kakao-cycle/v1","last_ended":{"cycle_id":"c","kind":"scheduled",
+        "outcome":"completed","started_at":finished,"finished_at":finished,"rooms_read":1,
+        "rooms_failed":0,"new_messages":1,"files_captured":0}})
+}
+
+struct Source {
+    r: Rehearsal,
+}
+
+impl Source {
+    /// The incumbent has finished its daily cycle and filed one message.
+    fn new() -> Self {
+        let r = Rehearsal::new();
+        let mut runtime = get(&r.path(SETTINGS));
+        runtime["schedule"] = json!({"mode":"daily","at":"11:45"});
+        // The next tick is a day later and shows the same text again.
+        let tick = &mut runtime["ticks"][1];
+        tick["at_ms"] = json!(FIRST + DAY);
+        let scan = &mut tick["scans"][0];
+        scan["observation"]["observed_ms"] = json!(FIRST + DAY - 100);
+        let mut row = scan["rows"][0].clone();
+        row["sent_at"] = json!("2026-01-11T11:40:00+09:00");
+        scan["rows"].as_array_mut().unwrap().push(row);
+        set(&r.path(SETTINGS), &runtime);
+
+        set(
+            &r.path(HISTORY_FILE),
+            &json!({"rings":{"Fixture A":[id("2026-01-10T11:40", "SYNTHETIC_BODY"),
+                    id("11:40", "SYNTHETIC_BODY")],"PRIVATE_OTHER":["x"]},
+                "origins":{"Fixture A":"Fixture A"},
+                "high_water":{"Fixture A":"2026-01-10T11:40:00+09:00"},
+                "retry":{"Fixture A":["PRIVATE_RETRY"]},"future":{"nested":[1]}}),
+        );
+        set(&r.path(CYCLE), &cycle("2026-01-10T11:45:01+09:00"));
+        set(
+            &r.path(ROOMS),
+            &json!({"updated_at":"","rooms":[{"name":"Fixture A","slug":"alpha",
+                "last_message":"PRIVATE_LAST","managed":true,"opaque":[1]}]}),
+        );
+        fs::write(r.path("copy/config.yaml"), SETTINGS_YAML).unwrap();
+        fs::write(r.path("copy/state/daily-claimed-2026-01-10"), "").unwrap();
+        let done = |id: &str, result: Value| {
+            set(
+                &r.path(&format!("copy/bus/outbox/done/{id}.json")),
+                &json!({"schema":"kakao-send/v1","id":id,"text":"PRIVATE_TEXT","result":result}),
+            );
+        };
+        done("sent", json!({"ok":true,"error":null}));
+        done("stopped", json!({"ok":false,"error":"PRIVATE_ERROR"}));
+        fs::set_permissions(r.path("copy"), fs::Permissions::from_mode(0o700)).unwrap();
+        Self { r }
+    }
+
+    fn export(&self, out: &str) -> Result<super::super::Export> {
+        let r = &self.r;
+        export(&r.path("copy"), &r.path(SETTINGS), &r.path(out))
+    }
+
+    /// Every blocker is found, nothing is written and nothing is changed.
+    fn blocked(&self, expected: &[&str]) {
+        let before = tree(&self.r.root);
+        let found = self.export("blocked.json").unwrap();
+        assert_eq!(found.blockers, expected);
+        assert!(!found.written);
+        assert_eq!(tree(&self.r.root), before);
+    }
+}
+
+#[test]
+fn export_passes_the_takeover_and_survives_the_rollback() {
+    let mut s = Source::new();
+    let before = tree(&s.r.path("copy"));
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    let found = s.export(CHECKPOINT).unwrap();
+    assert!(found.written && found.blockers.is_empty(), "{found:?}");
+    assert_eq!(
+        json!(found),
+        json!({"written":true,"blockers":[],"rooms":1,"rooms_left_out":1,
+            "remembered_messages":2,"messages_left_out":0,"retries_left_out":1,
+            "failed_rooms":0,"requests_pending":0,"requests_done":2,"sends_unconfirmed":1,
+            "unknown_fields":3})
+    );
+    assert_eq!(tree(&s.r.path("copy")), before);
+    let mode = fs::metadata(s.r.path(CHECKPOINT)).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600);
+    let text = fs::read_to_string(s.r.path(CHECKPOINT)).unwrap();
+    assert!(!text.contains("PRIVATE"), "{text}");
+    let original = get(&s.r.path(CHECKPOINT));
+    assert_eq!(original["claims"]["daily_ms"], SLOT);
+    assert_eq!(original["last_tick_ms"], FIRST);
+    assert_eq!(original["rooms"][0]["opaque"], json!([1]));
+
+    let r = &mut s.r;
+    assert!(r.preview().compatible, "{:?}", r.preview());
+    takeover(&r.root, &mut r.manager).unwrap();
+    // The message filed before is known by its older ID. A new one and the
+    // same text on the next day are both taken in.
+    let first = fs::read(r.path(MESSAGE)).unwrap();
+    assert_eq!(collect(&r.root, &mut r.manager).unwrap().messages, 2);
+    assert_eq!(fs::read(r.path(MESSAGE)).unwrap(), first);
+    rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(r.manager.sends(), 0);
+    let rolled = get(&r.path(CHECKPOINT));
+    assert!(hashes(&rolled).is_superset(&hashes(&original)));
+    for key in ["incumbent", "rooms", "sends", "protocol"] {
+        assert_eq!(rolled[key], original[key], "{key}");
+    }
+}
+
+#[test]
+fn export_carries_a_matching_interval() {
+    let mut s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    // The incumbent uses 300 seconds without a setting and 60 at the least.
+    for (set, seconds, fits) in [
+        ("", 300, true),
+        ("", 299, false),
+        ("poll_interval_seconds: 5\n", 60, true),
+        ("poll_interval_seconds: 5\n", 5, false),
+        ("poll_interval_seconds: 900\n", 300, false),
+        ("poll_interval_seconds: 900\n", 900, true),
+    ] {
+        let text = SETTINGS_YAML.replace("schedule:\n  time: \"11:45\"\n", set);
+        fs::write(s.r.path("copy/config.yaml"), text).unwrap();
+        let schedule = json!({"mode":"interval","seconds":seconds});
+        s.r.edit(SETTINGS, "/schedule", schedule);
+        if fits {
+            let _ = fs::remove_file(s.r.path(CHECKPOINT));
+            assert!(s.export(CHECKPOINT).unwrap().written, "{set}{seconds}");
+        } else {
+            s.blocked(&["schedule_difference"]);
+        }
+    }
+    // Only a scheduled cycle starts an interval. A daily schedule does not
+    // need one, and a kind that is not known is damage.
+    let ended = |kind: &str| {
+        let mut record = cycle("2026-01-10T11:45:01+09:00");
+        record["last_ended"]["kind"] = json!(kind);
+        set(&s.r.path(CYCLE), &record);
+    };
+    for (kind, reason) in [
+        ("manual", vec!["cycle_manual"]),
+        ("other", vec!["cycle_missing", "cycle_unreadable"]),
+    ] {
+        ended(kind);
+        s.blocked(&reason);
+    }
+    ended("scheduled");
+    // A failing room carries its cycle as nanoseconds, not as a date.
+    let failing = |cycle: &str| {
+        let rooms = json!({"rooms":{"alpha":{"count":2,"cycle":cycle}}});
+        set(&s.r.path(FAILING), &rooms);
+    };
+    for (cycle, reason) in [
+        ("2026-01-10", "failures_unreadable"),
+        ("-1", "failures_unreadable"),
+        ("1768013102000000000", "cycle_unfinished"),
+    ] {
+        failing(cycle);
+        s.blocked(&[reason]);
+    }
+    failing("1768013100999999999");
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    assert_eq!(s.export(CHECKPOINT).unwrap().failed_rooms, 1);
+    // The daily markers in the copy count for nothing here.
+    fs::write(s.r.path("copy/state/daily-claimed-2026-01-11"), "").unwrap();
+    s.export("again.json").unwrap();
+    let saved = get(&s.r.path(CHECKPOINT));
+    assert_eq!(get(&s.r.path("again.json")), saved);
+    assert_eq!(
+        saved["claims"],
+        json!({"paused":false,"last_ms":FIRST,"daily_ms":null,"interval_ms":FIRST,"blocks":0})
+    );
+    assert_eq!(saved["failures"], json!({"alpha":2}));
+    let cycles = json!({"alpha":"1768013100999999999"});
+    assert_eq!(saved["failure_cycles"], cycles);
+
+    let r = &mut s.r;
+    assert!(r.preview().compatible, "{:?}", r.preview());
+    takeover(&r.root, &mut r.manager).unwrap();
+    assert_eq!(collect(&r.root, &mut r.manager).unwrap().messages, 2);
+    rollback(&r.root, &mut r.manager).unwrap();
+    assert!(hashes(&get(&r.path(CHECKPOINT))).is_superset(&hashes(&saved)));
+}
+
+#[test]
+fn export_is_repeatable_and_a_later_one_is_newer() {
+    let s = Source::new();
+    s.export("a.json").unwrap();
+    s.export("b.json").unwrap();
+    let bytes = |name: &str| fs::read(s.r.path(name)).unwrap();
+    assert_eq!(bytes("a.json"), bytes("b.json"));
+    // An existing file stays, whatever it holds.
+    assert_eq!(s.export("a.json").err(), Some(Error::Conflict));
+
+    let config = Runtime::parse(Some(bytes(SETTINGS))).unwrap();
+    let read = |name: &str| {
+        let saved: Checkpoint = serde_json::from_slice(&bytes(name)).unwrap();
+        Evidence::of(&saved, &config).unwrap()
+    };
+    // A manual cycle takes no new daily claim. A scheduled one does.
+    for (name, finished, day) in [
+        ("manual.json", "2026-01-10T15:00:00+09:00", None),
+        (
+            "daily.json",
+            "2026-01-11T11:45:09+09:00",
+            Some("2026-01-11"),
+        ),
+    ] {
+        s.r.edit(CYCLE, "/last_ended/finished_at", json!(finished));
+        let mut history = get(&s.r.path(HISTORY_FILE));
+        let ring = history["rings"]["Fixture A"].as_array_mut().unwrap();
+        ring.insert(0, json!(id("12:00", name)));
+        ring.insert(0, json!(id("2026-01-10T12:00", name)));
+        set(&s.r.path(HISTORY_FILE), &history);
+        if let Some(day) = day {
+            fs::write(s.r.path(&format!("copy/state/daily-claimed-{day}")), "").unwrap();
+        }
+        s.export(name).unwrap();
+        let (old, new) = (read("a.json"), read(name));
+        assert!(old.reached(&new) && !new.reached(&old), "{name}");
+    }
+    assert!(read("manual.json").reached(&read("daily.json")));
+}
+
+#[test]
+fn export_keeps_the_newest_messages_and_only_open_failures() {
+    let s = Source::new();
+    let ring: Vec<_> = (0..400).map(|n| id("11:40", &n.to_string())).collect();
+    s.r.edit(HISTORY_FILE, "/rings/Fixture A", json!(ring));
+    set(
+        &s.r.path(FAILING),
+        &json!({"rooms":{"alpha":{"count":2,"cycle":"2026-01-10","nights":1,"night":""},
+            "gone":{"count":3}}}),
+    );
+    // Copies beside the real markers claim nothing.
+    for name in [
+        "daily-claimed-2026-01-12.recovery-backup",
+        "daily-claimed-2026-1-12",
+    ] {
+        fs::write(s.r.path(&format!("copy/state/{name}")), "").unwrap();
+    }
+    fs::write(
+        s.r.path("copy/state/daily-claimed-kst-date"),
+        "2026-01-09\n",
+    )
+    .unwrap();
+    fs::write(s.r.path("copy/state/paused"), "").unwrap();
+    let found = s.export("out.json").unwrap();
+    assert_eq!(
+        (found.remembered_messages, found.messages_left_out),
+        (200, 200)
+    );
+    let saved = get(&s.r.path("out.json"));
+    assert_eq!(saved["dedupe"]["rings"]["Fixture A"], json!(ring[..200]));
+    assert_eq!(saved["failures"], json!({"alpha":2}));
+    assert_eq!(saved["failure_cycles"], json!({"alpha":"2026-01-10"}));
+    assert_eq!(saved["claims"]["daily_ms"], SLOT);
+    assert_eq!(saved["claims"]["paused"], true);
+}
+
+#[test]
+fn export_refuses_unfinished_work_and_every_difference() {
+    let edits: [(&str, &str, Value, &str); 16] = [
+        (
+            HISTORY_FILE,
+            "/resume",
+            json!({"Fixture A":{}}),
+            "resume_pending",
+        ),
+        (
+            HISTORY_FILE,
+            "/origins/Fixture A",
+            json!("Old"),
+            "room_renamed",
+        ),
+        (
+            HISTORY_FILE,
+            "/rings/Fixture A",
+            json!(["ABC"]),
+            "history_unreadable",
+        ),
+        (
+            HISTORY_FILE,
+            "/rings/Fixture A",
+            json!([id("11:40", "a"), id("11:40", "a")]),
+            "history_unreadable",
+        ),
+        (HISTORY_FILE, "/rings", json!(7), "history_unreadable"),
+        (
+            HISTORY_FILE,
+            "/high_water/Fixture A",
+            json!("today"),
+            "history_unreadable",
+        ),
+        (
+            HISTORY_FILE,
+            "/high_water/Fixture A",
+            json!("2026-01-10T11:46:00+09:00"),
+            "cycle_unfinished",
+        ),
+        (
+            CYCLE,
+            "/last_ended/finished_at",
+            json!("yesterday"),
+            "cycle_unreadable",
+        ),
+        (
+            CYCLE,
+            "/last_ended/finished_at",
+            json!("2026-01-10T11:44:59+09:00"),
+            "cycle_unfinished",
+        ),
+        (CYCLE, "/last_ended/surprise", json!(1), "cycle_unreadable"),
+        (
+            CYCLE,
+            "/schema",
+            json!("kakao-cycle/v2"),
+            "cycle_unreadable",
+        ),
+        (ROOMS, "/rooms/0/slug", json!("beta"), "room_difference"),
+        (ROOMS, "/rooms/0/chat_id", json!("other"), "room_difference"),
+        (ROOMS, "/rooms/0/ambiguous", json!(true), "room_ambiguous"),
+        (ROOMS, "/rooms/0/name", json!("Fixture a"), "room_missing"),
+        (
+            SETTINGS,
+            "/schedule",
+            json!({"mode":"daily","at":"11:46"}),
+            "schedule_difference",
+        ),
+    ];
+    for (file, pointer, value, expected) in edits {
+        let s = Source::new();
+        s.r.edit(file, pointer, value);
+        let before = tree(&s.r.root);
+        let found = s.export("out.json").unwrap();
+        assert!(found.blockers.contains(&expected), "{pointer}: {found:?}");
+        assert!(!found.written, "{pointer}");
+        assert_eq!(tree(&s.r.root), before, "{pointer}");
+    }
+
+    let texts = [
+        (
+            "copy/state/files.json",
+            r#"{"pending":{"PRIVATE":[{}]}}"#,
+            "file_pending",
+        ),
+        (
+            "copy/state/files.json",
+            r#"{"dropped":["PRIVATE"]}"#,
+            "file_pending",
+        ),
+        ("copy/state/files.json", "{", "files_unreadable"),
+        (
+            "copy/state/send-inflight/x.json",
+            "PRIVATE",
+            "send_in_flight",
+        ),
+        (
+            FAILING,
+            r#"{"rooms":{"alpha":{"count":1,"surprise":1}}}"#,
+            "failures_unreadable",
+        ),
+        (
+            FAILING,
+            r#"{"rooms":{"alpha":{"count":1,"cycle":"x"}}}"#,
+            "failures_unreadable",
+        ),
+        (
+            FAILING,
+            r#"{"rooms":{"alpha":{"count":1,"cycle":"1768013100000000000"}}}"#,
+            "failures_unreadable",
+        ),
+        (
+            FAILING,
+            r#"{"rooms":{"alpha":{"count":1,"cycle":"2026-01-11"}}}"#,
+            "cycle_unfinished",
+        ),
+        (
+            "copy/state/daily-claimed-2026-01-11",
+            "",
+            "cycle_unfinished",
+        ),
+        (
+            "copy/state/daily-claimed-kst-date",
+            "soon",
+            "claim_unreadable",
+        ),
+        ("copy/bus/outbox/done/x.json", "{", "request_unreadable"),
+        // The incumbent archives a request that it cannot read like this.
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"id":"x","result":{"ok":false}}"#,
+            "request_unreadable",
+        ),
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"schema":"kakao-send/v2","id":"x","result":{"ok":false}}"#,
+            "request_unreadable",
+        ),
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"schema":"kakao-send/v1","id":"y","result":{"ok":true}}"#,
+            "request_unreadable",
+        ),
+    ];
+    for (file, text, expected) in texts {
+        let s = Source::new();
+        let path = s.r.path(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+        s.blocked(&[expected]);
+    }
+
+    let settings = [
+        ("enabled: true", "enabled: false", "room_difference"),
+        ("high", "low", "room_difference"),
+        ("note: kept", "send_allowed: true", "room_difference"),
+        ("ui:", "files:\n  enabled: true\nui:", "file_saving_on"),
+        ("11:45", "11:44", "schedule_difference"),
+        ("schedule:\n  time: \"11:45\"\n", "", "schedule_difference"),
+        ("  time: \"11:45\"\n", "", "settings_unreadable"),
+        (
+            "chats:",
+            "chats:\n  - name: New\n    enabled: true",
+            "room_unlisted",
+        ),
+        ("chats:", "chats: {", "settings_unreadable"),
+    ];
+    for (from, to, expected) in settings {
+        let s = Source::new();
+        let text = SETTINGS_YAML.replace(from, to);
+        assert_ne!(text, SETTINGS_YAML);
+        fs::write(s.r.path("copy/config.yaml"), text).unwrap();
+        s.blocked(&[expected]);
+    }
+
+    let missing = [
+        (HISTORY_FILE, "history_unreadable"),
+        (CYCLE, "cycle_missing"),
+        (ROOMS, "rooms_unreadable"),
+        ("copy/config.yaml", "settings_unreadable"),
+    ];
+    for (file, expected) in missing {
+        let s = Source::new();
+        fs::remove_file(s.r.path(file)).unwrap();
+        s.blocked(&[expected]);
+    }
+}
+
+#[test]
+fn export_refuses_an_open_linked_or_reused_place() {
+    let s = Source::new();
+    let r = &s.r;
+    for (out, error) in [
+        ("copy/out.json", Error::Isolation),
+        ("copy/state/out.json", Error::Isolation),
+        ("missing/out.json", Error::MissingDirectory),
+    ] {
+        assert_eq!(s.export(out).err(), Some(error), "{out}");
+    }
+    symlink(r.path("nowhere"), r.path("dangling")).unwrap();
+    assert_eq!(s.export("dangling").err(), Some(Error::Conflict));
+    symlink(r.path("copy"), r.path("link")).unwrap();
+    let linked = export(&r.path("link"), &r.path(SETTINGS), &r.path("out.json"));
+    assert_eq!(linked.err(), Some(Error::NonCanonical));
+
+    let mode = |bits| fs::set_permissions(r.path("copy"), fs::Permissions::from_mode(bits));
+    mode(0o750).unwrap();
+    assert_eq!(s.export("out.json").err(), Some(Error::Isolation));
+    mode(0o700).unwrap();
+
+    // The real file may be anywhere. A copy never points out of itself.
+    fs::rename(r.path(HISTORY_FILE), r.path("real.json")).unwrap();
+    symlink(r.path("real.json"), r.path(HISTORY_FILE)).unwrap();
+    assert_eq!(s.export("out.json").err(), Some(Error::Isolation));
+    fs::remove_file(r.path(HISTORY_FILE)).unwrap();
+    fs::hard_link(r.path("real.json"), r.path(HISTORY_FILE)).unwrap();
+    assert_eq!(s.export("out.json").err(), Some(Error::Isolation));
+    assert!(!r.path("out.json").exists());
+}

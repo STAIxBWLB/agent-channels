@@ -278,6 +278,57 @@ mod tests {
         assert_eq!(clock("12:00 am"), "00:00");
     }
 
+    /// The incumbent records two IDs per message, the older one without a date
+    /// and the current one with it. The older one alone must carry a cutover.
+    #[test]
+    fn incumbent_history_with_dated_ids_neither_repeats_nor_hides_a_message() {
+        let id = |time: &str, text: &str| {
+            let key = format!("{ROOM}|{time}|fixture-source|{text}");
+            format!("{:x}", Sha256::digest(key.as_bytes()))
+        };
+        let at = |day: &str, time: &str, text: &str| {
+            let mut bubble = row();
+            bubble.sent_at = format!("{day}T{time}:00+09:00");
+            bubble.text = text.into();
+            bubble
+        };
+        // Newest first: dated, then undated, as the incumbent leaves them.
+        let mut state = RelayState::default();
+        state.rings.insert(
+            ROOM.into(),
+            vec![
+                id("2026-01-09T11:40#2", "same"),
+                id("11:40#2", "same"),
+                id("2026-01-09T11:40", "same"),
+                id("11:40", "same"),
+                id("2026-01-09T09:00", "early"),
+                id("09:00", "early"),
+            ],
+        );
+        state
+            .high_water
+            .insert(ROOM.into(), "2026-01-09T11:40:00+09:00".into());
+        let filed = [
+            at("2026-01-09", "09:00", "early"),
+            at("2026-01-09", "11:40", "same"),
+            at("2026-01-09", "11:40", "same"),
+        ];
+        assert!(read(&filed, &state).0.is_empty());
+        let mut next = filed.to_vec();
+        next.push(at("2026-01-09", "11:40", "same"));
+        next.push(at("2026-01-10", "11:40", "same"));
+        let (events, gap) = read(&next, &state);
+        assert!(!gap);
+        let filed: Vec<_> = events.iter().map(|e| (e.day.as_str(), &e.hash)).collect();
+        assert_eq!(
+            filed,
+            [
+                ("2026-01-09", &id("11:40#3", "same")),
+                ("2026-01-10", &id("11:40", "same")),
+            ]
+        );
+    }
+
     #[test]
     fn repeated_bubbles_match_independent_ids_in_display_order() {
         let mut state = RelayState::default();

@@ -1,0 +1,655 @@
+//! Turn a private copy of the incumbent relay's state into a checkpoint.
+//! Nothing is written into the copy, and facts come from file contents only,
+//! never from file times. State without an equal in a checkpoint is a blocker,
+//! and a blocked export writes nothing.
+use super::*;
+use crate::storage::{absent, create, entries};
+use serde::de::{DeserializeOwned, Deserializer, IgnoredAny};
+use std::os::unix::fs::PermissionsExt;
+
+/// The prefix of the incumbent's daily markers, and its older single file.
+const CLAIMED_DAY: &str = "daily-claimed-";
+const CLAIMED_LAST: &str = "daily-claimed-kst-date";
+/// The seconds between cycles that the incumbent uses without a setting, and
+/// the fewest it accepts. It raises a smaller number.
+const INTERVAL: u64 = 300;
+const INTERVAL_MIN: u64 = 60;
+
+/// Counts and fixed names only. No room, account, path or message content.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Export {
+    pub written: bool,
+    pub blockers: Vec<&'static str>,
+    pub rooms: usize,
+    /// Rooms with incumbent history that achan's configuration does not name.
+    pub rooms_left_out: usize,
+    pub remembered_messages: usize,
+    /// Older messages beyond the number achan remembers per room.
+    pub messages_left_out: usize,
+    /// Entries of the incumbent's unused retry list.
+    pub retries_left_out: usize,
+    pub failed_rooms: usize,
+    pub requests_pending: usize,
+    pub requests_done: usize,
+    /// Finished requests without a confirmed send. None is sent again.
+    pub sends_unconfirmed: usize,
+    pub unknown_fields: usize,
+}
+
+type Lists = BTreeMap<String, Vec<String>>;
+
+/// The parts of the incumbent's settings that must agree. Everything else is
+/// ignored, because that file also holds a secret.
+#[derive(Deserialize)]
+struct Settings {
+    /// Without this block the incumbent collects at an interval. It refuses
+    /// an empty one.
+    #[serde(default, deserialize_with = "present")]
+    schedule: Option<Daily>,
+    #[serde(default = "interval")]
+    poll_interval_seconds: u64,
+    #[serde(default)]
+    files: Saving,
+    #[serde(default)]
+    chats: Vec<Chat>,
+}
+
+#[derive(Deserialize)]
+struct Daily {
+    time: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Saving {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct Chat {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    send_allowed: bool,
+    #[serde(default = "medium")]
+    priority: String,
+    #[serde(rename = "kind")]
+    _kind: Option<IgnoredAny>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+fn present<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<Daily>, D::Error> {
+    Daily::deserialize(value).map(Some)
+}
+
+fn interval() -> u64 {
+    INTERVAL
+}
+
+fn medium() -> String {
+    "medium".into()
+}
+
+#[derive(Deserialize)]
+struct Listed {
+    rooms: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    name: String,
+    slug: String,
+    chat_id: Option<String>,
+    #[serde(default)]
+    ambiguous: bool,
+    // Known fields that achan sets itself or must not carry on.
+    #[serde(rename = "last_message")]
+    _message: Option<IgnoredAny>,
+    #[serde(rename = "managed")]
+    _managed: Option<IgnoredAny>,
+    #[serde(rename = "send_allowed")]
+    _send: Option<IgnoredAny>,
+    #[serde(rename = "priority")]
+    _priority: Option<IgnoredAny>,
+    #[serde(rename = "last_activity")]
+    _activity: Option<IgnoredAny>,
+    #[serde(rename = "scan_row")]
+    _row: Option<IgnoredAny>,
+    #[serde(rename = "kind")]
+    _kind: Option<IgnoredAny>,
+    #[serde(rename = "candidate_kinds")]
+    _kinds: Option<IgnoredAny>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct History {
+    rings: Lists,
+    #[serde(default)]
+    origins: BTreeMap<String, String>,
+    #[serde(default)]
+    high_water: BTreeMap<String, String>,
+    #[serde(default)]
+    resume: BTreeMap<String, IgnoredAny>,
+    #[serde(default)]
+    retry: Lists,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+#[derive(Default, Deserialize)]
+struct Failing {
+    #[serde(default)]
+    rooms: BTreeMap<String, Failed>,
+    #[serde(rename = "resolved")]
+    _resolved: Option<IgnoredAny>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Failed {
+    #[serde(default)]
+    count: u32,
+    #[serde(default)]
+    cycle: String,
+    // How often and since when the incumbent reminded a person.
+    #[serde(rename = "nights")]
+    _nights: Option<IgnoredAny>,
+    #[serde(rename = "night")]
+    _night: Option<IgnoredAny>,
+    #[serde(rename = "escalated_at")]
+    _escalated: Option<IgnoredAny>,
+    #[serde(rename = "blocker")]
+    _blocker: Option<IgnoredAny>,
+}
+
+#[derive(Default, Deserialize)]
+struct Files {
+    #[serde(default)]
+    pending: BTreeMap<String, Vec<IgnoredAny>>,
+    #[serde(default)]
+    pending_aliases: BTreeMap<String, IgnoredAny>,
+    /// Files that never arrived and are asked for again.
+    #[serde(default)]
+    dropped: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+struct Cycles {
+    schema: String,
+    last_ended: Option<Ended>,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Scheduled,
+    Manual,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ended {
+    finished_at: String,
+    #[serde(rename = "cycle_id")]
+    _id: IgnoredAny,
+    kind: Kind,
+    #[serde(rename = "outcome")]
+    _outcome: IgnoredAny,
+    #[serde(rename = "started_at")]
+    _started: IgnoredAny,
+    #[serde(rename = "rooms_read")]
+    _read: Option<IgnoredAny>,
+    #[serde(rename = "rooms_failed")]
+    _failed: Option<IgnoredAny>,
+    #[serde(rename = "new_messages")]
+    _messages: Option<IgnoredAny>,
+    #[serde(rename = "files_captured")]
+    _files: Option<IgnoredAny>,
+}
+
+/// One finished request. Its text is never read into anything.
+#[derive(Deserialize)]
+struct Finished {
+    schema: String,
+    id: String,
+    result: Option<Outcome>,
+}
+
+#[derive(Deserialize)]
+struct Outcome {
+    ok: bool,
+}
+
+#[derive(Default)]
+struct Blockers(BTreeSet<&'static str>);
+
+impl Blockers {
+    fn when(&mut self, blocked: bool, name: &'static str) {
+        if blocked {
+            self.0.insert(name);
+        }
+    }
+
+    /// A file that is there but cannot be read is never treated as absent.
+    fn json<T: DeserializeOwned>(
+        &mut self,
+        dir: &File,
+        name: &str,
+        unreadable: &'static str,
+    ) -> Result<Option<T>> {
+        let parsed = fetch(dir, name.as_ref())?.map(|bytes| serde_json::from_slice(&bytes));
+        self.when(matches!(parsed, Some(Err(_))), unreadable);
+        Ok(parsed.and_then(|value| value.ok()))
+    }
+}
+
+/// An absolute path without links, as its open parent and its file name.
+fn beside(path: &Path) -> Result<(PathBuf, File, String)> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(Error::NonCanonical);
+    };
+    let name = name.to_str().ok_or(Error::NonCanonical)?.to_owned();
+    Ok((parent.to_owned(), directory(parent)?, name))
+}
+
+fn directory(path: &Path) -> Result<File> {
+    if !path.is_absolute() {
+        return Err(Error::NonCanonical);
+    }
+    if path.canonicalize().map_err(|_| Error::MissingDirectory)? != path {
+        return Err(Error::NonCanonical);
+    }
+    Ok(File::open(path)?)
+}
+
+/// `copy` holds `state/`, `bus/` and `config.yaml` of the stopped or idle
+/// incumbent. `rooms` is achan's own runtime file. `out` must not exist yet.
+pub fn export(copy: &Path, rooms: &Path, out: &Path) -> Result<Export> {
+    let source = directory(copy)?;
+    if source.metadata()?.permissions().mode() & 0o077 != 0 {
+        return Err(Error::Isolation);
+    }
+    let (_, own, own_name) = beside(rooms)?;
+    let (target_path, target, target_name) = beside(out)?;
+    if target_path.starts_with(copy) {
+        return Err(Error::Isolation);
+    }
+    if !absent(&target, &target_name) {
+        return Err(Error::Conflict);
+    }
+    let bytes = fetch(&own, own_name.as_ref())?.ok_or(Error::Recording)?;
+    let raw: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Recording)?;
+    let config = Runtime::parse(Some(bytes))?;
+    let (checkpoint, mut found) = read(&source, &config, &raw)?;
+    if let Some(checkpoint) = checkpoint {
+        create(&target, &target_name, &encode(&checkpoint)?)?;
+        found.written = true;
+    }
+    Ok(found)
+}
+
+fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoint>, Export)> {
+    let below = |dir: &File, path: &str| descend(dir.try_clone()?, Path::new(path), false);
+    let state = below(source, "state")?.ok_or(Error::MissingDirectory)?;
+    let bus = below(source, "bus")?.ok_or(Error::MissingDirectory)?;
+    let mut blockers = Blockers::default();
+    let mut found = Export {
+        rooms: config.rooms.len(),
+        ..Export::default()
+    };
+
+    // Settings. Without them nothing below can be compared.
+    let settings = fetch(source, "config.yaml".as_ref())?
+        .and_then(|bytes| serde_norway::from_slice::<Settings>(&bytes).ok());
+    blockers.when(settings.is_none(), "settings_unreadable");
+    let slot = match &config.schedule {
+        Schedule::Daily { at } => Some(at),
+        Schedule::Interval { .. } => None,
+    };
+    blockers.when(
+        settings
+            .as_ref()
+            .is_some_and(|s| match (&config.schedule, &s.schedule) {
+                (Schedule::Daily { at }, Some(daily)) => *at != daily.time,
+                (Schedule::Interval { seconds }, None) => {
+                    *seconds != s.poll_interval_seconds.max(INTERVAL_MIN)
+                }
+                _ => true,
+            }),
+        "schedule_difference",
+    );
+    blockers.when(
+        settings.as_ref().is_some_and(|s| s.files.enabled),
+        "file_saving_on",
+    );
+
+    // Work that is not finished has no equal in a checkpoint.
+    let files: Files = blockers
+        .json(&state, "files.json", "files_unreadable")?
+        .unwrap_or_default();
+    blockers.when(
+        files.pending.values().any(|list| !list.is_empty())
+            || !files.pending_aliases.is_empty()
+            || !files.dropped.is_empty(),
+        "file_pending",
+    );
+    if let Some(sending) = below(&state, "send-inflight")? {
+        blockers.when(!empty(&sending)?, "send_in_flight");
+    }
+
+    // The last finished cycle is the only clock.
+    let cycles: Option<Cycles> = match below(&bus, "status")? {
+        Some(status) => blockers.json(&status, "last-cycle.json", "cycle_unreadable")?,
+        None => None,
+    };
+    let cycles = cycles.filter(|c| {
+        blockers.when(c.schema != "kakao-cycle/v1", "cycle_unreadable");
+        c.schema == "kakao-cycle/v1"
+    });
+    let ended = cycles.and_then(|c| c.last_ended);
+    // The incumbent keeps its interval's start in memory only, and a manual
+    // cycle does not move it. So no file tells when the next cycle is due.
+    let manual = ended.as_ref().is_some_and(|c| c.kind == Kind::Manual);
+    blockers.when(slot.is_none() && manual, "cycle_manual");
+    let finished = ended.map(|c| c.finished_at);
+    let at = finished
+        .as_deref()
+        .and_then(|s| crate::bus::timestamp(s).ok())
+        .filter(|at| at.timestamp() > 0);
+    blockers.when(finished.is_some() && at.is_none(), "cycle_unreadable");
+    blockers.when(finished.is_none(), "cycle_missing");
+    let day = at.map(|at| at.date_naive());
+
+    // Daily markers say nothing about an interval.
+    let claimed = match slot {
+        Some(slot) => claimed(&state, &mut blockers)?.map(|date| format!("{date}T{slot}:00+09:00")),
+        None => None,
+    };
+    let daily = claimed
+        .map(|slot| crate::bus::timestamp(&slot).map_err(|_| Error::Clock))
+        .transpose()?;
+    blockers.when(at.is_some() && at < daily, "cycle_unfinished");
+
+    // Rooms, in the order of achan's own configuration.
+    let registry: Option<Listed> = match below(&bus, "rooms")? {
+        Some(rooms) => blockers.json(&rooms, "rooms.json", "rooms_unreadable")?,
+        None => None,
+    };
+    blockers.when(registry.is_none(), "rooms_unreadable");
+    let rooms = match (&settings, &registry) {
+        (Some(settings), Some(registry)) => carry(
+            config,
+            raw,
+            &settings.chats,
+            &registry.rooms,
+            &mut blockers,
+            &mut found,
+        )?,
+        _ => Vec::new(),
+    };
+
+    // Known messages. Both relays keep the newest first.
+    let history: Option<History> = blockers.json(&state, "dedupe.json", "history_unreadable")?;
+    blockers.when(history.is_none(), "history_unreadable");
+    let mut unknown = Map::new();
+    let mut dedupe = RelayState::default();
+    if let Some(history) = history {
+        let named = |name: &String| config.rooms.iter().any(|r| &r.name == name);
+        blockers.when(!history.resume.is_empty(), "resume_pending");
+        blockers.when(
+            history.origins.iter().any(|(k, v)| named(k) && k != v),
+            "room_renamed",
+        );
+        found.retries_left_out = history.retry.values().map(Vec::len).sum();
+        for (name, mut ring) in history.rings {
+            if !named(&name) {
+                found.rooms_left_out += usize::from(!ring.is_empty());
+                continue;
+            }
+            let hash = |id: &String| {
+                id.len() == 64 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+            };
+            blockers.when(
+                !ring.iter().all(hash) || ring.iter().collect::<BTreeSet<_>>().len() < ring.len(),
+                "history_unreadable",
+            );
+            found.messages_left_out += ring.len().saturating_sub(HISTORY);
+            ring.truncate(HISTORY);
+            found.remembered_messages += ring.len();
+            dedupe.rings.insert(name, ring);
+        }
+        for (name, water) in history.high_water {
+            if !named(&name) {
+                continue;
+            }
+            let newest = crate::bus::timestamp(&water).ok();
+            blockers.when(newest.is_none(), "history_unreadable");
+            blockers.when(at.is_some() && newest > at, "cycle_unfinished");
+            dedupe.high_water.insert(name, water);
+        }
+        keep(&mut unknown, "dedupe.json", history.extra);
+    }
+
+    // Failures of rooms that are still collected.
+    let failing: Failing = blockers
+        .json(&state, "rooms-failing.json", "failures_unreadable")?
+        .unwrap_or_default();
+    let (mut failures, mut failure_cycles) = (BTreeMap::new(), BTreeMap::new());
+    for (slug, failed) in failing.rooms {
+        if failed.count == 0 || !config.rooms.iter().any(|r| r.managed && r.slug == slug) {
+            continue;
+        }
+        if !failed.cycle.is_empty() {
+            // A daily cycle is a date, any other one its start in nanoseconds.
+            let (known, late) = if slot.is_some() {
+                let date = date(&failed.cycle);
+                (date.is_some(), day.is_some() && date > day)
+            } else {
+                let started = nanos(&failed.cycle);
+                (
+                    started.is_some(),
+                    at.is_some_and(|at| started > Some(at.timestamp())),
+                )
+            };
+            blockers.when(!known, "failures_unreadable");
+            blockers.when(late, "cycle_unfinished");
+            failure_cycles.insert(slug.clone(), failed.cycle);
+        }
+        failures.insert(slug, failed.count);
+    }
+    found.failed_rooms = failures.len();
+    keep(&mut unknown, "rooms-failing.json", failing.extra);
+
+    let sends = sends(&bus, &mut blockers, &mut found)?;
+    let paused = !absent(&state, "paused");
+    found.unknown_fields += unknown
+        .values()
+        .map(|fields| fields.as_object().map_or(0, Map::len))
+        .sum::<usize>();
+    found.blockers = blockers.0.into_iter().collect();
+    let Some(at) = at.filter(|_| found.blockers.is_empty()) else {
+        return Ok((None, found));
+    };
+
+    let ms = |at: i64| u64::try_from(at).map_err(|_| Error::Clock);
+    let daily = daily.map(|t| ms(t.timestamp_millis())).transpose()?;
+    // The incumbent counts an interval from the end of a scheduled cycle.
+    let last = ms(at.timestamp_millis())?;
+    let interval = slot.is_none().then_some(last);
+    let mut extra = Map::new();
+    if !unknown.is_empty() {
+        extra.insert("incumbent".into(), unknown.into());
+    }
+    let checkpoint = Checkpoint {
+        schema: "achan-relay-checkpoint/v1".into(),
+        protocol: "kakao-relay/v1".into(),
+        rooms,
+        claims: serde_json::from_value(json!({
+            "paused":paused, "last_ms":daily.or(interval).unwrap_or(0),
+            "daily_ms":daily, "interval_ms":interval, "blocks":0
+        }))
+        .map_err(|_| Error::Checkpoint)?,
+        last_tick_ms: last,
+        last_cycle_finished: finished,
+        // The incumbent counts no cycles. The gate only needs a number that
+        // rises with each one, and its end time in seconds does. It keeps no
+        // count of messages or content differences.
+        counts: Counts {
+            cycles: ms(at.timestamp())?,
+            ..Counts::default()
+        },
+        dedupe,
+        dates: BTreeMap::new(),
+        failures,
+        failure_cycles,
+        file_claims: None,
+        sends,
+        extra,
+    };
+    // The same questions the takeover asks later.
+    bounded(&checkpoint.dedupe)?;
+    checkpoint.progress(config, 0)?;
+    if !checkpoint.maps(config) {
+        return Err(Error::Checkpoint);
+    }
+    Ok((Some(checkpoint), found))
+}
+
+fn keep(unknown: &mut Map<String, Value>, file: &str, extra: Map<String, Value>) {
+    if !extra.is_empty() {
+        unknown.insert(file.into(), extra.into());
+    }
+}
+
+fn date(text: &str) -> Option<chrono::NaiveDate> {
+    let date = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
+    (date.to_string() == text).then_some(date)
+}
+
+/// Whole seconds. The end of a cycle is not known any closer.
+fn nanos(text: &str) -> Option<i64> {
+    let at = text.parse::<i64>().ok().filter(|at| *at > 0)?;
+    (at.to_string() == text).then_some(at / 1_000_000_000)
+}
+
+/// The newest claimed day. A marker is one exact name; copies and backups
+/// beside it say nothing.
+fn claimed(state: &File, blockers: &mut Blockers) -> Result<Option<chrono::NaiveDate>> {
+    let mut newest = None;
+    for name in entries(state)? {
+        let day = if name == CLAIMED_LAST {
+            let text = fetch(state, name.as_ref())?.unwrap_or_default();
+            let day = str::from_utf8(&text).ok().and_then(|s| date(s.trim()));
+            blockers.when(day.is_none(), "claim_unreadable");
+            day
+        } else {
+            let day = name.strip_prefix(CLAIMED_DAY).and_then(date);
+            if day.is_some() {
+                // The name is the claim. Only a plain file counts as one.
+                fetch(state, name.as_ref())?;
+            }
+            day
+        };
+        newest = newest.max(day);
+    }
+    Ok(newest)
+}
+
+/// achan's rooms with what the incumbent knows about each, or the reason why
+/// the two do not name the same room.
+fn carry(
+    config: &Runtime,
+    raw: &Value,
+    chats: &[Chat],
+    listed: &[Entry],
+    blockers: &mut Blockers,
+    found: &mut Export,
+) -> Result<Vec<Value>> {
+    let known = |name: &String| config.rooms.iter().any(|r| &r.name == name);
+    blockers.when(
+        chats
+            .iter()
+            .any(|c| (c.enabled || c.send_allowed) && !known(&c.name)),
+        "room_unlisted",
+    );
+    let raw = raw["rooms"].as_array().ok_or(Error::Recording)?;
+    let mut rooms = Vec::new();
+    for (room, raw) in config.rooms.iter().zip(raw) {
+        let mut chats = chats.iter().filter(|c| c.name == room.name);
+        let mut entries = listed.iter().filter(|e| e.name == room.name);
+        let (chat, entry) = (chats.next(), entries.next());
+        blockers.when(
+            chats.next().is_some()
+                || entries.next().is_some()
+                || entry.is_some_and(|e| e.ambiguous),
+            "room_ambiguous",
+        );
+        let used = room.managed || room.send_allowed;
+        blockers.when(used && (chat.is_none() || entry.is_none()), "room_missing");
+        blockers.when(
+            chat.is_some_and(|c| {
+                c.enabled != room.managed
+                    || c.send_allowed != room.send_allowed
+                    || c.priority != room.priority
+            }) || entry.is_some_and(|e| {
+                e.slug != room.slug || e.chat_id.as_ref().is_some_and(|id| id != &room.chat_id)
+            }) || listed
+                .iter()
+                .any(|e| e.slug == room.slug && e.name != room.name),
+            "room_difference",
+        );
+        let mut raw = raw.as_object().ok_or(Error::Recording)?.clone();
+        let extras = [chat.map(|c| &c.extra), entry.map(|e| &e.extra)];
+        for (key, value) in extras.into_iter().flatten().flatten() {
+            match raw.get(key) {
+                Some(own) => blockers.when(own != value, "room_difference"),
+                None => {
+                    raw.insert(key.clone(), value.clone());
+                    found.unknown_fields += 1;
+                }
+            }
+        }
+        rooms.push(raw.into());
+    }
+    Ok(rooms)
+}
+
+/// Finished v1 requests by ID. Only a confirmed send is done here. The gate
+/// looks for the completion file of any other one itself.
+fn sends(
+    bus: &File,
+    blockers: &mut Blockers,
+    found: &mut Export,
+) -> Result<BTreeMap<String, String>> {
+    let folder = |path: &str| descend(bus.try_clone()?, Path::new(path), false);
+    if let Some(pending) = folder("outbox/pending")? {
+        let waiting = names(&pending)?;
+        found.requests_pending = waiting.iter().filter(|n| n.ends_with(".json")).count();
+    }
+    let mut sends = BTreeMap::new();
+    let Some(done) = folder("outbox/done")? else {
+        return Ok(sends);
+    };
+    for name in names(&done)? {
+        let Some(id) = name.strip_suffix(".json") else {
+            continue;
+        };
+        let record: Option<Finished> = blockers.json(&done, &name, "request_unreadable")?;
+        // The takeover accepts nothing else as the evidence of a v1 send.
+        let record = record.filter(|r| r.schema == "kakao-send/v1" && r.id == id);
+        blockers.when(record.is_none(), "request_unreadable");
+        let confirmed = record.is_some_and(|r| r.result.is_some_and(|result| result.ok));
+        found.sends_unconfirmed += usize::from(!confirmed);
+        let status = if confirmed { "done" } else { "unconfirmed" };
+        sends.insert(id.to_owned(), status.to_owned());
+    }
+    found.requests_done = sends.len();
+    Ok(sends)
+}

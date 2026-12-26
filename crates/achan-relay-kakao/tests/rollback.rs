@@ -2,6 +2,9 @@
 use super::*;
 use std::{fs, os::unix::fs::symlink};
 
+#[path = "export.rs"]
+mod export;
+
 const RUNTIME: &[u8] = include_bytes!("../../../tests/fixtures/relay/runtime.json");
 const DEDUPE: &[u8] = include_bytes!("../../../tests/fixtures/relay/dedupe.json");
 const FILES: &[u8] = include_bytes!("../../../tests/fixtures/relay/file.json");

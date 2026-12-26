@@ -3,7 +3,7 @@ use achan_relay_kakao::RelayAction;
 use clap::Subcommand;
 use serde_json::{Value, json};
 use staix_cli_output::{MarkerName, Report};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub enum Role {
@@ -21,8 +21,18 @@ pub enum Action {
     Run,
     Pause,
     Resume,
-    Panel { port: u16 },
+    Panel {
+        port: u16,
+    },
     Preview,
+    Export {
+        #[arg(long)]
+        copy: PathBuf,
+        #[arg(long)]
+        rooms: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 pub fn run(root: &Path, action: &Action, report: &mut Report) -> (Value, bool) {
@@ -35,6 +45,7 @@ pub fn run(root: &Path, action: &Action, report: &mut Report) -> (Value, bool) {
         Action::Resume => RelayAction::Resume,
         Action::Panel { port } => RelayAction::Panel(*port),
         Action::Preview => return preview(root, report),
+        Action::Export { copy, rooms, out } => return export(copy, rooms, out, report),
     };
     report.header("achan", "Kakao relay", Some("fixture"));
     match achan_relay_kakao::run(root, action) {
@@ -117,20 +128,71 @@ fn preview(root: &Path, report: &mut Report) -> (Value, bool) {
                 ("Requests held", "requests_held"),
                 ("Uncertain sends", "sends_uncertain"),
                 ("Unknown fields", "unknown_fields"),
-            ]
-            .map(|(label, key)| {
-                let field = &value[key];
-                let text = field
-                    .as_str()
-                    .map_or_else(|| field.to_string(), str::to_owned);
-                (label, text)
-            });
-            report.kv(&rows, 2, &Default::default());
-            for blocker in &found.blockers {
-                report.bullet(MarkerName::Fail, blocker, false);
-            }
+            ];
+            counted(&value, &rows, &found.blockers, report);
             (value, !found.compatible)
         }
         Err(error) => refused(error, report),
+    }
+}
+
+fn counted(value: &Value, rows: &[(&str, &str)], blockers: &[&str], report: &mut Report) {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|(label, key)| {
+            let field = &value[key];
+            let text = field
+                .as_str()
+                .map_or_else(|| field.to_string(), str::to_owned);
+            (*label, text)
+        })
+        .collect();
+    report.kv(&rows, 2, &Default::default());
+    for blocker in blockers {
+        report.bullet(MarkerName::Fail, blocker, false);
+    }
+}
+
+/// Reads a private copy and creates one new file. The workspace is not used.
+fn export(copy: &Path, rooms: &Path, out: &Path, report: &mut Report) -> (Value, bool) {
+    use achan_relay_kakao::Error;
+    report.header("achan", "Kakao checkpoint export", Some("offline copy"));
+    match achan_relay_kakao::export(copy, rooms, out) {
+        Ok(found) => {
+            let mut value = json!(found);
+            value["ok"] = found.written.into();
+            let rows = [
+                ("Written", "written"),
+                ("Rooms", "rooms"),
+                ("Rooms left out", "rooms_left_out"),
+                ("Remembered messages", "remembered_messages"),
+                ("Messages left out", "messages_left_out"),
+                ("Retries left out", "retries_left_out"),
+                ("Failed rooms", "failed_rooms"),
+                ("Requests pending", "requests_pending"),
+                ("Requests done", "requests_done"),
+                ("Unconfirmed sends", "sends_unconfirmed"),
+                ("Unknown fields", "unknown_fields"),
+            ];
+            counted(&value, &rows, &found.blockers, report);
+            (value, !found.written)
+        }
+        Err(error) => {
+            let advice = match error {
+                Error::NonCanonical => "Relative or linked path. Use absolute paths without links.",
+                Error::MissingDirectory => {
+                    "Missing directory. The copy needs state and bus, and the output needs an existing parent."
+                }
+                Error::Isolation => {
+                    "Unsafe copy or output. Give the copy mode 0700, copy files instead of links, and write outside the copy."
+                }
+                Error::Conflict => "Output already exists. Choose a new file name.",
+                Error::Recording => {
+                    "Missing or invalid room configuration. Check the runtime file given with --rooms."
+                }
+                error => error.advice(),
+            };
+            advise(error, advice, report)
+        }
     }
 }

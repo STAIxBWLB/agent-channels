@@ -1291,7 +1291,9 @@ and interrupted file confirmation.
 
 The [takeover rehearsal](../docs/relay-takeover.md) moves ownership from a fake
 old relay and back, with interruptions at every step. `relay kakao preview`
-checks a marked rehearsal without writing. No live stage is verified.
+checks a marked rehearsal without writing. `relay kakao export` turns a private copy
+of the old relay's state into a checkpoint. Its tests build that copy from invented
+files. No live stage is verified.
 
 ## Offline Kakao relay copy
 

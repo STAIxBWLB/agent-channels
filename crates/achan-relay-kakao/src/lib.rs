@@ -16,7 +16,8 @@ pub use cycle::queue::{QueueStatus, dispatch, legacy_evidence};
 #[path = "../tests/queue.rs"]
 mod queue_tests;
 pub use cycle::rollback::{
-    FakeManager, Phase, Preview, Role, ServiceManager, Status, collect, preview, rollback, takeover,
+    Export, FakeManager, Phase, Preview, Role, ServiceManager, Status, collect, export, preview,
+    rollback, takeover,
 };
 pub use cycle::{Health, RelayAction, run};
 pub use driver::{Driver, FakeDriver, Observation, Target};
