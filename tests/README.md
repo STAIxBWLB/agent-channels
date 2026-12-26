@@ -190,8 +190,10 @@ have recorded for it, in receipts, pending items and settled items:
 | `gmail:` + native ID | the exact Gmail ID |
 | `gmail-thread:` + thread ID | the Gmail thread, which only holds the message |
 
-Any message key makes the stage report `replayed` and writes nothing. A
-thread key alone, or a message key only in a status row, stops the stage with
+Any message key makes the stage report `replayed` and writes nothing. One
+case differs: when achan already published this message and only its receipt
+is missing, a replay writes that receipt and no second item. A thread key
+alone, or a message key only in a status row, stops the stage with
 `conflict`. An attachment staged on its own carries no Message-ID and is not
 compared with these keys.
 
