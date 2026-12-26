@@ -461,11 +461,9 @@ pub trait ServiceManager {
     fn unload(&mut self, role: Role) -> Result<()>;
     fn stop(&mut self, role: Role) -> Result<()>;
     fn start(&mut self, role: Role) -> Result<()>;
-    /// Which two services these are, if the manager can move more than one
-    /// pair.
-    fn identity(&self) -> Option<String> {
-        None
-    }
+    /// Which two services these are. Every later round has to name the same
+    /// ones, so a wrapper passes on the answer of the manager inside.
+    fn identity(&self) -> String;
 }
 
 /// What every manager checks before it starts a relay. `None` means that it
@@ -612,6 +610,11 @@ impl FakeManager {
 impl ServiceManager for FakeManager {
     fn dir(&self) -> &File {
         &self.root.dir
+    }
+
+    /// No digest, so it never names a bound pair.
+    fn identity(&self) -> String {
+        "rehearsal".into()
     }
 
     fn status(&self, role: Role) -> Result<Status> {
@@ -1172,6 +1175,8 @@ fn published_after(state: &Progress, seen: &Reading) -> Result<bool> {
 struct Gate {
     root: Root,
     journal: Journal,
+    /// The names of both services that were compared with the journal.
+    pair: String,
     /// The relay's own locks. While they are held no session can start.
     locks: Option<[Lock; 2]>,
     _lock: Option<Lock>,
@@ -1203,16 +1208,17 @@ impl Gate {
             return Err(Error::Checkpoint);
         }
         // A rollback starts the old relay again, so the services stay the same
-        // in every later round too. Only the preview of a rehearsal, which
-        // changes nothing, may come without them.
-        let now = manager.identity();
-        let rehearsal = !change && now.is_none();
-        if journal.record.is_some() && !rehearsal && journal.services != now {
+        // in every later round too.
+        let pair = manager.identity();
+        if pair.trim().is_empty()
+            || journal.record.is_some() && journal.services.as_ref() != Some(&pair)
+        {
             return Err(Error::ServiceBinding);
         }
         Ok(Self {
             root,
             journal,
+            pair,
             locks: None,
             _lock: lock,
         })
@@ -2065,10 +2071,20 @@ fn takeover_checked(
             let (_, evidence) = gate.compare(Role::Achan, &seen)?;
             gate.raise(&evidence);
             gate.claim(&seen);
-            gate.journal.services = manager.identity();
+            gate.journal.services = Some(gate.pair.clone());
             step("previewed")?;
         }
-        Phase::TakingOver => {}
+        // The files can have changed since the preview. What cannot start is not
+        // stopped or disabled either. A rollback stops both all the same. What
+        // the copies prove by now is saved first.
+        Phase::TakingOver => {
+            gate.take()?;
+            for role in [Role::Legacy, Role::Achan] {
+                if !manager.status(role)?.trusted {
+                    return Err(Error::Blocked);
+                }
+            }
+        }
         _ => return Err(Error::Conflict),
     }
     let accepted = gate.accept(Role::Achan)?;

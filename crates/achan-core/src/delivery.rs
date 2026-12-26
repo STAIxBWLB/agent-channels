@@ -1017,7 +1017,7 @@ mod tests {
 
     #[test]
     fn replay_and_receipt_repair_never_repeat_an_attempt() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::linkless_tempdir();
         let dir = tmp.path();
         let mut fake = Counter {
             dir,
@@ -1048,7 +1048,7 @@ mod tests {
     #[test]
     fn interruption_before_or_after_an_attempt_holds_on_restart() {
         for reached_transport in [false, true] {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = crate::linkless_tempdir();
             let dir = tmp.path();
             let mut fake = Counter {
                 dir,
@@ -1074,7 +1074,7 @@ mod tests {
 
     #[test]
     fn clock_crosses_expiry_during_commit_and_quiet_window_wraps_midnight() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::linkless_tempdir();
         let dir = tmp.path();
         let mut policy = Policy {
             schema: "achan-delivery-policy/v1".into(),

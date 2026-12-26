@@ -449,10 +449,9 @@ mod tests {
 
     impl Fixture {
         fn new(queued: bool) -> Self {
-            let temp = || tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap());
             let f = Self {
-                work: temp().unwrap(),
-                keys: temp().unwrap(),
+                work: crate::linkless_tempdir(),
+                keys: crate::linkless_tempdir(),
             };
             for dir in ["operator", "delivery/requests"] {
                 fs::create_dir_all(f.path(dir)).unwrap();

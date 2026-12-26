@@ -150,6 +150,10 @@ fn preview(root: &Path, report: &mut Report) -> (Value, bool) {
             let ok = found.compatible;
             (previewed(found, ok, report), !ok)
         }
+        Err(error @ Error::ServiceBinding) => {
+            let advice = "This directory belongs to two bound services, and this preview takes no binding. Run the bound takeover, collect or rollback command with the same --binding and --tool, without --apply.";
+            advise(error, advice, report)
+        }
         Err(error) => refused(error, report),
     }
 }
@@ -248,11 +252,14 @@ fn change(
         }),
     };
     // Unknown after an error or a hold, unless no service was touched. A collection
-    // changes files too, which the manager does not see.
+    // changes files too, which the manager does not see. These three errors
+    // come before its first change: it takes every lock first.
     let applied = match &done {
         _ if !apply => Some(false),
         Ok((_, false)) => Some(true),
-        _ if change == Change::Collect || manager.changed() => None,
+        _ if manager.changed() => None,
+        Err(Error::Blocked | Error::Busy | Error::ServiceBinding) => Some(false),
+        _ if change == Change::Collect => None,
         _ => Some(false),
     };
     let (mut value, failed) = done.unwrap_or_else(|error| refused(error, report));

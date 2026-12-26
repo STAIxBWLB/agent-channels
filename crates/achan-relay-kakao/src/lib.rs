@@ -76,6 +76,7 @@ pub enum Error {
     Untrusted,
     Service,
     ServiceBinding,
+    StartTimeout,
 }
 
 impl Error {
@@ -220,7 +221,7 @@ impl Error {
             ),
             Blocked => (
                 "blocked",
-                "Takeover step refused. Run the preview and clear its blockers before retrying.",
+                "Step refused. Run the same command without --apply, clear the blockers it lists, then retry.",
             ),
             Untrusted => (
                 "untrusted",
@@ -229,6 +230,10 @@ impl Error {
             Service => (
                 "service_tool",
                 "No clear answer from the service tool or the process table. Check the tool path and both services, then run the same command without --apply. If the phase is `held`, clear the reason and roll back. Otherwise repeat the command.",
+            ),
+            StartTimeout => (
+                "start_timeout",
+                "The service is loaded, but its program did not run in time. Check the conditions under which its definition starts the program. Then run the same command without --apply. In the phase `held`, clear the reason and roll back.",
             ),
             ServiceBinding => (
                 "service_binding",

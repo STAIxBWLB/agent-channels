@@ -43,7 +43,7 @@ pub(super) fn fixture_for(operation: &str) -> tempfile::TempDir {
 }
 
 fn recorded_case(case: &Value) -> tempfile::TempDir {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::linkless_tempdir();
     let root = tmp.path();
     let source = &case["source"];
     let resource = &source["resource"];

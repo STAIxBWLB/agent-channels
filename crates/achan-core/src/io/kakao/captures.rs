@@ -194,7 +194,7 @@ mod tests {
 
     #[test]
     fn kakao_over_budget_candidate_does_not_block_a_later_file_that_fits() {
-        let copy = tempfile::tempdir().unwrap();
+        let copy = crate::linkless_tempdir();
         let root = copy.path();
         fs::create_dir_all(root.join("bus/media")).unwrap();
         fs::create_dir(root.join("intake")).unwrap();

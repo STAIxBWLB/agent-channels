@@ -65,3 +65,11 @@ impl From<std::io::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The default temporary directory of macOS lies behind a link, and the code
+/// under test refuses links.
+#[cfg(test)]
+pub(crate) fn linkless_tempdir() -> tempfile::TempDir {
+    let real = std::env::temp_dir().canonicalize().unwrap();
+    tempfile::tempdir_in(real).unwrap()
+}

@@ -58,6 +58,10 @@ struct FakeTool {
     fault: Cell<Option<(usize, Fault)>>,
     /// Programs that ignore the removal of their service.
     stubborn: Cell<bool>,
+    /// A service is loaded, but its start conditions keep the program out.
+    idle: Cell<bool>,
+    /// What every removal answers, although it has done its work.
+    removal: Cell<Option<i32>>,
     /// The system cannot name one program's executable.
     nameless: Cell<Option<&'static str>>,
     clock: Cell<Duration>,
@@ -80,6 +84,8 @@ impl FakeTool {
             changes: RefCell::default(),
             fault: Cell::new(None),
             stubborn: Cell::new(false),
+            idle: Cell::new(false),
+            removal: Cell::new(None),
             nameless: Cell::new(None),
             clock: Cell::default(),
             slow: Cell::default(),
@@ -126,6 +132,10 @@ impl FakeTool {
             _ if service.loaded || service.extra.contains_key("disabled") => return Ok(5),
             _ => {
                 service.loaded = true;
+                if self.idle.get() {
+                    relay.root.store(SERVICES, &services)?;
+                    return Ok(0);
+                }
                 service.running = true;
                 service.driver_active = true;
                 // The old relay reads its own setting when it starts.
@@ -168,7 +178,10 @@ impl FakeTool {
             Some((_, Fault::Before)) => Err(Error::Service),
             Some((_, Fault::After)) => self.act(args).and(Err(Error::Service)),
             Some((_, Fault::Code(code))) => Ok(code),
-            None => self.act(args),
+            None => match self.removal.get() {
+                Some(code) if args[0] == "bootout" => self.act(args).and(Ok(code)),
+                _ => self.act(args),
+            },
         }
     }
 }
@@ -408,6 +421,135 @@ fn service_definition_starts_exactly_the_bound_program() {
     assert!(trusted(
         with(&format!("<key>Program</key>{first}")).as_bytes()
     ));
+    // The arguments behind the program, which may also stand beside its own key.
+    for (more, fits) in [
+        ("<string>run</string><string/><!-- note -->", true),
+        ("<integer>1</integer>", false),
+        ("<string>run</string><array/>", false),
+    ] {
+        let text = good.replace(&first, &format!("{first}{more}"));
+        assert_ne!(text, good);
+        assert_eq!(trusted(text.as_bytes()), fits, "{more}");
+        let text = text.replace(
+            "<key>KeepAlive",
+            &format!("<key>Program</key>{first}<key>KeepAlive"),
+        );
+        assert_eq!(trusted(text.as_bytes()), fits, "{more}");
+    }
+    let odd = |value: &str| with(&format!("<key>Odd</key>{value}"));
+    for value in [
+        "<string/>",
+        "<string>a &amp; b</string>",
+        "<dict/>",
+        "<array/>",
+        "<false/>",
+        "<integer>-1</integer>",
+        "<integer>18446744073709551615</integer>",
+        "<integer> +15</integer>",
+        "<integer>\n\t15</integer>",
+        "<real>1.5e3</real>",
+        "<real> -.5</real>",
+        "<date>2026-01-02T03:04:05Z</date>",
+        "<data>\nAA EC\n</data>",
+        "<data>AA==</data>",
+        "<data>AAE=</data>",
+        "<data>AAECAA= =</data>",
+        "<true />",
+        "<true></true>",
+        "<dict><key>A</key><true/><key>B</key><true/></dict>",
+        "<!-- note --><true/>",
+        "<!-- - --><true/>",
+        "<dict>\n<key>A</key><array><!-- note --><dict><key/><true/></dict></array>\n</dict>",
+    ] {
+        assert!(trusted(odd(value).as_bytes()), "{value}");
+    }
+    // The system refuses most of these or reads something else than is written:
+    // no byte, fewer bytes, an infinite number, the next minute, or the end of a
+    // start inside an attribute.
+    for value in [
+        "<boolean>true</boolean>",
+        "<True/>",
+        "<x:true xmlns:x=\"synthetic\"/>",
+        "<true>1</true>",
+        "<string>a<b/></string>",
+        "<integer/>",
+        "<integer>x</integer>",
+        "<integer>1.5</integer>",
+        "<integer>15 </integer>",
+        "<integer>+-1</integer>",
+        "<integer>&#52;2</integer>",
+        "<integer><![CDATA[42]]></integer>",
+        "<real>x</real>",
+        "<real>+NaN</real>",
+        "<real>1.5 </real>",
+        "<real>1e400</real>",
+        "<real>-1e400</real>",
+        "<date>2026-01-02</date>",
+        "<date> 2026-01-02T03:04:05</date>",
+        "<date>2026- 1-02T03:04:05Z</date>",
+        "<date>2026-1-002T03:04:05Z</date>",
+        "<date>2026-13-02T03:04:05Z</date>",
+        "<date><![CDATA[2026-01-02T03:04:05Z]]></date>",
+        "<data/>",
+        "<data> </data>",
+        "<date>2026-01-02T03:04:60Z</date>",
+        "<data>A===</data>",
+        "<data>AA</data>",
+        "<data>AAA</data>",
+        "<data>AA=</data>",
+        "<data>AAEC=</data>",
+        "<data>AA======</data>",
+        "<data>AA=A</data>",
+        "<data>é</data>",
+        "<data><![CDATA[AAEC]]></data>",
+        "<key>A</key>",
+        "<true/>text",
+        "<true/><!---->",
+        "<true/><!--->",
+        "<true/><!-->",
+        "<string><![CDATA[a]]></string>",
+        "<string>&#x41;</string>",
+        "<string>\u{feff}a</string>",
+        "<string>a</:string>",
+        "<string>&#000000000000065;</string>",
+        "<string a=\">\">a</string>",
+        "<string xmlns:x=\">\">a</string>",
+        "<array><![CDATA[]]><true/></array>",
+        "<array><![CDATA[ ]]><true/></array>",
+        "<array>&#32;<true/></array>",
+        "<dict><![CDATA[ ]]></dict>",
+    ] {
+        for bad in [
+            value.to_owned(),
+            format!("<array><true/>{value}</array>"),
+            format!("<dict><key>A</key><dict><key>B</key>{value}</dict></dict>"),
+        ] {
+            assert!(!trusted(odd(&bad).as_bytes()), "{bad}");
+        }
+    }
+    for bad in [
+        "<dict><key>A</key></dict>",
+        "<dict><true/><true/></dict>",
+        "<dict><key>A</key><true/><key>B</key></dict>",
+        "<dict><key>A</key><true/><key>A</key><false/></dict>",
+        "<dict><key/><true/><key></key><false/></dict>",
+        "<dict><key/><true/><key><![CDATA[]]></key><false/></dict>",
+    ] {
+        assert!(!trusted(odd(bad).as_bytes()), "{bad}");
+    }
+    for (deep, fits) in [(400, true), (511, false), (50_000, false)] {
+        let deep = format!("{}{}", "<array>".repeat(deep), "</array>".repeat(deep));
+        assert_eq!(trusted(odd(&deep).as_bytes()), fits);
+    }
+    // `Program` is right here, and the arguments beside it are not.
+    let beside = |arguments: &str| {
+        let whole = format!("<array>{first}<string>run</string></array>");
+        assert!(good.contains(&whole));
+        with(&format!("<key>Program</key>{first}")).replace(&whole, arguments)
+    };
+    assert!(trusted(
+        beside("<array><string>run</string></array>").as_bytes()
+    ));
     for bad in [
         good.replace(NAMES[1], NAMES[0]),
         good.replace(NAMES[1], ""),
@@ -415,7 +557,13 @@ fn service_definition_starts_exactly_the_bound_program() {
         good.replace(&first, "<string>achan</string>"),
         good.replace(&first, &format!("<integer>1</integer>{first}")),
         good.replace(&program, &format!("{program}<b/>")),
+        good.replace(&program, &format!("{program}/")),
+        good.replace(&program, &format!("{program}/.")),
+        good.replace(&program, &program.replace("/programs/", "//programs/")),
         good.replace("ProgramArguments", "Arguments"),
+        good.replace("ProgramArguments", "Program"),
+        beside("<array></array>"),
+        beside(&first),
         with("<key>Program</key><string>/synthetic/other</string>"),
         with(&format!("<key>BundleProgram</key>{first}")),
         with("<key>Label</key><string>synthetic.achan</string>"),
@@ -424,6 +572,18 @@ fn service_definition_starts_exactly_the_bound_program() {
         good.replace("dict>", "array>"),
         good.replace("</plist>", "<dict/></plist>"),
         good.replace("plist.dtd\">", "plist.dtd\" [<!ENTITY a \"b\">]>"),
+        good.replace("plist.dtd\">", "plist.dtd\" []>"),
+        good.replace("plist.dtd\">", "plist>.dtd\">"),
+        good.replace("</plist>", "text</plist>"),
+        good.replace("</plist>", "<![CDATA[ ]]></plist>"),
+        good.replace("1.0\"><dict>", "1.0\" a=\">\"><dict>"),
+        good.replace("\n<key>", "\r\n<key>"),
+        good.replace("<plist", "<?odd?><plist"),
+        good.replace("<plist", "<!----><plist"),
+        good.replace("<!DOCTYPE", "<!----><!DOCTYPE"),
+        good.replace("</plist>", "</plist><!---->"),
+        good.replace("<plist", "<x:plist xmlns:x=\"synthetic\"")
+            .replace("</plist", "</x:plist"),
         good.replace("</plist>", ""),
         String::new(),
     ] {
@@ -431,6 +591,105 @@ fn service_definition_starts_exactly_the_bound_program() {
         assert!(!trusted(bad.as_bytes()), "{bad}");
     }
     assert!(!trusted(b"bplist00\xff"));
+
+    // The system follows a declared encoding, whichever key names the program.
+    let head = |new: &str| good.replace(r#"<?xml version="1.0" encoding="UTF-8"?>"#, new);
+    let named = |text: String| {
+        text.replace("ProgramArguments", "Odd")
+            .replace("<key>Odd", &format!("<key>Program</key>{first}<key>Odd"))
+    };
+    for (new, fits) in [
+        ("", true),
+        ("\u{feff}", true),
+        (r#"<?xml version="1.0"?>"#, true),
+        (r#"<?xml version="1.0" encoding="utf-8"?>"#, true),
+        (r#"<?xml version="1.0" encoding="ISO-8859-1"?>"#, false),
+        (r#"<?xml version="1.0" encoding="UTF-16"?>"#, false),
+        (
+            r#"<?xml version="1.0" encoding="ISO-8859-1" encoding="UTF-8"?>"#,
+            false,
+        ),
+        (r#"<?xml version='1.0' encoding='ISO-8859-1'?>"#, false),
+        (
+            "\u{feff}<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>",
+            false,
+        ),
+        ("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>", true),
+    ] {
+        assert_eq!(trusted(head(new).as_bytes()), fits, "{new}");
+        assert_eq!(trusted(named(head(new)).as_bytes()), fits, "{new}");
+    }
+}
+
+/// The new relay's definition is wrong in one place. That shows before the old
+/// relay stops, although its digest is the verified one. It also shows when a
+/// takeover goes on that was interrupted before or after it stopped them.
+#[test]
+fn service_definition_with_one_wrong_value_stops_nothing() {
+    for (right, wrong) in [
+        ("<true/>", "<boolean>true</boolean>"),
+        ("<true/>", "<date>2026- 1-02T03:04:05Z</date>"),
+        ("<true/>", "<real>+NaN</real>"),
+        ("<true/>", "<data>é</data>"),
+        ("<plist", "<!----><plist"),
+        ("</string><string>run", "/</string><string>run"),
+        ("<string>run</string>", "<integer>1</integer>"),
+    ] {
+        for interrupted in ["", "journal", "sending_off"] {
+            let mut r = Rehearsal::new();
+            if !interrupted.is_empty() {
+                let mut stop = |step: &str| match step {
+                    step if step == interrupted => Err(Error::Storage),
+                    _ => Ok(()),
+                };
+                assert!(takeover_checked(&r.root, &mut r.manager, &mut stop).is_err());
+                assert_eq!(r.preview().phase, Phase::TakingOver);
+            }
+            let path = r.path("programs/achan.definition");
+            let good = fs::read_to_string(&path).unwrap();
+            let bad = good.replace(right, wrong);
+            assert_ne!(bad, good);
+            let verify = |r: &mut Rehearsal, text: &str| {
+                fs::write(&path, text).unwrap();
+                let digest = json!(sha(text.as_bytes()));
+                r.edit("programs/binding.json", "/achan/definition_sha256", digest);
+                r.manager = manage(&r.root).unwrap();
+            };
+            verify(&mut r, &bad);
+            r.blocked("untrusted_program");
+            let before = tree(&r.root);
+            assert_eq!(TAKE(&mut r), Err(Error::Blocked), "{wrong} {interrupted}");
+            assert_eq!(tree(&r.root), before);
+            assert!(r.manager.machine.changes.borrow().is_empty());
+            let running = r.manager.status(Role::Legacy).unwrap().running;
+            assert_eq!(running, interrupted != "sending_off");
+            verify(&mut r, &good);
+            TAKE(&mut r).unwrap();
+        }
+    }
+}
+
+/// A completion arrives after the interruption, beside a definition that was
+/// broken since. The refused repetition records it and moves no service.
+#[test]
+fn service_refused_repetition_still_records_a_completion() {
+    let mut r = Rehearsal::new();
+    let mut stop = |step: &str| match step {
+        "journal" => Err(Error::Storage),
+        _ => Ok(()),
+    };
+    assert!(takeover_checked(&r.root, &mut r.manager, &mut stop).is_err());
+    let path = r.path("programs/achan.definition");
+    let good = fs::read(&path).unwrap();
+    fs::write(&path, "broken").unwrap();
+    let done = r.path(DONE).join("maybe.json");
+    set(&done, &json!({"schema":"kakao-send/v1","id":"maybe"}));
+    assert_eq!(TAKE(&mut r), Err(Error::Blocked));
+    assert!(r.manager.machine.changes.borrow().is_empty());
+    assert!(r.manager.status(Role::Legacy).unwrap().running);
+    fs::remove_file(&done).unwrap();
+    fs::write(&path, good).unwrap();
+    r.blocked("send_evidence");
 }
 
 /// The system cuts a name at a fixed length, also inside a character.
@@ -580,15 +839,15 @@ fn service_pair_cannot_change_after_a_takeover() {
         ];
         assert_eq!(found, [Some(Error::ServiceBinding); 4]);
         assert!(!manager.changed() && manager.machine.changes.borrow().is_empty());
-        // Neither may a manager that cannot name its services. It may look.
-        let mut unnamed = FakeManager::open(&root).unwrap();
-        assert!(preview(&root, &unnamed).is_ok());
+        // The manager of the rehearsal names no bound pair.
+        let mut other = FakeManager::open(&root).unwrap();
         let found = [
-            takeover(&root, &mut unnamed).err(),
-            collect(&root, &mut unnamed).err(),
-            rollback(&root, &mut unnamed).err(),
+            preview(&root, &other).err(),
+            takeover(&root, &mut other).err(),
+            collect(&root, &mut other).err(),
+            rollback(&root, &mut other).err(),
         ];
-        assert_eq!(found, [Some(Error::ServiceBinding); 3]);
+        assert_eq!(found, [Some(Error::ServiceBinding); 4]);
         assert_eq!(tree(&root), before);
     };
     refused();
@@ -602,6 +861,118 @@ fn service_pair_cannot_change_after_a_takeover() {
     refused();
     TAKE(&mut r).unwrap();
     assert!(r.manager.status(Role::Legacy).unwrap().quiet());
+    // A journal that names no pair fits none, and neither does a manager.
+    r.edit(JOURNAL, "/services", Value::Null);
+    let before = tree(&r.root);
+    assert_eq!(ROLL(&mut r), Err(Error::ServiceBinding));
+    assert_eq!(tree(&r.root), before);
+    for root in [&r.root, &Rehearsal::new().root] {
+        let mut nameless = Named(FakeManager::open(root).unwrap(), Cell::default());
+        let before = tree(root);
+        assert_eq!(
+            takeover(root, &mut nameless).err(),
+            Some(Error::ServiceBinding)
+        );
+        assert_eq!(tree(root), before);
+    }
+}
+
+/// The names that were checked are the ones that the takeover records.
+#[test]
+fn service_pair_is_read_once_for_each_command() {
+    let r = Rehearsal::new();
+    let name = Cell::new("synthetic pair".into());
+    let mut manager = Named(FakeManager::open(&r.root).unwrap(), name);
+    takeover(&r.root, &mut manager).unwrap();
+    assert_eq!(get(&r.path(JOURNAL))["services"], "synthetic pair");
+}
+
+/// A wrapper with a name of its own, which it gives only once.
+struct Named(FakeManager, Cell<String>);
+
+impl ServiceManager for Named {
+    fn dir(&self) -> &fs::File {
+        self.0.dir()
+    }
+    fn identity(&self) -> String {
+        self.1.take()
+    }
+    fn status(&self, role: Role) -> Result<Status> {
+        self.0.status(role)
+    }
+    fn unload(&mut self, role: Role) -> Result<()> {
+        self.0.unload(role)
+    }
+    fn stop(&mut self, role: Role) -> Result<()> {
+        self.0.stop(role)
+    }
+    fn start(&mut self, role: Role) -> Result<()> {
+        self.0.start(role)
+    }
+}
+
+/// The tool removes the service and still reports a failure. Only the looks
+/// after it count.
+#[test]
+fn service_removal_counts_by_its_effect_and_not_by_its_code() {
+    let mut r = Rehearsal::new();
+    r.manager.machine.removal.set(Some(5));
+    for (step, phase) in [(TAKE, Phase::Active), (ROLL, Phase::RolledBack)] {
+        r.manager.machine.changes.borrow_mut().clear();
+        step(&mut r).unwrap();
+        assert_eq!(r.preview().phase, phase);
+        let changes = r.manager.machine.changes.borrow();
+        assert!(changes.iter().any(|c| c[0] == Path::new("bootout")));
+    }
+}
+
+/// The service is there, but its program never runs. That is not an existing
+/// relay, and it ends in a hold like any other failed start.
+#[test]
+fn service_that_never_runs_its_program_is_a_start_timeout() {
+    for (before, step) in [(None, TAKE), (Some(TAKE), ROLL)] {
+        let mut r = Rehearsal::new();
+        if let Some(before) = before {
+            before(&mut r).unwrap();
+        }
+        r.manager.machine.idle.set(true);
+        assert_eq!(step(&mut r), Err(Error::StartTimeout));
+        assert_eq!(Error::StartTimeout.code(), "start_timeout");
+        assert_eq!(r.preview().phase, Phase::Held);
+        r.blocked("start_failed");
+        for role in [Role::Legacy, Role::Achan] {
+            assert!(r.manager.status(role).unwrap().quiet());
+        }
+        r.manager.machine.idle.set(false);
+        ROLL(&mut r).unwrap();
+        r.sending_off();
+    }
+}
+
+/// These two errors tell a caller that a collection has changed nothing.
+#[test]
+fn service_collection_refused_at_the_beginning_changes_no_file() {
+    let refused = |r: &mut Rehearsal, error| {
+        r.manager.machine.changes.borrow_mut().clear();
+        let before = tree(&r.root);
+        assert_eq!(COLLECT(r), Err(error));
+        assert_eq!(tree(&r.root), before);
+        assert!(r.manager.machine.changes.borrow().is_empty());
+    };
+    let mut r = Rehearsal::new();
+    refused(&mut r, Error::Blocked);
+    TAKE(&mut r).unwrap();
+    let services = get(&r.path(SERVICES));
+    r.edit(SERVICES, "/achan/running", json!(false));
+    refused(&mut r, Error::Blocked);
+    set(&r.path(SERVICES), &services);
+    for held in ["", "relay/local", "relay/bus"] {
+        let lock = Lock::acquire(File::open(r.path(held)).unwrap()).unwrap();
+        refused(&mut r, Error::Busy);
+        drop(lock);
+    }
+    r.edit(JOURNAL, "/services", json!("other"));
+    refused(&mut r, Error::ServiceBinding);
 }
 
 /// A definition is read up to a limit. What follows it is part of the file.

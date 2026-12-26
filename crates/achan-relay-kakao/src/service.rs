@@ -27,6 +27,9 @@ pub(super) const LIMIT: Duration = Duration::from_secs(10);
 pub(super) const WAIT: Duration = Duration::from_secs(30);
 /// Far more than a definition needs.
 pub(super) const DEFINITION: u64 = 1 << 20;
+/// The system refuses a definition with more than 511 arrays and dictionaries
+/// inside each other.
+const DEPTH: usize = 500;
 
 /// A process of this user.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,39 +171,154 @@ fn defines(bytes: &[u8], bound: &Bound) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
-    // Every definition has a document type. None needs an entity.
+    // The system has a reader of its own. What the two could read differently is
+    // refused as it is written, and no definition needs it: another encoding,
+    // an instruction, a CDATA section, a character by its number, an empty
+    // prefix, a carriage return, a byte order mark that is not the first
+    // character, a comment without content, and a document type with
+    // declarations or a `>` in a name.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let body = match text.split_once("?>") {
+        Some((head, body)) if text.starts_with("<?xml") => {
+            let head = head.to_ascii_lowercase();
+            let version = r#"<?xml version="1.0""#;
+            if head != version && head != format!(r#"{version} encoding="utf-8""#) {
+                return false;
+            }
+            body
+        }
+        _ => text,
+    };
+    let known = |rest: &str| {
+        let kind = rest.split('>').next().unwrap_or_default();
+        rest.starts_with("--")
+            || kind.starts_with("DOCTYPE")
+                && !kind.contains(['[', '\''])
+                && kind.matches('"').count().is_multiple_of(2)
+    };
+    let odd = [
+        "<?", "&#", "</:", "\r", "\u{feff}", "<!-->", "<!--->", "<!---->",
+    ];
+    if odd.iter().any(|odd| body.contains(odd)) || !body.split("<!").skip(1).all(known) {
+        return false;
+    }
+    // Every definition has a document type.
     let options = ParsingOptions {
         allow_dtd: true,
         ..ParsingOptions::default()
     };
-    let document = match Document::parse_with_options(text, options) {
-        Ok(document) if !text.contains("<!ENTITY") => document,
-        _ => return false,
+    let Ok(document) = Document::parse_with_options(text, options) else {
+        return false;
     };
     let root = document.root_element();
     let (true, [dict]) = (root.has_tag_name("plist"), &elements(root)[..]) else {
         return false;
     };
-    let mut keys = BTreeMap::new();
-    for pair in elements(*dict).chunks(2) {
-        let [key, value] = pair else { return false };
-        let Some(name) = plain(*key, "key") else {
-            return false;
-        };
-        if keys.insert(name, *value).is_some() {
-            return false;
-        }
+    // A value that the system refuses anywhere would stop the start, and that
+    // comes after the other relay has stopped.
+    let mut all = dict.descendants().filter(Node::is_element);
+    if !dict.has_tag_name("dict")
+        || !matches!(opening(root), "plist" | r#"plist version="1.0""#)
+        || !spaced(root)
+        || !all.all(valid)
+    {
+        return false;
     }
+    let inside = elements(*dict);
+    let pairs = inside.chunks(2).map(|pair| (pair[0].text(), pair[1]));
+    let keys: BTreeMap<_, _> = pairs
+        .filter_map(|(key, value)| Some((key?, value)))
+        .collect();
     let string = |node: &Node| plain(*node, "string").map(str::to_owned);
-    let program = match (keys.get("Program"), keys.get("ProgramArguments")) {
-        (Some(program), _) => string(program),
-        (None, Some(all)) if all.has_tag_name("array") => elements(*all).first().and_then(string),
-        _ => None,
-    };
-    dict.has_tag_name("dict")
+    // The system wants strings here even when `Program` names the program.
+    let arguments = keys.get("ProgramArguments").map(|all| elements(*all));
+    let listed = arguments.as_ref().is_none_or(|all| {
+        keys["ProgramArguments"].has_tag_name("array")
+            && !all.is_empty()
+            && all.iter().all(|one| one.has_tag_name("string"))
+    });
+    let first = arguments.as_ref().and_then(|all| all.first());
+    let program = keys.get("Program").or(first).and_then(string);
+    // Compared as text: a path would ignore a separator at its end.
+    listed
         && !keys.contains_key("BundleProgram")
         && keys.get("Label").and_then(string).as_ref() == Some(&bound.service)
-        && program.is_some_and(|program| Path::new(&program) == bound.program)
+        && program.is_some_and(|program| bound.program.as_os_str() == program.as_str())
+}
+
+/// Whether one element is a property list value or key. Everything in it is an
+/// element of its own.
+fn valid(node: Node) -> bool {
+    let (tag, inside) = (node.tag_name(), elements(node));
+    let key = |node: &Node| node.has_tag_name("key");
+    let text = plain(node, tag.name());
+    // The system reads these four as they are written, without an entity. It
+    // takes white space before a number and not after it.
+    let bare = text.filter(|_| !source(node).contains('&'));
+    let number = bare.map(str::trim_ascii_start);
+    opening(node) == tag.name()
+        && node.ancestors().nth(DEPTH).is_none()
+        && match tag.name() {
+            "dict" => {
+                let mut names = BTreeSet::new();
+                spaced(node)
+                    && inside.chunks(2).all(|pair| {
+                        matches!(pair, [a, b] if key(a) && !key(b) && names.insert(a.text()))
+                    })
+            }
+            "array" => spaced(node) && !inside.iter().any(key),
+            "true" | "false" => !node.has_children(),
+            "key" | "string" => text.is_some() || !node.has_children(),
+            // ponytail: decimal only. The system also takes 0x numbers, and
+            // names such as nan for a real.
+            "integer" => {
+                number.is_some_and(|n| n.parse::<i64>().is_ok() || n.parse::<u64>().is_ok())
+            }
+            "real" => number.is_some_and(|n| {
+                let digits = |b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E');
+                n.bytes().all(digits) && n.parse().is_ok_and(f64::is_finite)
+            }),
+            "date" => bare.is_some_and(|date| {
+                // The parser alone also takes spaces and single digits.
+                let form = b"0000-00-00T00:00:00Z";
+                let same = |(a, b): (u8, &u8)| a == *b || *b == b'0' && a.is_ascii_digit();
+                // It takes a second 60 for a leap second in any minute.
+                date.len() == form.len()
+                    && !date.ends_with(":60Z")
+                    && date.bytes().zip(form).all(same)
+                    && chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%SZ").is_ok()
+            }),
+            // Whole groups of four and at least one. The system drops the rest.
+            "data" => bare.is_some_and(|data| {
+                let code = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/');
+                let written: Vec<u8> = data.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+                let end = written.iter().take_while(|b| code(b)).count();
+                let rest = &written[end..];
+                end > 0
+                    && written.len().is_multiple_of(4)
+                    && matches!(rest, [] | [b'='] | [b'=', b'='])
+            }),
+            _ => false,
+        }
+}
+
+/// Whether only white space stands between the elements of this one.
+fn spaced(node: Node) -> bool {
+    let mut texts = node.children().filter(Node::is_text).map(source);
+    texts.all(|text| text.bytes().all(|byte| byte.is_ascii_whitespace()))
+}
+
+/// The start of an element without its marks. The system ends it at the first
+/// `>`, also inside an attribute, so a value may not have one.
+fn opening<'a>(node: Node<'a, '_>) -> &'a str {
+    let start = source(node).split('>').next().unwrap_or_default();
+    let start = start.trim_start_matches('<');
+    start.strip_suffix('/').unwrap_or(start).trim_ascii_end()
+}
+
+/// What the file has for this node, before anything is decoded.
+fn source<'a>(node: Node<'a, '_>) -> &'a str {
+    &node.document().input_text()[node.range()]
 }
 
 fn elements<'a, 'i>(node: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
@@ -382,10 +500,10 @@ impl<M: Machine> ServiceManager for BoundManager<M> {
 
     /// The names and paths, without the digests. A file that was replaced and
     /// verified again is still the same service.
-    fn identity(&self) -> Option<String> {
+    fn identity(&self) -> String {
         let both = [&self.binding.legacy, &self.binding.achan];
         let names = both.map(|b| (&b.service, b.files().map(|(path, _)| path)));
-        Some(sha(format!("{names:?}").as_bytes()))
+        sha(format!("{names:?}").as_bytes())
     }
 
     fn status(&self, role: Role) -> Result<Status> {
@@ -411,8 +529,9 @@ impl<M: Machine> ServiceManager for BoundManager<M> {
         })
     }
 
-    /// Only asks for it. The answer to the removal says nothing, and `stop`
-    /// waits for all of it at once.
+    /// Only asks for it. The tool can remove a service and still report a
+    /// failure, so the exit code of the removal says nothing. `stop` looks
+    /// whether the service and its processes are gone.
     fn unload(&mut self, role: Role) -> Result<()> {
         self.leaving[role as usize].set(None);
         // A service that stays enabled comes back with the next login.
@@ -458,7 +577,7 @@ impl<M: Machine> ServiceManager for BoundManager<M> {
                 let [programs, _] = self.running(role)?;
                 Ok((!programs.is_empty()).then_some(programs))
             })?
-            .ok_or(Error::Incumbent)?;
+            .ok_or(Error::StartTimeout)?;
         if role == Role::Legacy && !sending {
             self.root.store(RUNNING, &programs.first())?;
         }
