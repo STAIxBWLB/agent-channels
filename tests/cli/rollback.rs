@@ -142,17 +142,289 @@ mod preview {
 
         fs::remove_file(root.join(".achan-rehearsal")).unwrap();
         assert_eq!(reply(&root, 1)["error"], "marker");
-        // Changing ownership is a library rehearsal, never a command.
+        // Neither the services nor their tool has a default.
         for action in ["takeover", "rollback", "collect"] {
             ask(&root, &[action], 2);
+            ask(&root, &[action, "--apply", "--binding=/binding.json"], 2);
+            // Refused before there is a plan, so nothing was touched.
+            for more in [&[][..], &["--apply"]] {
+                let mut args = vec![action, "--binding=/binding.json", "--tool=tool", "--json"];
+                args.extend(more);
+                let found: Value = serde_json::from_str(&ask(&root, &args, 1)).unwrap();
+                assert_eq!(found["error"], "service_tool");
+                assert_eq!(found["applied"], false);
+                args.extend(["--workspace", "missing"]);
+                let out = achan(&root).args(["relay", "kakao"]).args(&args).output();
+                let found: Value = serde_json::from_str(&check(out.unwrap(), 1)).unwrap();
+                assert_eq!(
+                    (&found["error"], &found["applied"]),
+                    (&json!("non_canonical"), &json!(false))
+                );
+            }
         }
+    }
+
+    #[test]
+    #[ignore = "the program that the next test starts as a relay"]
+    fn synthetic_relay() {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    /// A service tool of a few lines. It starts and ends a copy of this test
+    /// program under its own directory, and nothing else.
+    struct Tool {
+        dir: PathBuf,
+        _tmp: TempDir,
+    }
+
+    const TOOL: &str = r#"#!/bin/sh
+cd "${0%/*}" || exit 1
+echo "$*" >> log
+case $1 in
+  bootstrap) name=$(/usr/bin/sed -n 's:.*<key>Label</key><string>\(.*\)</string>.*:\1:p' "$3");;
+  enable) test ! -e fail || exit 5;;
+  *) name=${2##*/};;
+esac
+case $1 in
+  print) test -e "$name.pid" || exit 113;;
+  bootstrap) "./$name" --ignored synthetic_relay >/dev/null 2>&1 & echo $! > "$name.pid";;
+  bootout) kill "$(/bin/cat "$name.pid")" && /bin/rm "$name.pid";;
+esac
+"#;
+
+    impl Tool {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().canonicalize().unwrap();
+            let program = std::env::current_exe().unwrap();
+            let digest = |path: &Path| format!("{:x}", Sha256::digest(fs::read(path).unwrap()));
+            let mut binding = json!({"schema":"achan-service-binding/v1"});
+            for role in ["legacy", "achan"] {
+                let name = format!("synthetic.{role}");
+                let file = |suffix: &str| dir.join(format!("{name}{suffix}"));
+                fs::copy(&program, file("")).unwrap();
+                let definition = format!(
+                    "<plist><dict>\n<key>Label</key><string>{name}</string>\n\
+                     <key>Program</key><string>{}</string>\n</dict></plist>\n",
+                    file("").display()
+                );
+                fs::write(file(".definition"), definition).unwrap();
+                fs::write(file(".driver"), format!("driver {role}")).unwrap();
+                binding[role] = json!({"service":name});
+                for (key, suffix) in [
+                    ("program", ""),
+                    ("definition", ".definition"),
+                    ("driver", ".driver"),
+                ] {
+                    binding[role][key] = json!(file(suffix));
+                    binding[role][format!("{key}_sha256")] = json!(digest(&file(suffix)));
+                }
+            }
+            fs::write(dir.join("binding.json"), binding.to_string()).unwrap();
+            fs::write(dir.join("tool"), TOOL).unwrap();
+            fs::set_permissions(dir.join("tool"), fs::Permissions::from_mode(0o700)).unwrap();
+            let tool = Self { dir, _tmp: tmp };
+            let old = tool.dir.join("synthetic.legacy.definition");
+            tool.call(&["bootstrap", "gui/0", old.to_str().unwrap()]);
+            tool.changes();
+            tool
+        }
+
+        fn call(&self, args: &[&str]) {
+            let done = Command::new(self.dir.join("tool")).args(args).status();
+            assert!(done.unwrap().success());
+        }
+
+        fn args(&self, action: &str, more: &[&str]) -> Vec<String> {
+            let file = |name: &str| self.dir.join(name).display().to_string();
+            let own = [
+                action.to_owned(),
+                format!("--binding={}", file("binding.json")),
+                format!("--tool={}", file("tool")),
+            ];
+            own.into_iter()
+                .chain(more.iter().map(|arg| (*arg).to_owned()))
+                .collect()
+        }
+
+        /// Every call since the last time that was not a look.
+        fn changes(&self) -> Vec<String> {
+            let log = fs::read_to_string(self.dir.join("log")).unwrap_or_default();
+            fs::write(self.dir.join("log"), "").unwrap();
+            let changes = log.lines().filter(|line| !line.starts_with("print "));
+            changes.map(str::to_owned).collect()
+        }
+
+        fn running(&self) -> [bool; 2] {
+            ["legacy", "achan"].map(|role| self.dir.join(format!("synthetic.{role}.pid")).exists())
+        }
+    }
+
+    impl Drop for Tool {
+        fn drop(&mut self) {
+            for (role, running) in ["legacy", "achan"].into_iter().zip(self.running()) {
+                if running {
+                    let target = format!("gui/0/synthetic.{role}");
+                    let _ = Command::new(self.dir.join("tool"))
+                        .args(["bootout", &target])
+                        .status();
+                }
+            }
+        }
+    }
+
+    /// The printed calls without the tool's own path.
+    fn planned(plan: &Value, tool: &Tool) -> Vec<String> {
+        let calls = plan.as_array().unwrap().iter().map(|call| {
+            let mut call = call
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap());
+            assert_eq!(call.next().map(Path::new), Some(&*tool.dir.join("tool")));
+            call.collect::<Vec<_>>().join(" ")
+        });
+        calls.collect()
+    }
+
+    #[test]
+    fn rollback_commands_show_every_change_and_make_none_without_apply() {
+        let (_tmp, root) = rehearsal();
+        let tool = Tool::new();
+        let command = |action: &str, more: &[&str]| {
+            let mut command = achan(&root);
+            command
+                .env_clear()
+                .arg("--workspace")
+                .arg(&root)
+                .args(["relay", "kakao"])
+                .args(tool.args(action, more));
+            command
+        };
+        // The whole output is one document, with or without a change.
+        let run = |action: &str, more: &[&str], code: i32| -> Value {
+            let text = check(command(action, more).output().unwrap(), code);
+            assert!(text.starts_with(r#"{"plan":{"#), "{text}");
+            serde_json::from_str(&text).unwrap()
+        };
+
+        let before = snapshot(&root);
+        let found = run("takeover", &["--json"], 0);
+        assert_eq!(
+            (&found["ok"], &found["applied"]),
+            (&json!(true), &json!(false))
+        );
+        assert_eq!(found["phase"], "legacy");
+        let mut plan = planned(&found["plan"]["calls"], &tool);
+        assert_eq!(plan.len(), 6);
+        assert_eq!(planned(&found["plan"]["calls_on_hold"], &tool), plan[..4]);
+        assert!(check(command("takeover", &[]).output().unwrap(), 0).contains("bootstrap"));
+
+        // A plan that the command would refuse is not reported as good.
+        for action in ["collect", "rollback"] {
+            let found = run(action, &["--json"], 1);
+            assert_eq!(
+                (&found["ok"], &found["compatible"]),
+                (&json!(false), &json!(false))
+            );
+            assert_eq!(found["blockers"], json!(["wrong_phase"]), "{action}");
+            let found = run(action, &["--apply", "--json"], 1);
+            let applied = if action == "rollback" {
+                json!(false)
+            } else {
+                Value::Null
+            };
+            assert_eq!(found["applied"], applied, "{action}");
+        }
+
+        // The plan cannot be shown, so nothing follows it.
+        for more in [&["--apply"][..], &["--json"], &["--apply", "--json"]] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let out = command("takeover", more).stdout(writer).output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            let error = String::from_utf8(out.stderr).unwrap();
+            assert!(error.contains("nothing was changed"), "{error}");
+            assert!(!error.contains("panicked"), "{error}");
+        }
+        assert_eq!(tool.changes(), [""; 0]);
+        assert_eq!(tool.running(), [true, false]);
+        assert_eq!(snapshot(&root), before);
+
+        let found = run("takeover", &["--apply", "--json"], 0);
+        assert_eq!(planned(&found["plan"]["calls"], &tool), plan);
+        assert_eq!(
+            (&found["ok"], &found["applied"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(found["phase"], "active");
+        // The new relay was not loaded, so it was not removed.
+        plan.remove(1);
+        assert_eq!(tool.changes(), plan);
+        assert_eq!(tool.running(), [false, true]);
+
+        assert_eq!(
+            run("takeover", &["--json"], 1)["blockers"],
+            json!(["wrong_phase"])
+        );
+        assert_eq!(run("rollback", &["--json"], 0)["ok"], true);
+        assert_eq!(run("collect", &["--json"], 0)["ok"], true);
+        let found = run("collect", &["--apply", "--json"], 0);
+        assert_eq!(found["plan"]["calls"], json!([]));
+        assert_eq!(found["ok"], true);
+        assert_eq!(tool.changes(), [""; 0]);
+
+        let text = check(command("rollback", &["--apply"]).output().unwrap(), 0);
+        let (plan, result) = text.split_once("rolled_back").unwrap();
+        assert!(plan.contains("bootstrap") && !result.contains("bootstrap"));
+        assert_eq!(tool.running(), [true, false]);
+        assert_eq!(tool.changes().len(), 5);
+
+        // A call that fails half way leaves an unknown state behind.
+        fs::write(tool.dir.join("fail"), "").unwrap();
+        let found = run("takeover", &["--apply", "--json"], 1);
+        assert_eq!(found["applied"], Value::Null);
+        let next = found["next"].as_str().unwrap();
+        assert!(next.contains("without --apply"));
+        assert!(!tool.changes().is_empty());
+        fs::remove_file(tool.dir.join("fail")).unwrap();
+        check(command("rollback", &["--apply"]).output().unwrap(), 0);
+        tool.changes();
+
+        // Neither does a hold count as a completed change.
+        check(command("takeover", &["--apply"]).output().unwrap(), 0);
+        let progress = root.join("relay/local/progress.json");
+        let saved = fs::read(&progress).unwrap();
+        fs::write(&progress, "damaged").unwrap();
+        let found = run("rollback", &["--apply", "--json"], 1);
+        assert_eq!(found["phase"], "held");
+        assert_eq!(
+            (&found["applied"], tool.running()),
+            (&Value::Null, [false; 2])
+        );
+        assert!(found["next"].is_string());
+        fs::write(&progress, saved).unwrap();
+        check(command("rollback", &["--apply"]).output().unwrap(), 0);
+        tool.changes();
+
+        // A changed program is refused before anything stops.
+        fs::write(tool.dir.join("synthetic.achan"), "changed").unwrap();
+        let found = run("takeover", &["--apply", "--json"], 1);
+        assert_eq!(
+            (&found["ok"], &found["applied"]),
+            (&json!(false), &json!(false))
+        );
+        assert!(found.get("next").is_none());
+        assert_eq!(tool.changes(), [""; 0]);
+        assert_eq!(tool.running(), [true, false]);
     }
 
     #[test]
     fn rollback_export_command_writes_one_new_checkpoint_or_nothing() {
         use std::os::unix::fs::PermissionsExt;
         let (_tmp, root) = rehearsal();
-        let rooms = root.join("rooms.json");
+        let rooms = root.join("relay/local/runtime.json");
         let mut runtime: Value =
             serde_json::from_slice(include_bytes!("../fixtures/relay/runtime.json")).unwrap();
         runtime["schedule"] = json!({"mode":"daily","at":"11:45"});
@@ -204,17 +476,19 @@ mod preview {
         assert_eq!(error("out.json"), "non_canonical");
         assert_eq!(error(copy.join("out.json").to_str().unwrap()), "isolation");
         let existing = root.join("legacy/checkpoint.json");
-        assert_eq!(error(existing.to_str().unwrap()), "conflict");
+        let out = existing.to_str().unwrap();
+        // An older checkpoint in the takeover directory stops the runbook.
+        assert_eq!(error(out), "conflict");
+        fs::remove_file(&existing).unwrap();
 
-        let out = root.join("out.json");
         let marker = copy.join("state/files.json");
         fs::write(&marker, r#"{"dropped":["PRIVATE_ROOM"]}"#).unwrap();
-        assert!(refused(out.to_str().unwrap(), &[]).contains("file_pending"));
+        assert!(refused(out, &[]).contains("file_pending"));
         fs::remove_file(marker).unwrap();
 
         let done = achan(&root)
             .args(["relay", "kakao"])
-            .args(args(out.to_str().unwrap()))
+            .args(args(out))
             .arg("--json")
             .output()
             .unwrap();
@@ -223,10 +497,23 @@ mod preview {
             (&found["ok"], &found["written"]),
             (&json!(true), &json!(true))
         );
-        // The written file is what the preview reads.
-        fs::rename(&out, &existing).unwrap();
-        fs::copy(&rooms, root.join("relay/local/runtime.json")).unwrap();
-        assert_eq!(reply(&root, 0)["blockers"], json!([]));
+        // The next command of the runbook reads that very file.
+        let tool = Tool::new();
+        let done = achan(&root)
+            .arg("--workspace")
+            .arg(&root)
+            .args(["relay", "kakao"])
+            .args(tool.args("takeover", &["--json"]))
+            .output()
+            .unwrap();
+        let found: Value = serde_json::from_str(&check(done, 0)).unwrap();
+        assert_eq!(
+            (&found["phase"], &found["blockers"]),
+            (&json!("legacy"), &json!([]))
+        );
+        // The older checkpoint had one unknown field.
+        assert_eq!(reply(&root, 0)["unknown_fields"], 0);
+        assert_eq!(error(out), "conflict");
     }
 
     #[test]

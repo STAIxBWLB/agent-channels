@@ -15,9 +15,11 @@ pub use cycle::queue::{QueueStatus, dispatch, legacy_evidence};
 #[cfg(test)]
 #[path = "../tests/queue.rs"]
 mod queue_tests;
+#[cfg(target_os = "macos")]
+pub use cycle::rollback::Host;
 pub use cycle::rollback::{
-    Export, FakeManager, Phase, Preview, Role, ServiceManager, Status, collect, export, preview,
-    rollback, takeover,
+    BoundManager, Export, FakeManager, Machine, Phase, Preview, Process, Role, ServiceManager,
+    Status, collect, export, preview, preview_collection, rollback, takeover,
 };
 pub use cycle::{Health, RelayAction, run};
 pub use driver::{Driver, FakeDriver, Observation, Target};
@@ -72,6 +74,8 @@ pub enum Error {
     Checkpoint,
     Blocked,
     Untrusted,
+    Service,
+    ServiceBinding,
 }
 
 impl Error {
@@ -220,7 +224,15 @@ impl Error {
             ),
             Untrusted => (
                 "untrusted",
-                "Unverified service definition or program. Check the fake services file, program name and SHA-256.",
+                "Unverified service definition or program. Restore the verified file, or check its path and SHA-256 again.",
+            ),
+            Service => (
+                "service_tool",
+                "No clear answer from the service tool or the process table. Check the tool path and both services, then run the same command without --apply. If the phase is `held`, clear the reason and roll back. Otherwise repeat the command.",
+            ),
+            ServiceBinding => (
+                "service_binding",
+                "Unusable service binding. As the relay's own user and never as root, check its schema, the two service names, and an absolute path and SHA-256 for each of six different files. After a takeover, keep using its service names and paths.",
             ),
             Checkpoint => (
                 "checkpoint",

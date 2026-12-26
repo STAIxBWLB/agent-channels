@@ -307,7 +307,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             (" <handle>", " <handle> --json")
         } else if topic == "relay kakao" {
             (
-                " <doctor|status|once|run|pause|resume|panel|preview|export>",
+                " <doctor|status|once|run|pause|resume|panel|preview|export|takeover|collect|rollback>",
                 " status --json",
             )
         } else if topic == "manifest" {
@@ -403,6 +403,12 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 "    --copy <dir>              Copy with state, bus and config.yaml, mode 0700",
                 "    --rooms <file>            Runtime file with the rooms and schedule of achan",
                 "    --out <file>              New checkpoint file outside the copy",
+                "  takeover                    Stop both relays, then start achan paused",
+                "  collect                     Collect once with sending off, after a takeover",
+                "  rollback                    Stop both relays, then start the old one",
+                "    --binding <file>          Both services with the SHA-256 of their files",
+                "    --tool <file>             Service tool. It has no default",
+                "    --apply                   Make the change. Without it only the plan is shown",
                 "  The fixture driver cannot send messages or control a device.",
             ]);
         }
@@ -784,7 +790,7 @@ fn main() -> ExitCode {
             role: Some(relay::Role::Kakao {
                 action: Some(action),
             }),
-        }) => relay::run(&args.workspace, action, &mut report),
+        }) => relay::run(&args.workspace, action, args.json, &mut report),
         Some(Command::Classify {
             action:
                 Some(classify::Classify::Report {
@@ -1102,7 +1108,9 @@ fn main() -> ExitCode {
         }
         _ => return usage(),
     };
-    if args.json {
+    if result.is_null() {
+        // The command printed its own output.
+    } else if args.json {
         println!("{result}");
     } else if print_report(&args, report) != ExitCode::SUCCESS {
         return ExitCode::FAILURE;

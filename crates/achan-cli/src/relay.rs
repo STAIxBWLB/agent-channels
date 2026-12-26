@@ -1,9 +1,15 @@
 //! Explicit macOS fixture role. Keep startup separate from workspace discovery.
-use achan_relay_kakao::RelayAction;
-use clap::Subcommand;
+use achan_relay_kakao::{
+    BoundManager, Error, Health, Host, Phase, Preview, RelayAction, Role as ServiceRole,
+    ServiceManager, collect, rollback, takeover,
+};
+use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use staix_cli_output::{MarkerName, Report};
-use std::path::{Path, PathBuf};
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 #[derive(Subcommand)]
 pub enum Role {
@@ -33,9 +39,24 @@ pub enum Action {
         #[arg(long)]
         out: PathBuf,
     },
+    Takeover(Services),
+    Collect(Services),
+    Rollback(Services),
 }
 
-pub fn run(root: &Path, action: &Action, report: &mut Report) -> (Value, bool) {
+/// The two services as the operator verified them. Neither has a default.
+#[derive(Args)]
+pub struct Services {
+    #[arg(long)]
+    binding: PathBuf,
+    #[arg(long)]
+    tool: PathBuf,
+    #[arg(long)]
+    apply: bool,
+}
+
+/// A null value means that everything was printed already.
+pub fn run(root: &Path, action: &Action, json: bool, report: &mut Report) -> (Value, bool) {
     let action = match action {
         Action::Doctor => RelayAction::Doctor,
         Action::Status => RelayAction::Status,
@@ -46,44 +67,53 @@ pub fn run(root: &Path, action: &Action, report: &mut Report) -> (Value, bool) {
         Action::Panel { port } => RelayAction::Panel(*port),
         Action::Preview => return preview(root, report),
         Action::Export { copy, rooms, out } => return export(copy, rooms, out, report),
+        Action::Takeover(services) => {
+            return change(root, Change::Takeover, services, json, report);
+        }
+        Action::Collect(services) => return change(root, Change::Collect, services, json, report),
+        Action::Rollback(services) => {
+            return change(root, Change::Rollback, services, json, report);
+        }
     };
     report.header("achan", "Kakao relay", Some("fixture"));
     match achan_relay_kakao::run(root, action) {
-        Ok(health) => {
-            let mut value = json!(health);
-            value["ok"] = true.into();
-            let rows = [
-                ("State", "state"),
-                ("Paused", "paused"),
-                ("Ready", "ready"),
-                ("Cycles", "cycles"),
-                ("Messages", "messages"),
-                ("Content differences", "content_differences"),
-                ("Failed rooms", "failed_rooms"),
-                ("Truncated", "truncated"),
-                ("Send enabled", "send_enabled"),
-                ("Heartbeat", "heartbeat_at"),
-            ]
-            .map(|(label, key)| {
-                let text = match &value[key] {
-                    Value::Null => "unknown".to_owned(),
-                    Value::String(s) => s.clone(),
-                    field => field.to_string(),
-                };
-                (label, text)
-            });
-            report.kv(&rows, 2, &Default::default());
-            (value, false)
-        }
+        Ok(health) => (healthy(health, report), false),
         Err(error) => refused(error, report),
     }
 }
 
-fn refused(error: achan_relay_kakao::Error, report: &mut Report) -> (Value, bool) {
+fn healthy(health: Health, report: &mut Report) -> Value {
+    let mut value = json!(health);
+    value["ok"] = true.into();
+    let rows = [
+        ("State", "state"),
+        ("Paused", "paused"),
+        ("Ready", "ready"),
+        ("Cycles", "cycles"),
+        ("Messages", "messages"),
+        ("Content differences", "content_differences"),
+        ("Failed rooms", "failed_rooms"),
+        ("Truncated", "truncated"),
+        ("Send enabled", "send_enabled"),
+        ("Heartbeat", "heartbeat_at"),
+    ]
+    .map(|(label, key)| {
+        let text = match &value[key] {
+            Value::Null => "unknown".to_owned(),
+            Value::String(s) => s.clone(),
+            field => field.to_string(),
+        };
+        (label, text)
+    });
+    report.kv(&rows, 2, &Default::default());
+    value
+}
+
+fn refused(error: Error, report: &mut Report) -> (Value, bool) {
     advise(error, error.advice(), report)
 }
 
-fn advise(error: achan_relay_kakao::Error, advice: &str, report: &mut Report) -> (Value, bool) {
+fn advise(error: Error, advice: &str, report: &mut Report) -> (Value, bool) {
     report.bullet(MarkerName::Fail, error.code(), false);
     report.note(advice, None);
     (
@@ -92,48 +122,209 @@ fn advise(error: achan_relay_kakao::Error, advice: &str, report: &mut Report) ->
     )
 }
 
-/// Read-only. Takeover and rollback have no command.
-fn preview(root: &Path, report: &mut Report) -> (Value, bool) {
-    use achan_relay_kakao::Error;
-    report.header("achan", "Kakao takeover preview", Some("fixture"));
-    // The default workspace is where the command runs, without any link.
-    let here = root.as_os_str() == ".";
-    if root.is_relative() && !here {
-        let advice = "Relative root path. Use an absolute path without links, or run preview from inside the rehearsal root.";
-        return advise(Error::NonCanonical, advice, report);
+/// The default workspace is where the command runs, without any link.
+fn located(root: &Path) -> Result<PathBuf, (Error, &'static str)> {
+    let missing = |_| (Error::MissingDirectory, Error::MissingDirectory.advice());
+    if root.as_os_str() == "." {
+        let here = std::env::current_dir().and_then(|dir| dir.canonicalize());
+        return here.map_err(missing);
     }
-    let root = if here {
-        std::env::current_dir().and_then(|dir| dir.canonicalize())
-    } else {
-        Ok(root.to_owned())
+    if root.is_relative() {
+        let advice = "Relative root path. Use an absolute path without links, or run the command from inside the rehearsal root.";
+        return Err((Error::NonCanonical, advice));
+    }
+    Ok(root.to_owned())
+}
+
+/// Read-only, on the services that the rehearsal keeps in one file.
+fn preview(root: &Path, report: &mut Report) -> (Value, bool) {
+    report.header("achan", "Kakao takeover preview", Some("fixture"));
+    let root = match located(root) {
+        Ok(root) => root,
+        Err((error, advice)) => return advise(error, advice, report),
     };
-    let result = root.map_err(|_| Error::MissingDirectory).and_then(|root| {
-        let manager = achan_relay_kakao::FakeManager::open(&root)?;
-        achan_relay_kakao::preview(&root, &manager)
-    });
+    let result = achan_relay_kakao::FakeManager::open(&root)
+        .and_then(|manager| achan_relay_kakao::preview(&root, &manager));
     match result {
         Ok(found) => {
-            let mut value = json!(found);
-            value["ok"] = found.compatible.into();
-            let rows = [
-                ("Phase", "phase"),
-                ("Compatible", "compatible"),
-                ("Rooms", "rooms"),
-                ("Remembered messages", "remembered_messages"),
-                ("Retries", "retries"),
-                ("Failed rooms", "failed_rooms"),
-                ("Files pending", "files_pending"),
-                ("Requests pending", "requests_pending"),
-                ("Requests done", "requests_done"),
-                ("Requests held", "requests_held"),
-                ("Uncertain sends", "sends_uncertain"),
-                ("Unknown fields", "unknown_fields"),
-            ];
-            counted(&value, &rows, &found.blockers, report);
-            (value, !found.compatible)
+            let ok = found.compatible;
+            (previewed(found, ok, report), !ok)
         }
         Err(error) => refused(error, report),
     }
+}
+
+fn previewed(found: Preview, ok: bool, report: &mut Report) -> Value {
+    let mut value = json!(found);
+    value["ok"] = ok.into();
+    let rows = [
+        ("Phase", "phase"),
+        ("Compatible", "compatible"),
+        ("Rooms", "rooms"),
+        ("Remembered messages", "remembered_messages"),
+        ("Retries", "retries"),
+        ("Failed rooms", "failed_rooms"),
+        ("Files pending", "files_pending"),
+        ("Requests pending", "requests_pending"),
+        ("Requests done", "requests_done"),
+        ("Requests held", "requests_held"),
+        ("Uncertain sends", "sends_uncertain"),
+        ("Unknown fields", "unknown_fields"),
+    ];
+    counted(&value, &rows, &found.blockers, report);
+    value
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    Takeover,
+    Collect,
+    Rollback,
+}
+
+/// Prints every call that can change a service before it makes one. Without
+/// `apply` it only looks. JSON is one document that begins with the plan.
+fn change(
+    root: &Path,
+    change: Change,
+    services: &Services,
+    json: bool,
+    report: &mut Report,
+) -> (Value, bool) {
+    let (title, start) = match change {
+        Change::Takeover => ("Kakao takeover", Some(ServiceRole::Achan)),
+        Change::Collect => ("Kakao collection", None),
+        Change::Rollback => ("Kakao rollback", Some(ServiceRole::Legacy)),
+    };
+    let apply = services.apply;
+    let context = if apply { "with --apply" } else { "plan only" };
+    report.header("achan", title, Some(context));
+    // Before there is a plan, nothing was touched.
+    let early = |error, advice, report: &mut Report| {
+        let (mut value, failed) = advise(error, advice, report);
+        value["applied"] = false.into();
+        (value, failed)
+    };
+    let root = match located(root) {
+        Ok(root) => root,
+        Err((error, advice)) => return early(error, advice, report),
+    };
+    let opened = Host::open(&services.tool)
+        .and_then(|host| BoundManager::open(&root, &services.binding, host));
+    let mut manager = match opened {
+        Ok(manager) => manager,
+        Err(error) => return early(error, error.advice(), report),
+    };
+    let calls = |start| -> Vec<Vec<PathBuf>> {
+        let mut calls = manager.plan(start);
+        for call in &mut calls {
+            call.insert(0, services.tool.clone());
+        }
+        calls
+    };
+    // A collection moves no service unless a check fails.
+    let normal = start.map_or_else(Vec::new, |role| calls(Some(role)));
+    let plan = json!({"apply":apply, "calls":normal, "calls_on_hold":calls(None)});
+    if show(&plan, json).is_err() {
+        return unprinted(
+            "The plan could not be printed, so nothing was changed. Check the output, then repeat the command.",
+        );
+    }
+    let done = match change {
+        _ if !apply => planned(&root, change, &manager).map(|found| {
+            let ok = found.blockers.is_empty();
+            (previewed(found, ok, report), !ok)
+        }),
+        Change::Collect => {
+            collect(&root, &mut manager).map(|health| (healthy(health, report), false))
+        }
+        Change::Takeover => takeover(&root, &mut manager).map(|found| {
+            let ok = found.phase == Phase::Active;
+            (previewed(found, ok, report), !ok)
+        }),
+        Change::Rollback => rollback(&root, &mut manager).map(|found| {
+            let ok = found.phase == Phase::RolledBack;
+            (previewed(found, ok, report), !ok)
+        }),
+    };
+    // Unknown after an error or a hold, unless no service was touched. A collection
+    // changes files too, which the manager does not see.
+    let applied = match &done {
+        _ if !apply => Some(false),
+        Ok((_, false)) => Some(true),
+        _ if change == Change::Collect || manager.changed() => None,
+        _ => Some(false),
+    };
+    let (mut value, failed) = done.unwrap_or_else(|error| refused(error, report));
+    value["applied"] = applied.into();
+    if applied.is_none() {
+        let next = "The change may be unfinished. Run the same command without --apply to see the phase. If it is `held`, clear the reason and roll back.";
+        report.note(next, None);
+        value["next"] = next.into();
+    }
+    if json {
+        // The rest of the document that the plan began.
+        let rest = value.to_string();
+        let mut out = io::stdout().lock();
+        let printed = writeln!(out, ",{}", &rest[1..]).and_then(|()| out.flush());
+        if printed.is_err() {
+            return unprinted(
+                "The result could not be printed. Run the same command without --apply to see the state.",
+            );
+        }
+        return (Value::Null, failed);
+    }
+    (value, failed)
+}
+
+/// What a change would refuse now, before it looks at anything else.
+fn planned(root: &Path, change: Change, manager: &BoundManager<Host>) -> Result<Preview, Error> {
+    let mut found = match change {
+        Change::Collect => achan_relay_kakao::preview_collection(root, manager),
+        _ => achan_relay_kakao::preview(root, manager),
+    }?;
+    let fits = match change {
+        Change::Takeover => matches!(
+            found.phase,
+            Phase::Legacy | Phase::RolledBack | Phase::TakingOver
+        ),
+        Change::Collect => found.phase == Phase::Active,
+        Change::Rollback => !matches!(found.phase, Phase::Legacy | Phase::RolledBack),
+    };
+    if !fits {
+        found.blockers.push("wrong_phase");
+    } else if change == Change::Collect && !manager.status(ServiceRole::Achan)?.running {
+        found.blockers.push("not_running");
+    }
+    found.compatible = found.blockers.is_empty();
+    Ok(found)
+}
+
+/// Standard output is gone, so this goes to the other one. Nothing more is
+/// printed.
+fn unprinted(advice: &str) -> (Value, bool) {
+    let _ = writeln!(io::stderr(), "{advice}");
+    (Value::Null, true)
+}
+
+/// Each call is one line with the exact arguments. JSON stays open for the
+/// result, so that the whole output is one document.
+fn show(plan: &Value, json: bool) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    if json {
+        write!(out, "{{\"plan\":{plan}")?;
+    } else {
+        for (title, key) in [
+            ("Calls", "calls"),
+            ("Calls if a check fails", "calls_on_hold"),
+        ] {
+            writeln!(out, "{title}")?;
+            for call in plan[key].as_array().into_iter().flatten() {
+                writeln!(out, "  {call}")?;
+            }
+        }
+    }
+    out.flush()
 }
 
 fn counted(value: &Value, rows: &[(&str, &str)], blockers: &[&str], report: &mut Report) {
@@ -155,7 +346,6 @@ fn counted(value: &Value, rows: &[(&str, &str)], blockers: &[&str], report: &mut
 
 /// Reads a private copy and creates one new file. The workspace is not used.
 fn export(copy: &Path, rooms: &Path, out: &Path, report: &mut Report) -> (Value, bool) {
-    use achan_relay_kakao::Error;
     report.header("achan", "Kakao checkpoint export", Some("offline copy"));
     match achan_relay_kakao::export(copy, rooms, out) {
         Ok(found) => {
@@ -186,7 +376,9 @@ fn export(copy: &Path, rooms: &Path, out: &Path, report: &mut Report) -> (Value,
                 Error::Isolation => {
                     "Unsafe copy or output. Give the copy mode 0700, copy files instead of links, and write outside the copy."
                 }
-                Error::Conflict => "Output already exists. Choose a new file name.",
+                Error::Conflict => {
+                    "Output already exists. For a takeover, stop and find out where the file comes from. Otherwise choose a new file name."
+                }
                 Error::Recording => {
                     "Missing or invalid room configuration. Check the runtime file given with --rooms."
                 }

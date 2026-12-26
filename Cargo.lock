@@ -68,6 +68,8 @@ version = "0.1.3"
 dependencies = [
  "achan-core",
  "chrono",
+ "libc",
+ "roxmltree",
  "rustix",
  "serde",
  "serde_json",

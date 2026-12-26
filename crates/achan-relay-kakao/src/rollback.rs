@@ -17,6 +17,12 @@ use std::{fs::File, path::PathBuf};
 mod export;
 pub use export::{Export, export};
 
+#[path = "service.rs"]
+mod service;
+#[cfg(target_os = "macos")]
+pub use service::host::Host;
+pub use service::{BoundManager, Machine, Process};
+
 const MARKER: &[u8] = b"achan-rehearsal/v1\n";
 const JOURNAL: &str = "takeover.json";
 const CONFIG: &str = "legacy/config.json";
@@ -444,8 +450,9 @@ impl Status {
     }
 }
 
-/// The rehearsal has one implementation, FakeManager. A manager for a real
-/// machine needs its own approval and is not part of this crate.
+/// FakeManager rehearses in one file and starts nothing. BoundManager reaches
+/// two named services through a tool that its caller passes in. Both start a
+/// relay only after `admit`.
 pub trait ServiceManager {
     /// The one opened rehearsal this manager may touch. A rename or another
     /// path cannot exchange it.
@@ -454,6 +461,53 @@ pub trait ServiceManager {
     fn unload(&mut self, role: Role) -> Result<()>;
     fn stop(&mut self, role: Role) -> Result<()>;
     fn start(&mut self, role: Role) -> Result<()>;
+    /// Which two services these are, if the manager can move more than one
+    /// pair.
+    fn identity(&self) -> Option<String> {
+        None
+    }
+}
+
+/// What every manager checks before it starts a relay. `None` means that it
+/// runs already, otherwise the answer is whether the old relay may send.
+fn admit(manager: &impl ServiceManager, root: &Root, role: Role) -> Result<Option<bool>> {
+    if !manager.status(role.other())?.quiet() {
+        return Err(Error::Incumbent);
+    }
+    let status = manager.status(role)?;
+    if !status.trusted {
+        return Err(Error::Untrusted);
+    }
+    if status.always_respawns {
+        return Err(Error::Incumbent);
+    }
+    if status.running {
+        return Ok(None);
+    }
+    if role == Role::Legacy {
+        let sending = root.sending()?;
+        root.store(RUNNING, &json!({}))?;
+        return Ok(Some(sending));
+    }
+    // Exclusive startup: both directory locks, the exact binding and an
+    // imported state that is still paused.
+    let session = Session::acquire(&root.relay_path())?;
+    session.owns(&root.relay)?;
+    let (_, state) = session.opened()?.load()?;
+    session.verify_binding()?;
+    if !state.claims.paused {
+        return Err(Error::Blocked);
+    }
+    Ok(Some(false))
+}
+
+/// The old relay has ended, so its presence keeps nobody out any more.
+fn departed(root: &Root) -> Result<()> {
+    if root.read(RUNNING)?.is_none() {
+        return Ok(());
+    }
+    let local = root.folder(LOCAL, false)?.ok_or(Error::Isolation)?;
+    discard(&local, "incumbent.running")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -601,45 +655,15 @@ impl ServiceManager for FakeManager {
         }
         let stopped = !service.running;
         self.root.store(SERVICES, &services)?;
-        if role == Role::Legacy && stopped && self.root.read(RUNNING)?.is_some() {
-            let local = self.root.folder("relay/local", false)?;
-            discard(&local.ok_or(Error::Isolation)?, "incumbent.running")?;
+        if role == Role::Legacy && stopped {
+            departed(&self.root)?;
         }
         Ok(())
     }
 
     fn start(&mut self, role: Role) -> Result<()> {
-        if !self.status(role.other())?.quiet() {
-            return Err(Error::Incumbent);
-        }
-        let status = self.status(role)?;
-        if !status.trusted {
-            return Err(Error::Untrusted);
-        }
-        if status.always_respawns {
-            return Err(Error::Incumbent);
-        }
-        if status.running {
+        let Some(sending) = admit(self, &self.root, role)? else {
             return Ok(());
-        }
-        let sending = match role {
-            Role::Legacy => {
-                let sending = self.root.sending()?;
-                self.root.store(RUNNING, &json!({}))?;
-                sending
-            }
-            Role::Achan => {
-                // Exclusive startup: both directory locks, the exact binding
-                // and an imported state that is still paused.
-                let session = Session::acquire(&self.root.relay_path())?;
-                session.owns(&self.root.relay)?;
-                let (_, state) = session.opened()?.load()?;
-                session.verify_binding()?;
-                if !state.claims.paused {
-                    return Err(Error::Blocked);
-                }
-                false
-            }
         };
         let mut services = Services::load(&self.root)?;
         let service = services.role(role);
@@ -1024,6 +1048,9 @@ struct Journal {
     /// Achan ran since the last transfer, so the status it published is its
     /// own.
     resumed: bool,
+    /// The two services of the open round. Another pair cannot go on with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    services: Option<String>,
 }
 
 const REASONS: [&str; 23] = [
@@ -1080,7 +1107,7 @@ type Checked<T> = std::result::Result<T, Stop>;
 
 fn because(reason: &'static str) -> impl Fn(Error) -> Stop {
     move |error| match error {
-        Error::Busy | Error::Storage => Stop::Fail(error),
+        Error::Busy | Error::Storage | Error::Service => Stop::Fail(error),
         _ => Stop::Hold(reason),
     }
 }
@@ -1088,7 +1115,10 @@ fn because(reason: &'static str) -> impl Fn(Error) -> Stop {
 /// Contention, a storage error or a failed service call. The command can be
 /// repeated as it is.
 fn repeatable(error: &Error) -> bool {
-    matches!(error, Error::Busy | Error::Storage | Error::Driver)
+    matches!(
+        error,
+        Error::Busy | Error::Storage | Error::Driver | Error::Service
+    )
 }
 
 struct Old {
@@ -1167,9 +1197,18 @@ impl Gate {
             sends: BTreeMap::new(),
             paused: true,
             resumed: false,
+            services: None,
         });
         if journal.schema != "achan-takeover/v3" {
             return Err(Error::Checkpoint);
+        }
+        // A rollback starts the old relay again, so the services stay the same
+        // in every later round too. Only the preview of a rehearsal, which
+        // changes nothing, may come without them.
+        let now = manager.identity();
+        let rehearsal = !change && now.is_none();
+        if journal.record.is_some() && !rehearsal && journal.services != now {
+            return Err(Error::ServiceBinding);
         }
         Ok(Self {
             root,
@@ -1882,6 +1921,20 @@ impl Gate {
     }
 
     fn look(&self, manager: &impl ServiceManager, seen: &Reading) -> Result<Preview> {
+        let next = match self.journal.phase {
+            Phase::Legacy | Phase::RolledBack | Phase::TakingOver => Role::Achan,
+            _ => Role::Legacy,
+        };
+        self.report(manager, seen, self.compare(next, seen).map(drop))
+    }
+
+    /// The conditions, how the copies compared for the next step, and counts.
+    fn report(
+        &self,
+        manager: &impl ServiceManager,
+        seen: &Reading,
+        compared: Checked<()>,
+    ) -> Result<Preview> {
         let (root, journal) = (&self.root, &self.journal);
         let mut blockers = Vec::new();
         let mut block = |name| {
@@ -1903,12 +1956,8 @@ impl Gate {
         for reason in reason.into_iter().chain(journal.reason.as_deref()) {
             block(REASONS.into_iter().find(|r| *r == reason).unwrap_or("held"));
         }
-        let next = match journal.phase {
-            Phase::Legacy | Phase::RolledBack | Phase::TakingOver => Role::Achan,
-            _ => Role::Legacy,
-        };
-        match self.compare(next, seen) {
-            Ok(_) => {}
+        match compared {
+            Ok(()) => {}
             Err(Stop::Hold(reason)) => block(reason),
             Err(Stop::Fail(error)) => return Err(error),
         }
@@ -1983,6 +2032,17 @@ pub fn preview(root: &Path, manager: &impl ServiceManager) -> Result<Preview> {
     Gate::open(root, manager, false)?.preview(manager)
 }
 
+/// As `preview`, for a collection instead of a change of owner: a batch that
+/// the new relay did not finish is its own to complete.
+pub fn preview_collection(root: &Path, manager: &impl ServiceManager) -> Result<Preview> {
+    let gate = Gate::open(root, manager, false)?;
+    let seen = gate.reading()?;
+    if gate.journal.phase != Phase::Active {
+        return gate.look(manager, &seen);
+    }
+    gate.report(manager, &seen, gate.relay_ready(&seen).map(drop))
+}
+
 /// Move ownership to a paused achan relay. Never starts a collection.
 pub fn takeover(root: &Path, manager: &mut impl ServiceManager) -> Result<Preview> {
     takeover_checked(root, manager, &mut |_| Ok(()))
@@ -2005,6 +2065,7 @@ fn takeover_checked(
             let (_, evidence) = gate.compare(Role::Achan, &seen)?;
             gate.raise(&evidence);
             gate.claim(&seen);
+            gate.journal.services = manager.identity();
             step("previewed")?;
         }
         Phase::TakingOver => {}
@@ -2163,5 +2224,9 @@ fn rollback_checked(
 }
 
 #[cfg(test)]
-#[path = "../tests/rollback.rs"]
-mod tests;
+#[path = "../tests/fake.rs"]
+mod fake;
+
+#[cfg(test)]
+#[path = "../tests/service.rs"]
+mod bound;

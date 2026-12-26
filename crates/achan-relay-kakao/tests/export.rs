@@ -64,7 +64,10 @@ impl Source {
                 &json!({"schema":"kakao-send/v1","id":id,"text":"PRIVATE_TEXT","result":result}),
             );
         };
-        done("sent", json!({"ok":true,"error":null}));
+        done(
+            "sent",
+            json!({"ok":true,"error":null,"sent_at":"2026-01-10T01:02:03+09:00"}),
+        );
         done("stopped", json!({"ok":false,"error":"PRIVATE_ERROR"}));
         fs::set_permissions(r.path("copy"), fs::Permissions::from_mode(0o700)).unwrap();
         Self { r }
@@ -280,7 +283,7 @@ fn export_keeps_the_newest_messages_and_only_open_failures() {
 
 #[test]
 fn export_refuses_unfinished_work_and_every_difference() {
-    let edits: [(&str, &str, Value, &str); 16] = [
+    let edits: [(&str, &str, Value, &str); 17] = [
         (
             HISTORY_FILE,
             "/resume",
@@ -331,6 +334,23 @@ fn export_refuses_unfinished_work_and_every_difference() {
             "cycle_unfinished",
         ),
         (CYCLE, "/last_ended/surprise", json!(1), "cycle_unreadable"),
+        // The right values in the right order, but in no object.
+        (
+            CYCLE,
+            "/last_ended",
+            json!([
+                "2026-01-10T11:46:00+09:00",
+                "c",
+                "scheduled",
+                "completed",
+                "2026-01-10T11:45:00+09:00",
+                1,
+                0,
+                0,
+                0
+            ]),
+            "cycle_unreadable",
+        ),
         (
             CYCLE,
             "/schema",
@@ -382,6 +402,11 @@ fn export_refuses_unfinished_work_and_every_difference() {
         ),
         (
             FAILING,
+            r#"{"rooms":{"alpha":[1,"",0,"","",""]}}"#,
+            "failures_unreadable",
+        ),
+        (
+            FAILING,
             r#"{"rooms":{"alpha":{"count":1,"cycle":"x"}}}"#,
             "failures_unreadable",
         ),
@@ -420,6 +445,37 @@ fn export_refuses_unfinished_work_and_every_difference() {
         (
             "copy/bus/outbox/done/x.json",
             r#"{"schema":"kakao-send/v1","id":"y","result":{"ok":true}}"#,
+            "request_unreadable",
+        ),
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"schema":"kakao-send/v1","id":"x","result":{"ok":true,"other":1}}"#,
+            "request_unreadable",
+        ),
+        // A list is not a record, and a value of another type is no evidence.
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"schema":"kakao-send/v1","id":"x","result":[true,null,null]}"#,
+            "request_unreadable",
+        ),
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"["kakao-send/v1","x",{"ok":true}]"#,
+            "request_unreadable",
+        ),
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"schema":"kakao-send/v1","id":"x","result":{"ok":true,"error":[]}}"#,
+            "request_unreadable",
+        ),
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"schema":"kakao-send/v1","id":"x","result":{"ok":true,"sent_at":"soon"}}"#,
+            "request_unreadable",
+        ),
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"schema":"kakao-send/v1","id":"x","result":{"ok":true,"sent_at":1}}"#,
             "request_unreadable",
         ),
     ];
