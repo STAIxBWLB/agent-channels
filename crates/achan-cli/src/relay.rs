@@ -150,6 +150,10 @@ fn preview(root: &Path, report: &mut Report) -> (Value, bool) {
             let ok = found.compatible;
             (previewed(found, ok, report), !ok)
         }
+        Err(error @ Error::ServiceBinding) => {
+            let advice = "This directory belongs to two bound services, and this preview takes no binding. Run the bound takeover, collect or rollback command with the same --binding and --tool, without --apply.";
+            advise(error, advice, report)
+        }
         Err(error) => refused(error, report),
     }
 }

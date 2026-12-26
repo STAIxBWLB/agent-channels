@@ -1175,6 +1175,8 @@ fn published_after(state: &Progress, seen: &Reading) -> Result<bool> {
 struct Gate {
     root: Root,
     journal: Journal,
+    /// The names of both services that were compared with the journal.
+    pair: String,
     /// The relay's own locks. While they are held no session can start.
     locks: Option<[Lock; 2]>,
     _lock: Option<Lock>,
@@ -1208,12 +1210,15 @@ impl Gate {
         // A rollback starts the old relay again, so the services stay the same
         // in every later round too.
         let pair = manager.identity();
-        if pair.trim().is_empty() || journal.record.is_some() && journal.services != Some(pair) {
+        if pair.trim().is_empty()
+            || journal.record.is_some() && journal.services.as_ref() != Some(&pair)
+        {
             return Err(Error::ServiceBinding);
         }
         Ok(Self {
             root,
             journal,
+            pair,
             locks: None,
             _lock: lock,
         })
@@ -2066,12 +2071,14 @@ fn takeover_checked(
             let (_, evidence) = gate.compare(Role::Achan, &seen)?;
             gate.raise(&evidence);
             gate.claim(&seen);
-            gate.journal.services = Some(manager.identity());
+            gate.journal.services = Some(gate.pair.clone());
             step("previewed")?;
         }
         // The files can have changed since the preview. What cannot start is not
-        // stopped or disabled either. A rollback stops both all the same.
+        // stopped or disabled either. A rollback stops both all the same. What
+        // the copies prove by now is saved first.
         Phase::TakingOver => {
+            gate.take()?;
             for role in [Role::Legacy, Role::Achan] {
                 if !manager.status(role)?.trusted {
                     return Err(Error::Blocked);

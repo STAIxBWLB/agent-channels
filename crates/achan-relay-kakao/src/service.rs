@@ -175,7 +175,8 @@ fn defines(bytes: &[u8], bound: &Bound) -> bool {
     // refused as it is written, and no definition needs it: another encoding,
     // an instruction, a CDATA section, a character by its number, an empty
     // prefix, a carriage return, a byte order mark that is not the first
-    // character, and a document type with declarations or a `>` in a name.
+    // character, a comment without content, and a document type with
+    // declarations or a `>` in a name.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let body = match text.split_once("?>") {
         Some((head, body)) if text.starts_with("<?xml") => {
@@ -195,11 +196,10 @@ fn defines(bytes: &[u8], bound: &Bound) -> bool {
                 && !kind.contains(['[', '\''])
                 && kind.matches('"').count().is_multiple_of(2)
     };
-    if ["<?", "&#", "</:", "\r", "\u{feff}"]
-        .iter()
-        .any(|odd| body.contains(odd))
-        || !body.split("<!").skip(1).all(known)
-    {
+    let odd = [
+        "<?", "&#", "</:", "\r", "\u{feff}", "<!-->", "<!--->", "<!---->",
+    ];
+    if odd.iter().any(|odd| body.contains(odd)) || !body.split("<!").skip(1).all(known) {
         return false;
     }
     // Every definition has a document type.
@@ -230,14 +230,20 @@ fn defines(bytes: &[u8], bound: &Bound) -> bool {
         .filter_map(|(key, value)| Some((key?, value)))
         .collect();
     let string = |node: &Node| plain(*node, "string").map(str::to_owned);
-    let program = match (keys.get("Program"), keys.get("ProgramArguments")) {
-        (Some(program), _) => string(program),
-        (None, Some(all)) if all.has_tag_name("array") => elements(*all).first().and_then(string),
-        _ => None,
-    };
-    !keys.contains_key("BundleProgram")
+    // The system wants strings here even when `Program` names the program.
+    let arguments = keys.get("ProgramArguments").map(|all| elements(*all));
+    let listed = arguments.as_ref().is_none_or(|all| {
+        keys["ProgramArguments"].has_tag_name("array")
+            && !all.is_empty()
+            && all.iter().all(|one| one.has_tag_name("string"))
+    });
+    let first = arguments.as_ref().and_then(|all| all.first());
+    let program = keys.get("Program").or(first).and_then(string);
+    // Compared as text: a path would ignore a separator at its end.
+    listed
+        && !keys.contains_key("BundleProgram")
         && keys.get("Label").and_then(string).as_ref() == Some(&bound.service)
-        && program.is_some_and(|program| Path::new(&program) == bound.program)
+        && program.is_some_and(|program| bound.program.as_os_str() == program.as_str())
 }
 
 /// Whether one element is a property list value or key. Everything in it is an

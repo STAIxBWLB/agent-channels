@@ -421,6 +421,16 @@ esac
         check(command("rollback", &["--apply"]).output().unwrap(), 0);
         tool.changes();
 
+        // The preview of a rehearsal has no binding, and says what to run here.
+        let out = achan(&root)
+            .args(["relay", "kakao", "preview", "--json"])
+            .output()
+            .unwrap();
+        let found: Value = serde_json::from_str(&check(out, 1)).unwrap();
+        assert_eq!(found["error"], "service_binding");
+        let advice = found["advice"].as_str().unwrap();
+        assert!(advice.contains("--binding") && advice.contains("without --apply"));
+
         // A changed program is refused before anything stops.
         fs::write(tool.dir.join("synthetic.achan"), "changed").unwrap();
         let found = run("takeover", &["--apply", "--json"], 1);
