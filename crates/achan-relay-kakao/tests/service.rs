@@ -505,8 +505,16 @@ fn service_failed_look_around_a_collection_moves_no_service() {
 fn service_that_ends_after_the_wait_stops_the_change() {
     let second = Duration::from_secs(1);
     // The looks are at 0, 9, 18 and 27 seconds, and the last pause ends at 36.
-    // A look at the processes can also take until after the end.
-    for (ends, scan, passes) in [(27, 0, true), (31, 0, false), (31, 31, false)] {
+    // A look at the processes can also take until after the end. The time that
+    // the removal itself takes counts too: it returns at 9 and the processes
+    // end at 14 or 34.
+    for (ends, scan, slow, passes) in [
+        (27, 0, 0, true),
+        (31, 0, 0, false),
+        (31, 31, 0, false),
+        (5, 0, 9, true),
+        (25, 0, 9, false),
+    ] {
         for (before, step) in [(None, TAKE), (Some(TAKE), ROLL)] {
             let mut r = Rehearsal::new();
             if let Some(before) = before {
@@ -515,22 +523,34 @@ fn service_that_ends_after_the_wait_stops_the_change() {
             let machine = &r.manager.machine;
             machine.changes.borrow_mut().clear();
             machine.scan.set(second * scan);
+            machine.slow.set(second * slow);
             machine.late.set(Some(second * ends));
             let result = step(&mut r);
             let machine = &r.manager.machine;
             let started = |change: &Vec<PathBuf>| change[0] == Path::new("bootstrap");
             let started = machine.changes.borrow().iter().any(started);
-            assert_eq!((result.is_ok(), started), (passes, passes), "{ends} {scan}");
+            let case = format!("{ends} {scan} {slow}");
+            assert_eq!((result.is_ok(), started), (passes, passes), "{case}");
             if passes {
                 continue;
             }
-            assert_eq!(result, Err(Error::Incumbent));
+            // The last slow look is cut off at the end of the wait.
+            let error = [Error::Incumbent, Error::Service][usize::from(slow > 0)];
+            assert_eq!(result, Err(error), "{case}");
             assert_eq!(Root::open(&r.root).unwrap().sending(), Ok(false));
             // It has ended by now, so the same command completes.
             machine.scan.set(Duration::ZERO);
+            machine.slow.set(Duration::ZERO);
             step(&mut r).unwrap();
         }
     }
+    // Removing the other service in between does not extend the first wait.
+    let mut r = Rehearsal::new();
+    r.manager.machine.slow.set(second * 9);
+    r.manager.machine.late.set(Some(second * 25));
+    r.manager.unload(Role::Legacy).unwrap();
+    r.manager.unload(Role::Achan).unwrap();
+    assert!(r.manager.stop(Role::Legacy).is_err());
 }
 
 /// Every round goes on only with the services that the first one began with.

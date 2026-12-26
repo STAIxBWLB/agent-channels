@@ -146,7 +146,7 @@ struct History {
 #[derive(Default, Deserialize)]
 struct Failing {
     #[serde(default)]
-    rooms: BTreeMap<String, Failed>,
+    rooms: BTreeMap<String, Object<Failed>>,
     #[serde(rename = "resolved")]
     _resolved: Option<IgnoredAny>,
     #[serde(flatten)]
@@ -185,7 +185,7 @@ struct Files {
 #[derive(Deserialize)]
 struct Cycles {
     schema: String,
-    last_ended: Option<Ended>,
+    last_ended: Option<Object<Ended>>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -383,7 +383,7 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
         blockers.when(c.schema != "kakao-cycle/v1", "cycle_unreadable");
         c.schema == "kakao-cycle/v1"
     });
-    let ended = cycles.and_then(|c| c.last_ended);
+    let ended = cycles.and_then(|c| c.last_ended).map(|Object(ended)| ended);
     // The incumbent keeps its interval's start in memory only, and a manual
     // cycle does not move it. So no file tells when the next cycle is due.
     let manual = ended.as_ref().is_some_and(|c| c.kind == Kind::Manual);
@@ -472,7 +472,7 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
         .json(&state, "rooms-failing.json", "failures_unreadable")?
         .unwrap_or_default();
     let (mut failures, mut failure_cycles) = (BTreeMap::new(), BTreeMap::new());
-    for (slug, failed) in failing.rooms {
+    for (slug, Object(failed)) in failing.rooms {
         if failed.count == 0 || !config.rooms.iter().any(|r| r.managed && r.slug == slug) {
             continue;
         }

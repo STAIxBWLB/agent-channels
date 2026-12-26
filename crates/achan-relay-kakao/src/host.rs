@@ -1,7 +1,7 @@
 //! The real machine. Nothing here knows a service or the name of a tool.
 use super::*;
 use std::{
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     thread::sleep,
     time::Instant,
 };
@@ -33,7 +33,8 @@ impl Host {
     }
 
     fn run(&self, args: &[&OsStr], limit: Duration) -> Result<i32> {
-        let mut child = Command::new(&self.tool)
+        let end = Instant::now() + limit;
+        let child = Command::new(&self.tool)
             .args(args)
             .env_clear()
             .current_dir("/")
@@ -42,17 +43,24 @@ impl Host {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| Error::Service)?;
-        let end = Instant::now() + limit;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return status.code().ok_or(Error::Service),
-                Ok(None) if Instant::now() < end => sleep(Duration::from_millis(5)),
-                // Late or lost. What it did is unknown until the next look.
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::Service);
-                }
+        code(child, end)
+    }
+}
+
+/// The exit code of a tool that has ended by `end`.
+fn code(mut child: Child, end: Instant) -> Result<i32> {
+    loop {
+        match child.try_wait() {
+            // This look can itself come too late.
+            Ok(Some(status)) if Instant::now() <= end => {
+                return status.code().ok_or(Error::Service);
+            }
+            Ok(None) if Instant::now() < end => sleep(Duration::from_millis(5)),
+            // Late or lost. What it did is unknown until the next look.
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Service);
             }
         }
     }

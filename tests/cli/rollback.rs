@@ -146,9 +146,21 @@ mod preview {
         for action in ["takeover", "rollback", "collect"] {
             ask(&root, &[action], 2);
             ask(&root, &[action, "--apply", "--binding=/binding.json"], 2);
-            let args = [action, "--binding=/binding.json", "--tool=tool", "--json"];
-            let found: Value = serde_json::from_str(&ask(&root, &args, 1)).unwrap();
-            assert_eq!(found["error"], "service_tool");
+            // Refused before there is a plan, so nothing was touched.
+            for more in [&[][..], &["--apply"]] {
+                let mut args = vec![action, "--binding=/binding.json", "--tool=tool", "--json"];
+                args.extend(more);
+                let found: Value = serde_json::from_str(&ask(&root, &args, 1)).unwrap();
+                assert_eq!(found["error"], "service_tool");
+                assert_eq!(found["applied"], false);
+                args.extend(["--workspace", "missing"]);
+                let out = achan(&root).args(["relay", "kakao"]).args(&args).output();
+                let found: Value = serde_json::from_str(&check(out.unwrap(), 1)).unwrap();
+                assert_eq!(
+                    (&found["error"], &found["applied"]),
+                    (&json!("non_canonical"), &json!(false))
+                );
+            }
         }
     }
 
@@ -293,6 +305,7 @@ esac
         // The whole output is one document, with or without a change.
         let run = |action: &str, more: &[&str], code: i32| -> Value {
             let text = check(command(action, more).output().unwrap(), code);
+            assert!(text.starts_with(r#"{"plan":{"#), "{text}");
             serde_json::from_str(&text).unwrap()
         };
 
@@ -326,7 +339,7 @@ esac
         }
 
         // The plan cannot be shown, so nothing follows it.
-        for more in [&["--apply"][..], &["--apply", "--json"]] {
+        for more in [&["--apply"][..], &["--json"], &["--apply", "--json"]] {
             let (reader, writer) = std::io::pipe().unwrap();
             drop(reader);
             let out = command("takeover", more).stdout(writer).output().unwrap();
@@ -411,7 +424,7 @@ esac
     fn rollback_export_command_writes_one_new_checkpoint_or_nothing() {
         use std::os::unix::fs::PermissionsExt;
         let (_tmp, root) = rehearsal();
-        let rooms = root.join("rooms.json");
+        let rooms = root.join("relay/local/runtime.json");
         let mut runtime: Value =
             serde_json::from_slice(include_bytes!("../fixtures/relay/runtime.json")).unwrap();
         runtime["schedule"] = json!({"mode":"daily","at":"11:45"});
@@ -463,17 +476,19 @@ esac
         assert_eq!(error("out.json"), "non_canonical");
         assert_eq!(error(copy.join("out.json").to_str().unwrap()), "isolation");
         let existing = root.join("legacy/checkpoint.json");
-        assert_eq!(error(existing.to_str().unwrap()), "conflict");
+        let out = existing.to_str().unwrap();
+        // An older checkpoint in the takeover directory stops the runbook.
+        assert_eq!(error(out), "conflict");
+        fs::remove_file(&existing).unwrap();
 
-        let out = root.join("out.json");
         let marker = copy.join("state/files.json");
         fs::write(&marker, r#"{"dropped":["PRIVATE_ROOM"]}"#).unwrap();
-        assert!(refused(out.to_str().unwrap(), &[]).contains("file_pending"));
+        assert!(refused(out, &[]).contains("file_pending"));
         fs::remove_file(marker).unwrap();
 
         let done = achan(&root)
             .args(["relay", "kakao"])
-            .args(args(out.to_str().unwrap()))
+            .args(args(out))
             .arg("--json")
             .output()
             .unwrap();
@@ -482,10 +497,23 @@ esac
             (&found["ok"], &found["written"]),
             (&json!(true), &json!(true))
         );
-        // The written file is what the preview reads.
-        fs::rename(&out, &existing).unwrap();
-        fs::copy(&rooms, root.join("relay/local/runtime.json")).unwrap();
-        assert_eq!(reply(&root, 0)["blockers"], json!([]));
+        // The next command of the runbook reads that very file.
+        let tool = Tool::new();
+        let done = achan(&root)
+            .arg("--workspace")
+            .arg(&root)
+            .args(["relay", "kakao"])
+            .args(tool.args("takeover", &["--json"]))
+            .output()
+            .unwrap();
+        let found: Value = serde_json::from_str(&check(done, 0)).unwrap();
+        assert_eq!(
+            (&found["phase"], &found["blockers"]),
+            (&json!("legacy"), &json!([]))
+        );
+        // The older checkpoint had one unknown field.
+        assert_eq!(reply(&root, 0)["unknown_fields"], 0);
+        assert_eq!(error(out), "conflict");
     }
 
     #[test]

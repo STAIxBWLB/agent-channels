@@ -44,8 +44,10 @@ Each stage needs its own approval. Finishing one does not start the next.
 
 The commands below are for the operator, with the approval of that stage. None was run
 on a real service. `<...>` marks a private value that is recorded outside this repository.
-In these commands `$dir` is the absolute path of the takeover directory, `$copy` that of
-a marked copy for reads, and `$old` and `$new` are the service names of the two relays.
+In these commands `$dir` is the absolute path of the
+[takeover directory](#the-takeover-directory), `$copy` that of a marked copy for reads and
+`$state` that of the private copy of the old relay's files. `$old` and `$new` are the
+service names of the two relays.
 
 ```sh
 # Both services, for the plan and for the change
@@ -56,7 +58,7 @@ set -- --binding "<binding.json>" --tool /bin/launchctl
 | --- | --- | --- | --- |
 | 1 | `codesign --verify --strict <file>` for each program and helper, `shasum -a 256 <file>` for all six bound files, `/bin/launchctl print "gui/$(id -u)/$old"` and `/bin/launchctl print "gui/$(id -u)/$new"` | Exit codes and digests. The old relay is loaded (exit 0) and the new one is not (exit 113) | A code or digest differs, or a permission would have to change |
 | 2 | One read for each source, then one collection for each channel, as [below](#stage-2) | Counts and the comparison with the old tool. The old tool's cursors before and after | The account is wrong, or anything outside `$copy` changed, the old tool's cursors included |
-| 3, before | `achan relay kakao export ...` as below, then `achan --workspace "$dir" relay kakao takeover "$@"` | The export's counts, the plan, `phase: legacy` and no blockers | Any blocker, or a call in the plan that names anything but the two services |
+| 3, before | In a [takeover directory](#the-takeover-directory) without `legacy/checkpoint.json`: `achan relay kakao export --copy "$state" --rooms "$dir/relay/local/runtime.json" --out "$dir/legacy/checkpoint.json"`. Only after its exit code 0: `achan --workspace "$dir" relay kakao takeover "$@"` | The export's counts, the plan, `phase: legacy` and no blockers | `legacy/checkpoint.json` is already there (`conflict`), or the export ends with any other error or blocker: do not run the second command. Then any blocker, or a call in the plan that names anything but the two services |
 | 3, change | `achan --workspace "$dir" relay kakao takeover "$@" --apply` | `phase: active`, exit code 0. The old service prints 113 | Any other phase or code. Go to the rollback |
 | 3, collect | `achan --workspace "$dir" relay kakao collect "$@" --apply` | Counts, and one record for each new message | A lost or repeated record, or an error. Go to the rollback |
 | 3, rollback | `achan --workspace "$dir" relay kakao rollback "$@"`, then the same with `--apply` | `phase: rolled_back`, exit code 0. The new service prints 113 | `phase: held`. See [Leaving a hold](#leaving-a-hold) |
@@ -93,6 +95,25 @@ managed sources are approved for this stage.
   relay reads its own settings file. Until both are the same file, the gate has no proof
   that the old relay's sending is off.
 - A rollback writes the checkpoint of the takeover directory, not the old relay's own files.
+
+#### The takeover directory
+
+`$dir` is absolute and free of links. Before the first command of the stage it holds
+exactly this:
+
+| Path in `$dir` | Content |
+| --- | --- |
+| `.achan-rehearsal` | One line, `achan-rehearsal/v1`, with its line break |
+| `legacy/config.json` | `{"send_enabled":true}` or `{"send_enabled":false}`, as the old relay is set now. A takeover turns it off |
+| `legacy/held/`, `programs/`, `relay/bus/` | Empty directories |
+| `relay/.achan-relay` | One line, `achan-relay-fixture/v1`, with its line break |
+| `relay/local/runtime.json` | The new relay's whole `achan-relay-runtime/v1` file: `rooms`, `schedule` and `ticks`, 1 to 512 recorded ticks. Without `ticks` the export ends with `recording` |
+
+`legacy/checkpoint.json` is not there yet. The takeover reads the checkpoint from that path
+only, and the rooms from `relay/local/runtime.json` only, so the export must name exactly
+these two. An older checkpoint in that place could still pass the first takeover. If the
+export answers `conflict`, stop. Do not remove, rename or export around that file before a
+person has settled where it comes from.
 
 ### The service binding
 
@@ -138,7 +159,9 @@ What the commands do to a service:
   new relay. A batch that the new relay did not finish blocks a rollback, but not the
   next collection, which completes it.
 - `--json` writes one document, with the plan as its first field. An interrupted command
-  leaves it incomplete. Then run the same command without `--apply` to see the state.
+  leaves it incomplete. Then run the same command without `--apply` to see the state. A
+  command that is refused before it has a plan, as with an unusable binding or tool,
+  writes `applied: false` and no `plan`.
 - `applied` is `true` after a completed change and `false` if no service was touched.
   `null` means unknown: the change may be unfinished, and `next` says how to look.
 - A hold stops both services, also during a collection. Those calls are listed too.
@@ -344,7 +367,10 @@ All three paths are absolute and free of links. Making the copy needs its own ap
   priority is a blocker, not a silent choice. So is another daily time or another
   number of seconds between cycles. The old relay uses 300 seconds without a setting
   and never fewer than 60.
-- `--out` is a new file outside the copy. An existing file is never replaced.
+- `--out` is a new file outside the copy. An existing file is never replaced (`conflict`).
+
+For a takeover, `--rooms` and `--out` are the two files in the takeover directory that
+[stage 3](#the-takeover-directory) names. A checkpoint anywhere else is never read.
 
 The output has only counts and blocker names. A blocked export writes nothing.
 

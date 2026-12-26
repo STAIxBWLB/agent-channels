@@ -231,6 +231,8 @@ pub struct BoundManager<M> {
     binding: Binding,
     pub(super) machine: M,
     changed: Cell<bool>,
+    /// The end of the wait that each role's removal began, until `stop` takes it.
+    leaving: [Cell<Option<Duration>>; 2],
 }
 
 impl<M: Machine> BoundManager<M> {
@@ -247,6 +249,7 @@ impl<M: Machine> BoundManager<M> {
             binding,
             machine,
             changed: Cell::new(false),
+            leaving: Default::default(),
         })
     }
 
@@ -302,7 +305,14 @@ impl<M: Machine> BoundManager<M> {
         &self,
         look: impl Fn(Duration) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
-        let end = self.machine.now() + WAIT;
+        self.wait_until(self.machine.now() + WAIT, look)
+    }
+
+    fn wait_until<T>(
+        &self,
+        end: Duration,
+        look: impl Fn(Duration) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         loop {
             let left = end.saturating_sub(self.machine.now());
             if left.is_zero() {
@@ -404,9 +414,12 @@ impl<M: Machine> ServiceManager for BoundManager<M> {
     /// Only asks for it. The answer to the removal says nothing, and `stop`
     /// waits for all of it at once.
     fn unload(&mut self, role: Role) -> Result<()> {
+        self.leaving[role as usize].set(None);
         // A service that stays enabled comes back with the next login.
         let disabled = self.done("disable", role);
         if self.loaded(role, LIMIT)? {
+            // The time of the removal itself is part of the wait.
+            self.leaving[role as usize].set(Some(self.machine.now() + WAIT));
             self.act("bootout", role, LIMIT)?;
         }
         disabled
@@ -415,7 +428,9 @@ impl<M: Machine> ServiceManager for BoundManager<M> {
     /// One wait for the service to be gone and its processes to end. What
     /// happens after it is too late: the change stops here.
     fn stop(&mut self, role: Role) -> Result<()> {
-        self.wait(|limit| {
+        let end = self.leaving[role as usize].take();
+        let end = end.unwrap_or_else(|| self.machine.now() + WAIT);
+        self.wait_until(end, |limit| {
             if self.loaded(role, limit)? {
                 return Ok(None);
             }

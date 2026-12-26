@@ -283,7 +283,7 @@ fn export_keeps_the_newest_messages_and_only_open_failures() {
 
 #[test]
 fn export_refuses_unfinished_work_and_every_difference() {
-    let edits: [(&str, &str, Value, &str); 16] = [
+    let edits: [(&str, &str, Value, &str); 17] = [
         (
             HISTORY_FILE,
             "/resume",
@@ -334,6 +334,23 @@ fn export_refuses_unfinished_work_and_every_difference() {
             "cycle_unfinished",
         ),
         (CYCLE, "/last_ended/surprise", json!(1), "cycle_unreadable"),
+        // The right values in the right order, but in no object.
+        (
+            CYCLE,
+            "/last_ended",
+            json!([
+                "2026-01-10T11:46:00+09:00",
+                "c",
+                "scheduled",
+                "completed",
+                "2026-01-10T11:45:00+09:00",
+                1,
+                0,
+                0,
+                0
+            ]),
+            "cycle_unreadable",
+        ),
         (
             CYCLE,
             "/schema",
@@ -381,6 +398,11 @@ fn export_refuses_unfinished_work_and_every_difference() {
         (
             FAILING,
             r#"{"rooms":{"alpha":{"count":1,"surprise":1}}}"#,
+            "failures_unreadable",
+        ),
+        (
+            FAILING,
+            r#"{"rooms":{"alpha":[1,"",0,"","",""]}}"#,
             "failures_unreadable",
         ),
         (

@@ -183,7 +183,7 @@ enum Change {
 }
 
 /// Prints every call that can change a service before it makes one. Without
-/// `apply` it only looks.
+/// `apply` it only looks. JSON is one document that begins with the plan.
 fn change(
     root: &Path,
     change: Change,
@@ -199,15 +199,21 @@ fn change(
     let apply = services.apply;
     let context = if apply { "with --apply" } else { "plan only" };
     report.header("achan", title, Some(context));
+    // Before there is a plan, nothing was touched.
+    let early = |error, advice, report: &mut Report| {
+        let (mut value, failed) = advise(error, advice, report);
+        value["applied"] = false.into();
+        (value, failed)
+    };
     let root = match located(root) {
         Ok(root) => root,
-        Err((error, advice)) => return advise(error, advice, report),
+        Err((error, advice)) => return early(error, advice, report),
     };
     let opened = Host::open(&services.tool)
         .and_then(|host| BoundManager::open(&root, &services.binding, host));
     let mut manager = match opened {
         Ok(manager) => manager,
-        Err(error) => return refused(error, report),
+        Err(error) => return early(error, error.advice(), report),
     };
     let calls = |start| -> Vec<Vec<PathBuf>> {
         let mut calls = manager.plan(start);
@@ -219,7 +225,7 @@ fn change(
     // A collection moves no service unless a check fails.
     let normal = start.map_or_else(Vec::new, |role| calls(Some(role)));
     let plan = json!({"apply":apply, "calls":normal, "calls_on_hold":calls(None)});
-    if (apply || !json) && show(&plan, json).is_err() {
+    if show(&plan, json).is_err() {
         return unprinted(
             "The plan could not be printed, so nothing was changed. Check the output, then repeat the command.",
         );
@@ -256,9 +262,7 @@ fn change(
         report.note(next, None);
         value["next"] = next.into();
     }
-    if !apply {
-        value["plan"] = plan;
-    } else if json {
+    if json {
         // The rest of the document that the plan began.
         let rest = value.to_string();
         let mut out = io::stdout().lock();
@@ -372,7 +376,9 @@ fn export(copy: &Path, rooms: &Path, out: &Path, report: &mut Report) -> (Value,
                 Error::Isolation => {
                     "Unsafe copy or output. Give the copy mode 0700, copy files instead of links, and write outside the copy."
                 }
-                Error::Conflict => "Output already exists. Choose a new file name.",
+                Error::Conflict => {
+                    "Output already exists. For a takeover, stop and find out where the file comes from. Otherwise choose a new file name."
+                }
                 Error::Recording => {
                     "Missing or invalid room configuration. Check the runtime file given with --rooms."
                 }

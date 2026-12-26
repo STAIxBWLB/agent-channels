@@ -48,6 +48,16 @@ fn host_reads_only_the_exit_code_within_its_limit() {
     let late = run("exec /bin/sleep 60", "", 200);
     assert_eq!(late, Err(Error::Service));
     assert!(start.elapsed() < Duration::from_secs(30));
+    // It succeeded, but is seen only after the end.
+    let ended = || {
+        let mut child = Command::new(root.join("tool")).spawn().unwrap();
+        child.wait().unwrap();
+        child
+    };
+    tool(&root, "exit 0");
+    let now = Instant::now();
+    assert_eq!(code(ended(), now + Duration::from_secs(60)), Ok(0));
+    assert_eq!(code(ended(), now), Err(Error::Service));
 }
 
 #[test]
