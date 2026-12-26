@@ -77,6 +77,81 @@ steps in [Channel status](#channel-status).
 From v0.1.1, `achan manifest --json` prints the tool name, package version,
 read-only MCP tools and console plugin declaration without a workspace.
 
+## Channel skills and inbox commands (source build)
+
+Choose a skill by the effect of the request. The [migration guide](docs/skills.md)
+maps the existing provider and inbox rules to commands and documents the
+limits of this rehearsal. These additions are not in the v0.1.4 download.
+
+| Goal | Skill | Boundary |
+| --- | --- | --- |
+| Find mail, read chats, download or stage files | `achan-fetch` | Can create pending items |
+| Summarize, propose a route or extract task candidates | `achan-triage` | Proposals stay in the item. Task extraction is read-only |
+| Preview an approved filing or review leftover copies | `achan-file` | Writes only in an isolated synthetic rehearsal |
+| Draft, reply, upload, share or change a remote resource | `achan-send` | One human decision per change. No live send through achan |
+
+```sh
+achan skills list --json
+achan skills export ./channel-bundle --json
+achan manifest --json
+achan io describe mso --operation mail.read --json
+```
+
+Export creates one directory per skill under the chosen directory. Repeating
+it accepts identical files and refuses conflicts and links. Pick a fresh
+directory outside host skill directories. Suite owns registration. The binary
+embeds the same files as the archive, including references and helper scripts.
+Configuration stays local. No login, registration, relay change or provider
+call is part of discovery or export.
+
+Use `--operation` when the request names a specific operation. Without it
+the provider report lists every operation. The catalog's `route` is still
+`provider`, `delegated` or `unsupported`. Each row's `live_route` is currently
+`skill`. It identifies the owner and grants no access. A tool refusal ends
+the attempt. Settings cannot promote a route. Use the row's `next` guidance
+and check `doctor --provider` on failure.
+
+### Rehearse a filing
+
+From the root of an isolated synthetic workspace, for example a temporary
+directory with the [sample settings](tests/fixtures/workspace.config.yaml)
+and two synthetic files, inspect a batch before changing its state.
+
+```sh
+achan drop scan --channel incoming --json
+achan drop import note.txt --channel incoming --file attachment=table.csv --json
+achan item list --channel incoming --limit 50 --json
+achan item check "$id" --json
+achan item plan "$id" --json
+```
+
+Use the pending ID returned by the list. A missing summary or route holds
+the item until a proposal is available. See the [proposal format](skills/achan-triage/references/proposal.md).
+Each supporting file uses a separate `--file ROLE=PATH`. The maximum is 63.
+A scan reports unavailable counts as null and exits unsuccessfully. A list
+returns `truncated` and `next_offset` for the next page with `--offset`.
+
+`plan` writes nothing. Show its source, destination and exact names to the
+person. If a target exists, `rename_proposed` lists the occupied names and
+the first available alternatives, for example `note-copy.txt` or
+`note-copy-2.txt`. Get fresh approval on the new preview. A fingerprint
+proves that inputs match a preview. It cannot prove consent.
+
+Only after a person approves that exact preview in a marked synthetic copy
+can `achan item apply "$id" --fingerprint "$fingerprint" --json` publish
+verified copies, move the item to done and append one route receipt.
+After interruption, inspect the saved plan. Keep published files and use
+only the original approved fingerprint to resume. Unresolved changes stay
+on hold. Desktop review and unattended runs must never apply a plan.
+
+`achan item cleanup --json` previews a separate batch. After a separate
+decision, `achan item cleanup --fingerprint "$cleanup_fingerprint" --json`
+moves matching drop copies to a recoverable directory in the synthetic
+state tree. No system trash or permanent deletion is involved.
+Keep the workspace stable and use only one writer. See
+[offline checks](tests/README.md#channel-skills-and-filing) for the fixture
+marker, tests and comparison limits.
+
 ## Discover IO providers
 
 Use v0.1.3 or later for [provider discovery](https://github.com/STAIxBWLB/agent-channels/issues/42).
@@ -234,6 +309,9 @@ excluding LF or CRLF) and writes only protocol messages to stdout.
 | `achan_status` | None | Counts of pending items, receipts and cursors |
 | `achan_pending` | None | Count and sorted pending item IDs |
 | `achan_inspect` | `path` | The metadata report from `sanitize inspect` |
+| `achan_doctor` | None | Inbox and terminal evidence check |
+| `achan_item_check` | `id` | Proposal readiness and problem codes |
+| `achan_item_plan` | `id` | Filing status, rename and conflict counts. No paths or fingerprint |
 
 Status and pending queries use the workspace inbox configuration and
 return no item text. Both require an intake or ingest receipt for every

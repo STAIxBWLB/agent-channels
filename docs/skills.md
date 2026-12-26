@@ -1,0 +1,182 @@
+# Channel skill migration
+
+This inventory compares the six catalog skills in `@staix/agent-skills` 0.3.0
+with the four bundled skills in [#123](https://github.com/STAIxBWLB/agent-channels/issues/123)
+and [#124](https://github.com/STAIxBWLB/agent-channels/issues/124).
+It covers the catalog entry points, templates and references. It records
+design changes and limits, including work that still belongs to the original
+owners. It does not certify a live migration.
+
+| Request | Entry point | Limit |
+| --- | --- | --- |
+| Find a message or stage its files | [achan-fetch](../skills/achan-fetch/SKILL.md) | Intake ends at pending |
+| Summarize, choose a proposed location or mine tasks | [achan-triage](../skills/achan-triage/SKILL.md) | In-item proposals only, task extraction read-only |
+| Check an approved plan or remove redundant copies | [achan-file](../skills/achan-file/SKILL.md) | Separate decisions, writes only in a marked synthetic workspace |
+| Draft, send or change a remote resource | [achan-send](../skills/achan-send/SKILL.md) | One approved change, no live achan write route |
+
+The [bundle inventory](../skills/bundle.txt) places shared sources inside
+each exported skill. The old skills remain available during the transition.
+Suite owns linking. This change does not switch the desktop app, scheduled
+jobs or workspace writers. An obsolete name in settings could disable an
+entire provider. The provider key selects it, with the old matching
+`io-<provider>` value still accepted or the field omitted.
+
+## Provider operations
+
+The operation-level inventory is in the [catalog](../crates/achan-core/src/io/catalog.rs)
+and the four provider tables. The existing `route` distinguishes provider,
+delegated and unsupported operations. The additional `live_route` selects
+the integration. Neither one grants consent. A provider rejection cannot
+be bypassed by changing routes.
+
+| Original skill | Kept or moved | Changed or withheld and why |
+| --- | --- | --- |
+| [io-gws](../skills/shared/gws.md) | Gmail search, threads, reads and attachments, Drive search, metadata and downloads, event search and task lists move to fetch. Draft, send, upload, event create/update and task create/update/complete move to send. | Provider configuration and the configured command stay local. Broad calendar and task synchronization remains delegated so it cannot grant a narrower write. Labels, Drive list/share and contacts stay separately declared extensions. |
+| [io-mso](../skills/shared/mso.md) | Fetch covers Outlook searches, messages, settings and events, OneDrive, SharePoint, personal Teams chat and directory reads, OneNote, Planner and To Do. Send covers mail move/draft/send, settings changes, file uploads and shares, chat sends and OneNote creation. | Calendar, Planner and To Do writes remain delegated. Channel bodies, channel posts, administrative scopes and unlisted command-map examples such as file conversion, move or copy cannot become operations via a skill. The old command map also describes search-folder creation and tenant administration outside the catalog. |
+| [io-telegram](../skills/shared/telegram.md) | Fetch owns session reads, message scans, exports and attachment intake. Interactive login and scan helpers retain the shared interpreter launcher. Bot notification and explicitly configured message changes belong with send. | The scanner only returns text, at most 20 per chat, 20 dialogs by default and 50 total by default. Results are partial. It supplies no general attachment downloader, bot sender or complete history. |
+| [io-kakao](../skills/shared/kakao.md) | Fetch reads status, rooms, message envelopes, exports and attachment references. The relay owns status, rooms, messages, media and completed requests. Consumers own pending requests and their attachments. | Local notification remains delegated. Existing text queueing stays with io-kakao until cutover. The packaged script alone provides no permission. The older attachment option conflicts with the receiver and is unsupported. The original request ID remains the key for checking results. |
+| All providers | Exact capabilities, local credentials, account choice, source-native IDs and resource access remain local. The shared [error guide](../skills/shared/errors.md) distinguishes granted scopes, inferred scopes, access denial, expired sessions, rate limits and partial results. | Repeated boot steps merge into discovery and doctor. Positive scope hints cannot prove consent. Even a provider draft needs approval. Final targets, CC, files, text and policy must match the decision. An uncertain attempt is held to prevent duplicates. |
+
+## Intake rules
+
+The [staging guide](../skills/achan-fetch/references/staging.md) replaces
+the prose writer in `inbox-intake`. Judgment about related inputs stays in
+the skill. The template and schema references describe data now produced by
+the importer.
+
+| Former rule | Disposition and reason |
+| --- | --- |
+| Find settings by walking up, read provider, inbox paths and naming | Changed to an explicit workspace root or current directory so the command cannot select a parent accidentally. Configured root channels, drop aliases and names remain authoritative. Missing configuration stops intake. |
+| Group same-topic messages, variants, attachments and metadata | Kept in fetch. One primary and up to 63 supporting files per import bound the open file count. Roles are attachment, sidecar, metadata, preview or transcript. An already linked file stays eligible as an attachment in a new message. |
+| Keep channel identity across subfolders | Moved to `drop import`. The first subfolder supplies `metadata.source_kind`. The channel's `source_kinds` mapping or default sets the kind. |
+| Preserve original names and bytes, default copy for drops | Moved to import. The primary name, including Korean text, stays in `source.original_name`. Supporting names remain in the raw directory. Moving or deleting sources during staging was dropped to protect originals. |
+| Prefer a provider-native identity | Kept. Mail uses the message identity, cloud files their file ID or source URI, chats a paired chat/message ID or export row ID. Hash-based local intake uses the primary SHA-256. A thread alone cannot identify a message. |
+| Create another duplicate item and link the prior receipt | Changed to the existing import replay, duplicate or hold result. Evidence in pending and settled records protects against a second effect. A changed companion cannot silently extend a pending group. |
+| Construct the item from the template | Moved to import. The inbox-item/v1 record retains ID, pending status, channel, provider, kind, zoned time, dedupe key, source, metadata and relative file entries with role, MIME and SHA-256. Configured item naming replaces manual slug construction. |
+| Free-form processing hints and intake mode | Kept as source metadata. Missing or unknown mode means manual. Only an automated producer marks auto. Unknown hints carry no authority. Triage uses context without rewriting historical manifests. |
+| Append one intake receipt | Moved to the locked writer. inbox-receipt/v1 JSONL includes run ID, timestamp, event, item ID, channel, provider, kind, status, dedupe key, source and destination. Existing intake, process, route, reject, close, duplicate and correction rows remain readable. Corrections retain supersedes and note. Historical rows stay intact. `doctor --receipts` checks without a manual rewrite. |
+| Count residual files | Moved to `drop scan`. Recursion excludes message subfolders, root message records, OS noise, placeholders, configured ignore globs (bare names at any depth, relative paths including `**`) and hashes already represented by item files across states. Inability to inspect a folder is reported as unavailable. The optional shell counter is no longer needed. |
+| Keep provider access, routing, knowledge extraction and tasks separate | Merged provider reads with staging in fetch. A local import never needs a provider. Classification, filing and downstream work stay outside the intake writer. |
+
+## Processing rules
+
+The previous `inbox-process` workflow included proposal, review, application
+and cleanup. Splitting those decisions removes the need for a separate set
+of permissions in each mode.
+
+| Former rule | Disposition and reason |
+| --- | --- |
+| Select all pending, root channel or explicit IDs with user context | Kept through `item list` and `item check`. The channel stays a root key. Free text, a user context block and key-value hints guide judgment. Saving them into the manifest was dropped to limit proposal writes. |
+| Stage channel drops before processing, report residuals in every mode | Staging moved to fetch. Triage always reads `drop scan`, including unattended and task runs. It never stages, so a review cannot create an intake receipt. |
+| Read settings, registry, hooks and schemas once per batch | Kept. Failed items retain a reason, other items continue and counts distinguish omissions. Static schemas are scoped to the requested mode. |
+| Validate manifests, extract native text and fall back to read-only conversion | Moved to item checks and the [proposal guide](../skills/achan-triage/references/proposal.md). Unsupported or empty extraction stays pending. Scans use OCR with correction. No document generation or silent empty summary. |
+| Summary frontmatter and three Korean sections | Kept in the proposal guide. Description, domain and existing MOC topics require evidence. Ambiguity gets ranked choices. Missing dates remain unknown. |
+| Classify as action, schedule, info, ideation or noise | Kept as a proposal only. Shadow classification cannot authorize routing. Transcripts go to meeting review. Ideation proposes the memos collection and individual seeds from configured scratchpad keys, without a dependency on a parent-directory adapter. |
+| Rank by registry and resolve weak scores below 3 | Kept. Optional enrichment supplies evidence and related meetings. The kind, tree map, existing numbered directories and standard categories guide the subfolder. Ambiguity means low confidence, an incoming suggestion or a hold. New unit trees remain with their owner. |
+| Write a route block, preserve names and propose tracked-text renames | Kept in the proposal format. One Destination section holds scalar values and repeated filed_as mappings. Non-ASCII Markdown, text and SVG names need English slugs. Binary names remain intact. A caveat, null destination, low confidence, noise, handoff or missing required rename blocks filing. |
+| Desktop progress and one review object per batch | Kept in the [review contract](../skills/achan-triage/references/review.md). Every selected item has a decision. Residuals belong in progress or the summary. The desktop owns confirmation. |
+| Unattended explicit-ID proposals | Kept with the same write limit as interactive review. Only the selected pending items' extraction, summary and route files can change. No receipt, move, automatic apply or follow-up invocation. |
+| Read-only extract-tasks | Kept in the [task contract](../skills/achan-triage/references/tasks.md). Pending summaries or extracts, recent meetings and the latest digest inform deduplicated Korean candidates with all origins. Feedback affects style only. The desktop registers drafts. |
+| Optional hooks | Residual counting and route validation move to commands, avoiding arbitrary process launches. The digest remains an input. Digest output, task registration, vault writes and connections stay with their owners because they change other stores. |
+| Move items into terminal states and append a route receipt | Only approved synthetic filing moves to `item apply`. Other transitions stay with their owners. Failed and ambiguous items remain pending for review. Manual moves and manual receipt edits would create another writer. |
+| Automatic cleanup after filing, source-directory and processed-inbox hooks | Replaced by a separate preview and approval. Only non-message drop copies with matching verified done, duplicate or rejected originals qualify. Pending and failed items veto a match. External downloads, terminal raw files, records and last copies stay untouched. Each batch of up to 100 uses reversible synthetic trash, never permanent deletion. |
+
+## Comparison with existing writers
+
+This is a source comparison, with no production writer migration or live
+parity claim. The desktop `apply_inbox_decisions_in_transaction` consumes
+an acceptance or rejection and an optional destination. It can finish an
+item without a destination. Its `file_raw_originals` keeps raw names,
+including directory entries, chooses collision-free names and can roll
+back its new copies on failure. The workspace script `inbox_route.py`
+parses a destination block, normalizes Korean names for repeated rename
+mappings and supports separate close, duplicate and rejection dispositions.
+It can also choose a suffix when a target exists.
+
+The achan skill requests a specific plan, requires a separate human decision
+and refuses an ambiguous destination. When a name is occupied it previews
+the first available `-copy`, `-copy-2` or later suffix before the extension.
+Only a fresh decision on the new fingerprint can authorize those names.
+It never improvises a suffix during apply or removes a published copy. The plan
+covers a pending item with an intake receipt, a checked summary and route, and a flat directory of up to
+256 manifest-listed originals with matching hashes. Each proposal document
+and the manifest are bounded at 2 MiB. Only action, schedule or info at high
+or medium confidence can qualify. A transcript is a handoff. At most one
+new leaf directory is allowed. A linked path, a hidden path component, a
+protected tree, unknown rename source or more than 8,192 pre-existing
+destination entries blocks the plan.
+
+The route parser accepts a case-insensitive Destination heading prefix
+through the next level-two heading. It unwraps one pair of backticks,
+keeps the first scalar value and accumulates distinct rename rows using
+either `->` or `→`. Korean filename matching uses NFC. A double space or
+a parenthesis after a space in a destination marks a caveat. Unknown fields
+cannot grant permission.
+
+A rehearsal workspace has a regular `.achan-filing` file containing
+`synthetic-v1` followed by a single LF. A marker does not attest approval.
+The synthetic boundary stays in place
+until parity differences have been reviewed and the other writers have
+migrated or stopped.
+
+## Offline comparison
+
+The baseline used the six catalog skills in version 0.3.0. Independent
+single-choice readings used the same ordered [64 prompts](../tests/fixtures/skills/requests.txt)
+in English and Korean, including eight out-of-scope requests. Readers
+received the descriptions and the option to abstain, without the answer
+key. Catalog descriptions scored 62/64. Both errors assigned cleanup to
+intake. The first four-skill draft scored 60/64. Its misses covered Google
+Tasks, Planner, staged attachment extraction and OneNote. Naming those
+tasks in the descriptions brought the repeat to 64/64. These are
+development-set observations after tuning. They do not measure routing on
+unseen requests or actual host selection. The [saved trials](../tests/fixtures/skills/selections.tsv)
+use suffixes, with `none` for abstention.
+
+The [comparison script](../scripts/compare-skills.py) reads each required
+instruction or reference once per task, starting cold. A call here means
+one file read. Bytes are UTF-8 including frontmatter. This excludes optional
+error branches, workspace settings, provider responses, business data and
+program execution. It measures the cost of loading instructions only.
+
+| Fixed task | Catalog bytes | Bundled bytes | Catalog reads | Bundled reads |
+| --- | ---: | ---: | ---: | ---: |
+| Search Gmail | 1,417 | 6,306 | 1 | 2 |
+| Import one Teams chat | 22,351 | 10,142 | 6 | 3 |
+| Read recent Telegram messages | 1,766 | 4,305 | 1 | 2 |
+| Inspect the Kakao bus | 6,820 | 4,969 | 2 | 2 |
+| Send approved Outlook mail | 12,579 | 8,582 | 2 | 2 |
+| Prepare desktop review | 26,722 | 7,279 | 5 | 3 |
+| Extract task candidates | 22,794 | 3,608 | 3 | 2 |
+| File one approved item | 24,678 | 2,924 | 4 | 1 |
+| Total | 119,127 | 48,115 | 24 | 17 |
+
+Gmail and Telegram load more text because the new references include
+operation-specific access checks, limits and failure guidance. The largest
+savings come from separating filing and task extraction from review.
+
+### Desktop format check
+
+An isolated Bun check fed the two reference examples to
+`parseInboxReviewArtifact` and `parseTaskCandidatesArtifact` from Maru
+at `26af8c23`. Both results matched the embedded JSON exactly. The check
+used only the parser sources with throwing stubs for the draft and event
+APIs. It did not start a desktop session or a writer. The in-repository
+test `exports_keep_the_desktop_review_and_task_candidate_contracts`
+checks the examples without a second checkout.
+
+### Packaging checks
+
+The release builder and compiler read the same sorted [allowlist](../skills/bundle.txt).
+The listing digest covers each skill-relative path, NUL, its file bytes and
+NUL in that order. The native smoke step compares a fresh export to the
+verified archive. Python, Bash and Telethon remain external dependencies.
+The Telegram login, scan, interpreter launcher and legacy Kakao queue helper
+are carried over from the catalog without modifying their bytes.
+
+Agent Suite source at `340fa2e` accepts package-relative skill paths in
+`suite-catalog/src/manifest.rs`, extracts regular archive entries in
+`release.rs` and resolves release assets under the active version in
+`store.rs`. The CLI sync implementation uses manifest skills for link
+planning. This is a source compatibility check. Live linking, rollback on
+an installed host and retirement of the old catalog entries remain separate.

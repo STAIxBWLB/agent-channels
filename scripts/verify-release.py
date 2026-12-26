@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import re
 from pathlib import Path
 import sys
 import tarfile
@@ -18,6 +19,24 @@ def require(condition, message):
         sys.exit(message)
 
 
+def skill_files():
+    # Keep one allowlist for the binary, cross-built archives and verification.
+    root = Path(__file__).resolve().parents[1] / "skills"
+    last = ""
+    for line in (root / "bundle.txt").read_text(encoding="utf-8").splitlines():
+        name, _, source = line.partition(" ")
+        source = source or name
+        require(all(re.fullmatch("[A-Za-z0-9_-][A-Za-z0-9_.-]*", part)
+                    for file in (name, source) for part in file.split("/")),
+                "Unsafe skill path. Check skills/bundle.txt.")
+        require(name > last, "Sort and deduplicate skills/bundle.txt.")
+        last = name
+        file = root / source
+        require(file.is_file() and file.resolve() == file,
+                f"Expected a regular skill file at skills/{source}.")
+        yield file, "skills/" + name, 0o755 if name.endswith(".sh") else 0o644
+
+
 def verify(directory, stem):
     archive = directory / (stem + ".tar.gz")
     checksum = directory / (stem + ".sha256")
@@ -26,14 +45,20 @@ def verify(directory, stem):
             f"Incorrect checksum or filename for {stem}")
     with tarfile.open(archive, "r:gz") as tar:
         plugin = "console/plugin.ts"
-        require(tar.getnames() == ["achan", "LICENSE", plugin], "Unexpected archive members")
-        for member, mode in zip(tar.getmembers(), (0o755, 0o644, 0o644)):
+        skills = list(skill_files())
+        require(tar.getnames() == ["achan", "LICENSE", plugin] + [name for _, name, _ in skills],
+                "Unexpected archive members")
+        modes = [0o755, 0o644, 0o644] + [mode for _, _, mode in skills]
+        for member, mode in zip(tar.getmembers(), modes):
             require(member.isfile() and member.size > 0 and member.mode == mode
                     and member.uid == member.gid == 0
                     and member.uname == member.gname == "root"
                     and not member.pax_headers, "Unexpected metadata for " + member.name)
         require(tar.extractfile(plugin).read() == (Path(__file__).resolve().parents[1] / plugin).read_bytes(),
                 "Console plugin differs from the release source. Rebuild the archive.")
+        for source, name, _ in skills:
+            require(tar.extractfile(name).read() == source.read_bytes(),
+                    f"Skill file differs from the release source. Rebuild {name}.")
         license_text = tar.extractfile("LICENSE").read()
         require(b"Third-party notices for achan" in license_text and
                 b"Rust standard library" in license_text and b"staix-cli-output" in license_text,

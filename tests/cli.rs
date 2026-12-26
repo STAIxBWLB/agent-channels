@@ -14,6 +14,8 @@ mod classify;
 mod compare;
 #[path = "cli/io.rs"]
 mod io;
+#[path = "cli/item.rs"]
+mod item;
 #[path = "cli/kakao.rs"]
 mod kakao;
 #[path = "cli/mcp.rs"]
@@ -28,6 +30,8 @@ mod relay;
 mod request;
 #[path = "cli/rollback.rs"]
 mod rollback;
+#[path = "cli/skills.rs"]
+mod skills;
 #[path = "cli/transport.rs"]
 mod transport;
 
@@ -128,11 +132,15 @@ fn manifest_matches_suite_schema() {
             value,
             serde_json::json!({
                 "name":"achan", "version":env!("CARGO_PKG_VERSION"),
+                "skills":["skills/achan-fetch","skills/achan-file","skills/achan-send","skills/achan-triage"],
                 "consolePlugin":{"api":1,"path":"console/plugin.ts"},
                 "mcp":{"server":"achan","tools":[
                     {"name":"achan_status","readOnly":true},
                     {"name":"achan_pending","readOnly":true},
-                    {"name":"achan_inspect","readOnly":true}
+                    {"name":"achan_inspect","readOnly":true},
+                    {"name":"achan_doctor","readOnly":true},
+                    {"name":"achan_item_check","readOnly":true},
+                    {"name":"achan_item_plan","readOnly":true}
                 ]}
             })
         );

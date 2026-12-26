@@ -9,12 +9,27 @@ use std::{
 const STATUS: &str = "achan_status";
 const PENDING: &str = "achan_pending";
 const INSPECT: &str = "achan_inspect";
-const TOOLS: [(&str, &str); 3] = [
+const DOCTOR: &str = "achan_doctor";
+const CHECK: &str = "achan_item_check";
+const PLAN: &str = "achan_item_plan";
+const TOOLS: [(&str, &str); 6] = [
     (STATUS, "Count pending items, receipts and cursors."),
     (PENDING, "List pending item identifiers in sorted order."),
     (
         INSPECT,
         "Inspect metadata in a workspace-relative file without changing it.",
+    ),
+    (
+        DOCTOR,
+        "Check inbox evidence and terminal manifests without writing.",
+    ),
+    (
+        CHECK,
+        "Check a pending item and its proposal. Returns issue codes only.",
+    ),
+    (
+        PLAN,
+        "Preview filing readiness and counts. No paths or authority.",
     ),
 ];
 
@@ -31,6 +46,10 @@ fn list() -> Value {
         .iter()
         .map(|&(name, description)| {
             let mut schema = json!({"type":"object","properties":{},"additionalProperties":false});
+            if matches!(name, CHECK | PLAN) {
+                schema["properties"]["id"] = json!({"type":"string","minLength":1});
+                schema["required"] = json!(["id"]);
+            }
             if name == INSPECT {
                 schema["properties"]["path"] = json!({"type":"string","minLength":1});
                 schema["required"] = json!(["path"]);
@@ -90,6 +109,42 @@ fn call(root: &Path, params: &Value) -> Result<Value, RpcError> {
         // Do not follow the launch directory if it has since become a link.
         _ if !root.canonicalize().is_ok_and(|current| current == root) =>
             Err("Workspace moved or unavailable. Check the root and restart the server."),
+        DOCTOR if args.is_empty() => read_workspace(root)
+            .and_then(|ws| {
+                ws.check_terminal()?;
+                ws.inspect()
+            })
+            .map(|counts| json!({
+                "ok":true, "reason":"ok", "message":"Verified inbox records.",
+                "next":"achan item list --json", "counts":counts
+            }))
+            .map_err(|_| "Cannot verify inbox records. Run achan doctor --json locally."),
+        CHECK | PLAN if args.len() == 1 => {
+            let id = args.get("id")
+                .and_then(Value::as_str)
+                .filter(|id| {
+                    !id.is_empty() && !matches!(*id, "." | "..")
+                        && !id.contains(['/', '\\', ':']) && !id.chars().any(char::is_control)
+                })
+                .ok_or(INVALID_PARAMS)?;
+            read_workspace(root)
+                .and_then(|ws| if name == CHECK { ws.item_check(id) } else { ws.item_plan(id) })
+                .map(|v| {
+                    let mut result = json!({
+                        "ok":v["ok"], "reason":v["reason"], "message":v["message"], "next":v["next"]
+                    });
+                    if let Some(codes) = v["problems"].as_array() {
+                        result["problems"] = json!(codes);
+                    }
+                    for key in ["renames", "conflicts"] {
+                        if let Some(rows) = v[key].as_array() {
+                            result[key] = json!(rows.len());
+                        }
+                    }
+                    result
+                })
+                .map_err(|_| "Cannot verify this item. Check the pending ID with achan item list.")
+        }
         STATUS if args.is_empty() => read_workspace(root)
             .and_then(|ws| ws.inspect())
             .map(|report| json!(report))

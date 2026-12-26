@@ -16,13 +16,16 @@ pub enum Query<'a> {
     Stage(&'a str),
     Compare(&'a str, bool),
     Kakao(&'a crate::KakaoAction),
-    Describe(&'a str),
+    Describe(&'a str, Option<&'a str>),
     Doctor(&'a str),
 }
 
 fn failure(report: &mut Report, code: &str, guidance: &str) -> (Value, bool) {
     report.bullet(MarkerName::Fail, guidance, false);
-    (json!({"ok": false, "error": code}), true)
+    (
+        json!({"ok": false, "error": code,"reason":code,"message":guidance,"next":"achan io list --json"}),
+        true,
+    )
 }
 
 pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) {
@@ -50,7 +53,7 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
         }
         Query::Kakao(action) => return offline(root, action, report),
         Query::List => None,
-        Query::Describe(name) | Query::Doctor(name) => {
+        Query::Describe(name, _) | Query::Doctor(name) => {
             let Some(provider) = Provider::parse(name) else {
                 return failure(
                     report,
@@ -78,6 +81,27 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
             .kv(&rows, 2, &Default::default());
         return (json!({"providers": providers}), false);
     };
+    if let Query::Describe(_, Some(name)) = query {
+        let Some(row) = registry.resolve(provider, name) else {
+            return failure(
+                report,
+                "unknown_operation",
+                "Unknown operation for this provider. Check achan io describe without the filter.",
+            );
+        };
+        report.section(provider.as_str(), Some(row.state.as_str()));
+        report.kv(
+            &[("Operation", row.operation.name), ("Live", row.live_route)],
+            2,
+            &Default::default(),
+        );
+        report.note(row.next, None);
+        return (
+            json!({"ok":true,"reason":row.state,"message":"Operation found. Discovery grants no access.",
+            "next":row.next,"provider":provider,"state":row.state,"operations":[row],"truncated":false}),
+            false,
+        );
+    }
     let detail = registry.describe(provider);
     report.section(detail.provider.as_str(), Some(detail.state.as_str()));
     let flag = |value| if value { "yes" } else { "no" };
@@ -92,6 +116,7 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
                 flag(op.authorized).into(),
                 flag(op.runnable).into(),
                 op.state.as_str().into(),
+                op.live_route.into(),
             ]
         })
         .collect();
@@ -104,6 +129,7 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
                 "Authorized",
                 "Run",
                 "State",
+                "Live",
             ],
             &rows,
             None,
@@ -117,6 +143,7 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
         );
     }
     let mut value = json!(detail);
+    value["next"] = detail.state.next().into();
     let doctor = matches!(query, Query::Doctor(_));
     let mut ok = detail.state == State::Ready;
     if provider == Provider::Kakao && root.join(".achan-kakao").symlink_metadata().is_ok() {
@@ -131,12 +158,15 @@ pub fn run(root: &Path, query: Query<'_>, report: &mut Report) -> (Value, bool) 
     }
     if doctor {
         value["ok"] = ok.into();
-        if !ok {
-            report.note(
-                "Check the listed states and the provider's local configuration.",
-                None,
-            );
-        }
+        let state = if ok { State::Ready } else { detail.state };
+        value["reason"] = json!(state);
+        value["next"] = json!(state.next());
+        value["message"] = json!(if ok {
+            "Local replay is available."
+        } else {
+            "Live readiness is unverified."
+        });
+        report.note(state.next(), None);
         return (value, !ok);
     }
     (value, false)
@@ -337,6 +367,8 @@ fn refusal(reason: kakao::Error, report: &mut Report, mut value: Value) -> (Valu
     value["error"] = json!(reason);
     value["reason"] = json!(reason);
     value["advice"] = advice.into();
+    value["message"] = "Local replay is unavailable.".into();
+    value["next"] = advice.into();
     (value, true)
 }
 

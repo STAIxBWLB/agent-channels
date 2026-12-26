@@ -81,7 +81,7 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: scripts/sign-macos-release.sh "target/$TARGET/release/achan"
-      - name: Package binary, notices and checksum
+      - name: Package binary, skills, notices and checksum
         env:
           SIGNED: ${{ steps.sign.outputs.signed || 'false' }}
         run: |

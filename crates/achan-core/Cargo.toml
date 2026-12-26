@@ -6,6 +6,7 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+glob = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
@@ -14,6 +15,9 @@ sha2 = "0.10"
 tempfile.workspace = true
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [[test]]
 name = "codec"

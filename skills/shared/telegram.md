@@ -1,0 +1,17 @@
+# Telegram
+
+Select the authorized session or bot from the provider settings. Check the
+configured runtime before use. Use the session launcher in achan-fetch.
+The default limit is 50 text messages total, up to 20 per chat. Omitting chat
+can include 20 dialogs. Always report partial coverage. Never advance a cursor
+from this scan. Use the configured adapter only if explicitly available for
+the named operation. An interactive login belongs to the person.
+
+| Operation | Command or owner | Scope | Basis | Dedupe ID | Page | Stop on |
+| --- | --- | --- | --- | --- | --- | --- |
+| `message.scan` | `telegram_monitor.py` | session | policy | chat + message | 50 | text only |
+| `session.read` | `telegram_monitor.py` | session | policy | chat + message | 50 | expired session |
+| `export.import` | `achan drop import` | local | policy | export row | 1 | partial export |
+| `attachment.download` | `configured download adapter` | session | policy | chat + message + part | 1 | no adapter |
+| `bot.notify` | `configured bot sendMessage` | bot | policy | operation | 1 | rate limited |
+| `message.send` | `configured send adapter` | session | policy | operation | 1 | unknown result |

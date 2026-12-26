@@ -8,11 +8,13 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
+    collections::HashSet,
     fs::{self, File},
     io::{Read, Seek, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tempfile::{NamedTempFile, tempdir_in};
+use unicode_normalization::UnicodeNormalization;
 
 pub struct Drop<'a> {
     pub file: &'a Path,
@@ -20,9 +22,42 @@ pub struct Drop<'a> {
     pub provider_id: Option<&'a str>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Primary<'a> {
     File(&'a Path),
     Recorded { name: &'a str, bytes: &'a [u8] },
+}
+
+impl<'a> Primary<'a> {
+    fn name(self) -> Result<&'a str> {
+        let name = match self {
+            Primary::File(path) => {
+                if !path.symlink_metadata().map_err(|_| Error::Input)?.is_file() {
+                    return Err(Error::Input);
+                }
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or(Error::Input)?
+            }
+            Primary::Recorded { name, .. } => name,
+        };
+        single(name).then_some(name).ok_or(Error::Input)
+    }
+
+    fn open(self) -> Result<(String, Box<dyn Read + 'a>)> {
+        match self {
+            Primary::File(path) => {
+                let mut file = File::open(path)?;
+                if !file.metadata()?.is_file() {
+                    return Err(Error::Input);
+                }
+                let digest = stream_digest(&mut file, std::io::sink(), || Ok(()))?;
+                file.rewind()?;
+                Ok((digest, Box::new(file)))
+            }
+            Primary::Recorded { bytes, .. } => Ok((hash(bytes), Box::new(bytes))),
+        }
+    }
 }
 
 pub(crate) struct Bundle<'a> {
@@ -115,7 +150,7 @@ fn hash(bytes: &[u8]) -> String {
 // this bound. Hash the copy again before publication to catch source changes.
 const CHUNK: usize = 64 * 1024;
 
-fn stream_digest(
+pub(crate) fn stream_digest(
     mut input: impl Read,
     mut output: impl Write,
     chunk: impl Fn() -> Result<()>,
@@ -218,18 +253,7 @@ impl<'a> Candidate<'a> {
     ) -> Result<(Self, Box<dyn Read + 'a>)> {
         // Reuse the opened file for ordinary drops. A bounded recording
         // goes straight to the locked writer without a plaintext input file.
-        let (digest, reader): (_, Box<dyn Read>) = match input.primary {
-            Primary::File(path) => {
-                let mut file = File::open(path)?;
-                if !file.metadata()?.is_file() {
-                    return Err(Error::Input);
-                }
-                let digest = stream_digest(&mut file, std::io::sink(), || Ok(()))?;
-                file.rewind()?;
-                (digest, Box::new(file))
-            }
-            Primary::Recorded { bytes, .. } => (hash(bytes), Box::new(bytes)),
-        };
+        let (digest, reader) = input.primary.open()?;
         let digest_key = format!("sha256:{digest}");
         let key = match input.provider_id {
             Some(id) => format!("{provider}:{id}"),
@@ -319,6 +343,32 @@ impl Workspace {
         self.import_checked(input, |_| Ok(()))
     }
 
+    /// Copy supporting files under the primary's identity. Never append to
+    /// a published item or silently ignore new files on a duplicate request.
+    pub fn import_files(&self, input: Drop<'_>, extra: &[(String, PathBuf)]) -> Result<Outcome> {
+        if extra.is_empty() {
+            return self.import(input);
+        }
+        // Readers stay open through publication, keeping the source identity
+        // stable across both hashing passes. Bound the file descriptors.
+        if extra.len() > 63 {
+            return Err(Error::Input);
+        }
+        check_path(input.file)?;
+        let mut sources = Vec::new();
+        for (role, path) in extra {
+            if !matches!(
+                role.as_str(),
+                "attachment" | "sidecar" | "metadata" | "preview" | "transcript"
+            ) {
+                return Err(Error::Input);
+            }
+            check_path(path)?;
+            sources.push((role.as_str(), Primary::File(path)));
+        }
+        self.import_group(input.into(), &sources, || Ok(()), |_| Ok(()))
+    }
+
     // The test callback can interrupt the real writer, without a runtime
     // environment switch or a second, simulated implementation.
     fn import_checked(
@@ -348,20 +398,34 @@ impl Workspace {
         recheck: impl FnOnce() -> Result<()>,
         step: impl Fn(&str) -> Result<()>,
     ) -> Result<Outcome> {
+        let support = attachment.map(|bytes| {
+            (
+                "attachment",
+                Primary::Recorded {
+                    name: "attachment.bin",
+                    bytes,
+                },
+            )
+        });
+        self.import_group(input, support.as_slice(), recheck, step)
+    }
+
+    fn import_group(
+        &self,
+        input: Bundle<'_>,
+        support: &[(&str, Primary<'_>)],
+        recheck: impl FnOnce() -> Result<()>,
+        step: impl Fn(&str) -> Result<()>,
+    ) -> Result<Outcome> {
         let channel = self.channels.get(input.channel).ok_or(Error::Channel)?;
-        let name = match input.primary {
-            Primary::File(path) => {
-                if !path.symlink_metadata().map_err(|_| Error::Input)?.is_file() {
-                    return Err(Error::Input);
-                }
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or(Error::Input)?
+        let name = input.primary.name()?;
+        let mut names = HashSet::new();
+        for source in std::iter::once(input.primary).chain(support.iter().map(|s| s.1)) {
+            if !names.insert(source.name()?.to_lowercase().nfc().collect::<String>()) {
+                return Err(Error::Input);
             }
-            Primary::Recorded { name, .. } => name,
-        };
-        if !single(name)
-            || !single(input.channel)
+        }
+        if !single(input.channel)
             || channel.provider.trim().is_empty()
             || channel.kind.trim().is_empty()
             || input.provider_id.is_some_and(|s| s.trim().is_empty())
@@ -506,8 +570,56 @@ impl Workspace {
         recheck()?;
         let (receipts, items, candidate, reader) = read()?;
         let id = candidate.id.as_str();
-        if known(&receipts, &items, &candidate)? {
+        let duplicate = known(&receipts, &items, &candidate)?;
+        let local_group = matches!(support.first(), Some((_, Primary::File(_))));
+        if duplicate && !local_group {
             return Ok(Outcome::Duplicate);
+        }
+        let mut readers = vec![(name, reader)];
+        let mut files = vec![
+            json!({"path":format!("{}/{name}", self.raw), "role":"primary",
+            "mime":"application/octet-stream", "sha256":candidate.digest}),
+        ];
+        for (role, source) in support {
+            let name = source.name()?;
+            let (digest, reader) = source.open()?;
+            readers.push((name, reader));
+            files.push(json!({"path":format!("{}/{name}",self.raw), "role":role,
+                "mime":"application/octet-stream","sha256":digest}));
+        }
+        if local_group {
+            // The key names the primary. A receipt alone cannot prove which
+            // companion files were staged. Verify the committed group as well.
+            let incoming = serde_norway::to_value(&files).map_err(|_| Error::Manifest)?;
+            if let Some(item) = items.iter().find(|item| candidate.matches_item(item)) {
+                if item.data()["files"] != incoming {
+                    return Err(Error::Conflict);
+                }
+                if duplicate {
+                    self.verify_raw(item)?;
+                }
+            } else if duplicate
+                && !self.any_terminal(|_, dir| {
+                    let Some(data) = self.terminal_doc(dir)? else {
+                        return Ok(false);
+                    };
+                    if data["schema"].as_str() != Some("inbox-item/v1")
+                        || data["channel"].as_str() != Some(input.channel)
+                        || data["provider"].as_str() != Some(candidate.provider)
+                        || data["dedupe_key"].as_str() != Some(&candidate.key)
+                        || data["files"] != incoming
+                    {
+                        return Ok(false);
+                    }
+                    Self::verify_files(dir, &incoming)?;
+                    Ok(true)
+                })?
+            {
+                return Err(Error::Conflict);
+            }
+            if duplicate {
+                return Ok(Outcome::Duplicate);
+            }
         }
         let mut found = items.iter().filter(|item| candidate.matches_item(item));
         let staged;
@@ -549,16 +661,6 @@ impl Workspace {
                 .source_kinds
                 .get(source_kind)
                 .unwrap_or(&channel.kind);
-            let mut files = vec![
-                json!({"path":format!("{}/{name}", self.raw), "role":"primary",
-                "mime":"application/octet-stream", "sha256":candidate.digest}),
-            ];
-            if let Some(bytes) = attachment {
-                files.push(
-                    json!({"path":format!("{}/attachment.bin",self.raw), "role":"attachment",
-                    "mime":"application/octet-stream","sha256":hash(bytes)}),
-                );
-            }
             let data = json!({
                 "schema": "inbox-item/v1", "id": id, "status": "pending",
                 "channel": input.channel, "provider": channel.provider, "kind": kind,
@@ -569,15 +671,19 @@ impl Workspace {
             });
             let yaml = serde_norway::to_string(&data).map_err(|_| Error::Manifest)?;
             staged = Manifest::parse(yaml.as_bytes())?;
-            self.stage(&staged, name, reader, attachment, &step)?;
+            self.stage(&staged, readers, &step)?;
             (&staged, Outcome::Imported)
         };
         self.record(&receipts, item, &step)?;
         Ok(outcome)
     }
 
-    fn verify_raw(&self, item: &Manifest) -> Result<()> {
-        let files = item.data()["files"].as_sequence().ok_or(Error::Manifest)?;
+    pub(crate) fn verify_raw(&self, item: &Manifest) -> Result<()> {
+        Self::verify_files(&self.pending.join(item.field("id")), &item.data()["files"])
+    }
+
+    fn verify_files(dir: &Path, files: &serde_norway::Value) -> Result<()> {
+        let files = files.as_sequence().ok_or(Error::Manifest)?;
         if files.is_empty() {
             return Err(Error::Conflict);
         }
@@ -589,7 +695,7 @@ impl Workspace {
             {
                 return Err(Error::Conflict);
             }
-            let raw = self.pending.join(item.field("id")).join(path);
+            let raw = dir.join(path);
             check_path(&raw)?;
             if !raw.is_file() {
                 return Err(Error::Conflict);
@@ -605,9 +711,7 @@ impl Workspace {
     fn stage(
         &self,
         item: &Manifest,
-        name: &str,
-        input: impl Read,
-        attachment: Option<&[u8]>,
+        readers: Vec<(&str, Box<dyn Read + '_>)>,
         step: &impl Fn(&str) -> Result<()>,
     ) -> Result<()> {
         create_dir(&self.pending)?;
@@ -618,15 +722,13 @@ impl Workspace {
         let raw = stage.path().join(&self.raw);
         fs::create_dir(&raw)?;
         step("raw directory")?;
-        let mut copy = File::create_new(raw.join(name))?;
-        let digest = stream_digest(input, &mut copy, || step("raw chunk"))?;
-        if item.data()["files"][0]["sha256"].as_str() != Some(&digest) {
-            return Err(Error::SourceChanged);
-        }
-        copy.sync_all()?;
-        drop(copy);
-        if let Some(bytes) = attachment {
-            save(&raw.join("attachment.bin"), bytes)?;
+        for (i, (name, input)) in readers.into_iter().enumerate() {
+            let mut copy = File::create_new(raw.join(name))?;
+            let digest = stream_digest(input, &mut copy, || step("raw chunk"))?;
+            if item.data()["files"][i]["sha256"].as_str() != Some(&digest) {
+                return Err(Error::SourceChanged);
+            }
+            copy.sync_all()?;
         }
         step("raw file")?;
         sync_dir(&raw)?;
@@ -655,6 +757,15 @@ impl Workspace {
             "dedupe_key": item.field("dedupe_key"), "source": "drop",
             "dest": dest
         });
+        self.append_receipt(receipts, &row, step)
+    }
+
+    pub(crate) fn append_receipt(
+        &self,
+        receipts: &Ledger,
+        row: &serde_json::Value,
+        step: &impl Fn(&str) -> Result<()>,
+    ) -> Result<()> {
         let parent = self.receipts.parent().ok_or(Error::Config)?;
         create_dir(parent)?;
         step("receipt directory")?;
@@ -666,7 +777,7 @@ impl Workspace {
             next.write_all(b"\n")?;
         }
         step("receipt prefix")?;
-        serde_json::to_writer(&mut next, &row).map_err(|_| Error::Io)?;
+        serde_json::to_writer(&mut next, row).map_err(|_| Error::Io)?;
         next.write_all(b"\n")?;
         step("receipt row")?;
         #[cfg(unix)]

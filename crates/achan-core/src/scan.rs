@@ -1,0 +1,563 @@
+//! Read-only drop inventory and separately confirmed synthetic cleanup.
+use crate::{
+    Error, RequestError, Result, Workspace,
+    import::{create_dir, sync_dir},
+    item::{file_hash, publish},
+    signature::read_once,
+    workspace::{Channel, check_path, overlaps, relative, single},
+};
+use glob::{MatchOptions, Pattern};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
+use unicode_normalization::UnicodeNormalization;
+
+const LIMIT: usize = 100;
+const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
+
+fn document(file: &Path) -> Result<Vec<u8>> {
+    read_once(file, DOCUMENT_LIMIT, RequestError::Io).map_err(|_| Error::Input)
+}
+
+fn root_message(file: &Path, channel: &Channel) -> Result<bool> {
+    if !matches!(channel.kind.as_str(), "message" | "bundle")
+        || !file
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return Ok(false);
+    }
+    let Ok(record) = serde_json::from_slice::<Value>(&document(file)?) else {
+        return Ok(false);
+    };
+    Ok([&record, &record["message"], &record["source"]]
+        .into_iter()
+        .any(|message| {
+            ["id", "message_id", "messageId", "provider_message_id"]
+                .iter()
+                .any(|key| {
+                    let id = &message[*key];
+                    id.is_number() || id.as_str().is_some_and(|s| !s.trim().is_empty())
+                })
+        }))
+}
+
+#[derive(Default)]
+struct Inventory {
+    carried: HashSet<String>,
+    held: HashSet<String>,
+    retained: BTreeMap<String, PathBuf>,
+}
+
+impl Workspace {
+    // Include historical states as well as the configured queues. A recorded
+    // digest suffices for scan. Only an intact terminal original permits trash.
+    fn inventory(&self, cleanup: bool) -> Result<Inventory> {
+        let mut index = Inventory::default();
+        let mut states = BTreeSet::from([self.pending.clone()]);
+        states.extend(self.terminal.iter().cloned());
+        if !relative(&self.items) {
+            return Err(Error::Config);
+        }
+        let items = self.root.join(&self.items);
+        check_path(&items)?;
+        if items.try_exists()? {
+            for state in fs::read_dir(&items)? {
+                let state = state?;
+                if state.file_type()?.is_symlink() {
+                    return Err(Error::Config);
+                }
+                if state.file_type()?.is_dir() {
+                    states.insert(state.path());
+                }
+            }
+        }
+        for dir in states {
+            check_path(&dir)?;
+            if !dir.try_exists()? {
+                continue;
+            }
+            let [done, failed, duplicate, rejected] = &self.terminal;
+            let terminal =
+                &dir != failed && (&dir == done || &dir == duplicate || &dir == rejected);
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if kind.is_symlink() {
+                    return Err(Error::Config);
+                }
+                if !kind.is_dir() {
+                    continue;
+                }
+                let manifest = document(&entry.path().join(&self.manifest))?;
+                let data: serde_norway::Value =
+                    serde_norway::from_slice(&manifest).map_err(|_| Error::Manifest)?;
+                for file in data["files"].as_sequence().ok_or(Error::Manifest)? {
+                    let hash = file["sha256"]
+                        .as_str()
+                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .ok_or(Error::Manifest)?
+                        .to_ascii_lowercase();
+                    index.carried.insert(hash.clone());
+                    if !cleanup {
+                        continue;
+                    }
+                    let rel = Path::new(file["path"].as_str().ok_or(Error::Manifest)?);
+                    if rel.parent() != Some(Path::new(&self.raw)) || !relative(rel) {
+                        return Err(Error::Manifest);
+                    }
+                    let raw = entry.path().join(rel);
+                    check_path(&raw)?;
+                    if !terminal {
+                        index.held.insert(hash);
+                        if raw.try_exists()? {
+                            index.held.insert(file_hash(&raw)?);
+                        }
+                    } else if raw.try_exists()? && file_hash(&raw)? == hash {
+                        index.retained.insert(hash, raw);
+                    }
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    fn drop_files(&self, channel: &Channel) -> Result<BTreeMap<PathBuf, String>> {
+        let patterns = channel
+            .drop_ignore
+            .iter()
+            .map(|pattern| {
+                let glob =
+                    Pattern::new(&pattern.nfc().collect::<String>()).map_err(|_| Error::Config)?;
+                Ok((glob, pattern.contains('/')))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let options = MatchOptions {
+            require_literal_separator: true,
+            ..MatchOptions::new()
+        };
+        let mut files = BTreeMap::new();
+        for drop in &channel.drop_paths {
+            let root = self.root.join(drop);
+            if !relative(drop)
+                || [
+                    &self.pending,
+                    &self.state,
+                    &self.receipts,
+                    &self.cursors,
+                    &self.root.join("requests"),
+                    &self.root.join(&self.items),
+                ]
+                .into_iter()
+                .chain(&self.terminal)
+                .any(|protected| overlaps(protected, &root))
+            {
+                return Err(Error::Config);
+            }
+            let mut dirs = vec![root.clone()];
+            while let Some(dir) = dirs.pop() {
+                check_path(&dir)?;
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    let filename = entry.file_name();
+                    let name = filename
+                        .to_str()
+                        .filter(|s| single(s))
+                        .ok_or(Error::Input)?
+                        .nfc()
+                        .collect::<String>();
+                    let relative_path = path
+                        .strip_prefix(&root)
+                        .map_err(|_| Error::Input)?
+                        .to_str()
+                        .ok_or(Error::Input)?
+                        .replace(std::path::MAIN_SEPARATOR, "/")
+                        .nfc()
+                        .collect::<String>();
+                    if matches!(name.as_str(), ".DS_Store" | ".gitkeep")
+                        || patterns.iter().any(|(glob, full)| {
+                            glob.matches_with(if *full { &relative_path } else { &name }, options)
+                        })
+                    {
+                        continue;
+                    }
+                    let kind = entry.file_type()?;
+                    if kind.is_dir() {
+                        if dir != root
+                            || !channel
+                                .source_kinds
+                                .iter()
+                                .any(|(key, kind)| kind == "message" && key.nfc().eq(name.chars()))
+                        {
+                            dirs.push(path);
+                        }
+                    } else if !kind.is_file() {
+                        return Err(Error::Input);
+                    } else if dir != root || !root_message(&path, channel)? {
+                        let hash = file_hash(&path)?;
+                        files.insert(path, hash);
+                    }
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    /// A failed source yields a null count. A failed shared index affects every channel.
+    pub fn scan_drops(&self, channel: Option<&str>) -> Result<Value> {
+        if channel.is_some_and(|name| !self.channels.contains_key(name)) {
+            return Err(Error::Channel);
+        }
+        let mut channels: Vec<_> = self
+            .channels
+            .iter()
+            .filter(|(name, _)| channel.is_none_or(|c| *name == c))
+            .collect();
+        channels.sort_by_key(|(name, _)| *name);
+        let index = self.inventory(false);
+        let mut unavailable = 0;
+        let mut rows = Vec::new();
+        for (name, settings) in channels.iter().take(LIMIT) {
+            let count = index.as_ref().ok().and_then(|index| {
+                let files = self.drop_files(settings).ok()?;
+                Some(
+                    files
+                        .values()
+                        .filter(|hash| !index.carried.contains(*hash))
+                        .count(),
+                )
+            });
+            if count.is_none() {
+                unavailable += 1;
+            }
+            rows.push(json!({"channel":name, "count":count, "available":count.is_some()}));
+        }
+        Ok(
+            json!({"channels":rows, "truncated":channels.len()>LIMIT, "total":channels.len(), "unavailable":unavailable}),
+        )
+    }
+
+    /// A preview never acquires a writer lock or creates a directory. Applying
+    /// reconstructs the same batch under the intake lock, with a domain-specific digest.
+    pub fn cleanup(&self, fingerprint: Option<&str>) -> Result<Value> {
+        let _lock = if fingerprint.is_some() {
+            self.require_synthetic()?;
+            let lock = self.lock()?;
+            self.require_synthetic()?;
+            Some(lock)
+        } else {
+            None
+        };
+        let index = self.inventory(true)?;
+        let mut candidates = BTreeMap::new();
+        let mut held = 0;
+        let mut skipped = 0;
+        // Two overlapping roots can disagree about who owns message records.
+        let mut roots: Vec<&Path> = Vec::new();
+        for channel in self.channels.values() {
+            for root in &channel.drop_paths {
+                if roots.iter().any(|prior| overlaps(prior, root)) {
+                    return Err(Error::Config);
+                }
+                roots.push(root);
+            }
+            candidates.extend(self.drop_files(channel)?);
+        }
+        let mut copies = BTreeMap::new();
+        for (file, hash) in candidates {
+            if index.held.contains(&hash) {
+                held += 1;
+            } else if index.retained.contains_key(&hash) {
+                let relative = file
+                    .strip_prefix(&self.base)
+                    .map_err(|_| Error::Input)?
+                    .to_owned();
+                copies.insert(relative, hash);
+            } else {
+                skipped += 1;
+            }
+        }
+        let total = copies.len();
+        let batch: Vec<_> = copies.into_iter().take(LIMIT).collect();
+        let bytes =
+            serde_json::to_vec(&("achan-cleanup/v1", &self.base, &self.config_digest, &batch))
+                .map_err(|_| Error::Input)?;
+        let token = format!("{:x}", Sha256::digest(bytes));
+        let mut moved_to = None;
+        if let Some(approved) = fingerprint {
+            if approved != token || batch.is_empty() {
+                return Err(Error::Conflict);
+            }
+            // Keep even a partially completed batch after interruption. A
+            // fresh private directory preserves the original path of each copy.
+            let trash = tempfile::Builder::new()
+                .prefix("cleanup-trash-")
+                .tempdir_in(&self.state)?
+                .keep();
+            sync_dir(&self.state)?;
+            moved_to = Some(
+                trash
+                    .strip_prefix(&self.base)
+                    .map_err(|_| Error::Input)?
+                    .to_owned(),
+            );
+            for (relative, hash) in &batch {
+                let source = self.base.join(relative);
+                let target = trash.join(relative);
+                let parent = target.parent().ok_or(Error::Input)?;
+                check_path(&target)?;
+                if target.try_exists()?
+                    || file_hash(&index.retained[hash])? != *hash
+                    || file_hash(&source)? != *hash
+                {
+                    return Err(Error::SourceChanged);
+                }
+                self.require_synthetic()?;
+                create_dir(parent)?;
+                publish(&source, &target)?;
+            }
+        }
+        let names: Vec<_> = batch.iter().map(|(name, _)| name).collect();
+        Ok(json!({
+            "copies":names, "count":batch.len(), "total":total, "truncated":total>LIMIT,
+            "fingerprint":token, "applied":fingerprint.is_some(), "skipped":skipped,
+            "held":held, "moved":if fingerprint.is_some() {batch.len()} else {0}, "trash":moved_to
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Drop, Outcome};
+
+    fn fixture() -> (tempfile::TempDir, Workspace, PathBuf) {
+        let root = crate::linkless_tempdir();
+        fs::write(
+            root.path().join("workspace.config.yaml"),
+            r#"inbox:
+  root: inbox
+  channels:
+    stream:
+      provider: fixture
+      kind: bundle
+      drop_paths: [drop/stream]
+      source_kinds: {messages: message, files: attachment}
+      drop_ignore: ["*.tmp", "ignored/**/*.cache", "무시.txt"]
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_unlinked(root.path()).unwrap();
+        let dir = ws.root.join("drop/stream");
+        fs::create_dir_all(dir.join("files")).unwrap();
+        (root, ws, dir)
+    }
+
+    fn request(file: &Path) -> Drop<'_> {
+        Drop {
+            file,
+            channel: "stream",
+            provider_id: None,
+        }
+    }
+
+    #[test]
+    fn scan_counts_files_by_evidence_in_any_state_and_ignores_records() {
+        let (_root, ws, dir) = fixture();
+        let primary = dir.join("message.json");
+        fs::write(&primary, r#"{"message_id":"fixture"}"#).unwrap();
+        let linked = dir.join("files/첨부.txt");
+        fs::write(&linked, "linked copy").unwrap();
+        let metadata = dir.join("note.txt");
+        fs::write(&metadata, "metadata").unwrap();
+        let extra = [
+            ("attachment".to_owned(), linked.clone()),
+            ("metadata".to_owned(), metadata.clone()),
+        ];
+        assert_eq!(
+            ws.import_files(request(&primary), &extra),
+            Ok(Outcome::Imported)
+        );
+        assert_eq!(
+            ws.import_files(request(&primary), &extra),
+            Ok(Outcome::Duplicate)
+        );
+        // Simulate interruption between publishing the whole directory and its receipt.
+        fs::remove_file(&ws.receipts).unwrap();
+        assert_eq!(
+            ws.import_files(request(&primary), &extra),
+            Ok(Outcome::Recovered)
+        );
+        assert_eq!(ws.import(request(&linked)), Ok(Outcome::Duplicate));
+        let (receipts, _, items) = ws.read(true).unwrap();
+        assert_eq!(receipts.rows().len(), 1);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].data()["files"][1]["role"].as_str(),
+            Some("attachment")
+        );
+        assert_eq!(
+            items[0].data()["files"][2]["role"].as_str(),
+            Some("metadata")
+        );
+        ws.verify_raw(&items[0]).unwrap();
+        let saved = ws.pending.join(items[0].field("id")).join("raw/첨부.txt");
+        fs::write(&saved, "changed").unwrap();
+        assert_eq!(
+            ws.import_files(request(&primary), &extra),
+            Err(Error::Conflict)
+        );
+        fs::write(&saved, "linked copy").unwrap();
+        fs::write(&metadata, "changed").unwrap();
+        assert_eq!(
+            ws.import_files(request(&primary), &extra),
+            Err(Error::Conflict)
+        );
+        fs::write(&metadata, "metadata").unwrap();
+
+        // Independent expected set: exactly the two non-carried Korean files.
+        // Different directories keep the two Unicode forms distinct on macOS.
+        fs::write(
+            dir.join("nested.json"),
+            r#"{"schema":"kakao-msg/v1","message":{"id":"fixture"}}"#,
+        )
+        .unwrap();
+        for name in [
+            "new.json",
+            ".gitkeep",
+            ".DS_Store",
+            "messages/deep/body",
+            "files/noise.tmp",
+            "ignored/nested/cache.cache",
+        ] {
+            let file = dir.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, r#"{"message_id":123}"#).unwrap();
+        }
+        for (folder, name) in [
+            ("first", "자료.txt".nfc().collect::<String>()),
+            ("second", "자료.txt".nfd().collect::<String>()),
+        ] {
+            let parent = dir.join(folder);
+            fs::create_dir_all(&parent).unwrap();
+            fs::write(parent.join(name), "residual").unwrap();
+            fs::write(parent.join("무시.txt".nfd().collect::<String>()), "ignored").unwrap();
+        }
+        let count = || ws.scan_drops(None).unwrap()["channels"][0]["count"].clone();
+        assert_eq!(count(), 2);
+        let archive = ws.root.join("items/old-state");
+        fs::create_dir_all(&archive).unwrap();
+        let id = items[0].field("id");
+        let done = ws.terminal[0].join(id);
+        fs::create_dir_all(&ws.terminal[0]).unwrap();
+        fs::rename(ws.pending.join(id), &done).unwrap();
+        assert_eq!(
+            ws.import_files(request(&primary), &extra),
+            Ok(Outcome::Duplicate)
+        );
+        fs::write(done.join("raw/첨부.txt"), "changed").unwrap();
+        assert_eq!(
+            ws.import_files(request(&primary), &extra),
+            Err(Error::Conflict)
+        );
+        fs::rename(&done, archive.join(id)).unwrap();
+        assert_eq!(
+            ws.import_files(request(&primary), &extra),
+            Err(Error::Conflict)
+        );
+        assert_eq!(count(), 2);
+        fs::remove_file(archive.join(id).join("raw/첨부.txt")).unwrap();
+        assert_eq!(count(), 2);
+        fs::write(archive.join(id).join("manifest.yaml"), "[").unwrap();
+        assert!(count().is_null());
+    }
+
+    #[test]
+    fn bad_paths_and_patterns_never_report_zero_or_create_a_lock() {
+        let (_root, mut ws, dir) = fixture();
+        assert_eq!(ws.scan_drops(Some("missing")), Err(Error::Channel));
+        let primary = dir.join("fixture");
+        fs::write(&primary, "sample").unwrap();
+        for role in ["primary", "attachment"] {
+            assert_eq!(
+                ws.import_files(request(&primary), &[(role.into(), primary.clone())]),
+                Err(Error::Input)
+            );
+        }
+        for bad in ["../stream", "items/done", "drop/absent"] {
+            ws.channels.get_mut("stream").unwrap().drop_paths = vec![bad.into()];
+            let report = ws.scan_drops(None).unwrap();
+            assert_eq!(report["unavailable"], 1);
+            assert!(report["channels"][0]["count"].is_null());
+        }
+        let channel = ws.channels.get_mut("stream").unwrap();
+        channel.drop_paths = vec!["drop/stream".into()];
+        channel.drop_ignore = vec!["bad**glob".into()];
+        assert_eq!(ws.scan_drops(Some("stream")).unwrap()["unavailable"], 1);
+        assert!(ws.cleanup(Some("unmarked")).is_err());
+        assert!(!ws.state.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_nested_directory_is_unavailable() {
+        let (root, ws, dir) = fixture();
+        std::os::unix::fs::symlink(root.path(), dir.join("files/linked")).unwrap();
+        let report = ws.scan_drops(None).unwrap();
+        assert_eq!(report["channels"][0]["available"], false);
+        assert!(report["channels"][0]["count"].is_null());
+        assert!(ws.cleanup(None).is_err());
+    }
+
+    #[test]
+    fn cleanup_requires_a_separate_unchanged_preview_and_a_verified_retained_copy() {
+        let (root, ws, dir) = fixture();
+        let copy = dir.join("files/fixture.txt");
+        fs::write(&copy, "kept").unwrap();
+        ws.import(request(&copy)).unwrap();
+        let id = ws.pending_ids().unwrap().remove(0);
+        let done = ws.terminal[0].join(&id);
+        fs::create_dir_all(&ws.terminal[0]).unwrap();
+        fs::rename(ws.pending.join(&id), &done).unwrap();
+        let original = done.join("raw/fixture.txt");
+        let preview = ws.cleanup(None).unwrap();
+        let approval = preview["fingerprint"].as_str();
+        assert_eq!(preview["count"], 1);
+        assert_eq!(preview["applied"], false);
+        assert!(ws.cleanup(approval).is_err());
+        fs::write(root.path().join(".achan-filing"), "synthetic-v1\n").unwrap();
+        for held in [&ws.pending, &ws.terminal[1]] {
+            let item = held.join(&id);
+            fs::create_dir_all(&item).unwrap();
+            fs::copy(done.join("manifest.yaml"), item.join("manifest.yaml")).unwrap();
+            assert_eq!(ws.cleanup(None).unwrap()["count"], 0);
+            assert!(ws.cleanup(approval).is_err());
+            fs::remove_file(item.join("manifest.yaml")).unwrap();
+            fs::remove_dir(item).unwrap();
+        }
+        fs::write(&copy, "changed").unwrap();
+        assert!(ws.cleanup(approval).is_err());
+        fs::write(&copy, "kept").unwrap();
+        fs::write(&original, "changed").unwrap();
+        assert!(ws.cleanup(approval).is_err());
+        fs::write(&original, "kept").unwrap();
+        assert!(ws.cleanup(Some("unrelated")).is_err());
+        assert!(copy.exists());
+        let result = ws.cleanup(approval).unwrap();
+        assert_eq!(result["applied"], true);
+        assert_eq!(result["moved"], 1);
+        assert!(!copy.exists());
+        assert_eq!(fs::read_to_string(&original).unwrap(), "kept");
+        let trash = root.path().join(result["trash"].as_str().unwrap());
+        assert_eq!(
+            fs::read_to_string(trash.join(copy.strip_prefix(root.path()).unwrap())).unwrap(),
+            "kept"
+        );
+        assert!(ws.cleanup(approval).is_err());
+    }
+}

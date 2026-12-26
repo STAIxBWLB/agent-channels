@@ -1,0 +1,273 @@
+//! Parse the proposal files only. Raw messages and summary prose cannot
+//! contribute a destination, change a filename or authorize an action.
+use super::*;
+use serde_norway::Value as Yaml;
+use std::collections::BTreeMap;
+use unicode_normalization::UnicodeNormalization;
+
+pub(super) fn valid_summary(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let text = text.replace("\r\n", "\n");
+    let Some((fields, body)) = text
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---\n"))
+    else {
+        return false;
+    };
+    let Ok(doc) = serde_norway::from_str::<Yaml>(fields) else {
+        return false;
+    };
+    let value = |k: &str| doc[k].as_str().unwrap_or("").trim();
+    let description = value("description");
+    if ["title", "source", "project"]
+        .iter()
+        .any(|key| value(key).is_empty())
+        || !(10..=200).contains(&description.chars().count())
+        || description == value("title")
+        || !chrono::NaiveDate::parse_from_str(value("received"), "%Y-%m-%d")
+            .is_ok_and(|d| d.to_string() == value("received"))
+        || !matches!(
+            value("type"),
+            "regulation"
+                | "report"
+                | "plan"
+                | "proposal"
+                | "memo"
+                | "guide"
+                | "form"
+                | "presentation"
+                | "letter"
+                | "data"
+                | "transcript"
+                | "message"
+        )
+        || !matches!(
+            value("domain"),
+            "research" | "projects" | "teaching" | "operations" | "people" | "ai-practice"
+        )
+        || !doc["topics"].as_sequence().is_some_and(|list| {
+            !list.is_empty()
+                && list.iter().all(|v| {
+                    v.as_str()
+                        .and_then(|s| s.strip_prefix("[[")?.strip_suffix("]]"))
+                        .is_some_and(|s| !s.trim().is_empty())
+                })
+        })
+        || !doc["keywords"].is_sequence()
+        || !doc["entities"].is_sequence()
+    {
+        return false;
+    }
+    let mut section = 0;
+    let mut nonempty = false;
+    for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if line.starts_with('#') {
+            if ["## 요약", "## 핵심", "## 실행"].get(section) != Some(&line)
+                || (section > 0 && !nonempty)
+            {
+                return false;
+            }
+            section += 1;
+            nonempty = false;
+        } else if section == 0 {
+            return false;
+        } else {
+            nonempty = true;
+        }
+    }
+    section == 3
+}
+
+fn bare(text: &str) -> &str {
+    let text = text.trim();
+    text.strip_prefix('`')
+        .and_then(|t| t.strip_suffix('`'))
+        .unwrap_or(text)
+        .trim()
+}
+
+pub(super) struct Route {
+    pub destination: String,
+    pub classification: String,
+    pub confidence: String,
+    pub project: String,
+    names: BTreeMap<String, String>,
+}
+
+impl Route {
+    pub fn parse(bytes: &[u8], problems: &mut Vec<&'static str>) -> Self {
+        let text = std::str::from_utf8(bytes).unwrap_or_default();
+        let mut fields = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        let mut block = false;
+        let mut seen = false;
+        for line in text.lines() {
+            if line.starts_with("## ") {
+                block = !seen && line.to_ascii_lowercase().starts_with("## destination");
+                seen |= block;
+                continue;
+            }
+            let Some((key, raw)) = line
+                .trim()
+                .strip_prefix(['-', '*'])
+                .and_then(|l| l.split_once(':'))
+            else {
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            // A legacy hold can be written outside the block. It may stop
+            // filing, but cannot supply a destination or approve a change.
+            if !block {
+                let value = bare(raw).to_ascii_lowercase();
+                match key.as_str() {
+                    "classification" if matches!(value.as_str(), "noise" | "ideation") => {
+                        problems.push("handoff")
+                    }
+                    "disposition" if !matches!(value.as_str(), "" | "route") => {
+                        problems.push("handoff")
+                    }
+                    "requires_confirmation" if !matches!(value.as_str(), "false" | "no" | "0") => {
+                        problems.push("confirmation_required")
+                    }
+                    "recommendedaction" | "recommended_action" | "action" if value == "handoff" => {
+                        problems.push("handoff")
+                    }
+                    _ => (),
+                }
+                continue;
+            }
+            if key == "filed_as" {
+                let Some((from, to)) = raw.split_once("->").or_else(|| raw.split_once('→'))
+                else {
+                    problems.push("invalid_rename");
+                    continue;
+                };
+                let from = bare(from).nfc().collect::<String>();
+                let to = bare(to);
+                if !safe_leaf(&from)
+                    || !safe_leaf(to)
+                    || !to.is_ascii()
+                    || to.contains(' ')
+                    || names.insert(from, to.to_owned()).is_some()
+                {
+                    problems.push("invalid_rename");
+                }
+            } else {
+                fields.entry(key).or_insert_with(|| bare(raw));
+            }
+        }
+        let get = |k: &str| fields.get(k).copied().unwrap_or("");
+        let destination = get("destination").trim_end_matches('/');
+        if !seen || get("project").is_empty() || get("rationale").is_empty() {
+            problems.push("invalid_route");
+        }
+        if destination.is_empty() || destination == "null" {
+            problems.push("no_destination");
+        } else if destination.contains("  ")
+            || destination.contains(" (")
+            || destination.contains('`')
+        {
+            problems.push("destination_caveat");
+        } else if !destination.contains('/')
+            || destination.starts_with('~')
+            || destination.split('/').any(|s| {
+                !safe_leaf(s)
+                    || matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "_meta" | "vault" | "node_modules"
+                    )
+            })
+        {
+            problems.push("unsafe_destination");
+        }
+        match get("classification") {
+            "action" | "schedule" | "info" => (),
+            "noise" => problems.push("noise"),
+            "ideation" => problems.push("handoff"),
+            _ => problems.push("invalid_classification"),
+        }
+        if !matches!(get("disposition"), "" | "route")
+            || ["recommendedaction", "recommended_action", "action"]
+                .iter()
+                .any(|k| get(k).eq_ignore_ascii_case("handoff"))
+        {
+            problems.push("handoff");
+        }
+        if !matches!(get("requires_confirmation"), "" | "false" | "no" | "0") {
+            problems.push("confirmation_required");
+        }
+        match get("confidence") {
+            "high" | "medium" => (),
+            "low" => problems.push("low_confidence"),
+            _ => problems.push("invalid_confidence"),
+        }
+        Self {
+            destination: destination.into(),
+            classification: get("classification").into(),
+            confidence: get("confidence").into(),
+            project: get("project").into(),
+            names,
+        }
+    }
+
+    pub fn copies(
+        &mut self,
+        item: &Manifest,
+        raw: &str,
+        problems: &mut Vec<&'static str>,
+    ) -> Result<Vec<Copy>> {
+        let rows = item.data()["files"].as_sequence().ok_or(Error::Manifest)?;
+        if rows.is_empty()
+            || rows.len() > 256
+            || rows
+                .iter()
+                .filter(|r| r["role"].as_str() == Some("primary"))
+                .count()
+                != 1
+        {
+            return Err(Error::Manifest);
+        }
+        let mut files = Vec::new();
+        for row in rows {
+            let from = row["path"]
+                .as_str()
+                .and_then(|s| s.strip_prefix(raw)?.strip_prefix('/'))
+                .filter(|s| safe_leaf(s))
+                .ok_or(Error::Manifest)?;
+            let hash = row["sha256"].as_str().ok_or(Error::Manifest)?;
+            if !matches!(
+                row["role"].as_str(),
+                Some("primary" | "attachment" | "sidecar" | "metadata" | "preview" | "transcript")
+            ) {
+                return Err(Error::Manifest);
+            }
+            let to = self
+                .names
+                .remove(&from.nfc().collect::<String>())
+                .unwrap_or_else(|| from.to_owned());
+            let ext = from
+                .rsplit_once('.')
+                .map(|(_, ext)| ext.to_ascii_lowercase());
+            let tracked = matches!(ext.as_deref(), Some("md" | "txt" | "svg"));
+            if to != from
+                && (!tracked || to.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()) != ext)
+            {
+                problems.push("invalid_rename");
+            }
+            if tracked && !to.is_ascii() {
+                problems.push("missing_rename");
+            }
+            files.push(Copy {
+                from: from.to_owned(),
+                to,
+                sha256: hash.into(),
+            });
+        }
+        if !self.names.is_empty() {
+            problems.push("unknown_rename_source");
+        }
+        Ok(files)
+    }
+}

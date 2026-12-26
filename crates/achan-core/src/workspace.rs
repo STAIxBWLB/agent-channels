@@ -1,6 +1,7 @@
 use crate::{Error, Ledger, Log, Manifest, Result, request::RequestPolicy};
 use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -28,6 +29,7 @@ struct Inbox {
 
 #[derive(Default, Deserialize)]
 struct Paths {
+    items: Option<PathBuf>,
     pending: Option<PathBuf>,
     done: Option<PathBuf>,
     failed: Option<PathBuf>,
@@ -41,6 +43,8 @@ struct Paths {
 #[derive(Default, Deserialize)]
 struct Naming {
     manifest_file: Option<String>,
+    summary_file: Option<String>,
+    route_file: Option<String>,
     raw_dir: Option<String>,
     item_id_template: Option<String>,
 }
@@ -53,17 +57,24 @@ pub(crate) struct Channel {
     pub source_kinds: HashMap<String, String>,
     #[serde(default)]
     pub drop_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub drop_ignore: Vec<String>,
 }
 
 pub struct Workspace {
     receipt_prefix: String,
+    pub(crate) base: PathBuf,
+    pub(crate) config_digest: String,
+    pub(crate) summary: String,
+    pub(crate) route: String,
     pub(crate) owner_requests: Option<RequestPolicy>,
     pub(crate) root: PathBuf,
+    pub(crate) items: PathBuf,
     pub(crate) pending: PathBuf,
     pub(crate) state: PathBuf,
     pub(crate) receipts: PathBuf,
     pub(crate) cursors: PathBuf,
-    terminal: [PathBuf; 4],
+    pub(crate) terminal: [PathBuf; 4],
     pub(crate) manifest: String,
     pub(crate) raw: String,
     pub(crate) template: String,
@@ -115,7 +126,7 @@ pub(crate) fn single(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
 }
 
-fn relative(path: &Path) -> bool {
+pub(crate) fn relative(path: &Path) -> bool {
     !path.as_os_str().is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
@@ -224,6 +235,7 @@ impl Workspace {
             return Err(Error::Config);
         }
 
+        let items = inbox.paths.items.unwrap_or_else(|| "items".into());
         let state = inbox.paths.state.unwrap_or_else(|| "_state".into());
         let pending = inbox
             .paths
@@ -284,6 +296,11 @@ impl Workspace {
             .naming
             .manifest_file
             .unwrap_or_else(|| "manifest.yaml".into());
+        let summary = inbox
+            .naming
+            .summary_file
+            .unwrap_or_else(|| "summary.md".into());
+        let route = inbox.naming.route_file.unwrap_or_else(|| "route.md".into());
         let raw = inbox.naming.raw_dir.unwrap_or_else(|| "raw".into());
         let template = inbox
             .naming
@@ -303,7 +320,14 @@ impl Workspace {
             || state.starts_with(&pending)
             || !single(&manifest)
             || !single(&raw)
-            || manifest == raw
+            || !single(&summary)
+            || !single(&route)
+            || [&manifest, &raw, &summary, &route]
+                .map(|name| name.to_lowercase().nfc().collect::<String>())
+                .into_iter()
+                .collect::<HashSet<_>>()
+                .len()
+                != 4
             || !single(&template)
         {
             return Err(Error::Config);
@@ -373,7 +397,12 @@ impl Workspace {
             .collect::<Result<Vec<_>>>()?
             .join("/");
         Ok(Self {
+            config_digest: format!("{:x}", Sha256::digest(&bytes)),
+            base: root,
+            summary,
+            route,
             owner_requests,
+            items,
             pending,
             terminal: terminal.map(|p| dir.join(p)),
             state: dir.join(state),
@@ -443,7 +472,7 @@ impl Workspace {
     }
 
     // Visit terminal item directories until one matches.
-    fn any_terminal(
+    pub(crate) fn any_terminal(
         &self,
         mut visit: impl FnMut(Option<&str>, &Path) -> Result<bool>,
     ) -> Result<bool> {
@@ -467,7 +496,7 @@ impl Workspace {
         Ok(false)
     }
 
-    fn terminal_doc(&self, item: &Path) -> Result<Option<serde_norway::Value>> {
+    pub(crate) fn terminal_doc(&self, item: &Path) -> Result<Option<serde_norway::Value>> {
         let file = item.join(&self.manifest);
         check_path(&file).map_err(|error| match error {
             Error::Config => self.blocked(item, LINKED),
@@ -679,7 +708,7 @@ impl Workspace {
         })
     }
 
-    fn checked_records(
+    pub(crate) fn checked_records(
         &self,
         before_retry: impl FnOnce(),
     ) -> Result<(Ledger, Ledger, Vec<Manifest>)> {
