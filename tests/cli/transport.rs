@@ -197,11 +197,12 @@ fn a_provider_command_reads_with_only_a_home_and_a_system_path() {
         "_state/sync-cursors.jsonl",
         "items/done/a/raw.txt",
     ] {
-        for root in [source.path(), f.root()] {
-            let file = root.join("inbox").join(file);
+        let [from, to] = [source.path(), f.root()].map(|root| root.join("inbox").join(file));
+        for file in [&from, &to] {
             fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, "{\"synthetic\":true}\n").unwrap();
         }
+        fs::write(&from, "{\"synthetic\":true}\n").unwrap();
+        fs::copy(from, to).unwrap();
     }
     let seeded = snapshot(source.path());
     let before = snapshot(f.root());
@@ -210,7 +211,14 @@ fn a_provider_command_reads_with_only_a_home_and_a_system_path() {
             Some(home) => command.env("HOME", home),
             None => command.env_remove("HOME"),
         };
-        command.env("PRIVATE_TOKEN", "secret").output().unwrap()
+        // Run inside the source, so a write that ignores the copy shows there.
+        command
+            .current_dir(source.path())
+            .arg("--workspace")
+            .arg(f.root())
+            .env("PRIVATE_TOKEN", "secret")
+            .output()
+            .unwrap()
     };
     let read = |home, code| report(with_home(command(f.root(), &f.args()), home), code);
     for home in [None, Some(""), Some("relative")] {
@@ -241,11 +249,22 @@ fn a_provider_command_reads_with_only_a_home_and_a_system_path() {
     assert!(before.iter().all(|(path, bytes)| after[path] == *bytes));
     // It adds its lock and its own evidence, and nothing else.
     after.retain(|path, _| !before.contains_key(path));
-    assert!(after.remove(&state.join("achan.lock")).is_some());
-    assert!(!after.is_empty());
-    for path in after.keys() {
-        assert!(path.starts_with(state.join("reads")), "{path:?}");
-    }
+    let field = |value: &Value| value.as_str().unwrap().to_owned();
+    let scope = field(&result["sources"][0]["source"]);
+    let handle = field(&result["sources"][0]["handles"][0]);
+    let expected = [
+        "achan.lock".to_owned(),
+        "reads".to_owned(),
+        "reads/manual".to_owned(),
+        format!("reads/manual/{scope}.json"),
+        "reads/artifacts".to_owned(),
+        format!("reads/artifacts/{handle}"),
+        format!("reads/artifacts/{handle}/message.json"),
+        format!("reads/artifacts/{handle}/attachment.bin"),
+        format!("reads/artifacts/{handle}/binding.json"),
+    ]
+    .map(|path| state.join(path));
+    assert_eq!(after.into_keys().collect::<BTreeSet<_>>(), expected.into());
 }
 
 #[test]

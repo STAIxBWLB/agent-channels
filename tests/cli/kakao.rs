@@ -488,7 +488,7 @@ fn selected_intake_preserves_storage_identity_and_ledger_refusals() {
         fs::remove_file(file).unwrap();
     }
     // A broken terminal item is a manifest to repair as well.
-    let terminal = root.join("inbox/items/done/broken/manifest.yaml");
+    let terminal = root.join("inbox/items/done/PRIVATE_ITEM/manifest.yaml");
     fs::create_dir_all(terminal.parent().unwrap()).unwrap();
     fs::write(&terminal, b"note: PRIVATE_NOTE: broken\n").unwrap();
     assert!(!advice.insert(reject("invalid_manifest")));

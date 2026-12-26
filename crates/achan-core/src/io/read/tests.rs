@@ -698,15 +698,28 @@ fn only_mail_is_compared_with_other_keys() {
         let handle = &report.sources[0].handles[0];
         assert_eq!(stage(root, handle).unwrap().outcome, Some("staged"));
     }
-    // An attachment is a file. The key of its message does not cover it.
-    for key in ["gmail:gmail-1", "gws:gmail-1", "gmail:part-1", "gws:part-1"] {
+    // An attachment is a file. The key of its message does not cover it, and
+    // its own ID is not compared as if it were one of a message.
+    for (prefix, id) in ["gmail", "gws"]
+        .into_iter()
+        .flat_map(|prefix| [Some("gmail-1"), Some("part-1"), None].map(|id| (prefix, id)))
+    {
         let operation = "gmail.attachment_download";
         let dir = fixture_for(operation);
         let root = dir.path();
         let source = "gws-gmail-attachment-download";
         let report = read(root, "gws", operation, source, &Replay(root)).unwrap();
-        record(root, "done", "recorded", key);
         let handle = &report.sources[0].handles[0];
+        let artifact = root.join("inbox/_state/reads/artifacts").join(handle);
+        let saved: Value = load_json(&artifact.join("message.json")).unwrap();
+        let own = saved["message"]["id"].as_str().unwrap();
+        assert!(own.starts_with("sha256:"));
+        record(
+            root,
+            "done",
+            "recorded",
+            &format!("{prefix}:{}", id.unwrap_or(own)),
+        );
         assert_eq!(stage(root, handle).unwrap().outcome, Some("staged"));
     }
 }
