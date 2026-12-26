@@ -58,6 +58,10 @@ struct FakeTool {
     fault: Cell<Option<(usize, Fault)>>,
     /// Programs that ignore the removal of their service.
     stubborn: Cell<bool>,
+    /// A service is loaded, but its start conditions keep the program out.
+    idle: Cell<bool>,
+    /// What every removal answers, although it has done its work.
+    removal: Cell<Option<i32>>,
     /// The system cannot name one program's executable.
     nameless: Cell<Option<&'static str>>,
     clock: Cell<Duration>,
@@ -80,6 +84,8 @@ impl FakeTool {
             changes: RefCell::default(),
             fault: Cell::new(None),
             stubborn: Cell::new(false),
+            idle: Cell::new(false),
+            removal: Cell::new(None),
             nameless: Cell::new(None),
             clock: Cell::default(),
             slow: Cell::default(),
@@ -126,6 +132,10 @@ impl FakeTool {
             _ if service.loaded || service.extra.contains_key("disabled") => return Ok(5),
             _ => {
                 service.loaded = true;
+                if self.idle.get() {
+                    relay.root.store(SERVICES, &services)?;
+                    return Ok(0);
+                }
                 service.running = true;
                 service.driver_active = true;
                 // The old relay reads its own setting when it starts.
@@ -168,7 +178,10 @@ impl FakeTool {
             Some((_, Fault::Before)) => Err(Error::Service),
             Some((_, Fault::After)) => self.act(args).and(Err(Error::Service)),
             Some((_, Fault::Code(code))) => Ok(code),
-            None => self.act(args),
+            None => match self.removal.get() {
+                Some(code) if args[0] == "bootout" => self.act(args).and(Ok(code)),
+                _ => self.act(args),
+            },
         }
     }
 }
@@ -408,6 +421,58 @@ fn service_definition_starts_exactly_the_bound_program() {
     assert!(trusted(
         with(&format!("<key>Program</key>{first}")).as_bytes()
     ));
+    let odd = |value: &str| with(&format!("<key>Odd</key>{value}"));
+    for value in [
+        "<string/>",
+        "<string>a &amp; b</string>",
+        "<dict/>",
+        "<array/>",
+        "<false/>",
+        "<integer>-1</integer>",
+        "<integer>18446744073709551615</integer>",
+        "<real>1.5e3</real>",
+        "<date>2026-01-02T03:04:05Z</date>",
+        "<data>\nAA EC\n</data>",
+        "<!-- note --><true/>",
+        "<dict>\n<key>A</key><array><!-- note --><dict><key/><true/></dict></array>\n</dict>",
+    ] {
+        assert!(trusted(odd(value).as_bytes()), "{value}");
+    }
+    // The system refuses each of these, or a key has no value.
+    for value in [
+        "<boolean>true</boolean>",
+        "<True/>",
+        "<x:true xmlns:x=\"synthetic\"/>",
+        "<true>1</true>",
+        "<string>a<b/></string>",
+        "<integer/>",
+        "<integer>x</integer>",
+        "<integer>1.5</integer>",
+        "<real>x</real>",
+        "<date>2026-01-02</date>",
+        "<date> 2026-01-02T03:04:05</date>",
+        "<data/>",
+        "<key>A</key>",
+        "<true/>text",
+    ] {
+        for bad in [
+            value.to_owned(),
+            format!("<array><true/>{value}</array>"),
+            format!("<dict><key>A</key><dict><key>B</key>{value}</dict></dict>"),
+        ] {
+            assert!(!trusted(odd(&bad).as_bytes()), "{bad}");
+        }
+    }
+    for bad in [
+        "<dict><key>A</key></dict>",
+        "<dict><true/><true/></dict>",
+        "<dict><key>A</key><true/><key>B</key></dict>",
+    ] {
+        assert!(!trusted(odd(bad).as_bytes()), "{bad}");
+    }
+    let deep = 50_000;
+    let deep = format!("{}{}", "<array>".repeat(deep), "</array>".repeat(deep));
+    trusted(odd(&deep).as_bytes());
     for bad in [
         good.replace(NAMES[1], NAMES[0]),
         good.replace(NAMES[1], ""),
@@ -424,6 +489,7 @@ fn service_definition_starts_exactly_the_bound_program() {
         good.replace("dict>", "array>"),
         good.replace("</plist>", "<dict/></plist>"),
         good.replace("plist.dtd\">", "plist.dtd\" [<!ENTITY a \"b\">]>"),
+        good.replace("</plist>", "text</plist>"),
         good.replace("</plist>", ""),
         String::new(),
     ] {
@@ -431,6 +497,26 @@ fn service_definition_starts_exactly_the_bound_program() {
         assert!(!trusted(bad.as_bytes()), "{bad}");
     }
     assert!(!trusted(b"bplist00\xff"));
+}
+
+/// The new relay's definition is wrong in one value. That shows before the old
+/// relay stops, although its digest is the verified one.
+#[test]
+fn service_definition_with_one_wrong_value_stops_nothing() {
+    let mut r = Rehearsal::new();
+    let path = r.path("programs/achan.definition");
+    let good = fs::read_to_string(&path).unwrap();
+    let bad = good.replace("<true/>", "<boolean>true</boolean>");
+    assert_ne!(bad, good);
+    fs::write(&path, &bad).unwrap();
+    let digest = json!(sha(bad.as_bytes()));
+    r.edit("programs/binding.json", "/achan/definition_sha256", digest);
+    r.manager = manage(&r.root).unwrap();
+    r.blocked("untrusted_program");
+    let before = tree(&r.root);
+    assert_eq!(TAKE(&mut r), Err(Error::Blocked));
+    assert_eq!(tree(&r.root), before);
+    assert!(r.manager.machine.changes.borrow().is_empty());
 }
 
 /// The system cuts a name at a fixed length, also inside a character.
@@ -580,15 +666,15 @@ fn service_pair_cannot_change_after_a_takeover() {
         ];
         assert_eq!(found, [Some(Error::ServiceBinding); 4]);
         assert!(!manager.changed() && manager.machine.changes.borrow().is_empty());
-        // Neither may a manager that cannot name its services. It may look.
-        let mut unnamed = FakeManager::open(&root).unwrap();
-        assert!(preview(&root, &unnamed).is_ok());
+        // The manager of the rehearsal names no bound pair.
+        let mut other = FakeManager::open(&root).unwrap();
         let found = [
-            takeover(&root, &mut unnamed).err(),
-            collect(&root, &mut unnamed).err(),
-            rollback(&root, &mut unnamed).err(),
+            preview(&root, &other).err(),
+            takeover(&root, &mut other).err(),
+            collect(&root, &mut other).err(),
+            rollback(&root, &mut other).err(),
         ];
-        assert_eq!(found, [Some(Error::ServiceBinding); 3]);
+        assert_eq!(found, [Some(Error::ServiceBinding); 4]);
         assert_eq!(tree(&root), before);
     };
     refused();
@@ -602,6 +688,70 @@ fn service_pair_cannot_change_after_a_takeover() {
     refused();
     TAKE(&mut r).unwrap();
     assert!(r.manager.status(Role::Legacy).unwrap().quiet());
+    // A journal that names no pair fits none.
+    r.edit(JOURNAL, "/services", Value::Null);
+    let before = tree(&r.root);
+    assert_eq!(ROLL(&mut r), Err(Error::ServiceBinding));
+    assert_eq!(tree(&r.root), before);
+}
+
+/// The tool removes the service and still reports a failure. Only the looks
+/// after it count.
+#[test]
+fn service_removal_counts_by_its_effect_and_not_by_its_code() {
+    let mut r = Rehearsal::new();
+    r.manager.machine.removal.set(Some(5));
+    for (step, phase) in [(TAKE, Phase::Active), (ROLL, Phase::RolledBack)] {
+        r.manager.machine.changes.borrow_mut().clear();
+        step(&mut r).unwrap();
+        assert_eq!(r.preview().phase, phase);
+        let changes = r.manager.machine.changes.borrow();
+        assert!(changes.iter().any(|c| c[0] == Path::new("bootout")));
+    }
+}
+
+/// The service is there, but its program never runs. That is not an existing
+/// relay, and it ends in a hold like any other failed start.
+#[test]
+fn service_that_never_runs_its_program_is_a_start_timeout() {
+    for (before, step) in [(None, TAKE), (Some(TAKE), ROLL)] {
+        let mut r = Rehearsal::new();
+        if let Some(before) = before {
+            before(&mut r).unwrap();
+        }
+        r.manager.machine.idle.set(true);
+        assert_eq!(step(&mut r), Err(Error::StartTimeout));
+        assert_eq!(Error::StartTimeout.code(), "start_timeout");
+        assert_eq!(r.preview().phase, Phase::Held);
+        r.blocked("start_failed");
+        for role in [Role::Legacy, Role::Achan] {
+            assert!(r.manager.status(role).unwrap().quiet());
+        }
+        r.manager.machine.idle.set(false);
+        ROLL(&mut r).unwrap();
+        r.sending_off();
+    }
+}
+
+/// These two errors tell a caller that a collection has changed nothing.
+#[test]
+fn service_collection_refused_at_the_beginning_changes_no_file() {
+    let refused = |r: &mut Rehearsal, error| {
+        r.manager.machine.changes.borrow_mut().clear();
+        let before = tree(&r.root);
+        assert_eq!(COLLECT(r), Err(error));
+        assert_eq!(tree(&r.root), before);
+        assert!(r.manager.machine.changes.borrow().is_empty());
+    };
+    let mut r = Rehearsal::new();
+    refused(&mut r, Error::Blocked);
+    TAKE(&mut r).unwrap();
+    let services = get(&r.path(SERVICES));
+    r.edit(SERVICES, "/achan/running", json!(false));
+    refused(&mut r, Error::Blocked);
+    set(&r.path(SERVICES), &services);
+    r.edit(JOURNAL, "/services", json!("other"));
+    refused(&mut r, Error::ServiceBinding);
 }
 
 /// A definition is read up to a limit. What follows it is part of the file.

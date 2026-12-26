@@ -181,6 +181,12 @@ fn defines(bytes: &[u8], bound: &Bound) -> bool {
     let (true, [dict]) = (root.has_tag_name("plist"), &elements(root)[..]) else {
         return false;
     };
+    // A value that the system refuses anywhere would stop the start, and that
+    // comes after the other relay has stopped.
+    let mut all = dict.descendants().filter(Node::is_element);
+    if !spaced(root) || !all.all(valid) {
+        return false;
+    }
     let mut keys = BTreeMap::new();
     for pair in elements(*dict).chunks(2) {
         let [key, value] = pair else { return false };
@@ -201,6 +207,42 @@ fn defines(bytes: &[u8], bound: &Bound) -> bool {
         && !keys.contains_key("BundleProgram")
         && keys.get("Label").and_then(string).as_ref() == Some(&bound.service)
         && program.is_some_and(|program| Path::new(&program) == bound.program)
+}
+
+/// Whether one element is a property list value or key. Everything in it is an
+/// element of its own.
+fn valid(node: Node) -> bool {
+    let (tag, inside) = (node.tag_name(), elements(node));
+    let key = |node: &Node| node.has_tag_name("key");
+    let text = plain(node, tag.name());
+    tag.namespace().is_none()
+        && match tag.name() {
+            "dict" => {
+                let mut pairs = inside.chunks(2);
+                spaced(node) && pairs.all(|pair| matches!(pair, [a, b] if key(a) && !key(b)))
+            }
+            "array" => spaced(node) && !inside.iter().any(key),
+            "true" | "false" => !node.has_children(),
+            "key" | "string" => text.is_some() || !node.has_children(),
+            // ponytail: decimal only. The system also takes 0x numbers.
+            "integer" => text.is_some_and(|n| n.parse::<i64>().is_ok() || n.parse::<u64>().is_ok()),
+            "real" => text.is_some_and(|n| n.parse::<f64>().is_ok()),
+            "date" => text.is_some_and(|date| {
+                let form = "%Y-%m-%dT%H:%M:%SZ";
+                date.len() == 20 && chrono::NaiveDateTime::parse_from_str(date, form).is_ok()
+            }),
+            "data" => text.is_some(),
+            _ => false,
+        }
+}
+
+/// Whether only white space stands between the elements of this one.
+fn spaced(node: Node) -> bool {
+    let mut texts = node
+        .children()
+        .filter(Node::is_text)
+        .filter_map(|n| n.text());
+    texts.all(|text| text.bytes().all(|byte| byte.is_ascii_whitespace()))
 }
 
 fn elements<'a, 'i>(node: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
@@ -382,10 +424,10 @@ impl<M: Machine> ServiceManager for BoundManager<M> {
 
     /// The names and paths, without the digests. A file that was replaced and
     /// verified again is still the same service.
-    fn identity(&self) -> Option<String> {
+    fn identity(&self) -> String {
         let both = [&self.binding.legacy, &self.binding.achan];
         let names = both.map(|b| (&b.service, b.files().map(|(path, _)| path)));
-        Some(sha(format!("{names:?}").as_bytes()))
+        sha(format!("{names:?}").as_bytes())
     }
 
     fn status(&self, role: Role) -> Result<Status> {
@@ -411,8 +453,9 @@ impl<M: Machine> ServiceManager for BoundManager<M> {
         })
     }
 
-    /// Only asks for it. The answer to the removal says nothing, and `stop`
-    /// waits for all of it at once.
+    /// Only asks for it. The tool can remove a service and still report a
+    /// failure, so the exit code of the removal says nothing. `stop` looks
+    /// whether the service and its processes are gone.
     fn unload(&mut self, role: Role) -> Result<()> {
         self.leaving[role as usize].set(None);
         // A service that stays enabled comes back with the next login.
@@ -458,7 +501,7 @@ impl<M: Machine> ServiceManager for BoundManager<M> {
                 let [programs, _] = self.running(role)?;
                 Ok((!programs.is_empty()).then_some(programs))
             })?
-            .ok_or(Error::Incumbent)?;
+            .ok_or(Error::StartTimeout)?;
         if role == Role::Legacy && !sending {
             self.root.store(RUNNING, &programs.first())?;
         }

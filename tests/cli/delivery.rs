@@ -1520,8 +1520,9 @@ mod bound {
                 .unwrap()
                 .success()
         );
+        // The default temporary directory of macOS lies behind a link.
         let packet = queue::signed_result(
-            &f.work.path().join("operator"),
+            &f.work.path().canonicalize().unwrap().join("operator"),
             bytes,
             fs::read(result.with_extension("sig")).unwrap(),
         )

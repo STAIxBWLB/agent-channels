@@ -141,11 +141,15 @@ person has settled where it comes from.
 - The definition is an XML property list of at most 1 MiB. Its `Label` is the bound
   service, and its `Program`, or else the first of its `ProgramArguments`, is the bound
   program. Another format, a repeated key or a `BundleProgram` blocks as
-  `untrusted_program` too, even with the right digest.
+  `untrusted_program` too, even with the right digest. So does one wrong value anywhere
+  in it, such as `<boolean>true</boolean>`, or a key without a value. An integer is
+  written in decimal, and a date as `2026-01-02T03:04:05Z`.
 - The first takeover records the names and paths of both services for this directory. From
   then on a binding with another name or path is refused as `service_binding`, also after
   a rollback, because that started the old relay again. New digests for the same files
-  are accepted, so a repaired or updated file does not prevent the next step.
+  are accepted, so a repaired or updated file does not prevent the next step. The preview
+  of a rehearsal has no binding, so it is refused in such a directory too. Use the
+  bound command without `--apply` there.
 - The domain is always the login session of the user who runs the command. Root is refused.
 
 What the commands do to a service:
@@ -162,15 +166,20 @@ What the commands do to a service:
   leaves it incomplete. Then run the same command without `--apply` to see the state. A
   command that is refused before it has a plan, as with an unusable binding or tool,
   writes `applied: false` and no `plan`.
-- `applied` is `true` after a completed change and `false` if no service was touched.
-  `null` means unknown: the change may be unfinished, and `next` says how to look.
+- `applied` is `true` after a completed change and `false` if nothing was changed.
+  `null` means unknown: the change may be unfinished, and `next` says how to look. A
+  collection also changes files, so its errors leave `null`. Only one that is refused at
+  the beginning, as `blocked` or `service_binding`, writes `false`.
 - A hold stops both services, also during a collection. Those calls are listed too.
 - Stopping disables the service first, so that it does not come back with the next login.
   No process is sent a signal. The removal and the end of the processes share one wait of
   30 seconds, the time of the checks included. After it the change stops with an error,
   even if the last process ends a moment later. Then repeat the same command.
 - Only exit codes are read. A code with no known meaning, a call without an answer in ten
-  seconds and an unreadable file or process are errors, never a "no".
+  seconds and an unreadable file or process are errors, never a "no". The code of a
+  removal (`bootout`) is the one exception. It is not reported, because the tool can
+  remove a service and still answer with a failure. The wait above decides instead: the
+  change goes on only after the service and its processes are gone.
 
 ## The ownership gate
 
@@ -304,6 +313,11 @@ A service call or a look at the processes without a clear answer returns the err
   Clear the reason as below and roll back. A takeover cannot be repeated from here.
 - Any other phase: the call was not part of a start. Repeat the same command.
 
+`start_timeout` means that a service was loaded, but its program did not run within the
+wait. Often a condition in its definition keeps the program from starting. The start ends
+in `held` with `start_failed`, and both relays were told to stop. Clear that condition
+and roll back.
+
 ### Leaving a hold
 
 | Reason | Reconcile |
@@ -320,7 +334,7 @@ A service call or a look at the processes without a clear answer returns the err
 | `send_setting` | The setting is missing or unreadable. Restore it with sending off |
 | `relay_marker`, `relay_binding`, `relay_state_present` | The relay directory is not the one that was taken over, or holds unknown state. Restore it |
 | `sending_on` | Sending was on right after a start or before a collection. Find the writer of the setting and block it first |
-| `start_failed` | A start, or a check after it, failed. Check both services and the setting |
+| `start_failed` | A start, or a check after it, failed. Check both services and the setting. After `start_timeout`, check the conditions under which the definition starts the program |
 
 The preview keeps showing the reason until then. Run the rollback again after
 reconciling. It is the only way out of a hold, and there is no override.

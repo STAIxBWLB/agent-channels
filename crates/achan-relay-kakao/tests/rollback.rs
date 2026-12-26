@@ -1714,7 +1714,7 @@ impl ServiceManager for Failing {
         self.inner.dir()
     }
 
-    fn identity(&self) -> Option<String> {
+    fn identity(&self) -> String {
         self.inner.identity()
     }
 

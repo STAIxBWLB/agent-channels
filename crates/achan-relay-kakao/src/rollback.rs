@@ -461,11 +461,9 @@ pub trait ServiceManager {
     fn unload(&mut self, role: Role) -> Result<()>;
     fn stop(&mut self, role: Role) -> Result<()>;
     fn start(&mut self, role: Role) -> Result<()>;
-    /// Which two services these are, if the manager can move more than one
-    /// pair.
-    fn identity(&self) -> Option<String> {
-        None
-    }
+    /// Which two services these are. Every later round has to name the same
+    /// ones, so a wrapper passes on the answer of the manager inside.
+    fn identity(&self) -> String;
 }
 
 /// What every manager checks before it starts a relay. `None` means that it
@@ -612,6 +610,11 @@ impl FakeManager {
 impl ServiceManager for FakeManager {
     fn dir(&self) -> &File {
         &self.root.dir
+    }
+
+    /// No digest, so it never names a bound pair.
+    fn identity(&self) -> String {
+        "rehearsal".into()
     }
 
     fn status(&self, role: Role) -> Result<Status> {
@@ -1203,11 +1206,8 @@ impl Gate {
             return Err(Error::Checkpoint);
         }
         // A rollback starts the old relay again, so the services stay the same
-        // in every later round too. Only the preview of a rehearsal, which
-        // changes nothing, may come without them.
-        let now = manager.identity();
-        let rehearsal = !change && now.is_none();
-        if journal.record.is_some() && !rehearsal && journal.services != now {
+        // in every later round too.
+        if journal.record.is_some() && journal.services != Some(manager.identity()) {
             return Err(Error::ServiceBinding);
         }
         Ok(Self {
@@ -2065,7 +2065,7 @@ fn takeover_checked(
             let (_, evidence) = gate.compare(Role::Achan, &seen)?;
             gate.raise(&evidence);
             gate.claim(&seen);
-            gate.journal.services = manager.identity();
+            gate.journal.services = Some(manager.identity());
             step("previewed")?;
         }
         Phase::TakingOver => {}

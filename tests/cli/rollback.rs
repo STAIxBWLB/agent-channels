@@ -330,12 +330,8 @@ esac
             );
             assert_eq!(found["blockers"], json!(["wrong_phase"]), "{action}");
             let found = run(action, &["--apply", "--json"], 1);
-            let applied = if action == "rollback" {
-                json!(false)
-            } else {
-                Value::Null
-            };
-            assert_eq!(found["applied"], applied, "{action}");
+            assert_eq!(found["applied"], false, "{action}");
+            assert!(found.get("next").is_none(), "{action}");
         }
 
         // The plan cannot be shown, so nothing follows it.

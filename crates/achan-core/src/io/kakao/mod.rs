@@ -834,7 +834,7 @@ mod tests {
                 state.days.insert(old.clone(), date.to_string());
             }
             state.checksum = compare::digest(&state);
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::linkless_tempdir();
             let file = dir.path().join("checkpoint");
             fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
             let mut restored = Progress::load(&file).unwrap();
@@ -849,7 +849,7 @@ mod tests {
 
     #[test]
     fn kakao_stage_rechecks_both_selections_under_lock_without_plaintext_scratch() {
-        let copy = tempfile::tempdir().unwrap();
+        let copy = crate::linkless_tempdir();
         let root = copy.path();
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/io/kakao");
         let record = "bus/messages/alpha/2026-01-10/114000-7e9b4bcb.json";
@@ -932,7 +932,7 @@ mod tests {
 
     #[test]
     fn kakao_interruption_publishes_index_before_cursor_and_resumes() {
-        let copy = tempfile::tempdir().unwrap();
+        let copy = crate::linkless_tempdir();
         let root = copy.path();
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         fs::copy(
