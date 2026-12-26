@@ -1,4 +1,6 @@
 //! The whole rehearsal on synthetic data. No process, service or device.
+//! `fake.rs` and `service.rs` include it once for each manager, which they
+//! name `Subject`, open with `manage`, and excuse from a case in `CANNOT`.
 use super::*;
 use std::{fs, os::unix::fs::symlink};
 
@@ -76,22 +78,27 @@ fn evidence(state: &Progress, claims: Option<&Value>, config: &Runtime) -> Evide
     Evidence::new(state, claims, config).unwrap()
 }
 
-struct Rehearsal {
+pub(super) struct Rehearsal {
     _dir: tempfile::TempDir,
-    root: PathBuf,
-    manager: FakeManager,
+    pub(super) root: PathBuf,
+    pub(super) manager: Subject,
 }
 
-fn get(path: &Path) -> Value {
+/// A case that this manager cannot be put into, with its reason in `CANNOT`.
+fn cannot(case: &str) -> bool {
+    CANNOT.iter().any(|(name, _)| *name == case)
+}
+
+pub(super) fn get(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-fn set(path: &Path, value: &Value) {
+pub(super) fn set(path: &Path, value: &Value) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, value.to_string()).unwrap();
 }
 
-fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(super) fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut all = BTreeMap::new();
     for entry in fs::read_dir(root).unwrap() {
         let path = entry.unwrap().path();
@@ -117,7 +124,7 @@ fn tree_without(root: &Path, skip: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 impl Rehearsal {
     /// The old relay owns the bus with sending on. It has filed one message.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         for path in ["legacy/held", "programs", "relay/local", "relay/bus"] {
@@ -169,7 +176,7 @@ impl Rehearsal {
                 "future":{"nested":["PRIVATE_FUTURE"]}
             }),
         );
-        let manager = FakeManager::open(&root).unwrap();
+        let manager = manage(&root).unwrap();
         Self {
             _dir: dir,
             root,
@@ -177,11 +184,11 @@ impl Rehearsal {
         }
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(super) fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
 
-    fn edit(&self, name: &str, pointer: &str, value: Value) {
+    pub(super) fn edit(&self, name: &str, pointer: &str, value: Value) {
         let path = self.path(name);
         let mut doc = get(&path);
         let (parent, key) = pointer.rsplit_once('/').unwrap();
@@ -190,24 +197,24 @@ impl Rehearsal {
     }
 
     /// A late, synchronized v1 request.
-    fn request(&self, id: &str) {
+    pub(super) fn request(&self, id: &str) {
         set(
             &self.path(PENDING).join(format!("{id}.json")),
             &json!({"schema":"kakao-send/v1","id":id,"text":"PRIVATE_TEXT"}),
         );
     }
 
-    fn preview(&self) -> Preview {
+    pub(super) fn preview(&self) -> Preview {
         preview(&self.root, &self.manager).unwrap()
     }
 
-    fn blocked(&self, reason: &str) {
+    pub(super) fn blocked(&self, reason: &str) {
         let found = self.preview();
         assert!(found.blockers.contains(&reason), "{reason}: {found:?}");
         assert!(!found.compatible);
     }
 
-    fn one_writer(&self) {
+    pub(super) fn one_writer(&self) {
         let running =
             [Role::Legacy, Role::Achan].map(|role| self.manager.status(role).unwrap().running);
         assert_ne!(running, [true, true]);
@@ -218,7 +225,7 @@ impl Rehearsal {
         }
     }
 
-    fn sending_off(&self) {
+    pub(super) fn sending_off(&self) {
         assert!(!Root::open(&self.root).unwrap().sending().unwrap());
         assert!(!self.manager.status(Role::Legacy).unwrap().sending);
     }
@@ -336,6 +343,9 @@ fn rollback_preview_and_takeover_refuse_every_unsafe_start() {
         ),
     ];
     for (file, pointer, value, reason) in cases {
+        if cannot(&format!("{file}{pointer}")) {
+            continue;
+        }
         let mut r = Rehearsal::new();
         r.edit(file, pointer, value);
         r.blocked(reason);
@@ -1193,7 +1203,7 @@ fn rollback_steps_are_serialized_and_stay_in_the_marked_root() {
         Some(Error::Isolation)
     );
     fs::remove_file(r.path(".achan-rehearsal")).unwrap();
-    assert_eq!(FakeManager::open(&r.root).err(), Some(Error::Marker));
+    assert_eq!(manage(&r.root).err(), Some(Error::Marker));
 }
 
 // The ownership gate, by class. Each case interrupts one step, changes the
@@ -1246,7 +1256,7 @@ impl Rehearsal {
             fs::write(path, bytes).unwrap();
         }
         assert_eq!(&tree(&self.root), saved);
-        self.manager = FakeManager::open(&self.root).unwrap();
+        self.manager = manage(&self.root).unwrap();
     }
 
     /// One more recorded minute with one more message.
@@ -1674,7 +1684,7 @@ fn gate_does_not_take_a_pause_or_a_heartbeat_for_new_evidence() {
 
 /// Fails at one point, once, as a manager would.
 struct Failing {
-    inner: FakeManager,
+    inner: Subject,
     at: &'static str,
     role: Role,
     started: bool,
@@ -1772,7 +1782,7 @@ fn gate_stops_both_and_holds_after_any_failed_start() {
             // Before the export, the old checkpoint is behind the record.
             fs::copy(r.path(CHECKPOINT), r.path("older.json")).unwrap();
             let mut manager = Failing {
-                inner: FakeManager::open(&r.root).unwrap(),
+                inner: manage(&r.root).unwrap(),
                 at,
                 role,
                 started: false,
@@ -1800,7 +1810,7 @@ fn gate_stops_both_and_holds_after_any_failed_start() {
 fn gate_forces_sending_off_even_when_a_stop_fails() {
     let mut r = Rehearsal::new();
     let mut manager = Failing {
-        inner: FakeManager::open(&r.root).unwrap(),
+        inner: manage(&r.root).unwrap(),
         at: "stop",
         role: Role::Legacy,
         started: false,
@@ -2187,7 +2197,7 @@ fn gate_refuses_a_journal_without_its_record() {
 fn gate_stops_an_owner_whose_directory_moved_while_it_started() {
     let (r, _) = Command::First.story();
     let mut manager = Failing {
-        inner: FakeManager::open(&r.root).unwrap(),
+        inner: manage(&r.root).unwrap(),
         at: "moved",
         role: Role::Achan,
         started: false,
@@ -2338,6 +2348,9 @@ fn every_blocker(command: Command, moments: &[(When, &str)]) {
     let start = tree(&r.root);
     for (when, step) in moments {
         for (blocker, reason) in BLOCKERS {
+            if cannot(blocker) || cannot(&format!("{blocker} of {owner:?}")) {
+                continue;
+            }
             let context = format!("{command:?} {when:?} {blocker}");
             r.rewind(&start);
             r.request("late");
@@ -2438,7 +2451,7 @@ fn gate_never_starts_an_owner_on_older_evidence() {
         let older = fs::read(r.path(file)).unwrap();
         let target = r.path(file);
         let mut manager = Failing {
-            inner: FakeManager::open(&r.root).unwrap(),
+            inner: manage(&r.root).unwrap(),
             at: "never",
             role: Role::Achan,
             started: false,
@@ -2500,7 +2513,7 @@ fn gate_reports_a_collection_it_could_not_record() {
         let again = Rehearsal {
             _dir: tempfile::tempdir().unwrap(),
             root: r.root.clone(),
-            manager: FakeManager::open(&r.root).unwrap(),
+            manager: manage(&r.root).unwrap(),
         };
         let result = collect_checked(&r.root, &mut r.manager, &mut |step| {
             if step == "ran" && lost {
@@ -3046,7 +3059,7 @@ fn gate_remembers_a_completion_that_is_gone_after_the_start() {
         let (r, _) = command.story();
         let done = r.path(DONE).join("maybe.json");
         let mut manager = Failing {
-            inner: FakeManager::open(&r.root).unwrap(),
+            inner: manage(&r.root).unwrap(),
             at: "undone",
             role,
             started: false,
@@ -3173,7 +3186,7 @@ fn gate_saves_a_hold_before_it_stops_a_started_owner() {
         let (r, _) = command.story();
         // Its stop checks the journal.
         let mut manager = Failing {
-            inner: FakeManager::open(&r.root).unwrap(),
+            inner: manage(&r.root).unwrap(),
             at: "saved",
             role,
             started: false,
@@ -3495,7 +3508,7 @@ fn gate_holds_for_another_pinned_batch_at_the_same_counters() {
             let other = Rehearsal {
                 _dir: tempfile::tempdir().unwrap(),
                 root: r.root.clone(),
-                manager: FakeManager::open(&r.root).unwrap(),
+                manager: manage(&r.root).unwrap(),
             };
             let saved = fs::read(r.path(PROGRESS)).unwrap();
             if !during {
@@ -4392,7 +4405,7 @@ fn gate_compares_the_opened_directories_with_the_path() {
     let (mut r, _) = Command::Collect.story();
     halt(&mut r.manager, Role::Achan).unwrap();
     swap(&r);
-    let mut manager = FakeManager::open(&r.root).unwrap();
+    let mut manager = manage(&r.root).unwrap();
     back(&r);
     assert_eq!(manager.start(Role::Achan).err(), refused);
     assert!(r.manager.status(Role::Achan).unwrap().quiet());

@@ -142,10 +142,211 @@ mod preview {
 
         fs::remove_file(root.join(".achan-rehearsal")).unwrap();
         assert_eq!(reply(&root, 1)["error"], "marker");
-        // Changing ownership is a library rehearsal, never a command.
+        // Neither the services nor their tool has a default.
         for action in ["takeover", "rollback", "collect"] {
             ask(&root, &[action], 2);
+            ask(&root, &[action, "--apply", "--binding=/binding.json"], 2);
+            let args = [action, "--binding=/binding.json", "--tool=tool", "--json"];
+            let found: Value = serde_json::from_str(&ask(&root, &args, 1)).unwrap();
+            assert_eq!(found["error"], "service_tool");
         }
+    }
+
+    #[test]
+    #[ignore = "the program that the next test starts as a relay"]
+    fn synthetic_relay() {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    /// A service tool of a few lines. It starts and ends a copy of this test
+    /// program under its own directory, and nothing else.
+    struct Tool(PathBuf, TempDir);
+
+    const TOOL: &str = r#"#!/bin/sh
+cd "${0%/*}" || exit 1
+echo "$*" >> log
+case $1 in bootstrap) name=$(/bin/cat "$3");; *) name=${2##*/};; esac
+case $1 in
+  print) test -e "$name.pid" || exit 113;;
+  bootstrap) "./$name" --ignored synthetic_relay >/dev/null 2>&1 & echo $! > "$name.pid";;
+  bootout) kill "$(/bin/cat "$name.pid")" && /bin/rm "$name.pid";;
+esac
+"#;
+
+    impl Tool {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().canonicalize().unwrap();
+            let program = std::env::current_exe().unwrap();
+            let digest = |path: &Path| format!("{:x}", Sha256::digest(fs::read(path).unwrap()));
+            let mut binding = json!({"schema":"achan-service-binding/v1"});
+            for role in ["legacy", "achan"] {
+                let name = format!("synthetic.{role}");
+                let file = |suffix: &str| dir.join(format!("{name}{suffix}"));
+                fs::copy(&program, file("")).unwrap();
+                fs::write(file(".definition"), &name).unwrap();
+                fs::write(file(".driver"), format!("driver {role}")).unwrap();
+                binding[role] = json!({"service":name});
+                for (key, suffix) in [
+                    ("program", ""),
+                    ("definition", ".definition"),
+                    ("driver", ".driver"),
+                ] {
+                    binding[role][key] = json!(file(suffix));
+                    binding[role][format!("{key}_sha256")] = json!(digest(&file(suffix)));
+                }
+            }
+            fs::write(dir.join("binding.json"), binding.to_string()).unwrap();
+            fs::write(dir.join("tool"), TOOL).unwrap();
+            fs::set_permissions(dir.join("tool"), fs::Permissions::from_mode(0o700)).unwrap();
+            let tool = Self(dir, tmp);
+            let old = tool.0.join("synthetic.legacy.definition");
+            tool.call(&["bootstrap", "gui/0", old.to_str().unwrap()]);
+            tool.changes();
+            tool
+        }
+
+        fn call(&self, args: &[&str]) {
+            let done = Command::new(self.0.join("tool")).args(args).status();
+            assert!(done.unwrap().success());
+        }
+
+        fn args(&self, action: &str, more: &[&str]) -> Vec<String> {
+            let file = |name: &str| self.0.join(name).display().to_string();
+            let own = [
+                action.to_owned(),
+                format!("--binding={}", file("binding.json")),
+                format!("--tool={}", file("tool")),
+            ];
+            own.into_iter()
+                .chain(more.iter().map(|arg| (*arg).to_owned()))
+                .collect()
+        }
+
+        /// Every call since the last time that was not a look.
+        fn changes(&self) -> Vec<String> {
+            let log = fs::read_to_string(self.0.join("log")).unwrap_or_default();
+            fs::write(self.0.join("log"), "").unwrap();
+            let changes = log.lines().filter(|line| !line.starts_with("print "));
+            changes.map(str::to_owned).collect()
+        }
+
+        fn running(&self) -> [bool; 2] {
+            ["legacy", "achan"].map(|role| self.0.join(format!("synthetic.{role}.pid")).exists())
+        }
+    }
+
+    impl Drop for Tool {
+        fn drop(&mut self) {
+            for (role, running) in ["legacy", "achan"].into_iter().zip(self.running()) {
+                if running {
+                    let target = format!("gui/0/synthetic.{role}");
+                    let _ = Command::new(self.0.join("tool"))
+                        .args(["bootout", &target])
+                        .status();
+                }
+            }
+        }
+    }
+
+    /// The printed calls without the tool's own path.
+    fn planned(plan: &Value, tool: &Tool) -> Vec<String> {
+        let calls = plan.as_array().unwrap().iter().map(|call| {
+            let mut call = call
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap());
+            assert_eq!(call.next().map(Path::new), Some(&*tool.0.join("tool")));
+            call.collect::<Vec<_>>().join(" ")
+        });
+        calls.collect()
+    }
+
+    #[test]
+    fn rollback_commands_show_every_change_and_make_none_without_apply() {
+        let (_tmp, root) = rehearsal();
+        let tool = Tool::new();
+        let command = |action: &str, more: &[&str]| {
+            let mut command = achan(&root);
+            command
+                .env_clear()
+                .arg("--workspace")
+                .arg(&root)
+                .args(["relay", "kakao"])
+                .args(tool.args(action, more));
+            command
+        };
+        let run = |action: &str, more: &[&str], code: i32| -> Vec<Value> {
+            let text = check(command(action, more).output().unwrap(), code);
+            let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
+            lines.collect()
+        };
+
+        let before = snapshot(&root);
+        let found = run("takeover", &["--json"], 0);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (&found[0]["ok"], &found[0]["applied"]),
+            (&json!(true), &json!(false))
+        );
+        assert_eq!(found[0]["phase"], "legacy");
+        let mut plan = planned(&found[0]["plan"]["calls"], &tool);
+        assert_eq!(plan.len(), 6);
+        assert_eq!(
+            planned(&found[0]["plan"]["calls_on_hold"], &tool),
+            plan[..4]
+        );
+        assert!(check(command("takeover", &[]).output().unwrap(), 0).contains("bootstrap"));
+
+        // The plan cannot be shown, so nothing follows it.
+        for more in [&["--apply"][..], &["--apply", "--json"]] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let out = command("takeover", more).stdout(writer).output().unwrap();
+            assert!(!out.status.success());
+        }
+        assert_eq!(tool.changes(), [""; 0]);
+        assert_eq!(tool.running(), [true, false]);
+        assert_eq!(snapshot(&root), before);
+
+        let found = run("takeover", &["--apply", "--json"], 0);
+        assert_eq!(found.len(), 2);
+        assert_eq!(planned(&found[0]["plan"]["calls"], &tool), plan);
+        assert_eq!(
+            (&found[1]["ok"], &found[1]["applied"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(found[1]["phase"], "active");
+        // The new relay was not loaded, so it was not removed.
+        plan.remove(1);
+        assert_eq!(tool.changes(), plan);
+        assert_eq!(tool.running(), [false, true]);
+
+        let found = run("collect", &["--apply", "--json"], 0);
+        assert_eq!(found[0]["plan"]["calls"], json!([]));
+        assert_eq!(found[1]["ok"], true);
+        assert_eq!(tool.changes(), [""; 0]);
+
+        let text = check(command("rollback", &["--apply"]).output().unwrap(), 0);
+        let (plan, result) = text.split_once("rolled_back").unwrap();
+        assert!(plan.contains("bootstrap") && !result.contains("bootstrap"));
+        assert_eq!(tool.running(), [true, false]);
+        assert_eq!(tool.changes().len(), 5);
+
+        // A changed program is refused before anything stops.
+        fs::write(tool.0.join("synthetic.achan"), "changed").unwrap();
+        let found = run("takeover", &["--apply", "--json"], 1);
+        assert_eq!(found[1]["ok"], false);
+        assert!(
+            found[1]["next"]
+                .as_str()
+                .unwrap()
+                .contains("without --apply")
+        );
+        assert_eq!(tool.changes(), [""; 0]);
+        assert_eq!(tool.running(), [true, false]);
     }
 
     #[test]

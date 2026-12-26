@@ -17,6 +17,12 @@ use std::{fs::File, path::PathBuf};
 mod export;
 pub use export::{Export, export};
 
+#[path = "service.rs"]
+mod service;
+#[cfg(target_os = "macos")]
+pub use service::host::Host;
+pub use service::{BoundManager, Machine, Process};
+
 const MARKER: &[u8] = b"achan-rehearsal/v1\n";
 const JOURNAL: &str = "takeover.json";
 const CONFIG: &str = "legacy/config.json";
@@ -444,8 +450,9 @@ impl Status {
     }
 }
 
-/// The rehearsal has one implementation, FakeManager. A manager for a real
-/// machine needs its own approval and is not part of this crate.
+/// FakeManager rehearses in one file and starts nothing. BoundManager reaches
+/// two named services through a tool that its caller passes in. Both start a
+/// relay only after `admit`.
 pub trait ServiceManager {
     /// The one opened rehearsal this manager may touch. A rename or another
     /// path cannot exchange it.
@@ -454,6 +461,48 @@ pub trait ServiceManager {
     fn unload(&mut self, role: Role) -> Result<()>;
     fn stop(&mut self, role: Role) -> Result<()>;
     fn start(&mut self, role: Role) -> Result<()>;
+}
+
+/// What every manager checks before it starts a relay. `None` means that it
+/// runs already, otherwise the answer is whether the old relay may send.
+fn admit(manager: &impl ServiceManager, root: &Root, role: Role) -> Result<Option<bool>> {
+    if !manager.status(role.other())?.quiet() {
+        return Err(Error::Incumbent);
+    }
+    let status = manager.status(role)?;
+    if !status.trusted {
+        return Err(Error::Untrusted);
+    }
+    if status.always_respawns {
+        return Err(Error::Incumbent);
+    }
+    if status.running {
+        return Ok(None);
+    }
+    if role == Role::Legacy {
+        let sending = root.sending()?;
+        root.store(RUNNING, &json!({}))?;
+        return Ok(Some(sending));
+    }
+    // Exclusive startup: both directory locks, the exact binding and an
+    // imported state that is still paused.
+    let session = Session::acquire(&root.relay_path())?;
+    session.owns(&root.relay)?;
+    let (_, state) = session.opened()?.load()?;
+    session.verify_binding()?;
+    if !state.claims.paused {
+        return Err(Error::Blocked);
+    }
+    Ok(Some(false))
+}
+
+/// The old relay has ended, so its presence keeps nobody out any more.
+fn departed(root: &Root) -> Result<()> {
+    if root.read(RUNNING)?.is_none() {
+        return Ok(());
+    }
+    let local = root.folder(LOCAL, false)?.ok_or(Error::Isolation)?;
+    discard(&local, "incumbent.running")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -601,45 +650,15 @@ impl ServiceManager for FakeManager {
         }
         let stopped = !service.running;
         self.root.store(SERVICES, &services)?;
-        if role == Role::Legacy && stopped && self.root.read(RUNNING)?.is_some() {
-            let local = self.root.folder("relay/local", false)?;
-            discard(&local.ok_or(Error::Isolation)?, "incumbent.running")?;
+        if role == Role::Legacy && stopped {
+            departed(&self.root)?;
         }
         Ok(())
     }
 
     fn start(&mut self, role: Role) -> Result<()> {
-        if !self.status(role.other())?.quiet() {
-            return Err(Error::Incumbent);
-        }
-        let status = self.status(role)?;
-        if !status.trusted {
-            return Err(Error::Untrusted);
-        }
-        if status.always_respawns {
-            return Err(Error::Incumbent);
-        }
-        if status.running {
+        let Some(sending) = admit(self, &self.root, role)? else {
             return Ok(());
-        }
-        let sending = match role {
-            Role::Legacy => {
-                let sending = self.root.sending()?;
-                self.root.store(RUNNING, &json!({}))?;
-                sending
-            }
-            Role::Achan => {
-                // Exclusive startup: both directory locks, the exact binding
-                // and an imported state that is still paused.
-                let session = Session::acquire(&self.root.relay_path())?;
-                session.owns(&self.root.relay)?;
-                let (_, state) = session.opened()?.load()?;
-                session.verify_binding()?;
-                if !state.claims.paused {
-                    return Err(Error::Blocked);
-                }
-                false
-            }
         };
         let mut services = Services::load(&self.root)?;
         let service = services.role(role);
@@ -2163,5 +2182,9 @@ fn rollback_checked(
 }
 
 #[cfg(test)]
-#[path = "../tests/rollback.rs"]
-mod tests;
+#[path = "../tests/fake.rs"]
+mod fake;
+
+#[cfg(test)]
+#[path = "../tests/service.rs"]
+mod bound;

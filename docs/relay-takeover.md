@@ -4,10 +4,13 @@ Status: rehearsed offline on synthetic data only. **Every live stage below is
 unverified.** Nothing here authorizes a live step. A missing live result stays
 unverified and is never inferred from an offline result.
 
-The rehearsal is a library with a fake service manager. It starts no process and
-cannot reach a real service manager. Two commands exist: the read-only preview, and
-the export, which reads a private copy and creates one new checkpoint file.
-A manager for a real machine does not exist and needs its own approval.
+The rehearsal is a library with a fake service manager. The preview is read-only, and
+the export reads a private copy and creates one new checkpoint file. Neither can reach
+a service.
+
+`takeover`, `collect` and `rollback` can. They need the service tool's path and a
+binding of the two services, and have a default for neither. Without `--apply` they
+only show the plan. They were tested with a fake tool and never against a real service.
 
 ## Rules at every stage
 
@@ -36,6 +39,71 @@ Owners are roles. Assign a person to each before starting, and record it private
 | 5. Retirement | **Unverified** | System owner | Written acceptance after an agreed period with stages 3 and 4 verified, and a tested rollback | Any open hold, uncertain send or unverified stage | Keep the old relay, its definition and its checkpoint restorable |
 
 Each stage needs its own approval. Finishing one does not start the next.
+
+### Commands of each stage
+
+The commands below are for the operator, with the approval of that stage. None was run
+on a real service. `<...>` marks a private value that is recorded outside this repository.
+In these commands `$dir` is the absolute path of the takeover directory and `$old` the
+service name of the old relay.
+
+```sh
+# Both services, for the plan and for the change
+set -- --binding "<binding.json>" --tool /bin/launchctl
+```
+
+| Stage | Commands | Evidence to record | Stop if |
+| --- | --- | --- | --- |
+| 1 | `codesign --verify --strict <file>` for each program and helper, `shasum -a 256 <file>` for all six bound files, and `/bin/launchctl print "gui/$(id -u)/$old"` | Exit codes and digests. The old relay is loaded and the new one is not (exit 113) | A code or digest differs, or a permission would have to change |
+| 2 | `achan io read` or `collect` with `--bound`, in a marked copy. See the README | Counts and the comparison with the old tool. Its cursor before and after | The account is wrong, a cursor moved or something was written |
+| 3, before | `achan relay kakao export ...` as below, then `achan --workspace "$dir" relay kakao takeover "$@"` | The export's counts, the plan, `phase: legacy` and no blockers | Any blocker, or a call in the plan that names anything but the two services |
+| 3, change | `achan --workspace "$dir" relay kakao takeover "$@" --apply` | `phase: active`, exit code 0. The old service prints 113 | Any other phase or code. Go to the rollback |
+| 3, collect | `achan --workspace "$dir" relay kakao collect "$@" --apply` | Counts, and one record for each new message | A lost or repeated record, or an error. Go to the rollback |
+| 3, rollback | `achan --workspace "$dir" relay kakao rollback "$@"`, then the same with `--apply` | `phase: rolled_back`, exit code 0. The new service prints 113 | `phase: held`. See [Leaving a hold](#leaving-a-hold) |
+| 4 | None. No command of this build sends through a live relay | | Always, until such a command exists and has its own approval |
+| 5 | None. A takeover already disabled the old service. Keep its files | Written acceptance | Any stage above is unverified |
+
+**Stage 3 cannot begin with this build**, for three reasons that no command above removes:
+
+- The new relay has no live reader. It only replays recordings.
+- The gate turns sending off in `legacy/config.json` of the takeover directory. The old
+  relay reads its own settings file. Until both are the same file, the gate has no proof
+  that the old relay's sending is off.
+- A rollback writes the checkpoint of the takeover directory, not the old relay's own files.
+
+### The service binding
+
+```json
+{
+  "schema": "achan-service-binding/v1",
+  "legacy": {
+    "service": "synthetic.legacy",
+    "definition": "/absolute/legacy.plist", "definition_sha256": "<64 hex digits>",
+    "program": "/absolute/legacy", "program_sha256": "<64 hex digits>",
+    "driver": "/absolute/legacy-driver", "driver_sha256": "<64 hex digits>"
+  },
+  "achan": { "service": "synthetic.achan", "...": "the same six fields" }
+}
+```
+
+- The names and all six paths differ. A path is absolute and free of links. An unknown
+  field, a missing one or a digest in another form refuses the whole file.
+- `program` and `driver` are the executables that the system shows for the running
+  processes. For a script that is its interpreter, so bind a native program.
+- Every check reads the six files again. One changed byte blocks as `untrusted_program`.
+- The domain is always the login session of the user who runs the command. Root is refused.
+
+What the commands do to a service:
+
+- The plan lists every call that can change one, as exact arguments, in order. `print`
+  only looks and is left out. A service that is not loaded is not removed, so that call
+  may be missing in the end. With `--apply` the plan comes first, and if it cannot be
+  written, nothing is changed.
+- A hold stops both services, also during a collection. Those calls are listed too.
+- Stopping disables the service first, so that it does not come back with the next login.
+  No process is sent a signal. One that does not end within ten seconds stops the change.
+- Only exit codes are read. A code with no known meaning, a call without an answer in ten
+  seconds and an unreadable file or process are errors, never a "no".
 
 ## The ownership gate
 
@@ -182,6 +250,16 @@ still returns that error.
 The preview keeps showing the reason until then. Run the rollback again after
 reconciling. It is the only way out of a hold, and there is no override.
 
+`rollback` enables the old service again before it starts it. A disabled service stays
+disabled when a command is interrupted, also after a restart of the machine. If achan
+itself cannot run anymore, the operator can bring the old relay back by hand, after
+checking that sending is off in its own settings. This is unverified too:
+
+```sh
+/bin/launchctl enable "gui/$(id -u)/$old"
+/bin/launchctl bootstrap "gui/$(id -u)" "<legacy definition>"
+```
+
 ## Preview blockers
 
 Without `--workspace` the preview reads the physical current directory. Any other
@@ -265,6 +343,7 @@ export does not make stage 3 possible by itself.
 
 ```sh
 cargo test --locked --offline -p achan-relay-kakao rollback -- --test-threads=2
+cargo test --locked --offline -p achan-relay-kakao service -- --test-threads=2
 cargo test --locked --offline -p achan-relay-kakao export -- --test-threads=2
 cargo test --locked --offline -p achan-cli --test cli rollback:: -- --test-threads=2
 # macOS only
@@ -290,8 +369,16 @@ The release smoke test runs it on the packaged bytes.
 - The old relay's checkpoint is a synthetic format, `achan-relay-checkpoint/v1`. The
   export maps the old relay's files to it. It was tested on invented files only. An
   export of real state must be compared with its copy before stage 3.
-- The fake manager models loading, respawn, a busy driver and startup settings. It
-  does not show how a real service manager behaves.
+- The fake manager and the fake tool model loading, respawn, a busy driver and startup
+  settings. They do not show how a real service manager behaves.
+- A policy that restarts a program cannot be read from an exit code. The bound manager
+  reports `respawn` only for a program that runs without its service. Check the
+  definition by hand.
+- The bound manager knows that the old relay cannot send only for the one process that a
+  rollback started with sending off. If the service restarts that process, it counts as
+  sending, and the next check blocks as `sending_on`. A rollback starts it again.
+- `collect` runs the new relay's recording itself. Beside a real relay that holds its own
+  locks it returns `busy`.
 - Between the last check and the old relay's start, another program could turn
   sending on. The check after startup finds that and stops the relay, but cannot
   undo a send made in between. Moving requests to the hold first keeps that window
