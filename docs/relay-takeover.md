@@ -221,6 +221,7 @@ The output has only counts and blocker names. A blocked export writes nothing.
 | --- | --- |
 | `file_pending`, `resume_pending`, `send_in_flight`, `cycle_unfinished` | Let the old relay finish its work, then copy again. Do not edit the copy |
 | `cycle_missing` | The old relay has not finished a cycle. Wait for one, then copy again |
+| `cycle_manual` | With a number of seconds between cycles, only a scheduled cycle shows when the next one is due. The last one was started by hand. Wait for a scheduled cycle, then copy again |
 | `file_saving_on` | The old relay keeps no record of confirmed files that can be carried over. Decide on file saving in the old relay first. File claims are never made up |
 | `room_renamed` | The history belongs to a room with another name. Settle the rename in the old relay |
 | `room_difference`, `room_missing`, `room_unlisted`, `room_ambiguous`, `schedule_difference` | Align the new relay's rooms and schedule with the old relay |
@@ -240,6 +241,9 @@ What the export leaves out, or cannot know:
   next day on, such a message is filed.
 - The old relay's retry list is not copied, only counted. Of a failing room, the count
   and the last cycle are kept, but not the nights or the escalation.
+- With a number of seconds between cycles, the wait starts at the end of the last
+  scheduled cycle. The old relay runs earlier after a restart or to repeat a failed cycle.
+  No file tells that, so the new relay may start up to one such wait later.
 - The counts of messages and content differences start at zero.
 - A finished request without a confirmed send becomes `unconfirmed`
   (`sends_unconfirmed`). It is never sent again. A finished request that is not a

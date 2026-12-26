@@ -186,14 +186,20 @@ struct Cycles {
     last_ended: Option<Ended>,
 }
 
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Scheduled,
+    Manual,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ended {
     finished_at: String,
     #[serde(rename = "cycle_id")]
     _id: IgnoredAny,
-    #[serde(rename = "kind")]
-    _kind: IgnoredAny,
+    kind: Kind,
     #[serde(rename = "outcome")]
     _outcome: IgnoredAny,
     #[serde(rename = "started_at")]
@@ -347,7 +353,12 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
         blockers.when(c.schema != "kakao-cycle/v1", "cycle_unreadable");
         c.schema == "kakao-cycle/v1"
     });
-    let finished = cycles.and_then(|c| c.last_ended).map(|c| c.finished_at);
+    let ended = cycles.and_then(|c| c.last_ended);
+    // The incumbent keeps its interval's start in memory only, and a manual
+    // cycle does not move it. So no file tells when the next cycle is due.
+    let manual = ended.as_ref().is_some_and(|c| c.kind == Kind::Manual);
+    blockers.when(slot.is_none() && manual, "cycle_manual");
+    let finished = ended.map(|c| c.finished_at);
     let at = finished
         .as_deref()
         .and_then(|s| crate::bus::timestamp(s).ok())
@@ -469,7 +480,7 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
 
     let ms = |at: i64| u64::try_from(at).map_err(|_| Error::Clock);
     let daily = daily.map(|t| ms(t.timestamp_millis())).transpose()?;
-    // The incumbent counts an interval from the end of a cycle.
+    // The incumbent counts an interval from the end of a scheduled cycle.
     let last = ms(at.timestamp_millis())?;
     let interval = slot.is_none().then_some(last);
     let mut extra = Map::new();

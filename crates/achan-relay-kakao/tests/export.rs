@@ -150,6 +150,21 @@ fn export_carries_a_matching_interval() {
             s.blocked(&["schedule_difference"]);
         }
     }
+    // Only a scheduled cycle starts an interval. A daily schedule does not
+    // need one, and a kind that is not known is damage.
+    let ended = |kind: &str| {
+        let mut record = cycle("2026-01-10T11:45:01+09:00");
+        record["last_ended"]["kind"] = json!(kind);
+        set(&s.r.path(CYCLE), &record);
+    };
+    for (kind, reason) in [
+        ("manual", vec!["cycle_manual"]),
+        ("other", vec!["cycle_missing", "cycle_unreadable"]),
+    ] {
+        ended(kind);
+        s.blocked(&reason);
+    }
+    ended("scheduled");
     // A failing room carries its cycle as nanoseconds, not as a date.
     let failing = |cycle: &str| {
         let rooms = json!({"rooms":{"alpha":{"count":2,"cycle":cycle}}});
