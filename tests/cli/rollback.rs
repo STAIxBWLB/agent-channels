@@ -193,7 +193,7 @@ mod preview {
         // `ask` proves that a refusal changes nothing and names nothing private.
         let refused = |out: &str, more: &[&str]| {
             let args = args(out);
-            let args: Vec<_> = args.iter().map(String::as_str).chain(more.iter().copied());
+            let args = args.iter().map(String::as_str).chain(more.iter().copied());
             ask(&root, &args.collect::<Vec<_>>(), 1)
         };
         let error = |out: &str| -> Value {
