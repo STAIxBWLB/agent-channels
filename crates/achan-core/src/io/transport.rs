@@ -11,14 +11,19 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 pub const PROTOCOL: &str = "achan-transport/v1";
 const LIMIT: u64 = 1024 * 1024;
 const TELEGRAM_HELPER: &str = "telegram-helper/v1";
+// An adapter that starts a real provider command. Read and import only.
+const PROVIDER_COMMAND: &str = "provider-command";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -52,7 +57,7 @@ struct Binding {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Runtime {
-    // Only "fixture" exists. A live kind needs its own acceptance first.
+    // "fixture" or "provider-command". A live write needs its own kind.
     kind: String,
     os: String,
     arch: String,
@@ -67,14 +72,13 @@ impl Binding {
             .and_then(|p| p.resolve(&self.operation))
             .is_some_and(|op| {
                 op.name == self.operation
-                    && matches!(
-                        op.effect,
-                        Effect::Read
-                            | Effect::Import
-                            | Effect::Write
-                            | Effect::Send
-                            | Effect::Notify
-                    )
+                    && match op.effect {
+                        Effect::Read | Effect::Import => true,
+                        Effect::Write | Effect::Send | Effect::Notify => {
+                            self.runtime.kind != PROVIDER_COMMAND
+                        }
+                        _ => false,
+                    }
             })
     }
 }
@@ -83,11 +87,28 @@ impl Runtime {
     fn supported(&self, provider: Provider) -> bool {
         let helper = (provider == Provider::Telegram).then_some(TELEGRAM_HELPER);
         cfg!(unix)
-            && self.kind == "fixture"
+            && matches!(self.kind.as_str(), "fixture" | PROVIDER_COMMAND)
             && self.os == env::consts::OS
             && self.arch == env::consts::ARCH
             && self.protocol == PROTOCOL
             && self.helper.as_deref() == helper
+    }
+
+    /// The time allowed for one page and the complete environment.
+    fn limits(&self) -> Result<(Duration, Vec<(&'static str, OsString)>)> {
+        if self.kind != PROVIDER_COMMAND {
+            return Ok((Duration::from_secs(5), Vec::new()));
+        }
+        // The provider command finds its own credentials below HOME.
+        let home = env::var_os("HOME")
+            .filter(|home| Path::new(home).is_absolute())
+            .ok_or(Refusal::Runtime)?;
+        let env = vec![
+            ("HOME", home),
+            ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+            ("LC_ALL", "C".into()),
+        ];
+        Ok((Duration::from_secs(30), env))
     }
 }
 
@@ -97,6 +118,8 @@ impl Runtime {
 pub struct Program {
     dir: tempfile::TempDir,
     identity: String,
+    timeout: Duration,
+    env: Vec<(&'static str, OsString)>,
 }
 
 impl Program {
@@ -107,6 +130,15 @@ impl Program {
 
     pub fn path(&self) -> PathBuf {
         self.dir.path().join("transport")
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Everything the program may see of the caller's environment.
+    pub fn env(&self) -> &[(&'static str, OsString)] {
+        &self.env
     }
 }
 
@@ -120,8 +152,7 @@ fn present(path: &Path) -> Result<()> {
 }
 
 // Process launch can hand a file the system refuses to start to /bin/sh.
-// Fixtures are therefore plain sh scripts, checked by their whole first line.
-// A live kind needs its own launch path.
+// Every kind is therefore a plain sh script, checked by its whole first line.
 const HEADER: &[u8] = b"#!/bin/sh\n";
 
 /// Resolve the only enabled binding for this exact provider, account and
@@ -165,12 +196,17 @@ pub fn resolve(root: &Path, provider: &str, account: &str, operation: &str) -> R
     if !bytes.starts_with(HEADER) {
         return Err(Refusal::Runtime);
     }
-    snapshot(&bytes, compare::digest(binding))
+    snapshot(&bytes, binding)
 }
 
-fn snapshot(bytes: &[u8], identity: String) -> Result<Program> {
-    let dir = tempfile::tempdir().map_err(|_| Refusal::Unsafe)?;
-    let program = Program { dir, identity };
+fn snapshot(bytes: &[u8], binding: &Binding) -> Result<Program> {
+    let (timeout, env) = binding.runtime.limits()?;
+    let program = Program {
+        dir: tempfile::tempdir().map_err(|_| Refusal::Unsafe)?,
+        identity: compare::digest(binding),
+        timeout,
+        env,
+    };
     fs::write(program.path(), bytes).map_err(|_| Refusal::Unsafe)?;
     #[cfg(unix)]
     {

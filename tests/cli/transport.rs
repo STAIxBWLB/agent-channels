@@ -146,6 +146,103 @@ fn every_read_and_import_family_runs_only_through_its_bound_program() {
     }
 }
 
+/// The variables a shell adds by itself say nothing about the launch.
+fn environment(f: &Fixture) -> BTreeSet<String> {
+    let env = fs::read_to_string(f.logged("env")).unwrap();
+    env.lines()
+        .filter(|line| {
+            !["PWD=", "OLDPWD=", "SHLVL=", "_="]
+                .iter()
+                .any(|own| line.starts_with(own))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_provider_command_reads_with_only_a_home_and_a_system_path() {
+    let f = Fixture::new(&case("drive.download"));
+    run(f.root(), &f.args(), 0);
+    assert_eq!(environment(&f), BTreeSet::new());
+    let fixture = fs::read(f.logged("request")).unwrap();
+
+    // The adapter names a stand-in for the provider command by its path.
+    let f = Fixture::new(&case("drive.download"));
+    let provider = f.logged("provider");
+    let body = format!(
+        "#!/bin/sh\nexec /bin/cat '{}'\n",
+        f.logged("page").display()
+    );
+    fs::write(&provider, body).unwrap();
+    fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+    // Longer than a fixture may take.
+    f.program(&format!("/bin/sleep 6\nexec '{}'", provider.display()));
+    let mut row = f.row();
+    row["runtime"]["kind"] = json!("provider-command");
+    f.bind(&[row]);
+    let before = snapshot(f.root());
+    let read = |home: Option<&str>, code| {
+        let mut command = command(f.root(), &f.args());
+        match home {
+            Some(home) => command.env("HOME", home),
+            None => command.env_remove("HOME"),
+        };
+        report(
+            command.env("PRIVATE_TOKEN", "secret").output().unwrap(),
+            code,
+        )
+    };
+    for home in [None, Some(""), Some("relative")] {
+        let result = read(home, 1);
+        assert_eq!(result["error"], "unsupported_runtime", "{home:?}");
+        assert_eq!(result["launches"], 0);
+    }
+    assert_eq!((f.launches(), snapshot(f.root())), (0, before));
+    let result = read(Some("/fixture/home"), 0);
+    assert_eq!((result["launches"].clone(), f.launches()), (json!(1), 1));
+    let expected = [
+        "HOME=/fixture/home",
+        "LC_ALL=C",
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+    ];
+    assert_eq!(environment(&f), expected.map(str::to_owned).into());
+    assert_eq!(fs::read(f.logged("request")).unwrap(), fixture);
+    // A read takes nothing in.
+    assert!(!f.root().join("inbox/_state/index.jsonl").exists());
+    assert!(!f.root().join("inbox/items/pending").exists());
+}
+
+#[test]
+fn a_provider_command_is_never_bound_to_a_mutation() {
+    let f = Fixture::new(&case("drive.download"));
+    let mut read = f.row();
+    read["runtime"]["kind"] = json!("provider-command");
+    for operation in ["drive.upload", "gmail.send", "tasks.write"] {
+        let mut write = read.clone();
+        write["operation"] = json!(operation);
+        for enabled in [true, false] {
+            write["enabled"] = json!(enabled);
+            f.bind(&[read.clone(), write.clone()]);
+            f.refused(&f.args(), "invalid");
+        }
+        // The same row is allowed for a fixture.
+        write["runtime"]["kind"] = json!("fixture");
+        f.bind(&[read.clone(), write]);
+        assert_eq!(run(f.root(), &f.args(), 0)["launches"], 1);
+    }
+    for (pointer, value, reason) in [
+        ("/sha256", json!("0".repeat(64)), "program_digest"),
+        ("/program", json!("../fixture"), "unsafe"),
+        ("/runtime/os", json!("other"), "unsupported_runtime"),
+        ("/operation", json!("drive.search"), "unbound"),
+    ] {
+        let mut row = read.clone();
+        *row.pointer_mut(pointer).unwrap() = value;
+        f.bind(&[row]);
+        f.refused(&f.args(), reason);
+    }
+}
+
 #[test]
 fn a_binding_alone_never_launches_without_the_flag_or_a_grant() {
     let f = Fixture::new(&case("drive.download"));
