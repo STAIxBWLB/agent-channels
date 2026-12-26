@@ -50,7 +50,7 @@ run "0 1" doctor --json
 run 1 doctor --provider gws --json
 run 1 collect all --json
 # The macOS relay role is an opt-in build. A package must not contain it.
-for action in status run preview; do
+for action in status run preview export takeover collect rollback; do
   run 2 relay kakao "$action" --json
 done
 state > "$base/after"

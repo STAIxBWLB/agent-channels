@@ -160,7 +160,10 @@ mod preview {
 
     /// A service tool of a few lines. It starts and ends a copy of this test
     /// program under its own directory, and nothing else.
-    struct Tool(PathBuf, TempDir);
+    struct Tool {
+        dir: PathBuf,
+        _tmp: TempDir,
+    }
 
     const TOOL: &str = r#"#!/bin/sh
 cd "${0%/*}" || exit 1
@@ -200,20 +203,20 @@ esac
             fs::write(dir.join("binding.json"), binding.to_string()).unwrap();
             fs::write(dir.join("tool"), TOOL).unwrap();
             fs::set_permissions(dir.join("tool"), fs::Permissions::from_mode(0o700)).unwrap();
-            let tool = Self(dir, tmp);
-            let old = tool.0.join("synthetic.legacy.definition");
+            let tool = Self { dir, _tmp: tmp };
+            let old = tool.dir.join("synthetic.legacy.definition");
             tool.call(&["bootstrap", "gui/0", old.to_str().unwrap()]);
             tool.changes();
             tool
         }
 
         fn call(&self, args: &[&str]) {
-            let done = Command::new(self.0.join("tool")).args(args).status();
+            let done = Command::new(self.dir.join("tool")).args(args).status();
             assert!(done.unwrap().success());
         }
 
         fn args(&self, action: &str, more: &[&str]) -> Vec<String> {
-            let file = |name: &str| self.0.join(name).display().to_string();
+            let file = |name: &str| self.dir.join(name).display().to_string();
             let own = [
                 action.to_owned(),
                 format!("--binding={}", file("binding.json")),
@@ -226,14 +229,14 @@ esac
 
         /// Every call since the last time that was not a look.
         fn changes(&self) -> Vec<String> {
-            let log = fs::read_to_string(self.0.join("log")).unwrap_or_default();
-            fs::write(self.0.join("log"), "").unwrap();
+            let log = fs::read_to_string(self.dir.join("log")).unwrap_or_default();
+            fs::write(self.dir.join("log"), "").unwrap();
             let changes = log.lines().filter(|line| !line.starts_with("print "));
             changes.map(str::to_owned).collect()
         }
 
         fn running(&self) -> [bool; 2] {
-            ["legacy", "achan"].map(|role| self.0.join(format!("synthetic.{role}.pid")).exists())
+            ["legacy", "achan"].map(|role| self.dir.join(format!("synthetic.{role}.pid")).exists())
         }
     }
 
@@ -242,7 +245,7 @@ esac
             for (role, running) in ["legacy", "achan"].into_iter().zip(self.running()) {
                 if running {
                     let target = format!("gui/0/synthetic.{role}");
-                    let _ = Command::new(self.0.join("tool"))
+                    let _ = Command::new(self.dir.join("tool"))
                         .args(["bootout", &target])
                         .status();
                 }
@@ -258,7 +261,7 @@ esac
                 .unwrap()
                 .iter()
                 .map(|arg| arg.as_str().unwrap());
-            assert_eq!(call.next().map(Path::new), Some(&*tool.0.join("tool")));
+            assert_eq!(call.next().map(Path::new), Some(&*tool.dir.join("tool")));
             call.collect::<Vec<_>>().join(" ")
         });
         calls.collect()
@@ -336,7 +339,7 @@ esac
         assert_eq!(tool.changes().len(), 5);
 
         // A changed program is refused before anything stops.
-        fs::write(tool.0.join("synthetic.achan"), "changed").unwrap();
+        fs::write(tool.dir.join("synthetic.achan"), "changed").unwrap();
         let found = run("takeover", &["--apply", "--json"], 1);
         assert_eq!(found[1]["ok"], false);
         assert!(
