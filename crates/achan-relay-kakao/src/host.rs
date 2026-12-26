@@ -67,7 +67,10 @@ impl Machine for Host {
 
     fn processes(&self) -> Result<Vec<Process>> {
         let mut found = Vec::new();
-        for pid in pids(self.uid())? {
+        // The new relay's program may be the one that runs this command, which
+        // is not a relay.
+        let own = std::process::id() as i32;
+        for pid in pids(self.uid())?.into_iter().filter(|pid| *pid != own) {
             let Some(info) = info(pid)? else { continue };
             // The longer of the two names. Both are cut at a fixed length.
             let [long, short] = [text(&info.pbi_name), text(&info.pbi_comm)];

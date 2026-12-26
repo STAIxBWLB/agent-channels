@@ -90,6 +90,9 @@ set -- --binding "<binding.json>" --tool /bin/launchctl
   field, a missing one or a digest in another form refuses the whole file.
 - `program` and `driver` are the executables that the system shows for the running
   processes. For a script that is its interpreter, so bind a native program.
+- Every process of a bound program counts as that relay, whatever it was started for.
+  Only the command itself is left out. Give the new relay its own copy of `achan`, so
+  that an `achan` in use for something else does not stop the change.
 - Every check reads the six files again. One changed byte blocks as `untrusted_program`.
 - The domain is always the login session of the user who runs the command. Root is refused.
 

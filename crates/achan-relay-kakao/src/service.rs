@@ -30,7 +30,7 @@ pub trait Machine {
     /// Run the service tool, within a time limit, and return its exit code.
     /// Its output is never read.
     fn tool(&self, args: &[&OsStr]) -> Result<i32>;
-    /// Every running process of this user.
+    /// Every running process of this user, except the calling one.
     fn processes(&self) -> Result<Vec<Process>>;
     /// Wait before another look. `false` once the time for `looks` is used up.
     fn wait(&self, looks: u32) -> bool;

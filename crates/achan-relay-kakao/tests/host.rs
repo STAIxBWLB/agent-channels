@@ -87,6 +87,10 @@ fn host_finds_a_program_by_its_executable_until_it_ends() {
     assert_eq!(found.len(), 1);
     assert_eq!(found, again);
     assert_eq!(found[0].pid, child.id() as i32);
+    // The command itself is never taken for a relay with the same program.
+    let own = std::process::id() as i32;
+    assert!(pids(host.uid()).unwrap().contains(&own));
+    assert!(host.processes().unwrap().iter().all(|p| p.pid != own));
     assert!(found[0].start > 0 && "synthetic-program".starts_with(&found[0].name));
     assert_eq!(copies(), []);
 }
