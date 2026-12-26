@@ -69,6 +69,7 @@ dependencies = [
  "achan-core",
  "chrono",
  "libc",
+ "roxmltree",
  "rustix",
  "serde",
  "serde_json",

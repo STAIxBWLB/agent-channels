@@ -168,7 +168,11 @@ mod preview {
     const TOOL: &str = r#"#!/bin/sh
 cd "${0%/*}" || exit 1
 echo "$*" >> log
-case $1 in bootstrap) name=$(/bin/cat "$3");; *) name=${2##*/};; esac
+case $1 in
+  bootstrap) name=$(/usr/bin/sed -n 's:.*<key>Label</key><string>\(.*\)</string>.*:\1:p' "$3");;
+  enable) test ! -e fail || exit 5;;
+  *) name=${2##*/};;
+esac
 case $1 in
   print) test -e "$name.pid" || exit 113;;
   bootstrap) "./$name" --ignored synthetic_relay >/dev/null 2>&1 & echo $! > "$name.pid";;
@@ -188,7 +192,12 @@ esac
                 let name = format!("synthetic.{role}");
                 let file = |suffix: &str| dir.join(format!("{name}{suffix}"));
                 fs::copy(&program, file("")).unwrap();
-                fs::write(file(".definition"), &name).unwrap();
+                let definition = format!(
+                    "<plist><dict>\n<key>Label</key><string>{name}</string>\n\
+                     <key>Program</key><string>{}</string>\n</dict></plist>\n",
+                    file("").display()
+                );
+                fs::write(file(".definition"), definition).unwrap();
                 fs::write(file(".driver"), format!("driver {role}")).unwrap();
                 binding[role] = json!({"service":name});
                 for (key, suffix) in [
@@ -281,55 +290,76 @@ esac
                 .args(tool.args(action, more));
             command
         };
-        let run = |action: &str, more: &[&str], code: i32| -> Vec<Value> {
+        // The whole output is one document, with or without a change.
+        let run = |action: &str, more: &[&str], code: i32| -> Value {
             let text = check(command(action, more).output().unwrap(), code);
-            let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
-            lines.collect()
+            serde_json::from_str(&text).unwrap()
         };
 
         let before = snapshot(&root);
         let found = run("takeover", &["--json"], 0);
-        assert_eq!(found.len(), 1);
         assert_eq!(
-            (&found[0]["ok"], &found[0]["applied"]),
+            (&found["ok"], &found["applied"]),
             (&json!(true), &json!(false))
         );
-        assert_eq!(found[0]["phase"], "legacy");
-        let mut plan = planned(&found[0]["plan"]["calls"], &tool);
+        assert_eq!(found["phase"], "legacy");
+        let mut plan = planned(&found["plan"]["calls"], &tool);
         assert_eq!(plan.len(), 6);
-        assert_eq!(
-            planned(&found[0]["plan"]["calls_on_hold"], &tool),
-            plan[..4]
-        );
+        assert_eq!(planned(&found["plan"]["calls_on_hold"], &tool), plan[..4]);
         assert!(check(command("takeover", &[]).output().unwrap(), 0).contains("bootstrap"));
+
+        // A plan that the command would refuse is not reported as good.
+        for action in ["collect", "rollback"] {
+            let found = run(action, &["--json"], 1);
+            assert_eq!(
+                (&found["ok"], &found["compatible"]),
+                (&json!(false), &json!(false))
+            );
+            assert_eq!(found["blockers"], json!(["wrong_phase"]), "{action}");
+            let found = run(action, &["--apply", "--json"], 1);
+            let applied = if action == "rollback" {
+                json!(false)
+            } else {
+                Value::Null
+            };
+            assert_eq!(found["applied"], applied, "{action}");
+        }
 
         // The plan cannot be shown, so nothing follows it.
         for more in [&["--apply"][..], &["--apply", "--json"]] {
             let (reader, writer) = std::io::pipe().unwrap();
             drop(reader);
             let out = command("takeover", more).stdout(writer).output().unwrap();
-            assert!(!out.status.success());
+            assert_eq!(out.status.code(), Some(1));
+            let error = String::from_utf8(out.stderr).unwrap();
+            assert!(error.contains("nothing was changed"), "{error}");
+            assert!(!error.contains("panicked"), "{error}");
         }
         assert_eq!(tool.changes(), [""; 0]);
         assert_eq!(tool.running(), [true, false]);
         assert_eq!(snapshot(&root), before);
 
         let found = run("takeover", &["--apply", "--json"], 0);
-        assert_eq!(found.len(), 2);
-        assert_eq!(planned(&found[0]["plan"]["calls"], &tool), plan);
+        assert_eq!(planned(&found["plan"]["calls"], &tool), plan);
         assert_eq!(
-            (&found[1]["ok"], &found[1]["applied"]),
+            (&found["ok"], &found["applied"]),
             (&json!(true), &json!(true))
         );
-        assert_eq!(found[1]["phase"], "active");
+        assert_eq!(found["phase"], "active");
         // The new relay was not loaded, so it was not removed.
         plan.remove(1);
         assert_eq!(tool.changes(), plan);
         assert_eq!(tool.running(), [false, true]);
 
+        assert_eq!(
+            run("takeover", &["--json"], 1)["blockers"],
+            json!(["wrong_phase"])
+        );
+        assert_eq!(run("rollback", &["--json"], 0)["ok"], true);
+        assert_eq!(run("collect", &["--json"], 0)["ok"], true);
         let found = run("collect", &["--apply", "--json"], 0);
-        assert_eq!(found[0]["plan"]["calls"], json!([]));
-        assert_eq!(found[1]["ok"], true);
+        assert_eq!(found["plan"]["calls"], json!([]));
+        assert_eq!(found["ok"], true);
         assert_eq!(tool.changes(), [""; 0]);
 
         let text = check(command("rollback", &["--apply"]).output().unwrap(), 0);
@@ -338,16 +368,41 @@ esac
         assert_eq!(tool.running(), [true, false]);
         assert_eq!(tool.changes().len(), 5);
 
+        // A call that fails half way leaves an unknown state behind.
+        fs::write(tool.dir.join("fail"), "").unwrap();
+        let found = run("takeover", &["--apply", "--json"], 1);
+        assert_eq!(found["applied"], Value::Null);
+        let next = found["next"].as_str().unwrap();
+        assert!(next.contains("without --apply"));
+        assert!(!tool.changes().is_empty());
+        fs::remove_file(tool.dir.join("fail")).unwrap();
+        check(command("rollback", &["--apply"]).output().unwrap(), 0);
+        tool.changes();
+
+        // Neither does a hold count as a completed change.
+        check(command("takeover", &["--apply"]).output().unwrap(), 0);
+        let progress = root.join("relay/local/progress.json");
+        let saved = fs::read(&progress).unwrap();
+        fs::write(&progress, "damaged").unwrap();
+        let found = run("rollback", &["--apply", "--json"], 1);
+        assert_eq!(found["phase"], "held");
+        assert_eq!(
+            (&found["applied"], tool.running()),
+            (&Value::Null, [false; 2])
+        );
+        assert!(found["next"].is_string());
+        fs::write(&progress, saved).unwrap();
+        check(command("rollback", &["--apply"]).output().unwrap(), 0);
+        tool.changes();
+
         // A changed program is refused before anything stops.
         fs::write(tool.dir.join("synthetic.achan"), "changed").unwrap();
         let found = run("takeover", &["--apply", "--json"], 1);
-        assert_eq!(found[1]["ok"], false);
-        assert!(
-            found[1]["next"]
-                .as_str()
-                .unwrap()
-                .contains("without --apply")
+        assert_eq!(
+            (&found["ok"], &found["applied"]),
+            (&json!(false), &json!(false))
         );
+        assert!(found.get("next").is_none());
         assert_eq!(tool.changes(), [""; 0]);
         assert_eq!(tool.running(), [true, false]);
     }

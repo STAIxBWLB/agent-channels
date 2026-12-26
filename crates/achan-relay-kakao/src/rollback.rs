@@ -461,6 +461,11 @@ pub trait ServiceManager {
     fn unload(&mut self, role: Role) -> Result<()>;
     fn stop(&mut self, role: Role) -> Result<()>;
     fn start(&mut self, role: Role) -> Result<()>;
+    /// Which two services these are, if the manager can move more than one
+    /// pair.
+    fn identity(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What every manager checks before it starts a relay. `None` means that it
@@ -1043,6 +1048,9 @@ struct Journal {
     /// Achan ran since the last transfer, so the status it published is its
     /// own.
     resumed: bool,
+    /// The two services of the open round. Another pair cannot go on with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    services: Option<String>,
 }
 
 const REASONS: [&str; 23] = [
@@ -1099,7 +1107,7 @@ type Checked<T> = std::result::Result<T, Stop>;
 
 fn because(reason: &'static str) -> impl Fn(Error) -> Stop {
     move |error| match error {
-        Error::Busy | Error::Storage => Stop::Fail(error),
+        Error::Busy | Error::Storage | Error::Service => Stop::Fail(error),
         _ => Stop::Hold(reason),
     }
 }
@@ -1107,7 +1115,10 @@ fn because(reason: &'static str) -> impl Fn(Error) -> Stop {
 /// Contention, a storage error or a failed service call. The command can be
 /// repeated as it is.
 fn repeatable(error: &Error) -> bool {
-    matches!(error, Error::Busy | Error::Storage | Error::Driver)
+    matches!(
+        error,
+        Error::Busy | Error::Storage | Error::Driver | Error::Service
+    )
 }
 
 struct Old {
@@ -1186,9 +1197,15 @@ impl Gate {
             sends: BTreeMap::new(),
             paused: true,
             resumed: false,
+            services: None,
         });
         if journal.schema != "achan-takeover/v3" {
             return Err(Error::Checkpoint);
+        }
+        let open = !matches!(journal.phase, Phase::Legacy | Phase::RolledBack);
+        let pair = journal.services.as_ref().zip(manager.identity());
+        if open && pair.is_some_and(|(pinned, now)| *pinned != now) {
+            return Err(Error::ServiceBinding);
         }
         Ok(Self {
             root,
@@ -2024,6 +2041,7 @@ fn takeover_checked(
             let (_, evidence) = gate.compare(Role::Achan, &seen)?;
             gate.raise(&evidence);
             gate.claim(&seen);
+            gate.journal.services = manager.identity();
             step("previewed")?;
         }
         Phase::TakingOver => {}

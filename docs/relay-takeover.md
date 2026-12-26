@@ -44,8 +44,8 @@ Each stage needs its own approval. Finishing one does not start the next.
 
 The commands below are for the operator, with the approval of that stage. None was run
 on a real service. `<...>` marks a private value that is recorded outside this repository.
-In these commands `$dir` is the absolute path of the takeover directory and `$old` the
-service name of the old relay.
+In these commands `$dir` is the absolute path of the takeover directory, `$copy` that of
+a marked copy for reads, and `$old` and `$new` are the service names of the two relays.
 
 ```sh
 # Both services, for the plan and for the change
@@ -54,14 +54,33 @@ set -- --binding "<binding.json>" --tool /bin/launchctl
 
 | Stage | Commands | Evidence to record | Stop if |
 | --- | --- | --- | --- |
-| 1 | `codesign --verify --strict <file>` for each program and helper, `shasum -a 256 <file>` for all six bound files, and `/bin/launchctl print "gui/$(id -u)/$old"` | Exit codes and digests. The old relay is loaded and the new one is not (exit 113) | A code or digest differs, or a permission would have to change |
-| 2 | `achan io read` or `collect` with `--bound`, in a marked copy. See the README | Counts and the comparison with the old tool. Its cursor before and after | The account is wrong, a cursor moved or something was written |
+| 1 | `codesign --verify --strict <file>` for each program and helper, `shasum -a 256 <file>` for all six bound files, `/bin/launchctl print "gui/$(id -u)/$old"` and `/bin/launchctl print "gui/$(id -u)/$new"` | Exit codes and digests. The old relay is loaded (exit 0) and the new one is not (exit 113) | A code or digest differs, or a permission would have to change |
+| 2 | One line for each source, as [below](#stage-2) | Counts and the comparison with the old tool. The old tool's cursors before and after | The account is wrong, or anything outside `$copy` changed, the old tool's cursors included |
 | 3, before | `achan relay kakao export ...` as below, then `achan --workspace "$dir" relay kakao takeover "$@"` | The export's counts, the plan, `phase: legacy` and no blockers | Any blocker, or a call in the plan that names anything but the two services |
 | 3, change | `achan --workspace "$dir" relay kakao takeover "$@" --apply` | `phase: active`, exit code 0. The old service prints 113 | Any other phase or code. Go to the rollback |
 | 3, collect | `achan --workspace "$dir" relay kakao collect "$@" --apply` | Counts, and one record for each new message | A lost or repeated record, or an error. Go to the rollback |
 | 3, rollback | `achan --workspace "$dir" relay kakao rollback "$@"`, then the same with `--apply` | `phase: rolled_back`, exit code 0. The new service prints 113 | `phase: held`. See [Leaving a hold](#leaving-a-hold) |
 | 4 | None. No command of this build sends through a live relay | | Always, until such a command exists and has its own approval |
 | 5 | None. A takeover already disabled the old service. Keep its files | Written acceptance | Any stage above is unverified |
+
+### Stage 2
+
+`$copy` is a separate directory with the marker `.achan-read`, its own configuration and
+its own `operator/transports.json`. See [Opt-in transports](io-transports.md). Each
+command can contact a live account, so each needs the approval of this stage.
+
+```sh
+achan --workspace "$copy" io read "<provider>" "<operation>" --source "<source>" --bound --json
+achan --workspace "$copy" collect "<channel>" --bound --json
+```
+
+| | Expected inside `$copy` | Never |
+| --- | --- | --- |
+| `io read` | A private artifact and its handle | A moved cursor in `$copy` |
+| `collect` | Artifacts, and the managed cursor of that source after a complete read | A moved cursor after a failed read |
+| Both | | Any change to the files or cursors of the old tool, or to the account |
+
+### Stage 3
 
 **Stage 3 cannot begin with this build**, for three reasons that no command above removes:
 
@@ -94,6 +113,13 @@ set -- --binding "<binding.json>" --tool /bin/launchctl
   Only the command itself is left out. Give the new relay its own copy of `achan`, so
   that an `achan` in use for something else does not stop the change.
 - Every check reads the six files again. One changed byte blocks as `untrusted_program`.
+- The definition is an XML property list of at most 1 MiB. Its `Label` is the bound
+  service, and its `Program`, or else the first of its `ProgramArguments`, is the bound
+  program. Another format, a repeated key or a `BundleProgram` blocks as
+  `untrusted_program` too, even with the right digest.
+- A takeover records the names and paths of both services. Until its rollback ends, a
+  binding with another name or path is refused as `service_binding`. New digests for the
+  same files are accepted, so a repaired file does not prevent the rollback.
 - The domain is always the login session of the user who runs the command. Root is refused.
 
 What the commands do to a service:
@@ -102,9 +128,17 @@ What the commands do to a service:
   only looks and is left out. A service that is not loaded is not removed, so that call
   may be missing in the end. With `--apply` the plan comes first, and if it cannot be
   written, nothing is changed.
+- Without `--apply` the command also checks its own step. `wrong_phase` means that it does
+  not follow from the current phase, and `not_running` that a collection has no running
+  new relay.
+- `--json` writes one document, with the plan as its first field. An interrupted command
+  leaves it incomplete. Then run the same command without `--apply` to see the state.
+- `applied` is `true` after a completed change and `false` if no service was touched.
+  `null` means unknown: the change may be unfinished, and `next` says how to look.
 - A hold stops both services, also during a collection. Those calls are listed too.
 - Stopping disables the service first, so that it does not come back with the next login.
-  No process is sent a signal. One that does not end within ten seconds stops the change.
+  No process is sent a signal. One that does not end within 30 seconds, the time of
+  the checks included, stops the change.
 - Only exit codes are read. A code with no known meaning, a call without an answer in ten
   seconds and an unreadable file or process are errors, never a "no".
 
@@ -232,6 +266,9 @@ rollback holds.
 A rollback that met both a hold and an error that cannot be repeated ends in `held` and
 still returns that error.
 
+A service call or a look at the processes without a clear answer is no hold. It returns
+the error `service_tool` and keeps the phase. Repeat the same command.
+
 ### Leaving a hold
 
 | Reason | Reconcile |
@@ -271,7 +308,8 @@ relative path is refused as `non_canonical`, and the error asks for an absolute 
 `dual_ownership`, `respawn`, `untrusted_program`, `service_definitions`,
 `send_setting`, `send_evidence`, `relay_config`, `relay_marker`, `relay_binding`,
 `relay_state_present`, `unfinished_rollback` and the evidence reasons above. After a
-hold, its saved reason is listed too. The output has only the phase, counts,
+hold, its saved reason is listed too. The plan of a command can add `wrong_phase` or
+`not_running`, as [above](#the-service-binding). The output has only the phase, counts,
 compatibility and these names.
 
 Unknown top-level and room fields are kept. An unknown field inside claims, counts,

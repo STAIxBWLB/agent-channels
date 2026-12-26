@@ -66,7 +66,7 @@ impl Source {
         };
         done(
             "sent",
-            json!({"ok":true,"error":null,"sent_at":"PRIVATE_TIME"}),
+            json!({"ok":true,"error":null,"sent_at":"2026-01-10T01:02:03+09:00"}),
         );
         done("stopped", json!({"ok":false,"error":"PRIVATE_ERROR"}));
         fs::set_permissions(r.path("copy"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -428,6 +428,32 @@ fn export_refuses_unfinished_work_and_every_difference() {
         (
             "copy/bus/outbox/done/x.json",
             r#"{"schema":"kakao-send/v1","id":"x","result":{"ok":true,"other":1}}"#,
+            "request_unreadable",
+        ),
+        // A list is not a record, and a value of another type is no evidence.
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"schema":"kakao-send/v1","id":"x","result":[true,null,null]}"#,
+            "request_unreadable",
+        ),
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"["kakao-send/v1","x",{"ok":true}]"#,
+            "request_unreadable",
+        ),
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"schema":"kakao-send/v1","id":"x","result":{"ok":true,"error":[]}}"#,
+            "request_unreadable",
+        ),
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"schema":"kakao-send/v1","id":"x","result":{"ok":true,"sent_at":"soon"}}"#,
+            "request_unreadable",
+        ),
+        (
+            "copy/bus/outbox/done/x.json",
+            r#"{"schema":"kakao-send/v1","id":"x","result":{"ok":true,"sent_at":1}}"#,
             "request_unreadable",
         ),
     ];

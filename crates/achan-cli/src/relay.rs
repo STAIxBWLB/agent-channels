@@ -1,5 +1,8 @@
 //! Explicit macOS fixture role. Keep startup separate from workspace discovery.
-use achan_relay_kakao::{BoundManager, Error, Health, Host, Phase, Preview, RelayAction};
+use achan_relay_kakao::{
+    BoundManager, Error, Health, Host, Phase, Preview, RelayAction, Role as ServiceRole,
+    ServiceManager, collect, rollback, takeover,
+};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use staix_cli_output::{MarkerName, Report};
@@ -52,6 +55,7 @@ pub struct Services {
     apply: bool,
 }
 
+/// A null value means that everything was printed already.
 pub fn run(root: &Path, action: &Action, json: bool, report: &mut Report) -> (Value, bool) {
     let action = match action {
         Action::Doctor => RelayAction::Doctor,
@@ -187,11 +191,10 @@ fn change(
     json: bool,
     report: &mut Report,
 ) -> (Value, bool) {
-    use achan_relay_kakao::{Role, collect, preview, rollback, takeover};
     let (title, start) = match change {
-        Change::Takeover => ("Kakao takeover", Some(Role::Achan)),
+        Change::Takeover => ("Kakao takeover", Some(ServiceRole::Achan)),
         Change::Collect => ("Kakao collection", None),
-        Change::Rollback => ("Kakao rollback", Some(Role::Legacy)),
+        Change::Rollback => ("Kakao rollback", Some(ServiceRole::Legacy)),
     };
     let apply = services.apply;
     let context = if apply { "applied" } else { "plan only" };
@@ -217,15 +220,13 @@ fn change(
     let normal = start.map_or_else(Vec::new, |role| calls(Some(role)));
     let plan = json!({"apply":apply, "calls":normal, "calls_on_hold":calls(None)});
     if (apply || !json) && show(&plan, json).is_err() {
-        report.bullet(MarkerName::Fail, "output", false);
-        let advice = "The plan could not be printed, so nothing was changed. Check the output, then repeat the command.";
-        report.note(advice, None);
-        let value = json!({"ok":false, "applied":false, "error":"output", "advice":advice});
-        return (value, true);
+        return unprinted(
+            "The plan could not be printed, so nothing was changed. Check the output, then repeat the command.",
+        );
     }
     let done = match change {
-        _ if !apply => preview(&root, &manager).map(|found| {
-            let ok = found.compatible;
+        _ if !apply => planned(&root, change, &manager).map(|found| {
+            let ok = found.blockers.is_empty();
             (previewed(found, ok, report), !ok)
         }),
         Change::Collect => {
@@ -240,30 +241,72 @@ fn change(
             (previewed(found, ok, report), !ok)
         }),
     };
-    let (mut value, failed) = match done {
-        Ok(done) => done,
-        Err(error) => {
-            let (mut value, failed) = refused(error, report);
-            if apply {
-                let next = "The change may be unfinished. Run the same command without --apply to see the state.";
-                report.note(next, None);
-                value["next"] = next.into();
-            }
-            (value, failed)
-        }
+    // Unknown after an error or a hold, unless no service was touched. A collection
+    // changes files too, which the manager does not see.
+    let applied = match &done {
+        _ if !apply => Some(false),
+        Ok((_, false)) => Some(true),
+        _ if change == Change::Collect || manager.changed() => None,
+        _ => Some(false),
     };
-    value["applied"] = apply.into();
+    let (mut value, failed) = done.unwrap_or_else(|error| refused(error, report));
+    value["applied"] = applied.into();
+    if applied.is_none() {
+        let next =
+            "The change may be unfinished. Run the same command without --apply to see the state.";
+        report.note(next, None);
+        value["next"] = next.into();
+    }
     if !apply {
         value["plan"] = plan;
+    } else if json {
+        // The rest of the document that the plan began.
+        let rest = value.to_string();
+        let mut out = io::stdout().lock();
+        let printed = writeln!(out, ",{}", &rest[1..]).and_then(|()| out.flush());
+        if printed.is_err() {
+            return unprinted(
+                "The result could not be printed. Run the same command without --apply to see the state.",
+            );
+        }
+        return (Value::Null, failed);
     }
     (value, failed)
 }
 
-/// Each call is one line with the exact arguments.
+/// What a change would refuse now, before it looks at anything else.
+fn planned(root: &Path, change: Change, manager: &BoundManager<Host>) -> Result<Preview, Error> {
+    let mut found = achan_relay_kakao::preview(root, manager)?;
+    let fits = match change {
+        Change::Takeover => matches!(
+            found.phase,
+            Phase::Legacy | Phase::RolledBack | Phase::TakingOver
+        ),
+        Change::Collect => found.phase == Phase::Active,
+        Change::Rollback => !matches!(found.phase, Phase::Legacy | Phase::RolledBack),
+    };
+    if !fits {
+        found.blockers.push("wrong_phase");
+    } else if change == Change::Collect && !manager.status(ServiceRole::Achan)?.running {
+        found.blockers.push("not_running");
+    }
+    found.compatible = found.blockers.is_empty();
+    Ok(found)
+}
+
+/// Standard output is gone, so this goes to the other one. Nothing more is
+/// printed.
+fn unprinted(advice: &str) -> (Value, bool) {
+    let _ = writeln!(io::stderr(), "{advice}");
+    (Value::Null, true)
+}
+
+/// Each call is one line with the exact arguments. JSON stays open for the
+/// result, so that the whole output is one document.
 fn show(plan: &Value, json: bool) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if json {
-        writeln!(out, "{}", json!({"plan":plan}))?;
+        write!(out, "{{\"plan\":{plan}")?;
     } else {
         for (title, key) in [
             ("Calls", "calls"),

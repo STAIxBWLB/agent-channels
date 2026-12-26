@@ -2,7 +2,15 @@
 //! tool that the caller passes in. No source file names that tool, and no
 //! action reaches a service that the binding does not name.
 use super::*;
-use std::{ffi::OsStr, fs, io, os::unix::fs::OpenOptionsExt};
+use roxmltree::{Document, Node, ParsingOptions};
+use std::{
+    cell::Cell,
+    ffi::OsStr,
+    fs,
+    io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
+    time::Duration,
+};
 
 #[cfg(target_os = "macos")]
 #[path = "host.rs"]
@@ -11,6 +19,14 @@ pub(super) mod host;
 const BINDING: &str = "achan-service-binding/v1";
 /// The tool's answer when it does not know a service.
 const UNKNOWN: i32 = 113;
+/// The longest that one call of the tool may take.
+pub(super) const LIMIT: Duration = Duration::from_secs(10);
+/// The longest wait for a change to show, with every look in it. A program
+/// that is told to stop gets some seconds before the system ends it by force.
+/// The same command can always be repeated.
+pub(super) const WAIT: Duration = Duration::from_secs(30);
+/// Far more than a definition needs.
+const DEFINITION: u64 = 1 << 20;
 
 /// A process of this user.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,20 +36,22 @@ pub struct Process {
     pub start: u64,
     /// Its executable. `None` if the system could not name the file.
     pub path: Option<PathBuf>,
-    /// The start of the executable's file name.
-    pub name: String,
+    /// The start of the executable's file name. A cut can split a character.
+    pub name: Vec<u8>,
 }
 
 /// What a bound manager needs from the machine. Tests pass a fake.
 pub trait Machine {
     fn uid(&self) -> u32;
-    /// Run the service tool, within a time limit, and return its exit code.
-    /// Its output is never read.
-    fn tool(&self, args: &[&OsStr]) -> Result<i32>;
+    /// Run the service tool, within `limit`, and return its exit code. Its
+    /// output is never read.
+    fn tool(&self, args: &[&OsStr], limit: Duration) -> Result<i32>;
     /// Every running process of this user, except the calling one.
     fn processes(&self) -> Result<Vec<Process>>;
-    /// Wait before another look. `false` once the time for `looks` is used up.
-    fn wait(&self, looks: u32) -> bool;
+    /// A clock that never goes back.
+    fn now(&self) -> Duration;
+    /// Wait a moment before another look.
+    fn pause(&self);
 }
 
 /// One relay as the operator verified it.
@@ -101,34 +119,107 @@ fn named(service: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-/// The exact file, unchanged. A missing, linked or other file is not trusted.
-/// One that cannot be read is an error.
-fn unchanged((path, digest): (&Path, &str)) -> Result<bool> {
+/// The file at exactly this path. A missing, linked or other file is `None`.
+fn exact(path: &Path) -> Result<Option<File>> {
     let found = path.canonicalize().and_then(|real| {
         if real != path {
             return Ok(None);
         }
         let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits();
         let mut options = fs::OpenOptions::new();
-        let mut file = options.read(true).custom_flags(flags as i32).open(path)?;
-        if !file.metadata()?.is_file() {
-            return Ok(None);
-        }
-        let mut hash = Sha256::new();
-        io::copy(&mut file, &mut hash)?;
-        Ok(Some(format!("{:x}", hash.finalize())))
+        let file = options.read(true).custom_flags(flags as i32).open(path)?;
+        Ok(file.metadata()?.is_file().then_some(file))
     });
     match found {
-        Ok(found) => Ok(found.as_deref() == Some(digest)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        found => Ok(found?),
     }
+}
+
+/// Whether the files are still the verified ones, and the definition starts
+/// the bound program. A file that cannot be read is an error.
+fn trusted(bound: &Bound) -> Result<bool> {
+    let [(definition, digest), files @ ..] = bound.files();
+    let Some(file) = exact(definition)? else {
+        return Ok(false);
+    };
+    // The bytes that are checked are the bytes that are read.
+    let mut bytes = Vec::new();
+    file.take(DEFINITION).read_to_end(&mut bytes)?;
+    if sha(&bytes) != digest || !defines(&bytes, bound) {
+        return Ok(false);
+    }
+    for (path, digest) in files {
+        let Some(mut file) = exact(path)? else {
+            return Ok(false);
+        };
+        let mut hash = Sha256::new();
+        io::copy(&mut file, &mut hash)?;
+        if format!("{:x}", hash.finalize()) != digest {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether an XML definition names the bound service and starts exactly the
+/// bound program. The digest alone does not say what the file starts.
+fn defines(bytes: &[u8], bound: &Bound) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    // Every definition has a document type. None needs an entity.
+    let options = ParsingOptions {
+        allow_dtd: true,
+        ..ParsingOptions::default()
+    };
+    let document = match Document::parse_with_options(text, options) {
+        Ok(document) if !text.contains("<!ENTITY") => document,
+        _ => return false,
+    };
+    let root = document.root_element();
+    let (true, [dict]) = (root.has_tag_name("plist"), &elements(root)[..]) else {
+        return false;
+    };
+    let mut keys = BTreeMap::new();
+    for pair in elements(*dict).chunks(2) {
+        let [key, value] = pair else { return false };
+        let Some(name) = plain(*key, "key") else {
+            return false;
+        };
+        if keys.insert(name, *value).is_some() {
+            return false;
+        }
+    }
+    let string = |node: &Node| plain(*node, "string").map(str::to_owned);
+    let program = match (keys.get("Program"), keys.get("ProgramArguments")) {
+        (Some(program), _) => string(program),
+        (None, Some(all)) if all.has_tag_name("array") => elements(*all).first().and_then(string),
+        _ => None,
+    };
+    dict.has_tag_name("dict")
+        && !keys.contains_key("BundleProgram")
+        && keys.get("Label").and_then(string).as_ref() == Some(&bound.service)
+        && program.is_some_and(|program| Path::new(&program) == bound.program)
+}
+
+fn elements<'a, 'i>(node: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
+    node.children().filter(Node::is_element).collect()
+}
+
+/// The text of an element that holds nothing else.
+fn plain<'a>(node: Node<'a, '_>, tag: &str) -> Option<&'a str> {
+    let mut inside = node.children();
+    let text = inside.next()?;
+    (node.has_tag_name(tag) && text.is_text() && inside.next().is_none())
+        .then(|| text.text())
+        .flatten()
 }
 
 /// The old relay's process that this manager started with sending off.
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Instance {
+pub(super) struct Instance {
     pid: i32,
     start: u64,
 }
@@ -139,6 +230,7 @@ pub struct BoundManager<M> {
     pub(super) root: Root,
     binding: Binding,
     pub(super) machine: M,
+    changed: Cell<bool>,
 }
 
 impl<M: Machine> BoundManager<M> {
@@ -154,6 +246,7 @@ impl<M: Machine> BoundManager<M> {
             root,
             binding,
             machine,
+            changed: Cell::new(false),
         })
     }
 
@@ -182,21 +275,47 @@ impl<M: Machine> BoundManager<M> {
             .collect()
     }
 
-    fn act(&self, action: &str, role: Role) -> Result<i32> {
+    /// Whether a call that can change a service was made, whatever came of it.
+    pub fn changed(&self) -> bool {
+        self.changed.get()
+    }
+
+    fn act(&self, action: &str, role: Role, limit: Duration) -> Result<i32> {
+        if action != "print" {
+            self.changed.set(true);
+        }
         let args = self.args(action, role);
         let args: Vec<_> = args.iter().map(|arg| arg.as_os_str()).collect();
-        self.machine.tool(&args)
+        self.machine.tool(&args, limit)
     }
 
     fn done(&self, action: &str, role: Role) -> Result<()> {
-        match self.act(action, role)? {
+        match self.act(action, role, LIMIT)? {
             0 => Ok(()),
             _ => Err(Error::Service),
         }
     }
 
-    fn loaded(&self, role: Role) -> Result<bool> {
-        match self.act("print", role)? {
+    /// Look until the change shows. `None` once the time is used up.
+    pub(super) fn wait<T>(
+        &self,
+        look: impl Fn(Duration) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let end = self.machine.now() + WAIT;
+        loop {
+            let left = end.saturating_sub(self.machine.now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            if let Some(found) = look(left.min(LIMIT))? {
+                return Ok(Some(found));
+            }
+            self.machine.pause();
+        }
+    }
+
+    pub(super) fn loaded(&self, role: Role, limit: Duration) -> Result<bool> {
+        match self.act("print", role, limit)? {
             0 => Ok(true),
             UNKNOWN => Ok(false),
             _ => Err(Error::Service),
@@ -204,8 +323,8 @@ impl<M: Machine> BoundManager<M> {
     }
 
     /// The running copies of a bound executable.
-    fn copies(processes: &[Process], file: &Path) -> Result<Vec<Instance>> {
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
+    pub(super) fn copies(processes: &[Process], file: &Path) -> Result<Vec<Instance>> {
+        let name = file.file_name().unwrap_or_default().as_encoded_bytes();
         let mut found = Vec::new();
         for process in processes {
             match &process.path {
@@ -250,8 +369,16 @@ impl<M: Machine> ServiceManager for BoundManager<M> {
         &self.root.dir
     }
 
+    /// The names and paths, without the digests. A file that was replaced and
+    /// verified again is still the same service.
+    fn identity(&self) -> Option<String> {
+        let both = [&self.binding.legacy, &self.binding.achan];
+        let names = both.map(|b| (&b.service, b.files().map(|(path, _)| path)));
+        Some(sha(format!("{names:?}").as_bytes()))
+    }
+
     fn status(&self, role: Role) -> Result<Status> {
-        let loaded = self.loaded(role)?;
+        let loaded = self.loaded(role, LIMIT)?;
         let [programs, drivers] = self.running(role)?;
         let running = !programs.is_empty();
         let sending = running
@@ -263,17 +390,13 @@ impl<M: Machine> ServiceManager for BoundManager<M> {
                     on => on.unwrap_or(true),
                 },
             };
-        let mut trusted = true;
-        for file in self.binding.role(role).files() {
-            trusted &= unchanged(file)?;
-        }
         Ok(Status {
             loaded,
             running,
             driver_active: !drivers.is_empty(),
             sending,
             always_respawns: running && !loaded,
-            trusted,
+            trusted: trusted(self.binding.role(role))?,
         })
     }
 
@@ -281,33 +404,21 @@ impl<M: Machine> ServiceManager for BoundManager<M> {
     fn unload(&mut self, role: Role) -> Result<()> {
         // A service that stays enabled comes back with the next login.
         let disabled = self.done("disable", role);
-        if self.loaded(role)? {
-            self.act("bootout", role)?;
-            let mut looks = 0;
-            while self.loaded(role)? {
-                looks += 1;
-                if !self.machine.wait(looks) {
-                    return Err(Error::Incumbent);
-                }
-            }
+        if self.loaded(role, LIMIT)? {
+            self.act("bootout", role, LIMIT)?;
+            self.wait(|limit| Ok((!self.loaded(role, limit)?).then_some(())))?
+                .ok_or(Error::Incumbent)?;
         }
         disabled
     }
 
     /// Waits for the processes to end. The gate refuses to go on with one left.
     fn stop(&mut self, role: Role) -> Result<()> {
-        let mut looks = 0;
-        loop {
+        let ended = self.wait(|_| {
             let [programs, drivers] = self.running(role)?;
-            if programs.is_empty() && drivers.is_empty() {
-                break;
-            }
-            looks += 1;
-            if !self.machine.wait(looks) {
-                return Ok(());
-            }
-        }
-        if role == Role::Legacy && !self.loaded(role)? {
+            Ok((programs.is_empty() && drivers.is_empty()).then_some(()))
+        })?;
+        if ended.is_some() && role == Role::Legacy && !self.loaded(role, LIMIT)? {
             departed(&self.root)?;
         }
         Ok(())
@@ -319,20 +430,15 @@ impl<M: Machine> ServiceManager for BoundManager<M> {
         };
         self.done("enable", role)?;
         self.done("bootstrap", role)?;
-        if !self.loaded(role)? {
+        if !self.loaded(role, LIMIT)? {
             return Err(Error::Service);
         }
-        let mut looks = 0;
-        let programs = loop {
-            let [programs, _] = self.running(role)?;
-            if !programs.is_empty() {
-                break programs;
-            }
-            looks += 1;
-            if !self.machine.wait(looks) {
-                return Err(Error::Incumbent);
-            }
-        };
+        let programs = self
+            .wait(|_| {
+                let [programs, _] = self.running(role)?;
+                Ok((!programs.is_empty()).then_some(programs))
+            })?
+            .ok_or(Error::Incumbent)?;
         if role == Role::Legacy && !sending {
             self.root.store(RUNNING, &programs.first())?;
         }

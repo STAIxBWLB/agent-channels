@@ -50,8 +50,15 @@ run "0 1" doctor --json
 run 1 doctor --provider gws --json
 run 1 collect all --json
 # The macOS relay role is an opt-in build. A package must not contain it.
-for action in status run preview export takeover collect rollback; do
+# Complete arguments, so that only the missing role can refuse them.
+for action in status run preview; do
   run 2 relay kakao "$action" --json
+done
+run 2 relay kakao export --copy /synthetic/copy --rooms /synthetic/rooms.json \
+  --out /synthetic/out.json --json
+for action in takeover collect rollback; do
+  run 2 relay kakao "$action" --binding /synthetic/binding.json \
+    --tool /synthetic/tool --json
 done
 state > "$base/after"
 if [ "$(cat "$base/before")" != "$(cat "$base/after")" ]; then

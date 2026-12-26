@@ -3,10 +3,9 @@ use super::*;
 use std::{
     process::{Command, Stdio},
     thread::sleep,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-const LIMIT: Duration = Duration::from_secs(10);
 const LOOK: Duration = Duration::from_millis(100);
 /// `PROC_UID_ONLY`, which libc does not name.
 const OWN: u32 = 4;
@@ -14,6 +13,7 @@ const OWN: u32 = 4;
 /// Runs one tool and reads this user's process table.
 pub struct Host {
     tool: PathBuf,
+    start: Instant,
 }
 
 impl Host {
@@ -26,7 +26,10 @@ impl Host {
         if !exact {
             return Err(Error::Service);
         }
-        Ok(Self { tool: tool.into() })
+        Ok(Self {
+            tool: tool.into(),
+            start: Instant::now(),
+        })
     }
 
     fn run(&self, args: &[&OsStr], limit: Duration) -> Result<i32> {
@@ -61,8 +64,8 @@ impl Machine for Host {
         unsafe { libc::geteuid() }
     }
 
-    fn tool(&self, args: &[&OsStr]) -> Result<i32> {
-        self.run(args, LIMIT)
+    fn tool(&self, args: &[&OsStr], limit: Duration) -> Result<i32> {
+        self.run(args, limit)
     }
 
     fn processes(&self) -> Result<Vec<Process>> {
@@ -88,9 +91,12 @@ impl Machine for Host {
         Ok(found)
     }
 
-    fn wait(&self, looks: u32) -> bool {
+    fn now(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    fn pause(&self) {
         sleep(LOOK);
-        LOOK * looks < LIMIT
     }
 }
 
@@ -142,13 +148,9 @@ fn path(pid: i32) -> Option<PathBuf> {
     Some(std::ffi::OsString::from_vec(bytes).into())
 }
 
-fn text(name: &[libc::c_char]) -> String {
-    let bytes: Vec<_> = name
-        .iter()
-        .map(|c| *c as u8)
-        .take_while(|b| *b != 0)
-        .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
+fn text(name: &[libc::c_char]) -> Vec<u8> {
+    let bytes = name.iter().map(|c| *c as u8);
+    bytes.take_while(|b| *b != 0).collect()
 }
 
 #[cfg(test)]

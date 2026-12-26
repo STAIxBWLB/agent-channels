@@ -1,10 +1,14 @@
 //! The rehearsal with the bound manager and a service tool made of one file.
-use super::*;
+use super::{
+    service::{LIMIT, WAIT},
+    *,
+};
 use std::{
     cell::{Cell, RefCell},
     ffi::OsStr,
     fs,
     os::unix::fs::symlink,
+    time::Duration,
 };
 
 type Subject = BoundManager<FakeTool>;
@@ -56,6 +60,9 @@ struct FakeTool {
     stubborn: Cell<bool>,
     /// The system cannot name one program's executable.
     nameless: Cell<Option<&'static str>>,
+    clock: Cell<Duration>,
+    /// How long every call of the tool takes.
+    slow: Cell<Duration>,
 }
 
 impl FakeTool {
@@ -69,6 +76,8 @@ impl FakeTool {
             fault: Cell::new(None),
             stubborn: Cell::new(false),
             nameless: Cell::new(None),
+            clock: Cell::default(),
+            slow: Cell::default(),
         })
     }
 
@@ -144,7 +153,12 @@ impl Machine for FakeTool {
         self.uid
     }
 
-    fn tool(&self, args: &[&OsStr]) -> Result<i32> {
+    fn tool(&self, args: &[&OsStr], limit: Duration) -> Result<i32> {
+        let slow = self.slow.get();
+        self.clock.set(self.clock.get() + slow.min(limit));
+        if slow > limit {
+            return Err(Error::Service);
+        }
         self.failing(args)
     }
 
@@ -154,7 +168,7 @@ impl Machine for FakeTool {
             pid: 1,
             start: 1,
             path: None,
-            name: "other".into(),
+            name: b"other".into(),
         }];
         for (n, role) in [Role::Legacy, Role::Achan].into_iter().enumerate() {
             let service = services.role(role);
@@ -177,8 +191,13 @@ impl Machine for FakeTool {
         Ok(found)
     }
 
-    fn wait(&self, looks: u32) -> bool {
-        looks < 3
+    fn now(&self) -> Duration {
+        self.clock.get()
+    }
+
+    fn pause(&self) {
+        // Long, so that a wait ends after a few looks.
+        self.clock.set(self.clock.get() + Duration::from_secs(9));
     }
 }
 
@@ -192,12 +211,30 @@ impl Subject {
     }
 }
 
+fn definition(service: &str, program: &Path) -> String {
+    let program = program.display();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Synthetic//DTD PLIST 1.0//EN" "http://example.invalid/plist.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{service}</string>
+<key>ProgramArguments</key><array><string>{program}</string><string>run</string></array>
+<key>KeepAlive</key><true/>
+</dict></plist>
+"#
+    )
+}
+
 /// What the operator verified, before any test changes a file.
 fn verified(root: &Path) -> Value {
     let bound = |name: &str, service: &str| {
         let file = |suffix: &str| {
             let path = root.join("programs").join(format!("{name}{suffix}"));
-            (path, sha(format!("synthetic {name}{suffix}\n").as_bytes()))
+            let text = match suffix {
+                ".definition" => definition(service, &root.join("programs").join(name)),
+                _ => format!("synthetic {name}{suffix}\n"),
+            };
+            (path, sha(text.as_bytes()))
         };
         let [program, definition, driver] = ["", ".definition", ".driver"].map(file);
         json!({"service":service,"definition":definition.0,"definition_sha256":definition.1,
@@ -211,17 +248,12 @@ fn manage(root: &Path) -> Result<Subject> {
     let tool = FakeTool::open(root)?;
     let binding = root.join("programs/binding.json");
     if !binding.exists() {
-        for name in [
-            "legacy.definition",
-            "legacy.driver",
-            "achan.definition",
-            "achan.driver",
-        ] {
-            fs::write(
-                root.join("programs").join(name),
-                format!("synthetic {name}\n"),
-            )
-            .unwrap();
+        let programs = root.join("programs");
+        for (name, service) in ["legacy", "achan"].into_iter().zip(NAMES) {
+            let text = definition(service, &programs.join(name));
+            fs::write(programs.join(format!("{name}.definition")), text).unwrap();
+            let driver = format!("{name}.driver");
+            fs::write(programs.join(&driver), format!("synthetic {driver}\n")).unwrap();
         }
         fs::write(&binding, verified(root).to_string()).unwrap();
     }
@@ -326,6 +358,158 @@ fn service_fact_that_cannot_be_read_is_an_error() {
     }
 }
 
+/// The verified digest alone is no proof of what a definition starts.
+#[test]
+fn service_definition_starts_exactly_the_bound_program() {
+    let r = Rehearsal::new();
+    let path = r.path("programs/achan.definition");
+    let good = fs::read_to_string(&path).unwrap();
+    let program = r.path("programs/achan").display().to_string();
+    let first = format!("<string>{program}</string>");
+    let with = |more: &str| good.replace("<key>KeepAlive", &format!("{more}<key>KeepAlive"));
+    let trusted = |text: &[u8]| {
+        fs::write(&path, text).unwrap();
+        r.edit(
+            "programs/binding.json",
+            "/achan/definition_sha256",
+            json!(sha(text)),
+        );
+        let manager = manage(&r.root).unwrap();
+        manager.status(Role::Achan).unwrap().trusted
+    };
+    assert!(trusted(good.as_bytes()));
+    assert!(trusted(
+        with(&format!("<key>Program</key>{first}")).as_bytes()
+    ));
+    for bad in [
+        good.replace(NAMES[1], NAMES[0]),
+        good.replace(NAMES[1], ""),
+        good.replace(&first, "<string>/synthetic/other</string>"),
+        good.replace(&first, "<string>achan</string>"),
+        good.replace(&first, &format!("<integer>1</integer>{first}")),
+        good.replace(&program, &format!("{program}<b/>")),
+        good.replace("ProgramArguments", "Arguments"),
+        with("<key>Program</key><string>/synthetic/other</string>"),
+        with(&format!("<key>BundleProgram</key>{first}")),
+        with("<key>Label</key><string>synthetic.achan</string>"),
+        with("<true/>"),
+        with("<key>Odd</key>"),
+        good.replace("dict>", "array>"),
+        good.replace("</plist>", "<dict/></plist>"),
+        good.replace("plist.dtd\">", "plist.dtd\" [<!ENTITY a \"b\">]>"),
+        good.replace("</plist>", ""),
+        String::new(),
+    ] {
+        assert_ne!(bad, good);
+        assert!(!trusted(bad.as_bytes()), "{bad}");
+    }
+    assert!(!trusted(b"bplist00\xff"));
+}
+
+/// The system cuts a name at a fixed length, also inside a character.
+#[test]
+fn service_unnamed_process_with_a_cut_name_can_be_the_bound_one() {
+    let process = |name: &[u8]| Process {
+        pid: 1,
+        start: 1,
+        path: None,
+        name: name.into(),
+    };
+    let file = Path::new("/synthetic/가나");
+    let whole = file.file_name().unwrap().as_encoded_bytes();
+    for cut in 0..=whole.len() {
+        let found = Subject::copies(&[process(&whole[..cut])], file).err();
+        assert_eq!(found, Some(Error::Service), "{cut}");
+    }
+    assert!(
+        Subject::copies(&[process(b"other")], file)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Slow looks use up the time of the wait that they belong to.
+#[test]
+fn service_wait_ends_on_time_with_slow_looks() {
+    for slow in [0, 4, 9, 60].map(Duration::from_secs) {
+        let r = Rehearsal::new();
+        let machine = &r.manager.machine;
+        machine.slow.set(slow);
+        let start = machine.now();
+        let found = r
+            .manager
+            .wait(|limit| Ok((!r.manager.loaded(Role::Legacy, limit)?).then_some(())));
+        // A call that is cut off says nothing.
+        let cut = found == Err(Error::Service) && !slow.is_zero();
+        assert!(cut || found == Ok(None) && slow < LIMIT, "{slow:?}");
+        // Only the last pause can go past the end.
+        assert!(
+            machine.now() - start <= WAIT + Duration::from_secs(9),
+            "{slow:?}"
+        );
+    }
+}
+
+#[test]
+fn service_failed_look_around_a_collection_moves_no_service() {
+    for call in 0.. {
+        let mut r = Rehearsal::new();
+        TAKE(&mut r).unwrap();
+        let machine = &r.manager.machine;
+        machine.changes.borrow_mut().clear();
+        let at = machine.calls.get() + call;
+        machine.fault.set(Some((at, Fault::Before)));
+        let result = COLLECT(&mut r);
+        if r.manager.machine.calls.get() <= at {
+            assert!(call > 0 && result.is_ok());
+            break;
+        }
+        assert_eq!(result, Err(Error::Service), "{call}");
+        r.manager.machine.fault.set(None);
+        assert!(r.manager.machine.changes.borrow().is_empty(), "{call}");
+        assert_eq!(r.preview().phase, Phase::Active, "{call}");
+        COLLECT(&mut r).unwrap();
+    }
+}
+
+/// An open round goes on only with the services that it began with.
+#[test]
+fn service_pair_cannot_change_in_an_open_round() {
+    let mut r = Rehearsal::new();
+    TAKE(&mut r).unwrap();
+    let other = r.path("other.json");
+    let mut binding = verified(&r.root);
+    // The same bytes elsewhere are another program.
+    let driver = r.path("programs/second.driver");
+    fs::copy(r.path("programs/legacy.driver"), &driver).unwrap();
+    binding["legacy"]["driver"] = json!(driver);
+    set(&other, &binding);
+    let before = tree(&r.root);
+    let root = r.root.clone();
+    let open = || BoundManager::open(&root, &other, FakeTool::open(&root).unwrap()).unwrap();
+    let mut manager = open();
+    assert_eq!(
+        preview(&r.root, &manager).err(),
+        Some(Error::ServiceBinding)
+    );
+    let refused = [
+        takeover(&r.root, &mut manager).err(),
+        collect(&r.root, &mut manager).err(),
+        rollback(&r.root, &mut manager).err(),
+    ];
+    assert_eq!(refused, [Some(Error::ServiceBinding); 3]);
+    assert!(!manager.changed() && manager.machine.changes.borrow().is_empty());
+    assert_eq!(tree(&r.root), before);
+    // A file that was verified again does not end the round.
+    fs::write(r.path("programs/legacy.driver"), "newer\n").unwrap();
+    let binding = "programs/binding.json";
+    r.edit(binding, "/legacy/driver_sha256", json!(sha(b"newer\n")));
+    r.manager = manage(&r.root).unwrap();
+    ROLL(&mut r).unwrap();
+    // The next round can begin with another pair.
+    assert_eq!(preview(&r.root, &open()).err(), None);
+}
+
 #[test]
 fn service_never_starts_beside_a_program_that_does_not_end() {
     let mut r = Rehearsal::new();
@@ -369,7 +553,13 @@ fn lose_every_call(before: &[Step], step: Step) {
                 r.manager.poll().unwrap();
                 assert_eq!(r.manager.sends(), 0, "{case}");
             }
-            let phase = r.preview().phase;
+            let found = r.preview();
+            let phase = found.phase;
+            // A lost look is never taken for a verdict.
+            assert!(
+                result.is_err() || found.compatible || phase == Phase::Held,
+                "{case}"
+            );
             if result.is_err() && phase != Phase::Held {
                 step(&mut r).unwrap_or_else(|error| panic!("{case} {phase:?} {error:?}"));
                 r.one_writer();

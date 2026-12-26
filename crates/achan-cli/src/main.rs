@@ -1108,7 +1108,9 @@ fn main() -> ExitCode {
         }
         _ => return usage(),
     };
-    if args.json {
+    if result.is_null() {
+        // The command printed its own output.
+    } else if args.json {
         println!("{result}");
     } else if print_report(&args, report) != ExitCode::SUCCESS {
         return ExitCode::FAILURE;

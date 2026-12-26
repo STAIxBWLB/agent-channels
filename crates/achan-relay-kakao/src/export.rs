@@ -4,8 +4,10 @@
 //! and a blocked export writes nothing.
 use super::*;
 use crate::storage::{absent, create, entries};
-use serde::de::{DeserializeOwned, Deserializer, IgnoredAny};
-use std::os::unix::fs::PermissionsExt;
+use serde::de::{
+    DeserializeOwned, Deserializer, IgnoredAny, MapAccess, Visitor, value::MapAccessDeserializer,
+};
+use std::{marker::PhantomData, os::unix::fs::PermissionsExt};
 
 /// The prefix of the incumbent's daily markers, and its older single file.
 const CLAIMED_DAY: &str = "daily-claimed-";
@@ -219,7 +221,7 @@ struct Ended {
 struct Finished {
     schema: String,
     id: String,
-    result: Option<Outcome>,
+    result: Option<Object<Outcome>>,
 }
 
 #[derive(Deserialize)]
@@ -227,9 +229,31 @@ struct Finished {
 struct Outcome {
     ok: bool,
     #[serde(rename = "error")]
-    _error: Option<IgnoredAny>,
-    #[serde(rename = "sent_at")]
-    _sent_at: Option<IgnoredAny>,
+    _error: Option<String>,
+    sent_at: Option<String>,
+}
+
+/// A struct that the file writes as an object. Without this, a list with the
+/// values in the right order would pass for one.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
+        struct Only<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Only<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        from.deserialize_map(Only(PhantomData))
+    }
 }
 
 #[derive(Default)]
@@ -250,6 +274,7 @@ impl Blockers {
         unreadable: &'static str,
     ) -> Result<Option<T>> {
         let parsed = fetch(dir, name.as_ref())?.map(|bytes| serde_json::from_slice(&bytes));
+        let parsed = parsed.map(|value| value.map(|Object(value)| value));
         self.when(matches!(parsed, Some(Err(_))), unreadable);
         Ok(parsed.and_then(|value| value.ok()))
     }
@@ -648,9 +673,15 @@ fn sends(
         };
         let record: Option<Finished> = blockers.json(&done, &name, "request_unreadable")?;
         // The takeover accepts nothing else as the evidence of a v1 send.
-        let record = record.filter(|r| r.schema == "kakao-send/v1" && r.id == id);
+        let timed = |Object(sent): &Object<Outcome>| {
+            let at = sent.sent_at.as_deref();
+            at.is_none_or(|at| crate::bus::timestamp(at).is_ok())
+        };
+        let record = record.filter(|r| {
+            r.schema == "kakao-send/v1" && r.id == id && r.result.as_ref().is_none_or(timed)
+        });
         blockers.when(record.is_none(), "request_unreadable");
-        let confirmed = record.is_some_and(|r| r.result.is_some_and(|result| result.ok));
+        let confirmed = record.is_some_and(|r| r.result.is_some_and(|Object(sent)| sent.ok));
         found.sends_unconfirmed += usize::from(!confirmed);
         let status = if confirmed { "done" } else { "unconfirmed" };
         sends.insert(id.to_owned(), status.to_owned());

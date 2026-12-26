@@ -91,6 +91,6 @@ fn host_finds_a_program_by_its_executable_until_it_ends() {
     let own = std::process::id() as i32;
     assert!(pids(host.uid()).unwrap().contains(&own));
     assert!(host.processes().unwrap().iter().all(|p| p.pid != own));
-    assert!(found[0].start > 0 && "synthetic-program".starts_with(&found[0].name));
+    assert!(found[0].start > 0 && b"synthetic-program".starts_with(&found[0].name));
     assert_eq!(copies(), []);
 }

@@ -232,7 +232,7 @@ impl Error {
             ),
             ServiceBinding => (
                 "service_binding",
-                "Unusable service binding. As the relay's own user and never as root, check its schema, the two service names, and an absolute path and SHA-256 for each of six different files.",
+                "Unusable service binding. As the relay's own user and never as root, check its schema, the two service names, and an absolute path and SHA-256 for each of six different files. Until a rollback ends, use the services and paths of its takeover.",
             ),
             Checkpoint => (
                 "checkpoint",
