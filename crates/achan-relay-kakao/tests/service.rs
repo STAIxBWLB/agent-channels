@@ -430,15 +430,20 @@ fn service_definition_starts_exactly_the_bound_program() {
         "<false/>",
         "<integer>-1</integer>",
         "<integer>18446744073709551615</integer>",
+        "<integer> +15</integer>",
         "<real>1.5e3</real>",
+        "<real> -.5</real>",
         "<date>2026-01-02T03:04:05Z</date>",
         "<data>\nAA EC\n</data>",
+        "<data>AA==</data>",
+        "<dict><key>A</key><true/><key>B</key><true/></dict>",
         "<!-- note --><true/>",
         "<dict>\n<key>A</key><array><!-- note --><dict><key/><true/></dict></array>\n</dict>",
     ] {
         assert!(trusted(odd(value).as_bytes()), "{value}");
     }
-    // The system refuses each of these, or a key has no value.
+    // The system refuses most of these. It takes the rest for a date that does
+    // not exist, for data without a byte or for bytes that are missing.
     for value in [
         "<boolean>true</boolean>",
         "<True/>",
@@ -448,10 +453,25 @@ fn service_definition_starts_exactly_the_bound_program() {
         "<integer/>",
         "<integer>x</integer>",
         "<integer>1.5</integer>",
+        "<integer>15 </integer>",
+        "<integer>+-1</integer>",
+        "<integer>&#52;2</integer>",
+        "<integer><![CDATA[42]]></integer>",
         "<real>x</real>",
+        "<real>+NaN</real>",
+        "<real>1.5 </real>",
         "<date>2026-01-02</date>",
         "<date> 2026-01-02T03:04:05</date>",
+        "<date>2026- 1-02T03:04:05Z</date>",
+        "<date>2026-1-002T03:04:05Z</date>",
+        "<date>2026-13-02T03:04:05Z</date>",
+        "<date><![CDATA[2026-01-02T03:04:05Z]]></date>",
         "<data/>",
+        "<data> </data>",
+        "<data>A===</data>",
+        "<data>AA=A</data>",
+        "<data>é</data>",
+        "<data><![CDATA[AAEC]]></data>",
         "<key>A</key>",
         "<true/>text",
     ] {
@@ -467,12 +487,14 @@ fn service_definition_starts_exactly_the_bound_program() {
         "<dict><key>A</key></dict>",
         "<dict><true/><true/></dict>",
         "<dict><key>A</key><true/><key>B</key></dict>",
+        "<dict><key>A</key><true/><key>A</key><false/></dict>",
     ] {
         assert!(!trusted(odd(bad).as_bytes()), "{bad}");
     }
-    let deep = 50_000;
-    let deep = format!("{}{}", "<array>".repeat(deep), "</array>".repeat(deep));
-    trusted(odd(&deep).as_bytes());
+    for (deep, fits) in [(400, true), (511, false), (50_000, false)] {
+        let deep = format!("{}{}", "<array>".repeat(deep), "</array>".repeat(deep));
+        assert_eq!(trusted(odd(&deep).as_bytes()), fits);
+    }
     for bad in [
         good.replace(NAMES[1], NAMES[0]),
         good.replace(NAMES[1], ""),
@@ -502,23 +524,47 @@ fn service_definition_starts_exactly_the_bound_program() {
 }
 
 /// The new relay's definition is wrong in one value. That shows before the old
-/// relay stops, although its digest is the verified one.
+/// relay stops, although its digest is the verified one. It also shows when a
+/// takeover goes on that was interrupted before it stopped anything.
 #[test]
 fn service_definition_with_one_wrong_value_stops_nothing() {
-    let mut r = Rehearsal::new();
-    let path = r.path("programs/achan.definition");
-    let good = fs::read_to_string(&path).unwrap();
-    let bad = good.replace("<true/>", "<boolean>true</boolean>");
-    assert_ne!(bad, good);
-    fs::write(&path, &bad).unwrap();
-    let digest = json!(sha(bad.as_bytes()));
-    r.edit("programs/binding.json", "/achan/definition_sha256", digest);
-    r.manager = manage(&r.root).unwrap();
-    r.blocked("untrusted_program");
-    let before = tree(&r.root);
-    assert_eq!(TAKE(&mut r), Err(Error::Blocked));
-    assert_eq!(tree(&r.root), before);
-    assert!(r.manager.machine.changes.borrow().is_empty());
+    for value in [
+        "<boolean>true</boolean>",
+        "<date>2026- 1-02T03:04:05Z</date>",
+        "<real>+NaN</real>",
+        "<data>é</data>",
+    ] {
+        for interrupted in [false, true] {
+            let mut r = Rehearsal::new();
+            if interrupted {
+                let mut stop = |step: &str| match step {
+                    "journal" => Err(Error::Storage),
+                    _ => Ok(()),
+                };
+                assert!(takeover_checked(&r.root, &mut r.manager, &mut stop).is_err());
+                assert_eq!(r.preview().phase, Phase::TakingOver);
+            }
+            let path = r.path("programs/achan.definition");
+            let good = fs::read_to_string(&path).unwrap();
+            let bad = good.replace("<true/>", value);
+            assert_ne!(bad, good);
+            let verify = |r: &mut Rehearsal, text: &str| {
+                fs::write(&path, text).unwrap();
+                let digest = json!(sha(text.as_bytes()));
+                r.edit("programs/binding.json", "/achan/definition_sha256", digest);
+                r.manager = manage(&r.root).unwrap();
+            };
+            verify(&mut r, &bad);
+            r.blocked("untrusted_program");
+            let before = tree(&r.root);
+            assert_eq!(TAKE(&mut r), Err(Error::Blocked), "{value} {interrupted}");
+            assert_eq!(tree(&r.root), before);
+            assert!(r.manager.machine.changes.borrow().is_empty());
+            assert!(r.manager.status(Role::Legacy).unwrap().running);
+            verify(&mut r, &good);
+            TAKE(&mut r).unwrap();
+        }
+    }
 }
 
 /// The system cuts a name at a fixed length, also inside a character.
@@ -690,11 +736,44 @@ fn service_pair_cannot_change_after_a_takeover() {
     refused();
     TAKE(&mut r).unwrap();
     assert!(r.manager.status(Role::Legacy).unwrap().quiet());
-    // A journal that names no pair fits none.
+    // A journal that names no pair fits none, and neither does a manager.
     r.edit(JOURNAL, "/services", Value::Null);
     let before = tree(&r.root);
     assert_eq!(ROLL(&mut r), Err(Error::ServiceBinding));
     assert_eq!(tree(&r.root), before);
+    for root in [&r.root, &Rehearsal::new().root] {
+        let mut nameless = Nameless(FakeManager::open(root).unwrap());
+        let before = tree(root);
+        assert_eq!(
+            takeover(root, &mut nameless).err(),
+            Some(Error::ServiceBinding)
+        );
+        assert_eq!(tree(root), before);
+    }
+}
+
+/// A wrapper that does not pass on which services it moves.
+struct Nameless(FakeManager);
+
+impl ServiceManager for Nameless {
+    fn dir(&self) -> &fs::File {
+        self.0.dir()
+    }
+    fn identity(&self) -> String {
+        String::new()
+    }
+    fn status(&self, role: Role) -> Result<Status> {
+        self.0.status(role)
+    }
+    fn unload(&mut self, role: Role) -> Result<()> {
+        self.0.unload(role)
+    }
+    fn stop(&mut self, role: Role) -> Result<()> {
+        self.0.stop(role)
+    }
+    fn start(&mut self, role: Role) -> Result<()> {
+        self.0.start(role)
+    }
 }
 
 /// The tool removes the service and still reports a failure. Only the looks

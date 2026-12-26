@@ -27,6 +27,9 @@ pub(super) const LIMIT: Duration = Duration::from_secs(10);
 pub(super) const WAIT: Duration = Duration::from_secs(30);
 /// Far more than a definition needs.
 pub(super) const DEFINITION: u64 = 1 << 20;
+/// The system refuses a definition with more than 511 arrays and dictionaries
+/// inside each other.
+const DEPTH: usize = 500;
 
 /// A process of this user.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,27 +187,25 @@ fn defines(bytes: &[u8], bound: &Bound) -> bool {
     // A value that the system refuses anywhere would stop the start, and that
     // comes after the other relay has stopped.
     let mut all = dict.descendants().filter(Node::is_element);
-    if root.tag_name().namespace().is_some() || !spaced(root) || !all.all(valid) {
+    if !dict.has_tag_name("dict")
+        || root.tag_name().namespace().is_some()
+        || !spaced(root)
+        || !all.all(valid)
+    {
         return false;
     }
-    let mut keys = BTreeMap::new();
-    for pair in elements(*dict).chunks(2) {
-        let [key, value] = pair else { return false };
-        let Some(name) = plain(*key, "key") else {
-            return false;
-        };
-        if keys.insert(name, *value).is_some() {
-            return false;
-        }
-    }
+    let inside = elements(*dict);
+    let pairs = inside.chunks(2).map(|pair| (pair[0].text(), pair[1]));
+    let keys: BTreeMap<_, _> = pairs
+        .filter_map(|(key, value)| Some((key?, value)))
+        .collect();
     let string = |node: &Node| plain(*node, "string").map(str::to_owned);
     let program = match (keys.get("Program"), keys.get("ProgramArguments")) {
         (Some(program), _) => string(program),
         (None, Some(all)) if all.has_tag_name("array") => elements(*all).first().and_then(string),
         _ => None,
     };
-    dict.has_tag_name("dict")
-        && !keys.contains_key("BundleProgram")
+    !keys.contains_key("BundleProgram")
         && keys.get("Label").and_then(string).as_ref() == Some(&bound.service)
         && program.is_some_and(|program| Path::new(&program) == bound.program)
 }
@@ -215,23 +216,49 @@ fn valid(node: Node) -> bool {
     let (tag, inside) = (node.tag_name(), elements(node));
     let key = |node: &Node| node.has_tag_name("key");
     let text = plain(node, tag.name());
+    // The system reads these four as they are written, without an entity or a
+    // CDATA section. It takes white space before a number and not after it.
+    let source = &node.document().input_text()[node.range()];
+    let bare = text.filter(|_| !source.contains('&') && !source.contains("<!["));
+    let number = bare.map(str::trim_ascii_start);
     tag.namespace().is_none()
+        && node.ancestors().nth(DEPTH).is_none()
         && match tag.name() {
             "dict" => {
-                let mut pairs = inside.chunks(2);
-                spaced(node) && pairs.all(|pair| matches!(pair, [a, b] if key(a) && !key(b)))
+                let mut names = BTreeSet::new();
+                spaced(node)
+                    && inside.chunks(2).all(|pair| {
+                        matches!(pair, [a, b] if key(a) && !key(b) && names.insert(a.text()))
+                    })
             }
             "array" => spaced(node) && !inside.iter().any(key),
             "true" | "false" => !node.has_children(),
             "key" | "string" => text.is_some() || !node.has_children(),
-            // ponytail: decimal only. The system also takes 0x numbers.
-            "integer" => text.is_some_and(|n| n.parse::<i64>().is_ok() || n.parse::<u64>().is_ok()),
-            "real" => text.is_some_and(|n| n.parse::<f64>().is_ok()),
-            "date" => text.is_some_and(|date| {
-                let form = "%Y-%m-%dT%H:%M:%SZ";
-                date.len() == 20 && chrono::NaiveDateTime::parse_from_str(date, form).is_ok()
+            // ponytail: decimal only. The system also takes 0x numbers, and
+            // names such as nan for a real.
+            "integer" => {
+                number.is_some_and(|n| n.parse::<i64>().is_ok() || n.parse::<u64>().is_ok())
+            }
+            "real" => number.is_some_and(|n| {
+                let digits = |b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E');
+                n.bytes().all(digits) && n.parse::<f64>().is_ok()
             }),
-            "data" => text.is_some(),
+            "date" => bare.is_some_and(|date| {
+                // The parser alone also takes spaces and single digits.
+                let form = b"0000-00-00T00:00:00Z";
+                let same = |(a, b): (u8, &u8)| a == *b || *b == b'0' && a.is_ascii_digit();
+                date.len() == form.len()
+                    && date.bytes().zip(form).all(same)
+                    && chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%SZ").is_ok()
+            }),
+            // At least one whole byte. The system ignores what is missing or
+            // left over at the end.
+            "data" => bare.is_some_and(|data| {
+                let code = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/');
+                let written: Vec<u8> = data.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+                let end = written.iter().take_while(|b| code(b)).count();
+                end > 1 && written[end..].iter().all(|b| *b == b'=')
+            }),
             _ => false,
         }
 }

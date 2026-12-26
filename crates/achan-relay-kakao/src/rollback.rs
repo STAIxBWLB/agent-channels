@@ -1207,7 +1207,8 @@ impl Gate {
         }
         // A rollback starts the old relay again, so the services stay the same
         // in every later round too.
-        if journal.record.is_some() && journal.services != Some(manager.identity()) {
+        let pair = manager.identity();
+        if pair.trim().is_empty() || journal.record.is_some() && journal.services != Some(pair) {
             return Err(Error::ServiceBinding);
         }
         Ok(Self {
@@ -2068,7 +2069,14 @@ fn takeover_checked(
             gate.journal.services = Some(manager.identity());
             step("previewed")?;
         }
-        Phase::TakingOver => {}
+        // The files can have changed since the preview. While the old relay may
+        // still run, what cannot start the new one stops nothing.
+        Phase::TakingOver => {
+            let legacy = manager.status(Role::Legacy)?;
+            if !(legacy.quiet() || legacy.trusted && manager.status(Role::Achan)?.trusted) {
+                return Err(Error::Blocked);
+            }
+        }
         _ => return Err(Error::Conflict),
     }
     let accepted = gate.accept(Role::Achan)?;

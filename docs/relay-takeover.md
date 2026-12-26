@@ -140,10 +140,12 @@ person has settled where it comes from.
 - Every check reads the six files again. One changed byte blocks as `untrusted_program`.
 - The definition is an XML property list of at most 1 MiB. Its `Label` is the bound
   service, and its `Program`, or else the first of its `ProgramArguments`, is the bound
-  program. Another format, a repeated key or a `BundleProgram` blocks as
-  `untrusted_program` too, even with the right digest. So does one wrong value anywhere
-  in it, such as `<boolean>true</boolean>`, or a key without a value. An integer is
-  written in decimal, a date as `2026-01-02T03:04:05Z`, and data is not empty.
+  program. Another format or a `BundleProgram` blocks as `untrusted_program` too, even
+  with the right digest. So does one wrong value anywhere in it, such as
+  `<boolean>true</boolean>`, a key without a value or one that its dictionary repeats.
+  Numbers are written in decimal, a date as `2026-01-02T03:04:05Z`, and data is not
+  empty. These four hold no entity and no CDATA. At most about 500 arrays and
+  dictionaries may stand inside each other.
 - The first takeover records the names and paths of both services for this directory. From
   then on a binding with another name or path is refused as `service_binding`, also after
   a rollback, because that started the old relay again. New digests for the same files
@@ -166,10 +168,12 @@ What the commands do to a service:
   leaves it incomplete. Then run the same command without `--apply` to see the state. A
   command that is refused before it has a plan, as with an unusable binding or tool,
   writes `applied: false` and no `plan`.
-- `applied` is `true` after a completed change and `false` if nothing was changed.
-  `null` means unknown: the change may be unfinished, and `next` says how to look. A
-  collection also changes files, so its errors leave `null`. Only one that is refused at
-  the beginning, as `blocked` or `service_binding`, writes `false`.
+- `applied` is `true` after a completed change. `null` means unknown: the change may be
+  unfinished, and `next` says how to look. For a takeover and a rollback, `false` means
+  that no call was made that can change a service. The record of the takeover can still
+  have new entries, and the same command goes on from there. For a collection, `false`
+  means that no file was changed either. Only one that is refused at the beginning, as
+  `blocked` or `service_binding`, writes it. Its other errors leave `null`.
 - A hold stops both services, also during a collection. Those calls are listed too.
 - Stopping disables the service first, so that it does not come back with the next login.
   No process is sent a signal. The removal and the end of the processes share one wait of

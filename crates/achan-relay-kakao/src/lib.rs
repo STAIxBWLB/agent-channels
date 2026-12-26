@@ -221,7 +221,7 @@ impl Error {
             ),
             Blocked => (
                 "blocked",
-                "Takeover step refused. Run the preview and clear its blockers before retrying.",
+                "Step refused. Run the same command without --apply, clear the blockers it lists, then retry.",
             ),
             Untrusted => (
                 "untrusted",
