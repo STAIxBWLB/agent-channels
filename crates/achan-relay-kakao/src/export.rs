@@ -5,7 +5,8 @@
 use super::*;
 use crate::storage::{absent, create, entries};
 use serde::de::{
-    DeserializeOwned, Deserializer, IgnoredAny, MapAccess, Visitor, value::MapAccessDeserializer,
+    DeserializeOwned, Deserializer, IgnoredAny, IntoDeserializer, MapAccess, Visitor,
+    value::MapAccessDeserializer,
 };
 use std::{marker::PhantomData, os::unix::fs::PermissionsExt};
 
@@ -204,13 +205,37 @@ enum End {
     Paused,
 }
 
+/// One night of scheduled cycles. The incumbent saves it before the record of
+/// the last cycle, and goes on when that record cannot be written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Night {
+    finished_at: String,
+    #[serde(rename = "date")]
+    _date: IgnoredAny,
+    #[serde(rename = "outcome", deserialize_with = "word")]
+    _outcome: End,
+    #[serde(rename = "rooms_read")]
+    _read: Option<IgnoredAny>,
+    #[serde(rename = "rooms_failed")]
+    _failed: Option<IgnoredAny>,
+    #[serde(rename = "new_messages")]
+    _new: Option<IgnoredAny>,
+    #[serde(rename = "files_captured")]
+    _files: Option<IgnoredAny>,
+    #[serde(rename = "duration_seconds")]
+    _duration: Option<IgnoredAny>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ended {
     finished_at: String,
     #[serde(rename = "cycle_id")]
     _id: IgnoredAny,
+    #[serde(deserialize_with = "word")]
     kind: Kind,
+    #[serde(deserialize_with = "word")]
     outcome: End,
     #[serde(rename = "started_at")]
     _started: IgnoredAny,
@@ -264,6 +289,14 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     }
 }
 
+/// An enum that the file writes as a string. Without this, an object with the
+/// word as its only key would pass for one.
+fn word<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    from: D,
+) -> std::result::Result<T, D::Error> {
+    T::deserialize(String::deserialize(from)?.into_deserializer())
+}
+
 #[derive(Default)]
 struct Blockers(BTreeSet<&'static str>);
 
@@ -274,15 +307,25 @@ impl Blockers {
         }
     }
 
-    /// A file that is there but cannot be read is never treated as absent.
+    /// A file that holds an object.
     fn json<T: DeserializeOwned>(
         &mut self,
         dir: &File,
         name: &str,
         unreadable: &'static str,
     ) -> Result<Option<T>> {
+        let value = self.any(dir, name, unreadable)?;
+        Ok(value.map(|Object(value)| value))
+    }
+
+    /// A file that is there but cannot be read is never treated as absent.
+    fn any<T: DeserializeOwned>(
+        &mut self,
+        dir: &File,
+        name: &str,
+        unreadable: &'static str,
+    ) -> Result<Option<T>> {
         let parsed = fetch(dir, name.as_ref())?.map(|bytes| serde_json::from_slice(&bytes));
-        let parsed = parsed.map(|value| value.map(|Object(value)| value));
         self.when(matches!(parsed, Some(Err(_))), unreadable);
         Ok(parsed.and_then(|value| value.ok()))
     }
@@ -407,6 +450,13 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
         .filter(|at| at.timestamp() > 0);
     blockers.when(finished.is_some() && at.is_none(), "cycle_unreadable");
     blockers.when(finished.is_none(), "cycle_missing");
+    let nights: Option<Vec<Object<Night>>> =
+        blockers.any(&state, "cycle-history.json", "cycle_unreadable")?;
+    for Object(night) in nights.into_iter().flatten() {
+        let night = crate::bus::timestamp(&night.finished_at).ok();
+        blockers.when(night.is_none(), "cycle_unreadable");
+        blockers.when(at.is_some() && night > at, "cycle_stale");
+    }
     let day = at.map(|at| at.date_naive());
 
     // Daily markers say nothing about an interval.

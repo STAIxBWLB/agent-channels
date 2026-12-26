@@ -6,6 +6,7 @@ const SLOT: u64 = 1_768_013_100_000;
 const DAY: u64 = 86_400_000;
 const HISTORY_FILE: &str = "copy/state/dedupe.json";
 const CYCLE: &str = "copy/bus/status/last-cycle.json";
+const NIGHTS: &str = "copy/state/cycle-history.json";
 const ROOMS: &str = "copy/bus/rooms/rooms.json";
 const FAILING: &str = "copy/state/rooms-failing.json";
 const SETTINGS_YAML: &str = "schedule:\n  time: \"11:45\"\nui:\n  token: PRIVATE_TOKEN\n\
@@ -76,6 +77,14 @@ impl Source {
     fn export(&self, out: &str) -> Result<super::super::Export> {
         let r = &self.r;
         export(&r.path("copy"), &r.path(SETTINGS), &r.path(out))
+    }
+
+    /// Both sides run every 300 seconds instead of once a day.
+    fn interval(&self) {
+        let text = SETTINGS_YAML.replace("schedule:\n  time: \"11:45\"\n", "");
+        fs::write(self.r.path("copy/config.yaml"), text).unwrap();
+        let schedule = json!({"mode":"interval","seconds":300});
+        self.r.edit(SETTINGS, "/schedule", schedule);
     }
 
     /// Every blocker is found, nothing is written and nothing is changed.
@@ -217,10 +226,7 @@ fn export_needs_a_last_cycle_that_completed() {
     };
     for interval in [false, true] {
         if interval {
-            let text = SETTINGS_YAML.replace("schedule:\n  time: \"11:45\"\n", "");
-            fs::write(s.r.path("copy/config.yaml"), text).unwrap();
-            let schedule = json!({"mode":"interval","seconds":300});
-            s.r.edit(SETTINGS, "/schedule", schedule);
+            s.interval();
         }
         for (outcome, reason) in [("blocked", "cycle_blocked"), ("paused", "cycle_paused")] {
             ended("scheduled", json!(outcome));
@@ -232,14 +238,74 @@ fn export_needs_a_last_cycle_that_completed() {
             reasons.sort_unstable();
             s.blocked(&reasons);
         }
-        // A word that is not known, or none at all, is damage.
-        for outcome in [json!("other"), json!(null)] {
+        // Anything but a known word is damage, also an object that names one.
+        for outcome in [
+            json!("other"),
+            json!(null),
+            json!({"completed":null}),
+            json!({"blocked":null}),
+        ] {
             ended("scheduled", outcome);
             s.blocked(&["cycle_missing", "cycle_unreadable"]);
         }
         ended("scheduled", json!("completed"));
+        s.r.edit(CYCLE, "/last_ended/kind", json!({"scheduled":null}));
+        s.blocked(&["cycle_missing", "cycle_unreadable"]);
+        ended("scheduled", json!("completed"));
         assert!(s.export(CHECKPOINT).unwrap().written);
         fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    }
+}
+
+/// The incumbent saves the night first, and only logs a record it cannot write.
+#[test]
+fn export_refuses_a_cycle_record_older_than_the_history() {
+    let s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    let night = |finished: &str, outcome: Value| {
+        json!({"date":&finished[..10],"outcome":outcome,"finished_at":finished,
+            "rooms_read":1,"rooms_failed":0,"new_messages":1,"files_captured":0,
+            "duration_seconds":1})
+    };
+    let earlier = night("2026-01-09T11:45:01+09:00", json!("blocked"));
+    let passes = || {
+        assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
+        fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    };
+    for interval in [false, true] {
+        if interval {
+            s.interval();
+        }
+        for outcome in ["completed", "blocked", "paused"] {
+            set(&s.r.path(CYCLE), &cycle("2026-01-10T11:45:01+09:00"));
+            let later = night("2026-01-10T11:50:01+09:00", json!(outcome));
+            set(&s.r.path(NIGHTS), &json!([earlier, later]));
+            s.blocked(&["cycle_stale"]);
+            // The next cycle completed and its record was saved.
+            set(&s.r.path(CYCLE), &cycle("2026-01-10T11:55:01+09:00"));
+            passes();
+        }
+        // The same cycle in both files, and a history that was not saved.
+        set(&s.r.path(CYCLE), &cycle("2026-01-10T11:45:01+09:00"));
+        let same = night("2026-01-10T11:45:01+09:00", json!("completed"));
+        for nights in [json!([]), json!([earlier]), json!([earlier, same])] {
+            set(&s.r.path(NIGHTS), &nights);
+            passes();
+        }
+        let mut unknown = same.clone();
+        unknown["other"] = json!(1);
+        for nights in [
+            json!({}),
+            json!([[]]),
+            json!([unknown]),
+            json!([night("yesterday!", json!("completed"))]),
+            json!([night("2026-01-10T11:45:01+09:00", json!("other"))]),
+        ] {
+            set(&s.r.path(NIGHTS), &nights);
+            s.blocked(&["cycle_unreadable"]);
+        }
+        fs::remove_file(s.r.path(NIGHTS)).unwrap();
+        passes();
     }
 }
 
