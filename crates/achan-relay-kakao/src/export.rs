@@ -195,6 +195,15 @@ enum Kind {
     Manual,
 }
 
+/// How a cycle ended. Another word is damage.
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum End {
+    Completed,
+    Blocked,
+    Paused,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ended {
@@ -202,8 +211,7 @@ struct Ended {
     #[serde(rename = "cycle_id")]
     _id: IgnoredAny,
     kind: Kind,
-    #[serde(rename = "outcome")]
-    _outcome: IgnoredAny,
+    outcome: End,
     #[serde(rename = "started_at")]
     _started: IgnoredAny,
     #[serde(rename = "rooms_read")]
@@ -388,6 +396,10 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
     // cycle does not move it. So no file tells when the next cycle is due.
     let manual = ended.as_ref().is_some_and(|c| c.kind == Kind::Manual);
     blockers.when(slot.is_none() && manual, "cycle_manual");
+    // A cycle that stopped early may have left rooms unread.
+    let end = |end| ended.as_ref().is_some_and(|c| c.outcome == end);
+    blockers.when(end(End::Blocked), "cycle_blocked");
+    blockers.when(end(End::Paused), "cycle_paused");
     let finished = ended.map(|c| c.finished_at);
     let at = finished
         .as_deref()

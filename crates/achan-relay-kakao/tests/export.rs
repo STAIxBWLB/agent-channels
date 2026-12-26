@@ -206,6 +206,44 @@ fn export_carries_a_matching_interval() {
 }
 
 #[test]
+fn export_needs_a_last_cycle_that_completed() {
+    let s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    let ended = |kind: &str, outcome: Value| {
+        let mut record = cycle("2026-01-10T11:45:01+09:00");
+        record["last_ended"]["kind"] = json!(kind);
+        record["last_ended"]["outcome"] = outcome;
+        set(&s.r.path(CYCLE), &record);
+    };
+    for interval in [false, true] {
+        if interval {
+            let text = SETTINGS_YAML.replace("schedule:\n  time: \"11:45\"\n", "");
+            fs::write(s.r.path("copy/config.yaml"), text).unwrap();
+            let schedule = json!({"mode":"interval","seconds":300});
+            s.r.edit(SETTINGS, "/schedule", schedule);
+        }
+        for (outcome, reason) in [("blocked", "cycle_blocked"), ("paused", "cycle_paused")] {
+            ended("scheduled", json!(outcome));
+            s.blocked(&[reason]);
+            // Only an interval also refuses a cycle that was started by hand.
+            ended("manual", json!(outcome));
+            let mut reasons = vec![reason];
+            reasons.extend(interval.then_some("cycle_manual"));
+            reasons.sort_unstable();
+            s.blocked(&reasons);
+        }
+        // A word that is not known, or none at all, is damage.
+        for outcome in [json!("other"), json!(null)] {
+            ended("scheduled", outcome);
+            s.blocked(&["cycle_missing", "cycle_unreadable"]);
+        }
+        ended("scheduled", json!("completed"));
+        assert!(s.export(CHECKPOINT).unwrap().written);
+        fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    }
+}
+
+#[test]
 fn export_is_repeatable_and_a_later_one_is_newer() {
     let s = Source::new();
     s.export("a.json").unwrap();
