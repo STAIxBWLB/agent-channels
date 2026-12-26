@@ -55,7 +55,7 @@ set -- --binding "<binding.json>" --tool /bin/launchctl
 | Stage | Commands | Evidence to record | Stop if |
 | --- | --- | --- | --- |
 | 1 | `codesign --verify --strict <file>` for each program and helper, `shasum -a 256 <file>` for all six bound files, `/bin/launchctl print "gui/$(id -u)/$old"` and `/bin/launchctl print "gui/$(id -u)/$new"` | Exit codes and digests. The old relay is loaded (exit 0) and the new one is not (exit 113) | A code or digest differs, or a permission would have to change |
-| 2 | One line for each source, as [below](#stage-2) | Counts and the comparison with the old tool. The old tool's cursors before and after | The account is wrong, or anything outside `$copy` changed, the old tool's cursors included |
+| 2 | One read for each source, then one collection for each channel, as [below](#stage-2) | Counts and the comparison with the old tool. The old tool's cursors before and after | The account is wrong, or anything outside `$copy` changed, the old tool's cursors included |
 | 3, before | `achan relay kakao export ...` as below, then `achan --workspace "$dir" relay kakao takeover "$@"` | The export's counts, the plan, `phase: legacy` and no blockers | Any blocker, or a call in the plan that names anything but the two services |
 | 3, change | `achan --workspace "$dir" relay kakao takeover "$@" --apply` | `phase: active`, exit code 0. The old service prints 113 | Any other phase or code. Go to the rollback |
 | 3, collect | `achan --workspace "$dir" relay kakao collect "$@" --apply` | Counts, and one record for each new message | A lost or repeated record, or an error. Go to the rollback |
@@ -74,10 +74,14 @@ achan --workspace "$copy" io read "<provider>" "<operation>" --source "<source>"
 achan --workspace "$copy" collect "<channel>" --bound --json
 ```
 
+`io read` reads the one named source. `collect` reads every managed source of the channel.
+Run `io read` for each of them first, and `collect` once per channel, only when all of its
+managed sources are approved for this stage.
+
 | | Expected inside `$copy` | Never |
 | --- | --- | --- |
 | `io read` | A private artifact and its handle | A moved cursor in `$copy` |
-| `collect` | Artifacts, and the managed cursor of that source after a complete read | A moved cursor after a failed read |
+| `collect` | Artifacts, and the cursor of each source that was read completely, also if another one failed (exit code 1) | A moved cursor of a source whose read failed |
 | Both | | Any change to the files or cursors of the old tool, or to the account |
 
 ### Stage 3
@@ -117,9 +121,10 @@ achan --workspace "$copy" collect "<channel>" --bound --json
   service, and its `Program`, or else the first of its `ProgramArguments`, is the bound
   program. Another format, a repeated key or a `BundleProgram` blocks as
   `untrusted_program` too, even with the right digest.
-- A takeover records the names and paths of both services. Until its rollback ends, a
-  binding with another name or path is refused as `service_binding`. New digests for the
-  same files are accepted, so a repaired file does not prevent the rollback.
+- The first takeover records the names and paths of both services for this directory. From
+  then on a binding with another name or path is refused as `service_binding`, also after
+  a rollback, because that started the old relay again. New digests for the same files
+  are accepted, so a repaired or updated file does not prevent the next step.
 - The domain is always the login session of the user who runs the command. Root is refused.
 
 What the commands do to a service:
@@ -130,15 +135,17 @@ What the commands do to a service:
   written, nothing is changed.
 - Without `--apply` the command also checks its own step. `wrong_phase` means that it does
   not follow from the current phase, and `not_running` that a collection has no running
-  new relay.
+  new relay. A batch that the new relay did not finish blocks a rollback, but not the
+  next collection, which completes it.
 - `--json` writes one document, with the plan as its first field. An interrupted command
   leaves it incomplete. Then run the same command without `--apply` to see the state.
 - `applied` is `true` after a completed change and `false` if no service was touched.
   `null` means unknown: the change may be unfinished, and `next` says how to look.
 - A hold stops both services, also during a collection. Those calls are listed too.
 - Stopping disables the service first, so that it does not come back with the next login.
-  No process is sent a signal. One that does not end within 30 seconds, the time of
-  the checks included, stops the change.
+  No process is sent a signal. The removal and the end of the processes share one wait of
+  30 seconds, the time of the checks included. After it the change stops with an error,
+  even if the last process ends a moment later. Then repeat the same command.
 - Only exit codes are read. A code with no known meaning, a call without an answer in ten
   seconds and an unreadable file or process are errors, never a "no".
 
@@ -266,8 +273,13 @@ rollback holds.
 A rollback that met both a hold and an error that cannot be repeated ends in `held` and
 still returns that error.
 
-A service call or a look at the processes without a clear answer is no hold. It returns
-the error `service_tool` and keeps the phase. Repeat the same command.
+A service call or a look at the processes without a clear answer returns the error
+`service_tool`. What follows depends on the phase, so run the same command without
+`--apply` first:
+
+- `held`: a start was already tried. Both relays were told to stop and sending is off.
+  Clear the reason as below and roll back. A takeover cannot be repeated from here.
+- Any other phase: the call was not part of a start. Repeat the same command.
 
 ### Leaving a hold
 

@@ -382,8 +382,9 @@ fn rollback_preview_and_takeover_refuse_every_unsafe_start() {
 fn rollback_manager_refuses_a_second_owner_and_an_unpaused_start() {
     let mut r = Rehearsal::new();
     assert_eq!(r.manager.start(Role::Achan), Err(Error::Incumbent));
-    // Stopping without unloading lets the service come back.
-    r.manager.stop(Role::Legacy).unwrap();
+    // Stopping without unloading lets the service come back. A manager may
+    // say so itself.
+    let _ = r.manager.stop(Role::Legacy);
     assert!(r.manager.status(Role::Legacy).unwrap().running);
     halt(&mut r.manager, Role::Legacy).unwrap();
     // No imported state, so there is nothing to start from.
@@ -578,6 +579,15 @@ fn rollback_holds_state_without_an_exact_old_form() {
         json!([at, at, at, at + 5000]),
     );
     assert_eq!(collect(&r.root, &mut r.manager).err(), Some(Error::Expired));
+    // It keeps the relay from moving, but the next collection completes it.
+    assert_eq!(r.preview().blockers, ["unfinished_publication"]);
+    let plan = |r: &Rehearsal| preview_collection(&r.root, &r.manager).unwrap();
+    assert!(plan(&r).compatible, "{:?}", plan(&r).blockers);
+    let before = tree(&r.root);
+    set(&runtime, &good);
+    collect(&r.root, &mut r.manager).unwrap();
+    assert!(plan(&r).compatible && r.preview().compatible);
+    r.rewind(&before);
     hold(&mut r, "unfinished_publication");
 
     // Damaged forward state.
@@ -1702,6 +1712,10 @@ impl Failing {
 impl ServiceManager for Failing {
     fn dir(&self) -> &File {
         self.inner.dir()
+    }
+
+    fn identity(&self) -> Option<String> {
+        self.inner.identity()
     }
 
     fn status(&self, role: Role) -> Result<Status> {

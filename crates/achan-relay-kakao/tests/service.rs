@@ -1,6 +1,6 @@
 //! The rehearsal with the bound manager and a service tool made of one file.
 use super::{
-    service::{LIMIT, WAIT},
+    service::{DEFINITION, LIMIT, WAIT},
     *,
 };
 use std::{
@@ -63,6 +63,11 @@ struct FakeTool {
     clock: Cell<Duration>,
     /// How long every call of the tool takes.
     slow: Cell<Duration>,
+    /// How long every look at the process table takes.
+    scan: Cell<Duration>,
+    /// How long after its removal a service's processes end, and when that is.
+    late: Cell<Option<Duration>>,
+    ends: Cell<Option<Duration>>,
 }
 
 impl FakeTool {
@@ -78,6 +83,9 @@ impl FakeTool {
             nameless: Cell::new(None),
             clock: Cell::default(),
             slow: Cell::default(),
+            scan: Cell::default(),
+            late: Cell::new(None),
+            ends: Cell::new(None),
         })
     }
 
@@ -85,6 +93,7 @@ impl FakeTool {
         let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
         let mut relay = self.relay.borrow_mut();
         let mut services = Services::load(&relay.root)?;
+        self.end(&mut services);
         let roles = [Role::Legacy, Role::Achan];
         let names = ["legacy", "achan"];
         let role = (0..2).find(|n| {
@@ -106,7 +115,9 @@ impl FakeTool {
             "bootout" if !service.loaded => return Ok(3),
             "bootout" => {
                 service.loaded = false;
-                if !self.stubborn.get() {
+                let late = self.late.get().map(|late| self.clock.get() + late);
+                self.ends.set(late);
+                if !self.stubborn.get() && late.is_none() {
                     service.running = false;
                     service.driver_active = false;
                     service.sending = false;
@@ -129,6 +140,20 @@ impl FakeTool {
             relay.poll()?;
         }
         Ok(0)
+    }
+
+    fn end(&self, services: &mut Services) {
+        if self.ends.get().is_none_or(|at| self.clock.get() < at) {
+            return;
+        }
+        for role in [Role::Legacy, Role::Achan] {
+            let service = services.role(role);
+            if !service.loaded {
+                service.running = false;
+                service.driver_active = false;
+                service.sending = false;
+            }
+        }
     }
 
     fn failing(&self, args: &[&OsStr]) -> Result<i32> {
@@ -163,7 +188,9 @@ impl Machine for FakeTool {
     }
 
     fn processes(&self) -> Result<Vec<Process>> {
+        self.clock.set(self.clock.get() + self.scan.get());
         let mut services = Services::load(&self.relay.borrow().root)?;
+        self.end(&mut services);
         let mut found = vec![Process {
             pid: 1,
             start: 1,
@@ -472,9 +499,45 @@ fn service_failed_look_around_a_collection_moves_no_service() {
     }
 }
 
-/// An open round goes on only with the services that it began with.
+/// A removal and the end of its processes share one wait. What ends later
+/// stops the change, even if the next look would find it gone.
 #[test]
-fn service_pair_cannot_change_in_an_open_round() {
+fn service_that_ends_after_the_wait_stops_the_change() {
+    let second = Duration::from_secs(1);
+    // The looks are at 0, 9, 18 and 27 seconds, and the last pause ends at 36.
+    // A look at the processes can also take until after the end.
+    for (ends, scan, passes) in [(27, 0, true), (31, 0, false), (31, 31, false)] {
+        for (before, step) in [(None, TAKE), (Some(TAKE), ROLL)] {
+            let mut r = Rehearsal::new();
+            if let Some(before) = before {
+                before(&mut r).unwrap();
+            }
+            let machine = &r.manager.machine;
+            machine.changes.borrow_mut().clear();
+            machine.scan.set(second * scan);
+            machine.late.set(Some(second * ends));
+            let result = step(&mut r);
+            let machine = &r.manager.machine;
+            let started = |change: &Vec<PathBuf>| change[0] == Path::new("bootstrap");
+            let started = machine.changes.borrow().iter().any(started);
+            assert_eq!((result.is_ok(), started), (passes, passes), "{ends} {scan}");
+            if passes {
+                continue;
+            }
+            assert_eq!(result, Err(Error::Incumbent));
+            assert_eq!(Root::open(&r.root).unwrap().sending(), Ok(false));
+            // It has ended by now, so the same command completes.
+            machine.scan.set(Duration::ZERO);
+            step(&mut r).unwrap();
+        }
+    }
+}
+
+/// Every round goes on only with the services that the first one began with.
+/// A rollback has started the old relay again, so another pair would leave
+/// it running unseen.
+#[test]
+fn service_pair_cannot_change_after_a_takeover() {
     let mut r = Rehearsal::new();
     TAKE(&mut r).unwrap();
     let other = r.path("other.json");
@@ -484,30 +547,63 @@ fn service_pair_cannot_change_in_an_open_round() {
     fs::copy(r.path("programs/legacy.driver"), &driver).unwrap();
     binding["legacy"]["driver"] = json!(driver);
     set(&other, &binding);
-    let before = tree(&r.root);
     let root = r.root.clone();
     let open = || BoundManager::open(&root, &other, FakeTool::open(&root).unwrap()).unwrap();
-    let mut manager = open();
-    assert_eq!(
-        preview(&r.root, &manager).err(),
-        Some(Error::ServiceBinding)
-    );
-    let refused = [
-        takeover(&r.root, &mut manager).err(),
-        collect(&r.root, &mut manager).err(),
-        rollback(&r.root, &mut manager).err(),
-    ];
-    assert_eq!(refused, [Some(Error::ServiceBinding); 3]);
-    assert!(!manager.changed() && manager.machine.changes.borrow().is_empty());
-    assert_eq!(tree(&r.root), before);
+    let refused = || {
+        let before = tree(&root);
+        let mut manager = open();
+        let found = [
+            preview(&root, &manager).err(),
+            takeover(&root, &mut manager).err(),
+            collect(&root, &mut manager).err(),
+            rollback(&root, &mut manager).err(),
+        ];
+        assert_eq!(found, [Some(Error::ServiceBinding); 4]);
+        assert!(!manager.changed() && manager.machine.changes.borrow().is_empty());
+        // Neither may a manager that cannot name its services. It may look.
+        let mut unnamed = FakeManager::open(&root).unwrap();
+        assert!(preview(&root, &unnamed).is_ok());
+        let found = [
+            takeover(&root, &mut unnamed).err(),
+            collect(&root, &mut unnamed).err(),
+            rollback(&root, &mut unnamed).err(),
+        ];
+        assert_eq!(found, [Some(Error::ServiceBinding); 3]);
+        assert_eq!(tree(&root), before);
+    };
+    refused();
     // A file that was verified again does not end the round.
     fs::write(r.path("programs/legacy.driver"), "newer\n").unwrap();
     let binding = "programs/binding.json";
     r.edit(binding, "/legacy/driver_sha256", json!(sha(b"newer\n")));
     r.manager = manage(&r.root).unwrap();
     ROLL(&mut r).unwrap();
-    // The next round can begin with another pair.
-    assert_eq!(preview(&r.root, &open()).err(), None);
+    assert!(r.manager.status(Role::Legacy).unwrap().running);
+    refused();
+    TAKE(&mut r).unwrap();
+    assert!(r.manager.status(Role::Legacy).unwrap().quiet());
+}
+
+/// A definition is read up to a limit. What follows it is part of the file.
+#[test]
+fn service_definition_past_the_limit_is_refused() {
+    let r = Rehearsal::new();
+    let path = r.path("programs/legacy.definition");
+    let mut text = fs::read(&path).unwrap();
+    text.resize(DEFINITION as usize, b'\n');
+    fs::write(&path, &text).unwrap();
+    let binding = "programs/binding.json";
+    r.edit(binding, "/legacy/definition_sha256", json!(sha(&text)));
+    let trusted = || {
+        let manager = manage(&r.root).unwrap();
+        manager.status(Role::Legacy).unwrap().trusted
+    };
+    assert!(trusted());
+    text.push(b'\n');
+    fs::write(&path, &text).unwrap();
+    assert!(!trusted());
+    r.edit(binding, "/legacy/definition_sha256", json!(sha(&text)));
+    assert!(!trusted());
 }
 
 #[test]

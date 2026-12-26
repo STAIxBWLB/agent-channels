@@ -1202,9 +1202,12 @@ impl Gate {
         if journal.schema != "achan-takeover/v3" {
             return Err(Error::Checkpoint);
         }
-        let open = !matches!(journal.phase, Phase::Legacy | Phase::RolledBack);
-        let pair = journal.services.as_ref().zip(manager.identity());
-        if open && pair.is_some_and(|(pinned, now)| *pinned != now) {
+        // A rollback starts the old relay again, so the services stay the same
+        // in every later round too. Only the preview of a rehearsal, which
+        // changes nothing, may come without them.
+        let now = manager.identity();
+        let rehearsal = !change && now.is_none();
+        if journal.record.is_some() && !rehearsal && journal.services != now {
             return Err(Error::ServiceBinding);
         }
         Ok(Self {
@@ -1918,6 +1921,20 @@ impl Gate {
     }
 
     fn look(&self, manager: &impl ServiceManager, seen: &Reading) -> Result<Preview> {
+        let next = match self.journal.phase {
+            Phase::Legacy | Phase::RolledBack | Phase::TakingOver => Role::Achan,
+            _ => Role::Legacy,
+        };
+        self.report(manager, seen, self.compare(next, seen).map(drop))
+    }
+
+    /// The conditions, how the copies compared for the next step, and counts.
+    fn report(
+        &self,
+        manager: &impl ServiceManager,
+        seen: &Reading,
+        compared: Checked<()>,
+    ) -> Result<Preview> {
         let (root, journal) = (&self.root, &self.journal);
         let mut blockers = Vec::new();
         let mut block = |name| {
@@ -1939,12 +1956,8 @@ impl Gate {
         for reason in reason.into_iter().chain(journal.reason.as_deref()) {
             block(REASONS.into_iter().find(|r| *r == reason).unwrap_or("held"));
         }
-        let next = match journal.phase {
-            Phase::Legacy | Phase::RolledBack | Phase::TakingOver => Role::Achan,
-            _ => Role::Legacy,
-        };
-        match self.compare(next, seen) {
-            Ok(_) => {}
+        match compared {
+            Ok(()) => {}
             Err(Stop::Hold(reason)) => block(reason),
             Err(Stop::Fail(error)) => return Err(error),
         }
@@ -2017,6 +2030,17 @@ pub struct Preview {
 /// Read-only. Takes no lock and creates no binding, journal or directory.
 pub fn preview(root: &Path, manager: &impl ServiceManager) -> Result<Preview> {
     Gate::open(root, manager, false)?.preview(manager)
+}
+
+/// As `preview`, for a collection instead of a change of owner: a batch that
+/// the new relay did not finish is its own to complete.
+pub fn preview_collection(root: &Path, manager: &impl ServiceManager) -> Result<Preview> {
+    let gate = Gate::open(root, manager, false)?;
+    let seen = gate.reading()?;
+    if gate.journal.phase != Phase::Active {
+        return gate.look(manager, &seen);
+    }
+    gate.report(manager, &seen, gate.relay_ready(&seen).map(drop))
 }
 
 /// Move ownership to a paused achan relay. Never starts a collection.

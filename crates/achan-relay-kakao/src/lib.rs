@@ -19,7 +19,7 @@ mod queue_tests;
 pub use cycle::rollback::Host;
 pub use cycle::rollback::{
     BoundManager, Export, FakeManager, Machine, Phase, Preview, Process, Role, ServiceManager,
-    Status, collect, export, preview, rollback, takeover,
+    Status, collect, export, preview, preview_collection, rollback, takeover,
 };
 pub use cycle::{Health, RelayAction, run};
 pub use driver::{Driver, FakeDriver, Observation, Target};
@@ -228,11 +228,11 @@ impl Error {
             ),
             Service => (
                 "service_tool",
-                "No clear answer from the service tool or the process table. Check the tool path and the state of both services, then repeat the same command.",
+                "No clear answer from the service tool or the process table. Check the tool path and both services, then run the same command without --apply. If the phase is `held`, clear the reason and roll back. Otherwise repeat the command.",
             ),
             ServiceBinding => (
                 "service_binding",
-                "Unusable service binding. As the relay's own user and never as root, check its schema, the two service names, and an absolute path and SHA-256 for each of six different files. Until a rollback ends, use the services and paths of its takeover.",
+                "Unusable service binding. As the relay's own user and never as root, check its schema, the two service names, and an absolute path and SHA-256 for each of six different files. After a takeover, keep using its service names and paths.",
             ),
             Checkpoint => (
                 "checkpoint",

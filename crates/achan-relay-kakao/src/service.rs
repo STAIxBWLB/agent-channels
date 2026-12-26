@@ -26,7 +26,7 @@ pub(super) const LIMIT: Duration = Duration::from_secs(10);
 /// The same command can always be repeated.
 pub(super) const WAIT: Duration = Duration::from_secs(30);
 /// Far more than a definition needs.
-const DEFINITION: u64 = 1 << 20;
+pub(super) const DEFINITION: u64 = 1 << 20;
 
 /// A process of this user.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,8 +145,8 @@ fn trusted(bound: &Bound) -> Result<bool> {
     };
     // The bytes that are checked are the bytes that are read.
     let mut bytes = Vec::new();
-    file.take(DEFINITION).read_to_end(&mut bytes)?;
-    if sha(&bytes) != digest || !defines(&bytes, bound) {
+    file.take(DEFINITION + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > DEFINITION || sha(&bytes) != digest || !defines(&bytes, bound) {
         return Ok(false);
     }
     for (path, digest) in files {
@@ -296,7 +296,8 @@ impl<M: Machine> BoundManager<M> {
         }
     }
 
-    /// Look until the change shows. `None` once the time is used up.
+    /// Look until the change shows. `None` once the time is used up, also by
+    /// a look that saw the change too late.
     pub(super) fn wait<T>(
         &self,
         look: impl Fn(Duration) -> Result<Option<T>>,
@@ -308,7 +309,7 @@ impl<M: Machine> BoundManager<M> {
                 return Ok(None);
             }
             if let Some(found) = look(left.min(LIMIT))? {
-                return Ok(Some(found));
+                return Ok((self.machine.now() <= end).then_some(found));
             }
             self.machine.pause();
         }
@@ -400,25 +401,29 @@ impl<M: Machine> ServiceManager for BoundManager<M> {
         })
     }
 
-    /// Only a later look counts, never the answer to the removal.
+    /// Only asks for it. The answer to the removal says nothing, and `stop`
+    /// waits for all of it at once.
     fn unload(&mut self, role: Role) -> Result<()> {
         // A service that stays enabled comes back with the next login.
         let disabled = self.done("disable", role);
         if self.loaded(role, LIMIT)? {
             self.act("bootout", role, LIMIT)?;
-            self.wait(|limit| Ok((!self.loaded(role, limit)?).then_some(())))?
-                .ok_or(Error::Incumbent)?;
         }
         disabled
     }
 
-    /// Waits for the processes to end. The gate refuses to go on with one left.
+    /// One wait for the service to be gone and its processes to end. What
+    /// happens after it is too late: the change stops here.
     fn stop(&mut self, role: Role) -> Result<()> {
-        let ended = self.wait(|_| {
+        self.wait(|limit| {
+            if self.loaded(role, limit)? {
+                return Ok(None);
+            }
             let [programs, drivers] = self.running(role)?;
             Ok((programs.is_empty() && drivers.is_empty()).then_some(()))
-        })?;
-        if ended.is_some() && role == Role::Legacy && !self.loaded(role, LIMIT)? {
+        })?
+        .ok_or(Error::Incumbent)?;
+        if role == Role::Legacy {
             departed(&self.root)?;
         }
         Ok(())

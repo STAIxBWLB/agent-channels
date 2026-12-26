@@ -197,7 +197,7 @@ fn change(
         Change::Rollback => ("Kakao rollback", Some(ServiceRole::Legacy)),
     };
     let apply = services.apply;
-    let context = if apply { "applied" } else { "plan only" };
+    let context = if apply { "with --apply" } else { "plan only" };
     report.header("achan", title, Some(context));
     let root = match located(root) {
         Ok(root) => root,
@@ -252,8 +252,7 @@ fn change(
     let (mut value, failed) = done.unwrap_or_else(|error| refused(error, report));
     value["applied"] = applied.into();
     if applied.is_none() {
-        let next =
-            "The change may be unfinished. Run the same command without --apply to see the state.";
+        let next = "The change may be unfinished. Run the same command without --apply to see the phase. If it is `held`, clear the reason and roll back.";
         report.note(next, None);
         value["next"] = next.into();
     }
@@ -276,7 +275,10 @@ fn change(
 
 /// What a change would refuse now, before it looks at anything else.
 fn planned(root: &Path, change: Change, manager: &BoundManager<Host>) -> Result<Preview, Error> {
-    let mut found = achan_relay_kakao::preview(root, manager)?;
+    let mut found = match change {
+        Change::Collect => achan_relay_kakao::preview_collection(root, manager),
+        _ => achan_relay_kakao::preview(root, manager),
+    }?;
     let fits = match change {
         Change::Takeover => matches!(
             found.phase,
