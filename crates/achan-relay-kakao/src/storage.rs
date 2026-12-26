@@ -212,6 +212,16 @@ pub(crate) fn empty(dir: &File) -> Result<bool> {
     Ok(true)
 }
 
+/// Every name in an open directory, whatever it belongs to.
+pub(crate) fn entries(dir: &File) -> Result<Vec<String>> {
+    let mut all = Vec::new();
+    for entry in fs::Dir::read_from(dir).map_err(isolation)? {
+        let entry = entry.map_err(isolation)?;
+        all.extend(entry.file_name().to_str().ok().map(str::to_owned));
+    }
+    Ok(all)
+}
+
 /// The plain files, and the first error of an entry that is something else.
 /// Only a failure that can be repeated ends the listing.
 pub(crate) fn listing(dir: &File) -> Result<(Vec<String>, Option<Error>)> {
@@ -269,6 +279,15 @@ fn watched(name: &OsStr) {
 
 /// Replace one file in an open directory through an exclusive staging file.
 pub(crate) fn place(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
+    put(dir, name, bytes, false)
+}
+
+/// Write a new file the same way. A file that is already there stays.
+pub(crate) fn create(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
+    put(dir, name, bytes, true)
+}
+
+fn put(dir: &File, name: &str, bytes: &[u8], immutable: bool) -> Result<()> {
     let (temp, mut file) = stage(dir)?;
     let result = (|| {
         file.write_all(bytes)?;
@@ -277,7 +296,7 @@ pub(crate) fn place(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
             return Err(Error::Isolation);
         }
         regular(dir, name.as_ref())?;
-        publish(dir, &temp, name.as_ref(), false)
+        publish(dir, &temp, name.as_ref(), immutable)
     })();
     if result.is_err()
         && open_file(dir, temp.as_ref())

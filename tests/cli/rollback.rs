@@ -149,6 +149,87 @@ mod preview {
     }
 
     #[test]
+    fn rollback_export_command_writes_one_new_checkpoint_or_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, root) = rehearsal();
+        let rooms = root.join("rooms.json");
+        let mut runtime: Value =
+            serde_json::from_slice(include_bytes!("../fixtures/relay/runtime.json")).unwrap();
+        runtime["schedule"] = json!({"mode":"daily","at":"11:45"});
+        fs::write(&rooms, runtime.to_string()).unwrap();
+        let copy = root.join("copy");
+        for dir in ["state", "bus/status", "bus/rooms"] {
+            fs::create_dir_all(copy.join(dir)).unwrap();
+        }
+        let ended = json!({"cycle_id":"c","kind":"manual","outcome":"completed",
+            "started_at":"2026-01-10T11:45:01+09:00","finished_at":"2026-01-10T11:45:02+09:00",
+            "rooms_read":1,"rooms_failed":0,"new_messages":0,"files_captured":0});
+        for (name, value) in [
+            ("state/dedupe.json", json!({"rings":{},"origins":{}})),
+            (
+                "bus/status/last-cycle.json",
+                json!({"schema":"kakao-cycle/v1","last_ended":ended}),
+            ),
+            (
+                "bus/rooms/rooms.json",
+                json!({"rooms":[{"name":"Fixture A","slug":"alpha","last_message":"PRIVATE_LAST"}]}),
+            ),
+        ] {
+            fs::write(copy.join(name), value.to_string()).unwrap();
+        }
+        let settings = "schedule:\n  time: \"11:45\"\nchats:\n  - name: Fixture A\n    \
+                        enabled: true\n    priority: high\n";
+        fs::write(copy.join("config.yaml"), settings).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let args = |out: &str| {
+            [
+                "export".to_owned(),
+                format!("--copy={}", copy.display()),
+                format!("--rooms={}", rooms.display()),
+                format!("--out={out}"),
+            ]
+        };
+        // `ask` proves that a refusal changes nothing and names nothing private.
+        let refused = |out: &str, more: &[&str]| {
+            let args = args(out);
+            let args: Vec<_> = args.iter().map(String::as_str).chain(more.iter().copied());
+            ask(&root, &args.collect::<Vec<_>>(), 1)
+        };
+        let error = |out: &str| -> Value {
+            let found: Value = serde_json::from_str(&refused(out, &["--json"])).unwrap();
+            assert_eq!(found["ok"], false);
+            found["error"].clone()
+        };
+        assert_eq!(error("out.json"), "non_canonical");
+        assert_eq!(error(copy.join("out.json").to_str().unwrap()), "isolation");
+        let existing = root.join("legacy/checkpoint.json");
+        assert_eq!(error(existing.to_str().unwrap()), "conflict");
+
+        let out = root.join("out.json");
+        let marker = copy.join("state/files.json");
+        fs::write(&marker, r#"{"dropped":["PRIVATE_ROOM"]}"#).unwrap();
+        assert!(refused(out.to_str().unwrap(), &[]).contains("file_pending"));
+        fs::remove_file(marker).unwrap();
+
+        let done = achan(&root)
+            .args(["relay", "kakao"])
+            .args(args(out.to_str().unwrap()))
+            .arg("--json")
+            .output()
+            .unwrap();
+        let found: Value = serde_json::from_str(&check(done, 0)).unwrap();
+        assert_eq!(
+            (&found["ok"], &found["written"]),
+            (&json!(true), &json!(true))
+        );
+        // The written file is what the preview reads.
+        fs::rename(&out, &existing).unwrap();
+        fs::copy(&rooms, root.join("relay/local/runtime.json")).unwrap();
+        assert_eq!(reply(&root, 0)["blockers"], json!([]));
+    }
+
+    #[test]
     fn rollback_preview_defaults_to_the_physical_current_directory() {
         let (_tmp, root) = rehearsal();
         let links = tempfile::tempdir().unwrap();

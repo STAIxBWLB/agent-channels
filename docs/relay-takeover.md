@@ -5,7 +5,8 @@ unverified.** Nothing here authorizes a live step. A missing live result stays
 unverified and is never inferred from an offline result.
 
 The rehearsal is a library with a fake service manager. It starts no process and
-cannot reach a real service manager. The only command is the read-only preview.
+cannot reach a real service manager. Two commands exist: the read-only preview, and
+the export, which reads a private copy and creates one new checkpoint file.
 A manager for a real machine does not exist and needs its own approval.
 
 ## Rules at every stage
@@ -195,10 +196,68 @@ compatibility and these names.
 Unknown top-level and room fields are kept. An unknown field inside claims, counts,
 dedupe or file evidence is refused, because it could change their meaning.
 
+## Exporting the old relay's checkpoint
+
+```sh
+achan relay kakao export --copy <dir> --rooms <file> --out <file>
+```
+
+All three paths are absolute and free of links. Making the copy needs its own approval.
+
+- `--copy` is a private copy (mode 0700) of the old relay's `state` and `bus`
+  directories and its `config.yaml`. Copy while the relay is stopped or idle between two
+  cycles. The command reads names and contents, never file times, and does not change
+  the copy. It does not follow a bus path from the settings.
+- `--rooms` is the runtime file of the new relay. Its rooms and schedule decide what is
+  exported, in that order. A difference in name, slug, chat ID, send permission or
+  priority is a blocker, not a silent choice.
+- `--out` is a new file outside the copy. An existing file is never replaced.
+
+The output has only counts and blocker names. A blocked export writes nothing.
+
+| Blocker | What to do |
+| --- | --- |
+| `file_pending`, `resume_pending`, `send_in_flight`, `cycle_unfinished` | Let the old relay finish its work, then copy again. Do not edit the copy |
+| `cycle_missing` | The old relay has not finished a cycle. Wait for one, then copy again |
+| `file_saving_on` | The old relay keeps no record of confirmed files that can be carried over. Decide on file saving in the old relay first. File claims are never made up |
+| `room_renamed` | The history belongs to a room with another name. Settle the rename in the old relay |
+| `room_difference`, `room_missing`, `room_unlisted`, `room_ambiguous`, `schedule_difference` | Align the new relay's rooms and schedule with the old relay |
+| `settings_unreadable`, `files_unreadable`, `cycle_unreadable`, `claim_unreadable`, `rooms_unreadable`, `history_unreadable`, `failures_unreadable`, `request_unreadable` | Evidence is missing, damaged or has an unknown form. Copy again. If it stays, keep the old relay in service and settle the cause |
+
+What the export leaves out, or cannot know:
+
+- The old relay remembers up to 400 IDs per room and the new one 200. The newest 200 are
+  kept and `messages_left_out` counts the rest. The old relay writes two IDs per
+  message, with and without its date, and the new one only knows the undated one. So the
+  counts are IDs, and 200 of them stand for about 100 messages. Messages older than the
+  newest one per room are held back by that time, not by their IDs. History of rooms
+  that the new relay does not name stays in the copy (`rooms_left_out`).
+- An ID does not reveal its day. On the day of the newest exported message only, a new
+  message is taken for a known one if the same sender wrote the same text at the same
+  minute on an earlier day that is still in the history. It is then not filed. From the
+  next day on, such a message is filed.
+- The old relay's retry list is not copied, only counted. Of a failing room, the count
+  and the last cycle are kept, but not the nights or the escalation.
+- The counts of messages and content differences start at zero.
+- A finished request without a confirmed send becomes `unconfirmed`
+  (`sends_unconfirmed`). It is never sent again.
+- Unknown top-level and room fields are kept, so they survive a rollback. An unknown
+  field inside evidence is a blocker.
+
+**Stop condition for a rollback.** A rollback ends with a checkpoint in the format above.
+Nothing writes it back into the old relay's own files. Restarted on them, the old relay
+continues from its last own cycle, and would file everything that the new relay
+collected since then a second time. Do not start it on the real machine before a person
+has settled that state. This is unverified, and stage 3 may not begin without a plan for it.
+
+The new relay also has no live reader yet. It only replays recordings, so an accepted
+export does not make stage 3 possible by itself.
+
 ## Offline checks
 
 ```sh
 cargo test --locked --offline -p achan-relay-kakao rollback -- --test-threads=2
+cargo test --locked --offline -p achan-relay-kakao export -- --test-threads=2
 cargo test --locked --offline -p achan-cli --test cli rollback:: -- --test-threads=2
 # macOS only
 cargo test --locked --offline -p achan-cli --features relay --test cli rollback:: -- --test-threads=2
@@ -220,8 +279,9 @@ The release smoke test runs it on the packaged bytes.
 - One reading opens its files one after another. Before the relays are stopped, another
   program can change a file between two of them. The check after the stop runs under the
   relay's locks.
-- The old relay's checkpoint is a synthetic format, `achan-relay-checkpoint/v1`. A
-  real export must be mapped to it and compared before stage 3.
+- The old relay's checkpoint is a synthetic format, `achan-relay-checkpoint/v1`. The
+  export maps the old relay's files to it. It was tested on invented files only. An
+  export of real state must be compared with its copy before stage 3.
 - The fake manager models loading, respawn, a busy driver and startup settings. It
   does not show how a real service manager behaves.
 - Between the last check and the old relay's start, another program could turn

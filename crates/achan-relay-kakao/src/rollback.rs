@@ -13,6 +13,10 @@ use serde_json::Map;
 use sha2::{Digest, Sha256};
 use std::{fs::File, path::PathBuf};
 
+#[path = "export.rs"]
+mod export;
+pub use export::{Export, export};
+
 const MARKER: &[u8] = b"achan-rehearsal/v1\n";
 const JOURNAL: &str = "takeover.json";
 const CONFIG: &str = "legacy/config.json";

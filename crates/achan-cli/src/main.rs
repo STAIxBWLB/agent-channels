@@ -307,7 +307,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             (" <handle>", " <handle> --json")
         } else if topic == "relay kakao" {
             (
-                " <doctor|status|once|run|pause|resume|panel|preview>",
+                " <doctor|status|once|run|pause|resume|panel|preview|export>",
                 " status --json",
             )
         } else if topic == "manifest" {
@@ -399,6 +399,10 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 "  pause, resume               Change collection state",
                 "  panel <port>                Serve the local fixture panel on 127.0.0.1",
                 "  preview                     Check a marked takeover rehearsal, read-only",
+                "  export                      Turn a private copy of the old relay into a checkpoint",
+                "    --copy <dir>              Copy with state, bus and config.yaml, mode 0700",
+                "    --rooms <file>            Runtime file with the rooms and schedule of achan",
+                "    --out <file>              New checkpoint file outside the copy",
                 "  The fixture driver cannot send messages or control a device.",
             ]);
         }
