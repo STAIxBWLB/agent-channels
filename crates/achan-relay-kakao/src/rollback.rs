@@ -1255,6 +1255,11 @@ impl Gate {
             && sends.any(|(id, done)| !now.get(id).is_some_and(|now| *now || !done))
     }
 
+    /// Whether no send evidence is damaged or lost.
+    fn sound(&self, seen: &Reading) -> bool {
+        !seen.damaged && !self.lost(seen)
+    }
+
     /// The only reader. This alone changes nothing.
     fn reading(&self) -> Result<Reading> {
         self.root
@@ -1429,7 +1434,7 @@ impl Gate {
     /// ends in a hold after the stop, even if it looks right by then.
     fn accept(&mut self, to: Role) -> Result<Result<()>> {
         let seen = self.take()?;
-        let sound = !seen.damaged && !self.lost(&seen);
+        let sound = self.sound(&seen);
         let compared = match self.compare(to, &seen) {
             Ok((need, evidence)) => {
                 // Damaged or lost sends refuse the checkpoint. Its evidence
@@ -1906,7 +1911,7 @@ impl Gate {
             found.push("checkpoint");
         }
         // A lost or damaged result hides whether a request was sent.
-        if seen.damaged || self.lost(seen) {
+        if !self.sound(seen) {
             found.push("send_evidence");
         }
         Ok(found)
@@ -2076,9 +2081,13 @@ fn takeover_checked(
         }
         // The files can have changed since the preview. What cannot start is not
         // stopped or disabled either. A rollback stops both all the same. What
-        // the copies prove by now is saved first.
+        // the copies prove by now is saved first, and so is what they lost.
         Phase::TakingOver => {
-            gate.take()?;
+            let seen = gate.take()?;
+            if !gate.sound(&seen) {
+                gate.journal.reason = Some("send_evidence".into());
+                gate.save()?;
+            }
             for role in [Role::Legacy, Role::Achan] {
                 if !manager.status(role)?.trusted {
                     return Err(Error::Blocked);
@@ -2116,7 +2125,20 @@ fn takeover_checked(
 
 /// One explicit collection-only run by the new owner.
 pub fn collect(root: &Path, manager: &mut impl ServiceManager) -> Result<Health> {
-    collect_checked(root, manager, &mut |_| Ok(()))
+    collect_noted(root, manager, &mut false)
+}
+
+/// Like `collect`. `began` becomes true before the first possible change of a
+/// file or a service, so after an error `false` means that nothing changed.
+pub fn collect_noted(
+    root: &Path,
+    manager: &mut impl ServiceManager,
+    began: &mut bool,
+) -> Result<Health> {
+    collect_checked(root, manager, &mut |_| {
+        *began = true;
+        Ok(())
+    })
 }
 
 fn collect_checked(
@@ -2130,12 +2152,15 @@ fn collect_checked(
     let [legacy, achan] = [manager.status(Role::Legacy)?, manager.status(Role::Achan)?];
     let active = gate.journal.phase == Phase::Active;
     if gate.journal.record.is_some() && (achan.sending || active && legacy.sending) {
+        step("began")?;
         return gate.guarded(manager, Err(Stop::Hold("sending_on")));
     }
     if !active || !achan.running {
         return Err(Error::Blocked);
     }
     let locks = gate.root.relay_locks()?;
+    // The first reading may already save what it proves.
+    step("began")?;
     let seen = gate.take()?;
     let ready = gate
         .verify(manager, Role::Achan, &seen)

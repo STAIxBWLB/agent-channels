@@ -3151,6 +3151,42 @@ fn gate_uses_one_read_of_a_completion() {
     r.blocked("send_evidence");
 }
 
+/// Only the first reading of a repeated takeover sees the damage. A refusal
+/// after that reading does not lose it either.
+#[test]
+fn gate_repeats_with_the_damage_of_its_first_reading() {
+    for refused in [false, true] {
+        let (mut r, _) = Command::First.story();
+        let stopped = takeover_checked(&r.root, &mut r.manager, &mut stop_at("journal"));
+        assert_eq!(stopped.err(), Some(Error::Storage));
+        let done = r.path(DONE).join("maybe.json");
+        set(&done, &json!({"schema":"kakao-send/v1","id":"other"}));
+        let program = r.path("programs/achan");
+        let good = fs::read(&program).unwrap();
+        if refused {
+            fs::write(&program, "changed").unwrap();
+        }
+        let gone = done.clone();
+        after_read("maybe.json", move || fs::remove_file(gone).unwrap());
+        let mut result = takeover(&r.root, &mut r.manager);
+        crate::storage::WATCH.set(None);
+        assert!(!done.exists());
+        if refused {
+            assert_eq!(result.err(), Some(Error::Blocked));
+            assert!(r.manager.status(Role::Legacy).unwrap().running);
+            fs::write(&program, good).unwrap();
+            result = takeover(&r.root, &mut r.manager);
+        }
+        assert_eq!(result.unwrap().phase, Phase::Held, "{refused}");
+        r.blocked("send_evidence");
+        for role in [Role::Legacy, Role::Achan] {
+            assert!(r.manager.status(role).unwrap().quiet(), "{refused}");
+        }
+        let found = rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(found.phase, Phase::RolledBack, "{refused}");
+    }
+}
+
 #[test]
 fn gate_compares_the_checkpoint_that_its_sends_came_from() {
     let (mut r, earlier) = Command::Rollback.story();

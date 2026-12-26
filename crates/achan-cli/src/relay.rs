@@ -1,7 +1,7 @@
 //! Explicit macOS fixture role. Keep startup separate from workspace discovery.
 use achan_relay_kakao::{
     BoundManager, Error, Health, Host, Phase, Preview, RelayAction, Role as ServiceRole,
-    ServiceManager, collect, rollback, takeover,
+    ServiceManager, collect_noted, rollback, takeover,
 };
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -151,7 +151,7 @@ fn preview(root: &Path, report: &mut Report) -> (Value, bool) {
             (previewed(found, ok, report), !ok)
         }
         Err(error @ Error::ServiceBinding) => {
-            let advice = "This directory belongs to two bound services, and this preview takes no binding. Run the bound takeover, collect or rollback command with the same --binding and --tool, without --apply.";
+            let advice = "This directory belongs to two bound services, or an older version began its rehearsal without recording the services. This preview takes no binding. For bound services, run the bound takeover, collect or rollback command with the same --binding and --tool, without --apply. For an older rehearsal, start a new synthetic rehearsal in another directory.";
             advise(error, advice, report)
         }
         Err(error) => refused(error, report),
@@ -234,14 +234,14 @@ fn change(
             "The plan could not be printed, so nothing was changed. Check the output, then repeat the command.",
         );
     }
+    let mut began = false;
     let done = match change {
         _ if !apply => planned(&root, change, &manager).map(|found| {
             let ok = found.blockers.is_empty();
             (previewed(found, ok, report), !ok)
         }),
-        Change::Collect => {
-            collect(&root, &mut manager).map(|health| (healthy(health, report), false))
-        }
+        Change::Collect => collect_noted(&root, &mut manager, &mut began)
+            .map(|health| (healthy(health, report), false)),
         Change::Takeover => takeover(&root, &mut manager).map(|found| {
             let ok = found.phase == Phase::Active;
             (previewed(found, ok, report), !ok)
@@ -252,14 +252,11 @@ fn change(
         }),
     };
     // Unknown after an error or a hold, unless no service was touched. A collection
-    // changes files too, which the manager does not see. These three errors
-    // come before its first change: it takes every lock first.
+    // changes files too, which the manager does not see, so it notes its beginning.
     let applied = match &done {
         _ if !apply => Some(false),
         Ok((_, false)) => Some(true),
-        _ if manager.changed() => None,
-        Err(Error::Blocked | Error::Busy | Error::ServiceBinding) => Some(false),
-        _ if change == Change::Collect => None,
+        _ if began || manager.changed() => None,
         _ => Some(false),
     };
     let (mut value, failed) = done.unwrap_or_else(|error| refused(error, report));

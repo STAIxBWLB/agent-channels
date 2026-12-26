@@ -186,7 +186,7 @@ case $1 in
   *) name=${2##*/};;
 esac
 case $1 in
-  print) test -e "$name.pid" || exit 113;;
+  print) test ! -e blind || exit 5; test -e "$name.pid" || exit 113;;
   bootstrap) "./$name" --ignored synthetic_relay >/dev/null 2>&1 & echo $! > "$name.pid";;
   bootout) kill "$(/bin/cat "$name.pid")" && /bin/rm "$name.pid";;
 esac
@@ -385,6 +385,33 @@ esac
         assert_eq!(snapshot(&root), before);
         drop(held);
 
+        // So is a tool that does not answer. The first reading comes after it.
+        let blind = tool.dir.join("blind");
+        fs::write(&blind, "").unwrap();
+        let found = run("collect", &["--apply", "--json"], 1);
+        assert_eq!(
+            (&found["error"], &found["applied"]),
+            (&json!("service_tool"), &json!(false)),
+            "{found}"
+        );
+        assert!(found.get("next").is_none());
+        assert_eq!(snapshot(&root), before);
+        fs::remove_file(blind).unwrap();
+
+        // After that reading it is unknown, although no service was called.
+        let progress = root.join("relay/local/progress.json");
+        let mode = |bits| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&progress, fs::Permissions::from_mode(bits)).unwrap();
+        };
+        mode(0o000);
+        let found = run("collect", &["--apply", "--json"], 1);
+        mode(0o600);
+        assert_eq!(found["error"], "storage", "{found}");
+        assert_eq!(found.get("applied"), Some(&Value::Null));
+        assert!(found["next"].is_string());
+        assert_eq!(tool.changes(), [""; 0]);
+
         let text = check(command("rollback", &["--apply"]).output().unwrap(), 0);
         let (plan, result) = text.split_once("rolled_back").unwrap();
         assert!(plan.contains("bootstrap") && !result.contains("bootstrap"));
@@ -394,7 +421,7 @@ esac
         // A call that fails half way leaves an unknown state behind.
         fs::write(tool.dir.join("fail"), "").unwrap();
         let found = run("takeover", &["--apply", "--json"], 1);
-        assert_eq!(found["applied"], Value::Null);
+        assert_eq!(found.get("applied"), Some(&Value::Null));
         let next = found["next"].as_str().unwrap();
         assert!(next.contains("without --apply"));
         assert!(!tool.changes().is_empty());
@@ -404,17 +431,16 @@ esac
 
         // Neither does a hold count as a completed change.
         check(command("takeover", &["--apply"]).output().unwrap(), 0);
-        let progress = root.join("relay/local/progress.json");
         let saved = fs::read(&progress).unwrap();
         fs::write(&progress, "damaged").unwrap();
         let found = run("collect", &["--apply", "--json"], 1);
-        assert_eq!(found["applied"], Value::Null);
+        assert_eq!(found.get("applied"), Some(&Value::Null));
         assert!(found["next"].is_string());
         let found = run("rollback", &["--apply", "--json"], 1);
         assert_eq!(found["phase"], "held");
         assert_eq!(
-            (&found["applied"], tool.running()),
-            (&Value::Null, [false; 2])
+            (found.get("applied"), tool.running()),
+            (Some(&Value::Null), [false; 2])
         );
         assert!(found["next"].is_string());
         fs::write(&progress, saved).unwrap();
@@ -422,14 +448,20 @@ esac
         tool.changes();
 
         // The preview of a rehearsal has no binding, and says what to run here.
-        let out = achan(&root)
-            .args(["relay", "kakao", "preview", "--json"])
-            .output()
-            .unwrap();
-        let found: Value = serde_json::from_str(&check(out, 1)).unwrap();
-        assert_eq!(found["error"], "service_binding");
-        let advice = found["advice"].as_str().unwrap();
-        assert!(advice.contains("--binding") && advice.contains("without --apply"));
+        // An older version did not record the services of a rehearsal, and that
+        // one cannot go on.
+        let journal = root.join("takeover.json");
+        let bound = fs::read(&journal).unwrap();
+        let mut older: Value = serde_json::from_slice(&bound).unwrap();
+        assert!(older.as_object_mut().unwrap().remove("services").is_some());
+        for saved in [older.to_string().into_bytes(), bound] {
+            fs::write(&journal, saved).unwrap();
+            let found = reply(&root, 1);
+            assert_eq!(found["error"], "service_binding");
+            let advice = found["advice"].as_str().unwrap();
+            assert!(advice.contains("--binding") && advice.contains("without --apply"));
+            assert!(advice.contains("start a new synthetic rehearsal"));
+        }
 
         // A changed program is refused before anything stops.
         fs::write(tool.dir.join("synthetic.achan"), "changed").unwrap();
