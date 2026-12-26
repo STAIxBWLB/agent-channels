@@ -490,6 +490,8 @@ fn service_definition_starts_exactly_the_bound_program() {
         good.replace("</plist>", "<dict/></plist>"),
         good.replace("plist.dtd\">", "plist.dtd\" [<!ENTITY a \"b\">]>"),
         good.replace("</plist>", "text</plist>"),
+        good.replace("<plist", "<x:plist xmlns:x=\"synthetic\"")
+            .replace("</plist", "</x:plist"),
         good.replace("</plist>", ""),
         String::new(),
     ] {

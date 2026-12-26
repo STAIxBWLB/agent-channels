@@ -184,7 +184,7 @@ fn defines(bytes: &[u8], bound: &Bound) -> bool {
     // A value that the system refuses anywhere would stop the start, and that
     // comes after the other relay has stopped.
     let mut all = dict.descendants().filter(Node::is_element);
-    if !spaced(root) || !all.all(valid) {
+    if root.tag_name().namespace().is_some() || !spaced(root) || !all.all(valid) {
         return false;
     }
     let mut keys = BTreeMap::new();

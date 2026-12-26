@@ -143,7 +143,7 @@ person has settled where it comes from.
   program. Another format, a repeated key or a `BundleProgram` blocks as
   `untrusted_program` too, even with the right digest. So does one wrong value anywhere
   in it, such as `<boolean>true</boolean>`, or a key without a value. An integer is
-  written in decimal, and a date as `2026-01-02T03:04:05Z`.
+  written in decimal, a date as `2026-01-02T03:04:05Z`, and data is not empty.
 - The first takeover records the names and paths of both services for this directory. From
   then on a binding with another name or path is refused as `service_binding`, also after
   a rollback, because that started the old relay again. New digests for the same files
