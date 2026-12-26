@@ -1,7 +1,7 @@
 # Opt-in transports
 
 Status: two runtime kinds exist, `fixture` and `provider-command`. Release
-v0.1.3 supports only `fixture`. A `provider-command` needs a later build and is
+v0.1.3 supports only `fixture`. A `provider-command` needs v0.1.4 or later and is
 `unsupported_runtime` before that. No live
 provider has been contacted or verified through this path. The checks use only
 synthetic programs. A live read still needs its own approval, as stage 2 of
