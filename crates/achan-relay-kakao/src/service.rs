@@ -171,14 +171,43 @@ fn defines(bytes: &[u8], bound: &Bound) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
-    // Every definition has a document type. None needs an entity.
+    // The system has a reader of its own. What the two could read differently is
+    // refused as it is written, and no definition needs it: another encoding,
+    // an instruction, a CDATA section, a character by its number, an empty
+    // prefix, a carriage return, a byte order mark that is not the first
+    // character, and a document type with declarations or a `>` in a name.
+    let body = match text.split_once("?>") {
+        Some((head, body)) if text.starts_with("<?xml") => {
+            let head = head.to_ascii_lowercase();
+            let version = r#"<?xml version="1.0""#;
+            if head != version && head != format!(r#"{version} encoding="utf-8""#) {
+                return false;
+            }
+            body
+        }
+        _ => text.strip_prefix('\u{feff}').unwrap_or(text),
+    };
+    let known = |rest: &str| {
+        let kind = rest.split('>').next().unwrap_or_default();
+        rest.starts_with("--")
+            || kind.starts_with("DOCTYPE")
+                && !kind.contains(['[', '\''])
+                && kind.matches('"').count().is_multiple_of(2)
+    };
+    if ["<?", "&#", "</:", "\r", "\u{feff}"]
+        .iter()
+        .any(|odd| body.contains(odd))
+        || !body.split("<!").skip(1).all(known)
+    {
+        return false;
+    }
+    // Every definition has a document type.
     let options = ParsingOptions {
         allow_dtd: true,
         ..ParsingOptions::default()
     };
-    let document = match Document::parse_with_options(text, options) {
-        Ok(document) if !text.contains("<!ENTITY") => document,
-        _ => return false,
+    let Ok(document) = Document::parse_with_options(text, options) else {
+        return false;
     };
     let root = document.root_element();
     let (true, [dict]) = (root.has_tag_name("plist"), &elements(root)[..]) else {
@@ -188,7 +217,7 @@ fn defines(bytes: &[u8], bound: &Bound) -> bool {
     // comes after the other relay has stopped.
     let mut all = dict.descendants().filter(Node::is_element);
     if !dict.has_tag_name("dict")
-        || root.tag_name().namespace().is_some()
+        || !matches!(opening(root), "plist" | r#"plist version="1.0""#)
         || !spaced(root)
         || !all.all(valid)
     {
@@ -216,12 +245,11 @@ fn valid(node: Node) -> bool {
     let (tag, inside) = (node.tag_name(), elements(node));
     let key = |node: &Node| node.has_tag_name("key");
     let text = plain(node, tag.name());
-    // The system reads these four as they are written, without an entity or a
-    // CDATA section. It takes white space before a number and not after it.
-    let source = &node.document().input_text()[node.range()];
-    let bare = text.filter(|_| !source.contains('&') && !source.contains("<!["));
+    // The system reads these four as they are written, without an entity. It
+    // takes white space before a number and not after it.
+    let bare = text.filter(|_| !source(node).contains('&'));
     let number = bare.map(str::trim_ascii_start);
-    tag.namespace().is_none()
+    opening(node) == tag.name()
         && node.ancestors().nth(DEPTH).is_none()
         && match tag.name() {
             "dict" => {
@@ -241,23 +269,27 @@ fn valid(node: Node) -> bool {
             }
             "real" => number.is_some_and(|n| {
                 let digits = |b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E');
-                n.bytes().all(digits) && n.parse::<f64>().is_ok()
+                n.bytes().all(digits) && n.parse().is_ok_and(f64::is_finite)
             }),
             "date" => bare.is_some_and(|date| {
                 // The parser alone also takes spaces and single digits.
                 let form = b"0000-00-00T00:00:00Z";
                 let same = |(a, b): (u8, &u8)| a == *b || *b == b'0' && a.is_ascii_digit();
+                // It takes a second 60 for a leap second in any minute.
                 date.len() == form.len()
+                    && !date.ends_with(":60Z")
                     && date.bytes().zip(form).all(same)
                     && chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%dT%H:%M:%SZ").is_ok()
             }),
-            // At least one whole byte. The system ignores what is missing or
-            // left over at the end.
+            // Whole groups of four and at least one. The system drops the rest.
             "data" => bare.is_some_and(|data| {
                 let code = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/');
                 let written: Vec<u8> = data.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
                 let end = written.iter().take_while(|b| code(b)).count();
-                end > 1 && written[end..].iter().all(|b| *b == b'=')
+                let rest = &written[end..];
+                end > 0
+                    && written.len().is_multiple_of(4)
+                    && matches!(rest, [] | [b'='] | [b'=', b'='])
             }),
             _ => false,
         }
@@ -265,11 +297,21 @@ fn valid(node: Node) -> bool {
 
 /// Whether only white space stands between the elements of this one.
 fn spaced(node: Node) -> bool {
-    let mut texts = node
-        .children()
-        .filter(Node::is_text)
-        .filter_map(|n| n.text());
+    let mut texts = node.children().filter(Node::is_text).map(source);
     texts.all(|text| text.bytes().all(|byte| byte.is_ascii_whitespace()))
+}
+
+/// The start of an element without its marks. The system ends it at the first
+/// `>`, also inside an attribute, so a value may not have one.
+fn opening<'a>(node: Node<'a, '_>) -> &'a str {
+    let start = source(node).split('>').next().unwrap_or_default();
+    let start = start.trim_start_matches('<');
+    start.strip_suffix('/').unwrap_or(start).trim_ascii_end()
+}
+
+/// What the file has for this node, before anything is decoded.
+fn source<'a>(node: Node<'a, '_>) -> &'a str {
+    &node.document().input_text()[node.range()]
 }
 
 fn elements<'a, 'i>(node: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {

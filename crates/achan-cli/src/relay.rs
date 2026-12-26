@@ -248,13 +248,13 @@ fn change(
         }),
     };
     // Unknown after an error or a hold, unless no service was touched. A collection
-    // changes files too, which the manager does not see. These two errors come
-    // before its first change.
+    // changes files too, which the manager does not see. These three errors
+    // come before its first change: it takes every lock first.
     let applied = match &done {
         _ if !apply => Some(false),
         Ok((_, false)) => Some(true),
         _ if manager.changed() => None,
-        Err(Error::Blocked | Error::ServiceBinding) => Some(false),
+        Err(Error::Blocked | Error::Busy | Error::ServiceBinding) => Some(false),
         _ if change == Change::Collect => None,
         _ => Some(false),
     };

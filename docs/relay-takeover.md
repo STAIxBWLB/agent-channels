@@ -143,9 +143,16 @@ person has settled where it comes from.
   program. Another format or a `BundleProgram` blocks as `untrusted_program` too, even
   with the right digest. So does one wrong value anywhere in it, such as
   `<boolean>true</boolean>`, a key without a value or one that its dictionary repeats.
-  Numbers are written in decimal, a date as `2026-01-02T03:04:05Z`, and data is not
-  empty. These four hold no entity and no CDATA. At most about 500 arrays and
-  dictionaries may stand inside each other.
+  Numbers are finite and written in decimal, a date as `2026-01-02T03:04:05Z`, and data
+  is not empty and has its full padding. These four hold no entity. At most about 500
+  arrays and dictionaries may stand inside each other.
+- What the system could read in another way than the check is refused as well: an encoding
+  other than UTF-8, a CDATA section, a character written by its number (`&#38;`; `&amp;`
+  is fine), an attribute other than `version="1.0"` of the `plist`, a carriage return, a
+  byte order mark after the first character, a processing instruction and declarations
+  inside the document type. An XML declaration has the form
+  `<?xml version="1.0" encoding="UTF-8"?>`, or none stands there. `plutil -convert xml1`
+  writes a definition in the accepted form.
 - The first takeover records the names and paths of both services for this directory. From
   then on a binding with another name or path is refused as `service_binding`, also after
   a rollback, because that started the old relay again. New digests for the same files
@@ -173,7 +180,7 @@ What the commands do to a service:
   that no call was made that can change a service. The record of the takeover can still
   have new entries, and the same command goes on from there. For a collection, `false`
   means that no file was changed either. Only one that is refused at the beginning, as
-  `blocked` or `service_binding`, writes it. Its other errors leave `null`.
+  `blocked`, `busy` or `service_binding`, writes it. Its other errors leave `null`.
 - A hold stops both services, also during a collection. Those calls are listed too.
 - Stopping disables the service first, so that it does not come back with the next login.
   No process is sent a signal. The removal and the end of the processes share one wait of

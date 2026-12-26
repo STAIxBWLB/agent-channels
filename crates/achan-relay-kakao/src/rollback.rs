@@ -2069,12 +2069,13 @@ fn takeover_checked(
             gate.journal.services = Some(manager.identity());
             step("previewed")?;
         }
-        // The files can have changed since the preview. While the old relay may
-        // still run, what cannot start the new one stops nothing.
+        // The files can have changed since the preview. What cannot start is not
+        // stopped or disabled either. A rollback stops both all the same.
         Phase::TakingOver => {
-            let legacy = manager.status(Role::Legacy)?;
-            if !(legacy.quiet() || legacy.trusted && manager.status(Role::Achan)?.trusted) {
-                return Err(Error::Blocked);
+            for role in [Role::Legacy, Role::Achan] {
+                if !manager.status(role)?.trusted {
+                    return Err(Error::Blocked);
+                }
             }
         }
         _ => return Err(Error::Conflict),

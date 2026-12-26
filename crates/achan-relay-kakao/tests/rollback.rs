@@ -2403,6 +2403,16 @@ fn every_blocker(command: Command, moments: &[(When, &str)]) {
             r.sending_off();
             r.one_writer();
             let found = r.preview();
+            // What cannot start is not touched again until it is repaired.
+            if *when == When::Retry && command == Command::First && reason == "untrusted_program" {
+                assert!(matches!(result, Err(Error::Blocked)), "{context}");
+                assert_eq!(found.phase, Phase::TakingOver, "{context}");
+                assert!(found.blockers.contains(&reason), "{context}: {found:?}");
+                for role in [Role::Legacy, Role::Achan] {
+                    assert!(r.manager.status(role).unwrap().quiet(), "{context}");
+                }
+                continue;
+            }
             // A retry stops both and turns sending off, which clears these.
             let cleared = ["dual_ownership", "sending_on"].contains(&reason);
             if *when == When::Retry && command != Command::Collect && cleared {

@@ -371,6 +371,20 @@ esac
         assert_eq!(found["ok"], true);
         assert_eq!(tool.changes(), [""; 0]);
 
+        // A lock is met before the first change.
+        let held = fs::File::open(root.join("relay/bus")).unwrap();
+        held.try_lock().unwrap();
+        let before = snapshot(&root);
+        let found = run("collect", &["--apply", "--json"], 1);
+        assert_eq!(
+            (&found["error"], &found["applied"]),
+            (&json!("busy"), &json!(false)),
+            "{found}"
+        );
+        assert!(found.get("next").is_none());
+        assert_eq!(snapshot(&root), before);
+        drop(held);
+
         let text = check(command("rollback", &["--apply"]).output().unwrap(), 0);
         let (plan, result) = text.split_once("rolled_back").unwrap();
         assert!(plan.contains("bootstrap") && !result.contains("bootstrap"));
@@ -393,6 +407,9 @@ esac
         let progress = root.join("relay/local/progress.json");
         let saved = fs::read(&progress).unwrap();
         fs::write(&progress, "damaged").unwrap();
+        let found = run("collect", &["--apply", "--json"], 1);
+        assert_eq!(found["applied"], Value::Null);
+        assert!(found["next"].is_string());
         let found = run("rollback", &["--apply", "--json"], 1);
         assert_eq!(found["phase"], "held");
         assert_eq!(

@@ -431,19 +431,25 @@ fn service_definition_starts_exactly_the_bound_program() {
         "<integer>-1</integer>",
         "<integer>18446744073709551615</integer>",
         "<integer> +15</integer>",
+        "<integer>\n\t15</integer>",
         "<real>1.5e3</real>",
         "<real> -.5</real>",
         "<date>2026-01-02T03:04:05Z</date>",
         "<data>\nAA EC\n</data>",
         "<data>AA==</data>",
+        "<data>AAE=</data>",
+        "<data>AAECAA= =</data>",
+        "<true />",
+        "<true></true>",
         "<dict><key>A</key><true/><key>B</key><true/></dict>",
         "<!-- note --><true/>",
         "<dict>\n<key>A</key><array><!-- note --><dict><key/><true/></dict></array>\n</dict>",
     ] {
         assert!(trusted(odd(value).as_bytes()), "{value}");
     }
-    // The system refuses most of these. It takes the rest for a date that does
-    // not exist, for data without a byte or for bytes that are missing.
+    // The system refuses most of these or reads something else than is written:
+    // no byte, fewer bytes, an infinite number, the next minute, or the end of a
+    // start inside an attribute.
     for value in [
         "<boolean>true</boolean>",
         "<True/>",
@@ -460,6 +466,8 @@ fn service_definition_starts_exactly_the_bound_program() {
         "<real>x</real>",
         "<real>+NaN</real>",
         "<real>1.5 </real>",
+        "<real>1e400</real>",
+        "<real>-1e400</real>",
         "<date>2026-01-02</date>",
         "<date> 2026-01-02T03:04:05</date>",
         "<date>2026- 1-02T03:04:05Z</date>",
@@ -468,12 +476,29 @@ fn service_definition_starts_exactly_the_bound_program() {
         "<date><![CDATA[2026-01-02T03:04:05Z]]></date>",
         "<data/>",
         "<data> </data>",
+        "<date>2026-01-02T03:04:60Z</date>",
         "<data>A===</data>",
+        "<data>AA</data>",
+        "<data>AAA</data>",
+        "<data>AA=</data>",
+        "<data>AAEC=</data>",
+        "<data>AA======</data>",
         "<data>AA=A</data>",
         "<data>é</data>",
         "<data><![CDATA[AAEC]]></data>",
         "<key>A</key>",
         "<true/>text",
+        "<string><![CDATA[a]]></string>",
+        "<string>&#x41;</string>",
+        "<string>\u{feff}a</string>",
+        "<string>a</:string>",
+        "<string>&#000000000000065;</string>",
+        "<string a=\">\">a</string>",
+        "<string xmlns:x=\">\">a</string>",
+        "<array><![CDATA[]]><true/></array>",
+        "<array><![CDATA[ ]]><true/></array>",
+        "<array>&#32;<true/></array>",
+        "<dict><![CDATA[ ]]></dict>",
     ] {
         for bad in [
             value.to_owned(),
@@ -488,6 +513,8 @@ fn service_definition_starts_exactly_the_bound_program() {
         "<dict><true/><true/></dict>",
         "<dict><key>A</key><true/><key>B</key></dict>",
         "<dict><key>A</key><true/><key>A</key><false/></dict>",
+        "<dict><key/><true/><key></key><false/></dict>",
+        "<dict><key/><true/><key><![CDATA[]]></key><false/></dict>",
     ] {
         assert!(!trusted(odd(bad).as_bytes()), "{bad}");
     }
@@ -511,7 +538,13 @@ fn service_definition_starts_exactly_the_bound_program() {
         good.replace("dict>", "array>"),
         good.replace("</plist>", "<dict/></plist>"),
         good.replace("plist.dtd\">", "plist.dtd\" [<!ENTITY a \"b\">]>"),
+        good.replace("plist.dtd\">", "plist.dtd\" []>"),
+        good.replace("plist.dtd\">", "plist>.dtd\">"),
         good.replace("</plist>", "text</plist>"),
+        good.replace("</plist>", "<![CDATA[ ]]></plist>"),
+        good.replace("1.0\"><dict>", "1.0\" a=\">\"><dict>"),
+        good.replace("\n<key>", "\r\n<key>"),
+        good.replace("<plist", "<?odd?><plist"),
         good.replace("<plist", "<x:plist xmlns:x=\"synthetic\"")
             .replace("</plist", "</x:plist"),
         good.replace("</plist>", ""),
@@ -521,11 +554,38 @@ fn service_definition_starts_exactly_the_bound_program() {
         assert!(!trusted(bad.as_bytes()), "{bad}");
     }
     assert!(!trusted(b"bplist00\xff"));
+
+    // The system follows a declared encoding, whichever key names the program.
+    let head = |new: &str| good.replace(r#"<?xml version="1.0" encoding="UTF-8"?>"#, new);
+    let named = |text: String| {
+        text.replace("ProgramArguments", "Odd")
+            .replace("<key>Odd", &format!("<key>Program</key>{first}<key>Odd"))
+    };
+    for (new, fits) in [
+        ("", true),
+        ("\u{feff}", true),
+        (r#"<?xml version="1.0"?>"#, true),
+        (r#"<?xml version="1.0" encoding="utf-8"?>"#, true),
+        (r#"<?xml version="1.0" encoding="ISO-8859-1"?>"#, false),
+        (r#"<?xml version="1.0" encoding="UTF-16"?>"#, false),
+        (
+            r#"<?xml version="1.0" encoding="ISO-8859-1" encoding="UTF-8"?>"#,
+            false,
+        ),
+        (r#"<?xml version='1.0' encoding='ISO-8859-1'?>"#, false),
+        (
+            "\u{feff}<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>",
+            false,
+        ),
+    ] {
+        assert_eq!(trusted(head(new).as_bytes()), fits, "{new}");
+        assert_eq!(trusted(named(head(new)).as_bytes()), fits, "{new}");
+    }
 }
 
 /// The new relay's definition is wrong in one value. That shows before the old
 /// relay stops, although its digest is the verified one. It also shows when a
-/// takeover goes on that was interrupted before it stopped anything.
+/// takeover goes on that was interrupted before or after it stopped them.
 #[test]
 fn service_definition_with_one_wrong_value_stops_nothing() {
     for value in [
@@ -534,11 +594,11 @@ fn service_definition_with_one_wrong_value_stops_nothing() {
         "<real>+NaN</real>",
         "<data>é</data>",
     ] {
-        for interrupted in [false, true] {
+        for interrupted in ["", "journal", "sending_off"] {
             let mut r = Rehearsal::new();
-            if interrupted {
+            if !interrupted.is_empty() {
                 let mut stop = |step: &str| match step {
-                    "journal" => Err(Error::Storage),
+                    step if step == interrupted => Err(Error::Storage),
                     _ => Ok(()),
                 };
                 assert!(takeover_checked(&r.root, &mut r.manager, &mut stop).is_err());
@@ -560,7 +620,8 @@ fn service_definition_with_one_wrong_value_stops_nothing() {
             assert_eq!(TAKE(&mut r), Err(Error::Blocked), "{value} {interrupted}");
             assert_eq!(tree(&r.root), before);
             assert!(r.manager.machine.changes.borrow().is_empty());
-            assert!(r.manager.status(Role::Legacy).unwrap().running);
+            let running = r.manager.status(Role::Legacy).unwrap().running;
+            assert_eq!(running, interrupted != "sending_off");
             verify(&mut r, &good);
             TAKE(&mut r).unwrap();
         }
@@ -831,6 +892,11 @@ fn service_collection_refused_at_the_beginning_changes_no_file() {
     r.edit(SERVICES, "/achan/running", json!(false));
     refused(&mut r, Error::Blocked);
     set(&r.path(SERVICES), &services);
+    for held in ["", "relay/local", "relay/bus"] {
+        let lock = Lock::acquire(File::open(r.path(held)).unwrap()).unwrap();
+        refused(&mut r, Error::Busy);
+        drop(lock);
+    }
     r.edit(JOURNAL, "/services", json!("other"));
     refused(&mut r, Error::ServiceBinding);
 }
