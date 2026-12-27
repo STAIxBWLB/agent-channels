@@ -130,6 +130,37 @@ fn date(text: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(year, month.parse().ok()?, day.parse().ok()?)
 }
 
+// A size or expiry can be drawn before the filename. Its dots are not
+// evidence of an extension. No need to interpret the actual size or date.
+fn file_metadata(text: &str) -> bool {
+    if let Some((head, _)) = text.split_once(':') {
+        let head = head.trim();
+        if head.eq_ignore_ascii_case("size")
+            || matches!(head, "크기" | "Expiry" | "만료" | "유효기간")
+        {
+            return true;
+        }
+    }
+    if let Some((head, value)) = text.split_once('~') {
+        let value = value.trim();
+        return matches!(head.trim(), "" | "Expiry" | "만료" | "유효기간")
+            && value.bytes().any(|b| b.is_ascii_digit())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'/'));
+    }
+    let Some(unit) = text.find(|c: char| c.is_ascii_alphabetic()) else {
+        return false;
+    };
+    matches!(
+        text[unit..].to_ascii_uppercase().as_str(),
+        "B" | "KB" | "MB" | "GB"
+    ) && text[..unit]
+        .trim()
+        .parse::<f64>()
+        .is_ok_and(|n| n.is_finite() && n >= 0.)
+}
+
 impl Line {
     fn bubble(&self, transcript: Frame) -> Result<Bubble<'_>> {
         let mut body = None;
@@ -168,11 +199,7 @@ impl Line {
                         // A standalone count or edit label could be a display name.
                         // Never let it disappear into a different sender's run.
                         return Err(Error::StaleDump);
-                    } else if !file
-                        || !["Size:", "Expiry :", "크기:", "유효기간:"]
-                            .iter()
-                            .any(|p| text.starts_with(p))
-                    {
+                    } else if !file || !file_metadata(text) {
                         labels.push(item);
                     }
                 }
@@ -267,14 +294,12 @@ impl Line {
 impl Dump {
     fn rows(&self, captured: &str) -> Result<Vec<Row>> {
         let at = crate::bus::timestamp(captured)?;
-        let framed = self.rows.first().is_some_and(|r| r.frame.is_some());
-        if !self.ready || !self.transcript.valid() || framed && self.rows.len() < 2 {
+        if !self.ready || !self.transcript.valid() || self.rows.len() < 2 {
             return Err(Error::StaleDump);
         }
         let mut bubbles = Vec::new();
         for (i, line) in self.rows.iter().enumerate() {
-            if line.frame.is_some() != framed
-                || line.frame.is_some_and(|f| !f.valid())
+            if !line.frame.is_some_and(Frame::valid)
                 || i > 0 && self.rows[i - 1].index.checked_add(1) != Some(line.index)
                 || line.items.len() > 64
             {
@@ -403,9 +428,15 @@ pub fn scan(
         || [&state.rings, &state.retry]
             .iter()
             .any(|history| history.get(&dump.chat).is_some_and(|ids| !ids.is_empty()));
+    // An older viewport can be entirely filed yet omit the newest writes.
+    let behind = match (state.high_water.get(&dump.chat), rows.last()) {
+        (Some(mark), Some(last)) => {
+            crate::bus::timestamp(&last.sent_at)? < crate::bus::timestamp(mark)?
+        }
+        _ => false,
+    };
     let mut scan = messages::normalize(&dump.chat, slug, &captured, &rows, state, dates, stored)?;
-    // Short transcripts need positive history evidence, even below WINDOW.
-    scan.gap |= prior && !scan.matched_history;
+    scan.gap |= behind || (prior && !scan.matched_history);
     for event in scan.events.iter_mut().chain(&mut scan.suppressed) {
         let msg = &mut event.envelope["message"];
         if msg["text_truncated"] == true {

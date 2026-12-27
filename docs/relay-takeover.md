@@ -409,9 +409,11 @@ control below the text. A file keeps its name and a null
 path. Nothing is pressed or saved. Missing dates are estimated backwards in KST.
 A tooltip uses a four-digit year first or a US month/day/year with a two- or
 four-digit year. Two digits are in the 2000s. Dates before 2000 are refused.
-Row indices must be consecutive. Only a last empty row with the exact frame of
+At least two framed rows with consecutive indices are required, counting the
+viewport aggregate if present. Only a last empty row with the exact frame of
 the transcript is a viewport aggregate. Other empty rows refuse the entire read.
-An incoming file needs a sender label and a distinct filename label. A single
+An incoming file needs a sender label and a distinct filename label. Size
+and expiry metadata, including bare sizes and tilde dates, do not count. A single
 filename label needs clear outgoing geometry. Date separators, join notices,
 photo-only rows, ambiguous labels and groups without a readable clock are not
 supported yet. Any of them refuses the read, even between valid messages. A name on
@@ -424,7 +426,8 @@ history, even a short transcript reports a gap unless a remembered message
 has a committed filing record for the same room, ID and day. This applies to
 both exact and estimated dates. The replay ring also remembers skipped rows.
 Neither that ring alone, an ambiguous legacy alias nor a pending retry proves
-continuity. A sender label identifies an incoming bubble even if it is wide.
+continuity. A view ending before the last filed timestamp still reports a gap,
+even if every visible row was filed. A sender label identifies an incoming bubble even if it is wide.
 An unnamed bubble needs a clear side before it can inherit a clock or sender.
 
 The live reader still needs a signed, versioned helper, explicit per-room

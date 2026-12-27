@@ -252,6 +252,8 @@ fn dump_never_converts_a_stale_or_wrong_read_into_an_empty_success() {
     let mut data = sample();
     data["rows"].as_array_mut().unwrap().pop();
     assert_eq!(read(&data, &mut state, 1).err(), Some(Error::StaleDump));
+    data["rows"][0]["frame"] = Value::Null;
+    assert_eq!(read(&data, &mut state, 1).err(), Some(Error::StaleDump));
     data["send"] = json!(true);
     assert_eq!(read(&data, &mut state, 1).err(), Some(Error::Invalid));
     assert!(state.rings.is_empty() && state.high_water.is_empty());
@@ -436,6 +438,48 @@ fn dump_does_not_take_a_dotted_sender_for_a_missing_file() {
 }
 
 #[test]
+fn dump_never_takes_file_metadata_for_an_undrawn_filename() {
+    for text in [
+        "2.0MB",
+        "4.2kb",
+        "~2026.8.26",
+        "만료 : ~2026.8.26",
+        "Expiry: ~8/26/2026",
+    ] {
+        let mut data = sample();
+        data["rows"][0]["items"] = json!([
+            {"role":"AXStaticText","value":"fixture-source"},
+            {"role":"AXStaticText","value":text},
+            {"role":"AXButton","title":"저장"},
+            {"role":"AXStaticText","value":"11:40"}
+        ]);
+        assert_eq!(
+            read(&data, &mut RelayState::default(), 1).err(),
+            Some(Error::StaleDump),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn dump_keeps_a_filename_with_korean_or_bare_metadata() {
+    for (size, expiry) in [("크기: 4 KB", "만료 : ~2026.8.26"), ("2.0MB", "~2026.8.26")] {
+        let mut data = sample();
+        data["rows"][0]["items"] = json!([
+            {"role":"AXStaticText","value":"fixture-source"},
+            {"role":"AXStaticText","value":"sample.txt"},
+            {"role":"AXStaticText","value":expiry},
+            {"role":"AXStaticText","value":size},
+            {"role":"AXButton","title":"저장"},
+            {"role":"AXStaticText","value":"11:40"}
+        ]);
+        let message = first(&data);
+        assert_eq!(message["attachments"][0]["name"], "sample.txt");
+        assert_eq!(message["sender"], "fixture-source");
+    }
+}
+
+#[test]
 fn dump_accepts_a_filename_without_a_sender_only_on_the_own_side() {
     let mut data = sample();
     data["rows"][0]["items"] = json!([
@@ -572,6 +616,13 @@ fn dump_repeated_suppression_never_proves_that_a_message_was_filed() {
                 .unwrap()
                 .gap
         );
+        // The visible row can prove overlap yet still be behind the last write.
+        assert!(read_dated(&data, &mut state, 1, Some(&proof)).unwrap().gap);
+        let mut newer = data["rows"][0].clone();
+        newer["index"] = json!(11);
+        newer["items"][2]["value"] = json!("11:45");
+        data["rows"][1] = newer;
+        assert!(read(&data, &mut state, 1).unwrap().gap);
         assert!(!read_dated(&data, &mut state, 1, Some(&proof)).unwrap().gap);
         state.retry.insert(ROOM.into(), vec![id]);
         assert!(read_dated(&data, &mut state, 1, Some(&proof)).unwrap().gap);
