@@ -16,7 +16,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const LIMIT: u64 = 8 * 1024 * 1024;
+pub(crate) const LIMIT: u64 = 8 * 1024 * 1024;
 
 pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(value).map_err(|_| Error::Invalid)?;
@@ -51,7 +51,7 @@ fn isolation(err: Errno) -> Error {
     }
 }
 
-fn regular(dir: &File, name: &OsStr) -> Result<bool> {
+pub(crate) fn regular(dir: &File, name: &OsStr) -> Result<bool> {
     match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(m) if FileType::from_raw_mode(m.st_mode) == FileType::RegularFile && m.st_nlink == 1 => {
             Ok(true)
