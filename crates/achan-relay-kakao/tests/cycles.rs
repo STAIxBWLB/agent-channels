@@ -2,6 +2,7 @@
 use crate::{Error, RelayAction::*, Session, run};
 use achan_core::io::kakao;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     os::unix::fs::symlink,
@@ -148,6 +149,110 @@ fn exact_recurrence_on_a_later_day_keeps_the_legacy_id() {
         read(&root, MESSAGE)["message"]["id"],
         read(&root, &later)["message"]["id"]
     );
+}
+
+/// Changes the saved progress and keeps its checksum right.
+fn progress(root: &Path, change: impl Fn(&str) -> String) {
+    let file = root.join("local/progress.json");
+    let saved = fs::read_to_string(&file).unwrap();
+    let start = saved.find('{').unwrap();
+    let state = change(saved[start..].trim_end().strip_suffix(']').unwrap());
+    let digest = Sha256::digest(format!("{state}\n"));
+    let saved = format!("[\"achan-relay-progress/v2\",\"{digest:x}\",{state}]\n");
+    fs::write(&file, saved).unwrap();
+}
+
+/// An earlier version stored the file, but stopped before it recorded that.
+/// The next read then estimates another day.
+#[test]
+fn a_moved_estimate_finds_the_file_of_its_retry() {
+    let id = "a505aa67c793094d0940a1a2264701c19ddba10046ed47f6e8764b5c6481e133";
+    let old = "83a098b3365cc9bb0c2a5e0b8a2da00ad8d326c3d8fa88c99c4c3134cc37821c";
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    let second = &mut data["ticks"][1];
+    let at = second["at_ms"].as_u64().unwrap() + 86_400_000;
+    second["at_ms"] = json!(at);
+    second["scans"][0]["observation"]["observed_ms"] = json!(at - 100);
+    for tick in 0..2 {
+        let row = &mut data["ticks"][tick]["scans"][0]["rows"][0];
+        row["text"] = json!("left|right");
+        row["sent_at_estimated"] = json!(true);
+        row["sent_at"] = json!(format!("2026-01-1{tick}T11:40:00+09:00"));
+    }
+    recording(&root, &data);
+    assert_eq!(run(&root, Once).unwrap().messages, 1);
+    let bus = root.join("bus/messages/alpha");
+    let day = bus.join("2026-01-10");
+    let text = fs::read_to_string(day.join("114000-a505aa67.json")).unwrap();
+    let text = text.replace(id, old);
+    fs::remove_file(day.join("114000-a505aa67.json")).unwrap();
+    fs::write(day.join("114000-83a098b3.json"), &text).unwrap();
+    let ring = json!({"Fixture A":[id]}).to_string();
+    let filed = [format!("\"rings\":{ring}"), "\"retry\":{}".into()];
+    let failed = ["\"rings\":{}".into(), format!("\"retry\":{ring}")];
+    progress(&root, |state| {
+        assert!(filed.iter().all(|part| state.contains(part)), "{state}");
+        let state = state.replace(&filed[0], &failed[0]);
+        state.replace(&filed[1], &failed[1]).replace(id, old)
+    });
+
+    assert_eq!(run(&root, Run).unwrap().messages, 1);
+    assert!(!bus.join("2026-01-11").exists());
+    assert_eq!(fs::read_dir(&day).unwrap().count(), 1);
+    let stored = day.join("114000-83a098b3.json");
+    assert_eq!(fs::read_to_string(stored).unwrap(), text);
+    let retry = read(&root, "local/dedupe.json")["retry"].clone();
+    assert!(!retry.to_string().contains(old), "{retry}");
+}
+
+/// Files from before IDs of messages with a pipe changed, with either old ID.
+#[test]
+fn a_stored_file_tells_two_messages_with_one_old_id_apart() {
+    let id = "a505aa67c793094d0940a1a2264701c19ddba10046ed47f6e8764b5c6481e133";
+    let old = "83a098b3365cc9bb0c2a5e0b8a2da00ad8d326c3d8fa88c99c4c3134cc37821c";
+    let dated = "87093e82ff8d4d8b188c9588c85f5b66c2892bf182e06d673b58422f5313d3ef";
+    let twin = "114000-89ef2fa7.json";
+    for (stored, broken) in [(old, false), (dated, false), (old, true)] {
+        let (_tmp, root) = setup();
+        let mut data = read(&root, INPUT);
+        for tick in 0..2 {
+            data["ticks"][tick]["scans"][0]["rows"][0]["text"] = json!("left|right");
+        }
+        let rows = &mut data["ticks"][1]["scans"][0]["rows"];
+        let mut other = rows[0].clone();
+        other["sender"] = json!("fixture-source|left");
+        other["text"] = json!("right");
+        rows.as_array_mut().unwrap().push(other);
+        recording(&root, &data);
+        assert_eq!(run(&root, Once).unwrap().messages, 1);
+
+        // Turn the outcome into what an earlier version left.
+        let day = root.join("bus/messages/alpha/2026-01-10");
+        let name = |id: &str| format!("114000-{}.json", &id[..8]);
+        let text = fs::read_to_string(day.join(name(id))).unwrap();
+        let text = if broken {
+            "invalid".into()
+        } else {
+            text.replace(id, stored)
+        };
+        fs::remove_file(day.join(name(id))).unwrap();
+        fs::write(day.join(name(stored)), &text).unwrap();
+        progress(&root, |state| state.replace(id, old));
+
+        // A file that cannot be read is no evidence, so the old ID holds.
+        let expected = if broken { 1 } else { 2 };
+        assert_eq!(run(&root, Run).unwrap().messages, expected);
+        let mut names: Vec<_> = fs::read_dir(&day)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names[0], name(stored));
+        assert_eq!(names.get(1).map(String::as_str), (!broken).then_some(twin));
+        assert_eq!(names.len(), expected as usize);
+        assert_eq!(fs::read_to_string(day.join(name(stored))).unwrap(), text);
+    }
 }
 
 #[test]

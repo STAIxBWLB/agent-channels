@@ -741,6 +741,7 @@ impl Progress {
                 &input.rows,
                 &mut next.dedupe,
                 self.dates.get(&room.name),
+                &|ids| session.stored_messages(&room.slug, ids),
             )?;
             gaps.insert(room.slug.clone(), scan.gap);
             let comparisons = scan.suppressed.into_iter().map(|event| (event, true));

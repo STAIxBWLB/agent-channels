@@ -432,6 +432,10 @@ What the export leaves out, or cannot know:
   message is taken for a known one if the same sender wrote the same text at the same
   minute on an earlier day that is still in the history. It is then not filed. From the
   next day on, such a message is filed.
+- A message with a `|` in the sender or the text has another ID in the new relay than in
+  the old one, because two such messages could share the old ID. The new relay looks for
+  the message in the files stored under a known old ID. If they all have another message,
+  it files the new one. If there is no such file, the old ID counts.
 - The old relay's retry list is not copied, only counted. Of a failing room, the count
   and the last cycle are kept, but not the nights or the escalation.
 - With a number of seconds between cycles, the wait starts at the end of the last
