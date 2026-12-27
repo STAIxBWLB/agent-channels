@@ -225,6 +225,9 @@ impl Line {
                 None
             }
         });
+        if own == Some(true) && author.is_some() {
+            return Err(Error::StaleDump);
+        }
         let preview = !file
             && item.text().ends_with('…')
             && item.frame.is_some_and(|area| {
@@ -292,6 +295,11 @@ impl Dump {
             let (_, clock) = b.clock.ok_or(Error::StaleDump)?;
             let mut day = b.day.unwrap_or(until.date());
             if b.day.is_none() && clock > until.time() {
+                // The screen can roll into the next minute while being read.
+                // Never push that newest bubble below today's watermark.
+                if times.is_empty() && clock - until.time() <= chrono::Duration::minutes(1) {
+                    return Err(Error::StaleDump);
+                }
                 day = day.pred_opt().ok_or(Error::Clock)?;
             }
             if day.and_time(clock) > until {
@@ -368,9 +376,8 @@ pub fn scan(
             .get(&dump.chat)
             .is_some_and(|ring| !ring.is_empty());
     let mut scan = messages::normalize(&dump.chat, slug, &captured, &rows, state, dates, stored)?;
-    // With at most WINDOW rows only a remembered ID can disappear from
-    // both lists. Older, unseen rows below the watermark are not overlap.
-    scan.gap |= prior && rows.len() == scan.events.len() + scan.suppressed.len();
+    // Short transcripts need positive history evidence, even below WINDOW.
+    scan.gap |= prior && !scan.matched_history;
     for event in scan.events.iter_mut().chain(&mut scan.suppressed) {
         let msg = &mut event.envelope["message"];
         if msg["text_truncated"] == true {

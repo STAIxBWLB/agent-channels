@@ -23,6 +23,15 @@ fn sample() -> Value {
 }
 
 fn read(input: &Value, state: &mut RelayState, matches: usize) -> Result<Scan> {
+    read_dated(input, state, matches, None)
+}
+
+fn read_dated(
+    input: &Value,
+    state: &mut RelayState,
+    matches: usize,
+    dates: Option<&BTreeMap<String, String>>,
+) -> Result<Scan> {
     let runtime: Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/relay/runtime.json")).unwrap();
     let mut frame = runtime["ticks"][0]["scans"][0]["observation"].clone();
@@ -42,7 +51,7 @@ fn read(input: &Value, state: &mut RelayState, matches: usize) -> Result<Scan> {
         "alpha",
         &serde_json::to_vec(input).unwrap(),
         state,
-        None,
+        dates,
         &|_| Ok(Vec::new()),
     )
 }
@@ -200,7 +209,15 @@ fn dump_requires_real_overlap_even_inside_the_replay_window() {
     assert!(next.gap);
     assert_eq!(next.events.len(), 60);
     input["rows"][0]["items"][1]["value"] = json!("SYNTHETIC_BODY");
-    let overlapping = read(&input, &mut state, 1).unwrap();
+    let id = initial.events[0].hash.clone();
+    // The previous day can have the very same sender, body and minute.
+    assert!(read(&input, &mut state, 1).unwrap().gap);
+    let earlier = BTreeMap::from([(id.clone(), "2026-01-09".into())]);
+    let different_day = read_dated(&input, &mut state, 1, Some(&earlier)).unwrap();
+    assert!(different_day.gap);
+    assert_eq!(different_day.events.len(), 60);
+    let dates = BTreeMap::from([(id, "2026-01-10".into())]);
+    let overlapping = read_dated(&input, &mut state, 1, Some(&dates)).unwrap();
     assert!(!overlapping.gap);
     assert_eq!(overlapping.events.len(), 59);
     input["rows"][0]["items"][2]["value"] = json!("11:38");
@@ -288,4 +305,26 @@ fn dump_rejects_a_hole_even_when_the_visible_rows_overlap() {
     let mut input = sample();
     input["rows"][1]["index"] = json!(12);
     assert_eq!(read(&input, &mut state, 1).err(), Some(Error::StaleDump));
+}
+
+#[test]
+fn dump_does_not_move_a_new_minute_to_yesterday() {
+    let mut state = RelayState::default();
+    state
+        .high_water
+        .insert(ROOM.into(), "2026-01-10T11:45:00+09:00".into());
+    let mut input = sample();
+    input["rows"][0]["items"][2] = json!({"role":"AXStaticText","value":"11:46"});
+    assert_eq!(read(&input, &mut state, 1).err(), Some(Error::StaleDump));
+    assert!(state.rings.is_empty());
+}
+
+#[test]
+fn dump_refuses_a_name_on_a_right_side_bubble() {
+    let mut input = sample();
+    input["rows"][0]["items"][1]["frame"]["x"] = json!(220);
+    assert_eq!(
+        read(&input, &mut RelayState::default(), 1).err(),
+        Some(Error::StaleDump)
+    );
 }

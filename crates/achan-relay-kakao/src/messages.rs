@@ -151,6 +151,8 @@ pub struct Scan {
     pub events: Vec<Event>,
     pub suppressed: Vec<Event>,
     pub gap: bool,
+    #[cfg(any(test, feature = "live"))]
+    pub(crate) matched_history: bool,
 }
 
 pub(crate) fn normalize(
@@ -176,6 +178,8 @@ pub(crate) fn normalize(
     let mut suppressed = Vec::new();
     let mut clipped = false;
     let mut overlap = false;
+    #[cfg(any(test, feature = "live"))]
+    let mut matched_history = false;
     for (i, row) in rows.iter().enumerate() {
         let sent = timestamp(&row.sent_at)?;
         if sent > captured || (!row.preview && row.expanded.is_some()) {
@@ -266,6 +270,12 @@ pub(crate) fn normalize(
             return Err(Error::Conflict);
         }
         if seen {
+            // Unlike replay, a short transcript cannot prove overlap from
+            // age alone. Require a matching filed day for an exact date.
+            #[cfg(any(test, feature = "live"))]
+            {
+                matched_history |= row.sent_at_estimated || filed == Some(&day);
+            }
             continue;
         }
         // A file that already has this message keeps its ID and its time.
@@ -323,6 +333,8 @@ pub(crate) fn normalize(
         events,
         suppressed,
         gap,
+        #[cfg(any(test, feature = "live"))]
+        matched_history,
     })
 }
 

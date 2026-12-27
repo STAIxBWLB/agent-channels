@@ -408,10 +408,14 @@ path. Nothing is pressed or saved. Missing dates are estimated backwards in KST.
 A tooltip uses a four-digit year first or a US month/day/year with a two- or
 four-digit year. Two digits are in the 2000s. Dates before 2000 are refused.
 Row indices must be consecutive. Photo-only rows, ambiguous sender or file
-labels and groups without a readable clock refuse the entire read. An empty or partially drawn
-table is never a successful empty result. The converter accepts at most 100
-messages and 1 MiB of JSON. With prior history, even a short transcript without
-a matching message ID reports a gap.
+labels and groups without a readable clock refuse the entire read. A name on
+an outgoing bubble contradicts its side. An undated last clock just one minute
+ahead of capture may have appeared during the read. Both refuse the read.
+An empty or partially drawn table is never a successful empty result.
+
+The converter accepts at most 100 messages and 1 MiB of JSON. With prior
+history, even a short transcript without a matching message ID reports a gap.
+An exact date must also match the filed day, since IDs omit the date.
 
 The live reader still needs a signed, versioned helper, explicit per-room
 consent to opening a room, a bounded retry for stale reads and a recoverable
