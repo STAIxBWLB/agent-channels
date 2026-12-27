@@ -77,6 +77,198 @@ steps in [Channel status](#channel-status).
 From v0.1.1, `achan manifest --json` prints the tool name, package version,
 read-only MCP tools and console plugin declaration without a workspace.
 
+## Channel skills and inbox commands (source build)
+
+Choose a skill by the effect of the request. The [migration guide](docs/skills.md)
+maps the existing provider and inbox rules to commands and documents the
+limits of this rehearsal. These additions are not in the v0.1.4 download.
+
+| Goal | Skill | Boundary |
+| --- | --- | --- |
+| Find mail, read chats, download or stage files | `achan-fetch` | Can create pending items |
+| Summarize, propose a route or extract task candidates | `achan-triage` | Proposals stay in the item. Task extraction is read-only |
+| Preview an approved filing or review leftover copies | `achan-file` | Writes only in an isolated synthetic rehearsal |
+| Draft, reply, upload, share or change a remote resource | `achan-send` | Separate signed approval and an opt-in adapter for outbound messages |
+
+```sh
+achan skills list --json
+achan skills export ./channel-bundle --json
+achan manifest --json
+achan io describe mso --operation mail.read --json
+```
+
+Export creates one directory per skill under the chosen directory. Repeating
+it accepts identical files and refuses conflicts and links. Pick a fresh
+directory outside host skill directories. Suite owns registration. The binary
+embeds the same files as the archive, including references and helper scripts.
+Configuration stays local. No login, registration, relay change or provider
+call is part of discovery or export.
+
+Use `--operation` when the request names a specific operation. Without it
+the provider report lists every operation. The catalog's `route` is still
+`provider`, `delegated` or `unsupported`. Each row's `live_route` selects `tool` for the seven
+outbound operations below and `skill` for other operations. On Unix
+`implemented` reports the available outbound code independently of the
+account's authorization. Discovery grants no access. A tool refusal ends
+the attempt. Settings cannot promote a route. Use the row's `next` guidance
+and check `doctor --provider` on failure.
+
+### Check provider tools
+
+```sh
+achan tools check --json
+achan tools check --provider mso --json
+achan tools export ./channel-tools --json
+```
+
+The local inventory inspects executable files without running them or
+reading workspace settings, sessions or grants. It checks absolute PATH
+entries and fixed system paths. A missing command, a non-executable file
+and a missing native gws binary have separate statuses. The package list
+stays unchecked until the separate probe below. Even a successful inventory
+reports `authorized: false` and `runnable: false`.
+
+| Provider | Local prerequisites and setup |
+| --- | --- |
+| `gws` | Supply the native `gws` executable or install `@googleworkspace/cli` through npm with Node.js and its native payload. Preserve the configured `io.providers.gws.gws_binary` wrapper. |
+| `mso` | Install Node.js and the npm package `@pnp/cli-microsoft365` for the `m365` command. Preserve the configured `io.providers.mso.command` wrapper. |
+| `telegram` | Session reads use Bash and the shared Python environment with Telethon and PyYAML. If absent, provision the shared environment with `askill env sync --apply`. The bot adapter uses the system Python standard library. |
+| `kakao` | Local bus replay is built into `achan io kakao`. Live relay setup and the verified queue have separate owners. |
+| Shared | Supply system OpenSSH with `/usr/bin/ssh-keygen -Y verify` support for approvals. The outbound adapter requires `/bin/sh` and Python 3.9 or later at `/usr/bin/python3`. |
+
+Check existing installations first. Keep the workspace's serializing
+wrappers in place for provider reads. Inventory checks the underlying
+commands only. It cannot verify a wrapper, token, active account or
+service. Do not bypass a wrapper when a provider operation fails.
+
+On Unix, export writes the [adapter and setup guide](adapters/README.md)
+and a version probe as non-executable files. It reports SHA-256 digests,
+accepts identical files and refuses links and conflicts. Choose a new
+directory outside skill and operator directories. This never enables a
+binding or creates credentials.
+
+For a version check, set the variables below to reviewed absolute paths.
+Use the shared interpreter selected by the Telegram helper, keeping its
+virtual environment path intact. Omit unrelated flags for a partial check.
+
+```sh
+/usr/bin/python3 -IB ./channel-tools/scripts/check-provider-tools.py \
+  --gws "$GWS_BIN" --m365 "$M365_BIN" --node "$NODE_BIN" \
+  --python "$SKILL_PYTHON" --bash /bin/bash --ssh-keygen /usr/bin/ssh-keygen --json
+```
+
+This separate probe runs trusted commands with a temporary home and
+bounded output. It skips the npm gws installer, checks Python package
+metadata without importing the packages and reports only version numbers
+and status. macOS denies network access for child commands through
+sandbox-exec. On Linux use a network-disabled environment for offline
+checks. A service login is never required.
+
+#### Compare with the latest stable packages
+
+Add `--latest` to the exported probe for an explicit online comparison.
+
+```sh
+/usr/bin/python3 -IB ./channel-tools/scripts/check-provider-tools.py \
+  --gws "$GWS_BIN" --m365 "$M365_BIN" --node "$NODE_BIN" \
+  --python "$SKILL_PYTHON" --latest --json
+```
+
+Only this mode requests public npm latest and PyPI release metadata for
+the specified provider tools. It uses fixed package paths over HTTPS,
+without credentials, local versions or redirects. It never installs or
+updates software. Node.js, Python, Bash and SSH are runtime checks only.
+The local `status` stays separate from the registry `comparison`.
+Exit 0 requires successful probes and a `current` match for all selected
+packages. Exit 1 means a local check failed or a package needs review.
+
+| Comparison | Action |
+| --- | --- |
+| `current` | Installed and published versions match. Verify permissions separately. |
+| `update_available` | Test the new version in an isolated prefix or virtual environment before updating the managed installation. |
+| `ahead` | Check the installed build and registry. Never downgrade automatically. |
+| `unknown` | Check connectivity, metadata or missing tools. A failed check cannot establish freshness. |
+
+On 2026-12-27 the tested versions were [gws 0.22.5](https://github.com/googleworkspace/cli/releases/tag/v0.22.5),
+[m365 12.1.0](https://github.com/pnp/cli-microsoft365/releases/tag/v12.1.0),
+[Telethon 1.46.0](https://pypi.org/project/Telethon/1.46.0/) and
+[PyYAML 6.0.5](https://pypi.org/project/PyYAML/6.0.5/). Use Python 3.10+
+for that PyYAML release. The system adapter has its own Python requirement.
+See [the interface checks](tests/README.md#local-provider-tools) for
+coverage. Future registry results do not establish command compatibility.
+
+### Prepare an outbound message
+
+The source build routes Gmail and Outlook drafts and sends, Teams chat
+messages and Telegram messages and owner notifications through achan.
+No operator adapter is installed or enabled automatically. The
+[reference adapter](adapters/README.md) is a separate archive resource.
+The [outbox guide](skills/achan-send/references/outbox.md) specifies the
+private input format and the [transport contract](docs/io-transports.md#external-submission)
+covers account selection, approval and recovery.
+
+```sh
+achan io describe mso --operation mail.send --json
+achan outbox stage report.pdf --as final.pdf --json
+achan outbox compose sample.json --json < private-request.json
+achan prepare sample.json --json
+achan settlement sample.json --json
+```
+
+These commands do not contact recipients. Only a separately signed v2 plan
+can use `send --external --fingerprint`. A provider accepting the request
+is a submission. Treat an interruption, unknown outcome or missing evidence
+after intent as a hold. Never resubmit it under another ID. Default
+simulation, fixture runs, Kakao verified queues and external submission
+are distinct. MCP has no authority to prepare, approve or submit.
+
+### Rehearse a filing
+
+From the root of an isolated synthetic workspace, for example a temporary
+directory with the [sample settings](tests/fixtures/workspace.config.yaml)
+and two synthetic files, inspect a batch before changing its state.
+
+```sh
+achan drop scan --channel incoming --json
+achan drop import note.txt --channel incoming --file attachment=table.csv --json
+achan item list --channel incoming --limit 50 --json
+achan item check "$id" --json
+achan item plan "$id" --json
+```
+
+Use the pending ID returned by the list. A missing summary or route holds
+the item until a proposal is available. See the [proposal format](skills/achan-triage/references/proposal.md).
+Each supporting file uses a separate `--file ROLE=PATH`. The maximum is 63.
+A scan reports unavailable counts as null and exits unsuccessfully. A list
+returns `truncated` and `next_offset` for the next page with `--offset`.
+
+`plan` writes nothing. Show its source, destination and exact names to the
+person. If a target exists, `rename_proposed` lists the occupied names and
+the first available alternatives, for example `note-copy.txt` or
+`note-copy-2.txt`. Get fresh approval on the new preview. A fingerprint
+proves that inputs match a preview. It cannot prove consent.
+
+Only after a person approves that exact preview in a marked synthetic copy
+can `achan item apply "$id" --fingerprint "$fingerprint" --json` publish
+verified copies, move the item to done and append one route receipt.
+After interruption, inspect the saved plan. Keep published files and use
+only the original approved fingerprint to resume. Unresolved changes stay
+on hold. Desktop review and unattended runs must never apply a plan.
+
+`achan item cleanup --json` previews a separate batch. After a separate
+decision, `achan item cleanup --fingerprint "$cleanup_fingerprint" --json`
+moves matching drop copies to a recoverable directory in the synthetic
+state tree. No system trash or permanent deletion is involved.
+Overlapping drop roots, including canonically equivalent Unicode spellings,
+leave affected scan counts unavailable and block cleanup.
+If a move fails, `cleanup_incomplete` reports the recovery directory in
+`trash`, the number of confirmed moves and the path being processed.
+A failed sync may follow a successful move. Check both locations,
+then get a fresh preview and approval for the remaining copies.
+Keep the workspace stable and use only one writer. See
+[offline checks](tests/README.md#channel-skills-and-filing) for the fixture
+marker, tests and comparison limits.
+
 ## Discover IO providers
 
 Use v0.1.3 or later for [provider discovery](https://github.com/STAIxBWLB/agent-channels/issues/42).
@@ -234,6 +426,9 @@ excluding LF or CRLF) and writes only protocol messages to stdout.
 | `achan_status` | None | Counts of pending items, receipts and cursors |
 | `achan_pending` | None | Count and sorted pending item IDs |
 | `achan_inspect` | `path` | The metadata report from `sanitize inspect` |
+| `achan_doctor` | None | Inbox and terminal evidence check |
+| `achan_item_check` | `id` | Proposal readiness and problem codes |
+| `achan_item_plan` | `id` | Filing status, rename and conflict counts. No paths or fingerprint |
 
 Status and pending queries use the workspace inbox configuration and
 return no item text. Both require an intake or ingest receipt for every

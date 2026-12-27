@@ -62,6 +62,34 @@ Record `inbox/auto/kakao/_index.json` as `index` and the sole row of
 `assets/sample.txt` contains the 13 ASCII bytes `fixture bytes` without a
 newline. The compare command checks it against the captured metadata.
 
+## Channel skills and filing
+
+```sh
+cargo test --locked --offline -p achan-core --lib -- item:: scan:: --test-threads=2
+cargo test --locked --offline -p achan-cli --test cli -- skills:: item:: mcp:: io:: --test-threads=2
+python3 scripts/compare-skills.py
+```
+
+Use a fresh disposable workspace with only synthetic files. The fixture
+marker is a regular file named `.achan-filing` at its root, with the exact
+bytes `synthetic-v1` and a single LF. Never add this marker to an existing
+inbox. Preview needs no marker. The tests keep the original file and
+simulate interruption by exiting a child process at successive publication
+steps. They test refusal of changed inputs and stale fingerprints, the
+new name preview and recovery of a partially published group.
+
+The delivery fixture suite checks zero program starts without approval
+and one attempt for an unknown outcome. A refused bound read has a direct
+command decoy. The seven tool routes are exercised with synthetic
+programs in `tests/cli/delivery/external.rs`. The exported examples
+exercise the desktop schemas. These checks do not launch a desktop app,
+link a host skill, authenticate, schedule work or contact recipients.
+
+The comparison script needs the six original skills available via
+`askill resolve`. It reads fixed files and scores stored selections.
+See the [measurement protocol](../docs/skills.md#offline-comparison) before
+interpreting its results.
+
 ## Provider discovery
 
 Run `cargo test --locked --offline -p achan-core -p achan-cli io:: -- --test-threads=2`.
@@ -276,7 +304,7 @@ Staging requires a committed receipt and matching bytes. The shared
 
 `manifest_matches_suite_schema` checks the CLI output against the
 [pinned schema](fixtures/tool-manifest-v1.schema.json) and requires exactly
-`name`, `version`, the read-only `mcp` declaration and `consolePlugin`.
+`name`, `version`, `skills`, the read-only `mcp` declaration and `consolePlugin`.
 The schema comes from
 [Agent Suite v0.1.28](https://github.com/STAIxBWLB/agent-suite/blob/86fc9b3c0c9d0e15fe925f0056f8406607f4bb43/contracts/tool-manifest-v1.schema.json)
 at commit `86fc9b3c0c9d0e15fe925f0056f8406607f4bb43` with SHA-256
@@ -816,9 +844,9 @@ dictionaries point directly to their targets.
 
 ## Release checks
 
-Run `scripts/test-release.sh v0.1.0-rc.1` from the repository root. The
+Run `scripts/test-release.sh v0.1.4-rc.1` from the repository root. The
 test uses synthetic archives and a fake GitHub CLI. It checks mismatched
-versions, changed console plugin bytes, missing signing values, checksum
+versions, changed skill or console plugin bytes, missing signing values, checksum
 and smoke evidence failures, draft differences, moved tags and the stable
 publication decision.
 Fake signing tools check the Developer ID and notarization requirements,
@@ -846,6 +874,46 @@ The smoke test expects [clean.pdf](fixtures/sanitize/clean.pdf) to report
 `achan sanitize strip tests/fixtures/sanitize/pypdf.pdf -o clean.pdf`
 from the repository root and compare the result with the committed fixture.
 The source is the synthetic one-page pypdf drawing.
+
+## Local provider tools
+
+```sh
+cargo test --locked --offline -p achan-cli --test cli -- tools:: --test-threads=2
+python3 -IB tests/provider_tools.py
+```
+
+The inventory sees decoys on an isolated PATH. The probe tests use
+synthetic runtimes and package metadata, including a missing native
+payload, timeouts, excessive output and a Python startup hook that must
+never run. The operator's optional local version check is documented in
+[the setup guide](../README.md#check-provider-tools). It is separate from CI.
+CI mocks the public registry responses, checks the complete set of request
+paths, and tests a redirect, timeout, malformed or oversized data, a
+prerelease, a withdrawn version and older and newer installations.
+
+For the 2026-12-27 comparison we checked 20 Microsoft CLI help screens
+including both file command families, plus the Telethon client methods
+used by the helper and a synthetic PyYAML read in an isolated environment.
+For Google we checked the native version and top-level help, then matched
+19 command rows to public [Discovery documents](https://developers.google.com/discovery/v1/using).
+Method help can require a discovery fetch on an empty cache. These
+checks cover the interfaces only. No login, account access, upload,
+external message or change to a shared runtime was tested.
+
+## Outbound submission
+
+```sh
+cargo test --locked --offline -p achan-cli --test cli -- delivery::external:: outbox:: --test-threads=2
+python3 -IB tests/provider_send.py
+```
+
+The Rust tests run private scripts against disposable signers. The seven
+captured frames go through the adapter's input parser with system Python.
+Malformed targets are also checked at composition and preparation with
+matching synthetic grants. No parser test calls the submission function.
+The Python tests replace the HTTPS client and block DNS. No profile or
+service is needed. Check the [outbound contract](../docs/io-transports.md#external-submission)
+for v2 requests. The examples below describe v1 requests and simulations.
 
 ## Signed approval and simulated delivery
 

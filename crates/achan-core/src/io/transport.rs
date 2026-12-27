@@ -24,6 +24,7 @@ const LIMIT: u64 = 1024 * 1024;
 const TELEGRAM_HELPER: &str = "telegram-helper/v1";
 // An adapter that starts a real provider command. Read and import only.
 const PROVIDER_COMMAND: &str = "provider-command";
+const PROVIDER_SEND: &str = "provider-send";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -57,7 +58,7 @@ struct Binding {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Runtime {
-    // "fixture" or "provider-command". A live write needs its own kind.
+    // A provider-send binding is never usable by a fixture or a reader.
     kind: String,
     os: String,
     arch: String,
@@ -67,6 +68,9 @@ struct Runtime {
 
 impl Binding {
     fn supported_operation(&self) -> bool {
+        if self.runtime.kind == PROVIDER_SEND {
+            return Provider::parse(&self.provider).is_some_and(|p| p.outbound(&self.operation));
+        }
         Provider::parse(&self.provider)
             .filter(|p| *p != Provider::Kakao)
             .and_then(|p| p.resolve(&self.operation))
@@ -87,7 +91,10 @@ impl Runtime {
     fn supported(&self, provider: Provider) -> bool {
         let helper = (provider == Provider::Telegram).then_some(TELEGRAM_HELPER);
         cfg!(unix)
-            && matches!(self.kind.as_str(), "fixture" | PROVIDER_COMMAND)
+            && matches!(
+                self.kind.as_str(),
+                "fixture" | PROVIDER_COMMAND | PROVIDER_SEND
+            )
             && self.os == env::consts::OS
             && self.arch == env::consts::ARCH
             && self.protocol == PROTOCOL
@@ -96,7 +103,7 @@ impl Runtime {
 
     /// The time allowed for one page and the complete environment.
     fn limits(&self) -> Result<(Duration, Vec<(&'static str, OsString)>)> {
-        if self.kind != PROVIDER_COMMAND {
+        if self.kind == "fixture" {
             return Ok((Duration::from_secs(5), Vec::new()));
         }
         // The provider command finds its own credentials below HOME.
@@ -158,6 +165,25 @@ const HEADER: &[u8] = b"#!/bin/sh\n";
 /// Resolve the only enabled binding for this exact provider, account and
 /// operation. Nothing is launched here, and every refusal precedes a launch.
 pub fn resolve(root: &Path, provider: &str, account: &str, operation: &str) -> Result<Program> {
+    select(root, provider, account, operation, false)
+}
+
+pub(crate) fn outbound(
+    root: &Path,
+    provider: &str,
+    account: &str,
+    operation: &str,
+) -> Result<Program> {
+    select(root, provider, account, operation, true)
+}
+
+fn select(
+    root: &Path,
+    provider: &str,
+    account: &str,
+    operation: &str,
+    external: bool,
+) -> Result<Program> {
     let operator = root.join("operator");
     let path = operator.join("transports.json");
     present(&path)?;
@@ -181,7 +207,7 @@ pub fn resolve(root: &Path, provider: &str, account: &str, operation: &str) -> R
         })
         .ok_or(Refusal::Unbound)?;
     let provider = Provider::parse(provider).ok_or(Refusal::Invalid)?;
-    if !binding.runtime.supported(provider) {
+    if (binding.runtime.kind == PROVIDER_SEND) != external || !binding.runtime.supported(provider) {
         return Err(Refusal::Runtime);
     }
     if !single(&binding.program) {

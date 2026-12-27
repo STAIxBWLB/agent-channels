@@ -86,7 +86,7 @@ fn tool_list_matches_read_only_manifest_without_workspace() {
     let manifest: Value = serde_json::from_str(&out).unwrap();
     let listed = session(root, &[request(1, "tools/list", json!({}))]);
     let tools = listed[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 6);
     let advertised = manifest["mcp"]["tools"].as_array().unwrap();
     assert_eq!(advertised.len(), tools.len());
     for (tool, entry) in tools.iter().zip(advertised) {
@@ -340,4 +340,60 @@ fn malformed_and_oversized_frames_do_not_corrupt_following_requests() {
     assert_eq!(replies[1]["error"]["code"], -32700);
     assert_eq!(replies[2]["id"], "alive");
     assert_eq!(replies[2]["result"], json!({}));
+}
+
+#[test]
+fn inbox_tools_are_strict_and_cannot_publish_or_apply() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let before = snapshot(root);
+    let responses = session(
+        root,
+        &[
+            call(1, "achan_doctor", json!({})),
+            call(2, "achan_item_check", json!({"id":"../outside"})),
+            call(
+                3,
+                "achan_item_plan",
+                json!({"id":"item","fingerprint":"no"}),
+            ),
+            call(4, "achan_item_apply", json!({"id":"item"})),
+            call(5, "achan_item_cleanup", json!({})),
+            call(6, "achan_doctor", json!({"workspace":"other"})),
+        ],
+    );
+    assert_eq!(responses[0]["result"]["structuredContent"]["ok"], true);
+    for r in &responses[1..] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    assert_eq!(before, snapshot(root));
+}
+
+#[test]
+fn proposal_tools_return_no_private_text_or_action_material() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let id = super::item::staged(root);
+    let before = snapshot(root);
+    let responses = session(
+        root,
+        &[
+            call(1, "achan_item_check", json!({"id":id})),
+            call(2, "achan_item_plan", json!({"id":id})),
+        ],
+    );
+    for response in responses {
+        let result = &response["result"]["structuredContent"];
+        assert_eq!(result["ok"], true);
+        for private in [
+            "projects/reports",
+            "primary.txt",
+            "part.bin",
+            "fingerprint",
+            "Approve and run",
+        ] {
+            assert!(!response.to_string().contains(private));
+        }
+    }
+    assert_eq!(before, snapshot(root));
 }

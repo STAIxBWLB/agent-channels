@@ -750,3 +750,38 @@ fn invalid_transport_file_points_to_the_operator_binding() {
         assert_eq!(f.launches(), 0);
     }
 }
+
+#[test]
+fn a_refused_tool_read_never_uses_the_direct_skill_command() {
+    let f = Fixture::new(&case("drive.download"));
+    let decoy = f.root().join("gws");
+    let attempted = f.logged("direct");
+    fs::write(
+        &decoy,
+        format!("#!/bin/sh\necho called >> '{}'\n", attempted.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = f.root().join("workspace.config.yaml");
+    let mut settings = load(&config);
+    settings["io"]["providers"]["gws"]["gws_binary"] = json!(decoy);
+    // A setting is data. It cannot promote an operation into a live tool.
+    settings["io"]["providers"]["gws"]["live_route"] = json!("tool");
+    save(config, &settings);
+    let result: Value = serde_json::from_str(&check(
+        command(
+            f.root(),
+            &["io", "describe", "gws", "--operation", "drive.download"],
+        )
+        .output()
+        .unwrap(),
+        0,
+    ))
+    .unwrap();
+    assert_eq!(result["operations"][0]["live_route"], "skill");
+    f.program("exit 20");
+    let result = run(f.root(), &f.args(), 1);
+    assert_eq!(result["error"], "resource_denied");
+    assert_eq!(f.launches(), 1);
+    assert!(!attempted.exists());
+}

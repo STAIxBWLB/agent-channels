@@ -29,6 +29,28 @@ pub enum State {
 }
 
 impl State {
+    pub const fn next(self) -> &'static str {
+        match self {
+            Self::MissingConfig => {
+                "Ask the workspace owner to check provider settings and required roots."
+            }
+            Self::InvalidAlias => {
+                "Remove the skill setting or restore the matching io-provider name and catalog aliases."
+            }
+            Self::Disabled => "Ask the workspace owner whether this provider should be enabled.",
+            Self::NotDeclared => "Ask the workspace owner to check the operation in capabilities.",
+            Self::MissingScope => {
+                "Compare current grants with the listed scopes. Ask the administrator about missing consent."
+            }
+            Self::ReadinessUnknown => {
+                "Verify the active identity, grants and resource access before using the indicated live route."
+            }
+            Self::Delegated => "Use the designated owner workflow.",
+            Self::Unsupported => "Stop. Choose a supported operation from achan io list.",
+            Self::Ready => "Use the marked offline copy only.",
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::MissingConfig => "missing_config",
@@ -51,6 +73,9 @@ pub struct OperationReport {
     #[serde(flatten)]
     pub operation: &'static Operation,
     pub state: State,
+    /// Separate from the catalog route (provider, delegated or unsupported).
+    pub live_route: &'static str,
+    pub next: &'static str,
     pub declared: bool,
     pub implemented: bool,
     pub authorized: bool,
@@ -123,11 +148,16 @@ impl ProviderReport {
                 };
                 // Discovery has no transport or trusted authorization evidence.
                 // A matching scope hint cannot upgrade an operation to runnable.
+                let outbound = provider.outbound(op.name);
                 OperationReport {
                     operation: op,
+                    live_route: if outbound { "tool" } else { "skill" },
+                    next: if outbound && state == State::ReadinessUnknown {
+                        "Use achan outbox compose and prepare for separate signed approval. Never fall back to a direct command."
+                    } else {state.next()},
                     state,
                     declared,
-                    implemented: false,
+                    implemented: outbound && cfg!(unix),
                     authorized: false,
                     runnable: false,
                 }

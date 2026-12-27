@@ -38,7 +38,7 @@ fn lists_all_providers_without_settings_or_runnable_operations() {
         assert!(!operations.is_empty());
         for op in operations {
             assert_eq!(op["declared"], false);
-            assert_eq!(op["implemented"], false);
+            assert_eq!(op["implemented"], cfg!(unix) && op["live_route"] == "tool");
             assert_eq!(op["authorized"], false);
             assert_eq!(op["runnable"], false);
         }
@@ -229,7 +229,7 @@ fn mismatched_skill_and_missing_scope_cannot_launch_a_command() {
     assert_eq!(send["state"], "missing_scope");
     assert_eq!(send["declared"], true);
     assert_eq!(send["authorized"], false);
-    assert_eq!(send["implemented"], false);
+    assert_eq!(send["implemented"], cfg!(unix));
     assert_eq!(send["runnable"], false);
 }
 
@@ -358,4 +358,116 @@ fn sharepoint_download_recognizes_either_scope_without_authorizing_it() {
         assert_eq!(op["state"], state);
         assert_eq!(op["authorized"], false);
     }
+}
+
+#[test]
+fn old_and_omitted_skill_names_choose_identical_live_routes_without_authority() {
+    let tmp = fixture();
+    let root = tmp.path();
+    for provider in achan_core::io::Provider::ALL {
+        let key = provider.as_str();
+        let first = provider.operations()[0].name;
+        let describe = |setting: &str| {
+            fs::write(root.join("workspace.config.yaml"),format!(
+                "io: {{providers: {{{key}: {{enabled: true, capabilities: [{first}], {setting}}}}}}}\ninbox: {{channels: {{local: {{provider: {key}, {setting}}}}}}}")).unwrap();
+            query(root, &["io", "describe", key], 0)
+        };
+        let normal = describe("");
+        assert_eq!(normal, describe(&format!("skill: io-{key}")));
+        assert_eq!(describe("skill: achan-fetch")["state"], "invalid_alias");
+        assert_eq!(describe("skill: io-other")["state"], "invalid_alias");
+        for op in normal["operations"].as_array().unwrap() {
+            let outbound = matches!(
+                (key, op["name"].as_str().unwrap()),
+                ("gws", "gmail.draft" | "gmail.send")
+                    | ("mso", "mail.draft" | "mail.send" | "teams.chat.send")
+                    | ("telegram", "message.send" | "bot.notify")
+            );
+            assert_eq!(op["live_route"], if outbound { "tool" } else { "skill" });
+            assert!(!op["next"].as_str().unwrap().is_empty());
+            assert_eq!(op["authorized"], false);
+            assert_eq!(op["runnable"], false);
+        }
+    }
+}
+
+#[test]
+fn each_live_operation_has_one_exact_reference_and_scope_basis() {
+    use achan_core::io::Provider;
+    use std::collections::BTreeSet;
+    for provider in Provider::ALL {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../skills/shared")
+            .join(format!("{}.md", provider.as_str()));
+        let table = fs::read_to_string(file).unwrap();
+        let mut names = BTreeSet::new();
+        for row in table.lines().filter(|line| line.starts_with("| `")) {
+            let columns: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
+            assert_eq!(columns.len(), 7, "{row}");
+            assert!(columns.iter().all(|field| !field.is_empty()));
+            let name = columns[0].trim_matches('`');
+            assert!(names.insert(name), "Duplicate operation {name}");
+            let op = provider
+                .resolve(name)
+                .unwrap_or_else(|| panic!("Unknown operation {name}"));
+            assert_eq!(op.name, name);
+            if name == "sharepoint.download" {
+                assert!(columns[1].contains("--asFile") && columns[1].contains("--path "));
+            }
+            assert_eq!(
+                columns[1] == "`achan send --external`",
+                provider.outbound(name),
+                "{name}"
+            );
+            if !op.required_scopes.is_empty() || !op.any_of_scopes.is_empty() {
+                let expected = if op.required_scopes.is_empty() {
+                    op.any_of_scopes.join(" or ")
+                } else {
+                    op.required_scopes.join(" + ")
+                };
+                assert_eq!(columns[2], expected, "{name}");
+                assert_eq!(
+                    columns[3],
+                    if op.inferred_scopes {
+                        "inferred"
+                    } else {
+                        "confirmed"
+                    },
+                    "{name}"
+                );
+            }
+            if op.route != achan_core::io::Route::Provider {
+                assert_eq!(columns[5], "0", "{name}");
+            }
+        }
+        assert_eq!(
+            names,
+            provider.operations().iter().map(|op| op.name).collect()
+        );
+    }
+}
+
+#[test]
+fn focused_discovery_canonicalizes_once_and_never_dispatches() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let args = ["io", "describe", "gws", "--operation"];
+    let full = query(root, &args[..3], 0);
+    let focused = query(
+        root,
+        &[&args[..], &["gmail.attachment.download"]].concat(),
+        0,
+    );
+    assert_eq!(focused["operations"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        &focused["operations"][0],
+        operation(&full, "gmail.attachment_download")
+    );
+    assert_eq!(focused["operations"][0]["runnable"], false);
+    assert_eq!(focused["truncated"], false);
+    assert!(focused.to_string().len() < full.to_string().len());
+    assert_eq!(
+        query(root, &[&args[..], &["mail.read"]].concat(), 1)["reason"],
+        "unknown_operation"
+    );
 }

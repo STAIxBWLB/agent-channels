@@ -91,9 +91,25 @@ GIT_DIR=$(git rev-parse --absolute-git-dir)
 export GIT_DIR
 mkdir -p "$work/bin" "$work/tested/dist" "$work/tested/evidence"
 mkdir "$work/scripts"
-cp scripts/{check-versions.sh,draft-release.sh,verify-release.py} "$work/scripts/"
-mkdir "$work/console"
+cp scripts/{check-versions.sh,draft-release.sh,verify-release.py,check-provider-tools.py} "$work/scripts/"
+mkdir "$work/console" "$work/adapters"
+cp adapters/{provider-send.sh,README.md} "$work/adapters/"
 cp console/plugin.ts "$work/console/"
+# Copy the allowlist and only its listed inputs into the synthetic checkout.
+python3 - "$work" <<'PYTHON'
+from pathlib import Path
+import runpy
+import shutil
+import sys
+
+skills = Path(sys.argv[1]) / "skills"
+skills.mkdir()
+shutil.copyfile("skills/bundle.txt", skills / "bundle.txt")
+for source, _, _ in runpy.run_path("scripts/verify-release.py")["skill_files"]():
+    target = skills / source.relative_to(Path("skills").resolve())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, target)
+PYTHON
 grep -Fq "version: \"$version\"," console/plugin.ts || {
   echo "Console version mismatch. Update console/plugin.ts to $version." >&2
   exit 1
@@ -156,9 +172,11 @@ python3 - "$rc" <<'PY'
 from pathlib import Path
 import hashlib
 import io
+import runpy
 import sys
 import tarfile
 
+payload_files = runpy.run_path("scripts/verify-release.py")["payload_files"]
 for system in ("apple-darwin", "unknown-linux-gnu"):
     for arch in ("aarch64", "x86_64"):
         target = arch + "-" + system
@@ -169,6 +187,7 @@ for system in ("apple-darwin", "unknown-linux-gnu"):
                 ("achan", b"fixture", 0o755),
                 ("LICENSE", b"Third-party notices for achan\nRust standard library\nstaix-cli-output", 0o644),
                 ("console/plugin.ts", Path("console/plugin.ts").read_bytes(), 0o644),
+                *((name, source.read_bytes(), mode) for source, name, mode in payload_files()),
             ]:
                 item = tarfile.TarInfo(name)
                 item.size, item.mode = len(data), mode
@@ -187,6 +206,18 @@ echo changed >> console/plugin.ts
 reject "${verify[@]}"
 grep -q "Console plugin differs" "$work/rejected"
 mv original console/plugin.ts
+cp skills/shared/errors.md original
+echo changed >> skills/shared/errors.md
+reject "${verify[@]}"
+grep -q "Bundled file differs" "$work/rejected"
+mv original skills/shared/errors.md
+for resource in adapters/provider-send.sh scripts/check-provider-tools.py; do
+  cp "$resource" original
+  echo changed >> "$resource"
+  reject "${verify[@]}"
+  grep -q "Bundled file differs" "$work/rejected"
+  mv original "$resource"
+done
 proof=tested/evidence/aarch64-apple-darwin
 sed 's/signed=true/signed=false/' "$proof" > unsigned
 mv unsigned "$proof"

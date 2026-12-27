@@ -1,5 +1,6 @@
 mod classify;
 mod compare;
+mod inbox;
 mod mcp;
 mod meeting;
 mod ocr;
@@ -8,6 +9,8 @@ mod provider_io;
 #[cfg(all(feature = "relay", target_os = "macos"))]
 mod relay;
 mod sanitize;
+mod skills;
+mod tools;
 
 mod delivery;
 use achan_core::{Drop, Error, Outcome, RequestError, RequestStatus, Workspace};
@@ -71,6 +74,14 @@ enum Command {
         handle: Option<String>,
     },
     Manifest,
+    Skills {
+        #[command(subcommand)]
+        action: Option<SkillAction>,
+    },
+    Item {
+        #[command(subcommand)]
+        action: Option<inbox::Item>,
+    },
     Mcp,
     Io {
         #[command(subcommand)]
@@ -104,6 +115,14 @@ enum Command {
         #[arg(long, conflicts_with = "receipts")]
         provider: Option<String>,
     },
+    Tools {
+        #[command(subcommand)]
+        action: Option<tools::Tools>,
+    },
+    Outbox {
+        #[command(subcommand)]
+        action: Option<delivery::Outbox>,
+    },
     Prepare {
         file: Option<String>,
     },
@@ -111,6 +130,10 @@ enum Command {
         file: Option<String>,
         #[arg(long)]
         bound: bool,
+        #[arg(long, requires = "fingerprint", conflicts_with = "bound")]
+        external: bool,
+        #[arg(long, requires = "external")]
+        fingerprint: Option<String>,
     },
     Settlement {
         file: Option<String>,
@@ -137,6 +160,8 @@ enum IoAction {
     },
     Describe {
         provider: Option<String>,
+        #[arg(long)]
+        operation: Option<String>,
     },
     Kakao {
         #[command(subcommand)]
@@ -159,13 +184,25 @@ enum RequestAction {
 }
 
 #[derive(Subcommand)]
+enum SkillAction {
+    List,
+    Export { dir: PathBuf },
+}
+
+#[derive(Subcommand)]
 enum Action {
+    Scan {
+        #[arg(long)]
+        channel: Option<String>,
+    },
     Import {
         file: Option<PathBuf>,
         #[arg(long)]
         channel: Option<String>,
         #[arg(long)]
         provider_id: Option<String>,
+        #[arg(long = "file", value_parser = inbox::extra)]
+        extra: Vec<(String, PathBuf)>,
     },
 }
 
@@ -249,10 +286,24 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             "request",
             "Record a signed request or query inbox counts once.",
         ),
-        ("prepare", "Fingerprint an offline delivery request."),
+        (
+            "outbox",
+            "Stage a verified copy or save a private local request.",
+        ),
+        ("prepare", "Fingerprint a request for separate approval."),
         ("send", "Run a separately approved delivery plan."),
         ("settlement", "Read stored delivery evidence. No attempt."),
-        ("drop import", "Copy a local file into the pending inbox."),
+        ("tools", "Check local tools or export inert operator files."),
+        ("skills", "List or export the bundled channel skills."),
+        (
+            "drop scan",
+            "Count files still waiting for intake by channel.",
+        ),
+        (
+            "drop import",
+            "Copy a local file or bundle into the pending inbox.",
+        ),
+        ("item", "Review pending items and rehearse approved filing."),
         ("meeting", "Import and inspect meeting source reviews."),
         ("ocr", "Extract local PDF or image lines on macOS."),
         ("sanitize", "Inspect metadata or verify a cleaned copy."),
@@ -282,6 +333,10 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         let topic = match topic {
             "classify" => "classify report",
             "drop" => "drop import",
+            "tools check" | "tools export" => "tools",
+            "outbox stage" | "outbox compose" => "outbox",
+            "skills list" | "skills export" => "skills",
+            "item list" | "item check" | "item plan" | "item apply" | "item cleanup" => "item",
             #[cfg(all(feature = "relay", target_os = "macos"))]
             "relay" => "relay kakao",
             "io list" | "io describe" | "io kakao" | "io read" => "io",
@@ -325,6 +380,22 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             (" <intake|status> <file.json>", " status sample.json --json")
         } else if matches!(topic, "prepare" | "send" | "settlement") {
             (" <file.json>", " sample.json --json")
+        } else if topic == "tools" {
+            (
+                " <check [--provider NAME]|export DIR>",
+                " check --provider mso --json",
+            )
+        } else if topic == "outbox" {
+            (" <stage|compose> [arguments]", " stage clean.pdf --json")
+        } else if topic == "skills" {
+            (" <list|export DIR>", " list --json")
+        } else if topic == "item" {
+            (
+                " <list|check|plan|apply|cleanup> [arguments]",
+                " list --json",
+            )
+        } else if topic == "drop scan" {
+            (" [--channel <name>]", " --json")
         } else if topic == "drop import" {
             (
                 " <file> --channel <name> [--provider-id <id>]",
@@ -412,7 +483,23 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 "  The fixture driver cannot send messages or control a device.",
             ]);
         }
+        if topic == "item" {
+            flags.extend([
+                "  list [--channel NAME] [--limit 1..200] [--offset N]  Default 50",
+                "  check ID                    Validate the item and proposal",
+                "  plan ID                     Preview filing and get its fingerprint",
+                "  apply ID --fingerprint HEX  Rehearse a human-approved plan",
+                "  cleanup [--fingerprint HEX] Preview or confirm a separate trash move",
+                "  Writes require a marked synthetic workspace. Never apply unattended.",
+            ]);
+        }
+        if topic == "skills" {
+            flags.push(
+                "  export DIR                  Copy skill directories without replacing edits",
+            );
+        }
         if topic == "drop import" {
+            flags.push("  --file ROLE=PATH            Add a supporting file (repeatable)");
             flags.push("  --channel <name>            Configured inbox channel");
             flags.push("  --provider-id <id>          Native ID for deduplication");
         }
@@ -423,7 +510,20 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 "  A separate human surface signs the prepared fingerprint.",
             ]);
         }
+        if topic == "tools" {
+            flags.push("  check                       Check executable files only. No login or program launch.");
+            flags.push(
+                "  export DIR                  Write inert tools for separate operator review",
+            );
+        }
+        if topic == "outbox" {
+            flags.extend([
+                "  stage SOURCE [--as NAME]    Inspect and copy a clean workspace file",
+                "  compose FILE.json           Read a private v2 request from stdin, up to 1 MiB",
+            ]);
+        }
         if topic == "send" {
+            flags.push("  --external --fingerprint FP  Submit a signed v2 request once through provider-send");
             flags.push(
                 "  --bound                     Run a fixture in a marked .achan-delivery workspace",
             );
@@ -478,6 +578,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         if topic == "io" {
             flags.push("  list                       Show all four providers");
             flags.push("  describe <provider>        Show each operation and its readiness");
+            flags.push("    --operation NAME         Return just one operation and its next step");
             flags.push("  Choose gws, mso, telegram or kakao. No provider is contacted.");
         }
         if topic == "request" {
@@ -765,6 +866,11 @@ fn main() -> ExitCode {
                 Some(Command::Collect { .. }) => "collect",
                 Some(Command::Stage { .. }) => "stage",
                 Some(Command::Manifest) => "manifest",
+                Some(Command::Skills { .. }) => "skills",
+                Some(Command::Item { .. }) => "item",
+                Some(Command::Drop {
+                    action: Some(Action::Scan { .. }),
+                }) => "drop scan",
                 Some(Command::Mcp) => "mcp",
                 Some(Command::Io { .. }) => "io",
                 #[cfg(all(feature = "relay", target_os = "macos"))]
@@ -775,6 +881,8 @@ fn main() -> ExitCode {
                 Some(Command::Sanitize { .. }) => "sanitize",
                 Some(Command::Status { .. }) => "status",
                 Some(Command::Doctor { .. }) => "doctor",
+                Some(Command::Tools { .. }) => "tools",
+                Some(Command::Outbox { .. }) => "outbox",
                 Some(Command::Prepare { .. }) => "prepare",
                 Some(Command::Send { .. }) => "send",
                 Some(Command::Settlement { .. }) => "settlement",
@@ -821,6 +929,27 @@ fn main() -> ExitCode {
         Some(Command::Stage {
             handle: Some(handle),
         }) => provider_io::run(&args.workspace, Query::Stage(handle), &mut report),
+        Some(Command::Tools {
+            action: Some(action),
+        }) => inbox::render("Tools", tools::run(action), &mut report),
+        Some(Command::Skills {
+            action: Some(action),
+        }) => {
+            let result = match action {
+                SkillAction::List => skills::list(),
+                SkillAction::Export { dir } => skills::export(dir),
+            };
+            inbox::render("Skills", result, &mut report)
+        }
+        Some(Command::Item {
+            action: Some(action),
+        }) => inbox::render("Item", inbox::run(&args.workspace, action), &mut report),
+        Some(Command::Drop {
+            action: Some(Action::Scan { channel }),
+        }) => {
+            let result = workspace().and_then(|ws| ws.scan_drops(channel.as_deref()));
+            inbox::render("Drop scan", inbox::scan(result), &mut report)
+        }
         Some(Command::Manifest) => {
             let version = env!("CARGO_PKG_VERSION");
             report.header("achan", "Manifest", None);
@@ -834,7 +963,7 @@ fn main() -> ExitCode {
             );
             (
                 json!({
-                    "name":"achan", "version":version, "mcp":mcp::manifest(),
+                    "name":"achan", "version":version, "mcp":mcp::manifest(), "skills":skills::manifest(),
                     "consolePlugin":{"path":"console/plugin.ts","api":1}
                 }),
                 false,
@@ -931,13 +1060,29 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some(Command::Outbox {
+            action: Some(action),
+        }) => inbox::render(
+            "Outbox",
+            delivery::outbox(&args.workspace, action),
+            &mut report,
+        ),
         Some(Command::Prepare { file: Some(file) }) => {
-            delivery::run(&args.workspace, file, false, false, &mut report)
+            delivery::run(&args.workspace, file, false, false, None, &mut report)
         }
         Some(Command::Send {
             file: Some(file),
             bound,
-        }) => delivery::run(&args.workspace, file, true, *bound, &mut report),
+            external,
+            fingerprint,
+        }) if *external == fingerprint.is_some() => delivery::run(
+            &args.workspace,
+            file,
+            true,
+            *bound,
+            fingerprint.as_deref(),
+            &mut report,
+        ),
         Some(Command::Settlement { file: Some(file) }) => {
             delivery::settlement(&args.workspace, file, &mut report)
         }
@@ -947,6 +1092,7 @@ fn main() -> ExitCode {
                     file: Some(file),
                     channel: Some(channel),
                     provider_id,
+                    extra,
                 }),
         }) => {
             let input = Drop {
@@ -954,30 +1100,35 @@ fn main() -> ExitCode {
                 channel,
                 provider_id: provider_id.as_deref(),
             };
-            let outcome = match workspace().and_then(|ws| ws.import(input)) {
-                Ok(outcome) => outcome,
-                Err(e) => {
-                    let message = reason(e.clone());
-                    diagnostic(Some(&args), &message);
-                    if args.json && matches!(e, Error::Terminal { .. }) {
-                        println!(
-                            "{}",
-                            json!({"ok":false, "error":message, "terminal":terminal_report(&e)})
-                        );
+            if !extra.is_empty() {
+                let result = workspace().and_then(|ws| ws.import_files(input, extra));
+                inbox::render("Drop import", inbox::bundle(result), &mut report)
+            } else {
+                let outcome = match workspace().and_then(|ws| ws.import(input)) {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        let message = reason(e.clone());
+                        diagnostic(Some(&args), &message);
+                        if args.json && matches!(e, Error::Terminal { .. }) {
+                            println!(
+                                "{}",
+                                json!({"ok":false, "error":message, "terminal":terminal_report(&e)})
+                            );
+                        }
+                        return ExitCode::FAILURE;
                     }
-                    return ExitCode::FAILURE;
-                }
-            };
-            report.bullet(
-                MarkerName::Ok,
-                match outcome {
-                    Outcome::Imported => "Imported one pending item",
-                    Outcome::Recovered => "Restored the intake receipt",
-                    Outcome::Duplicate => "Already recorded",
-                },
-                false,
-            );
-            (json!({"outcome": outcome}), false)
+                };
+                report.bullet(
+                    MarkerName::Ok,
+                    match outcome {
+                        Outcome::Imported => "Imported one pending item",
+                        Outcome::Recovered => "Restored the intake receipt",
+                        Outcome::Duplicate => "Already recorded",
+                    },
+                    false,
+                );
+                (json!({"outcome": outcome}), false)
+            }
         }
         Some(Command::Status { channels: true }) => {
             if !args.json {
@@ -1011,8 +1162,9 @@ fn main() -> ExitCode {
                 IoAction::Read { .. } => return usage(),
                 IoAction::Describe {
                     provider: Some(name),
-                } => Query::Describe(name),
-                IoAction::Describe { provider: None } => return usage(),
+                    operation,
+                } => Query::Describe(name, operation.as_deref()),
+                IoAction::Describe { provider: None, .. } => return usage(),
             };
             provider_io::run(&args.workspace, query, &mut report)
         }

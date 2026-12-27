@@ -1,4 +1,4 @@
-//! Closed plans for synthetic writes. No command, endpoint or credential
+//! Closed plans for fixtures and signed external submissions. No command, endpoint or credential
 //! can be selected by a request. Rules come from the local operator only.
 use super::{Provider, Route};
 use crate::delivery::DeliveryError::{self, Unsupported};
@@ -28,6 +28,8 @@ pub(crate) struct Rule {
     account: String,
     action: String,
     targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) bcc: Vec<String>,
     enabled: bool,
     granted: bool,
     #[serde(default)]
@@ -192,6 +194,7 @@ mod tests {
                     account: "fixture".into(),
                     action: op.name.into(),
                     targets: vec!["target".into()],
+                    bcc: vec![],
                     enabled: true,
                     granted: true,
                     owner: if managed {

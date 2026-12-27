@@ -1,0 +1,197 @@
+//! New commands share one result shape. Diagnostics never interpolate input text.
+use super::read_workspace;
+use achan_core::{Error, Outcome, Result};
+use clap::Subcommand;
+use serde_json::{Value, json};
+use staix_cli_output::{MarkerName, Report};
+use std::path::{Path, PathBuf};
+
+#[derive(Subcommand)]
+pub(super) enum Item {
+    List {
+        #[arg(long)]
+        channel: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    Check {
+        id: String,
+    },
+    Plan {
+        id: String,
+    },
+    Apply {
+        id: String,
+        #[arg(long)]
+        fingerprint: String,
+    },
+    Cleanup {
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
+}
+
+pub(super) fn extra(pair: &str) -> std::result::Result<(String, PathBuf), &'static str> {
+    pair.split_once('=')
+        .filter(|(r, p)| !r.is_empty() && !p.is_empty())
+        .map(|(r, p)| (r.to_owned(), p.into()))
+        .ok_or("Use --file ROLE=PATH")
+}
+
+fn success(mut data: Value, message: &str, next: &str) -> Value {
+    data["ok"] = json!(true);
+    data["reason"] = json!("ok");
+    data["message"] = json!(message);
+    data["next"] = json!(next);
+    data
+}
+
+fn refusal(error: Error) -> Value {
+    let (reason, message, next) = match error {
+        Error::Channel => (
+            "unknown_channel",
+            "Unknown inbox channel.",
+            "Check inbox.channels in the workspace settings.",
+        ),
+        Error::Config | Error::MissingWorkspaceConfig => (
+            "invalid_config",
+            "Cannot verify the workspace settings or isolation.",
+            "Check the workspace, links and synthetic filing marker before writing.",
+        ),
+        Error::SourceChanged => (
+            "source_changed",
+            "The source changed.",
+            "Inspect the source and preview again.",
+        ),
+        Error::Input => (
+            "invalid_input",
+            "Invalid input.",
+            "Check the item ID, file roles, path or list limit.",
+        ),
+        Error::Conflict | Error::AmbiguousIdentity => (
+            "conflict",
+            "The request conflicts with saved evidence.",
+            "Compare the original and recorded state before making a new plan.",
+        ),
+        Error::Io => (
+            "storage",
+            "Cannot access the required files.",
+            "Check file permissions and storage, then inspect progress.",
+        ),
+        _ => (
+            "invalid_records",
+            "Cannot verify inbox records.",
+            "achan doctor --json",
+        ),
+    };
+    json!({"ok":false,"reason":reason,"message":message,"next":next})
+}
+
+pub(super) fn bundle(result: Result<Outcome>) -> Value {
+    match result {
+        Ok(outcome) => success(
+            json!({"outcome":outcome}),
+            match outcome {
+                Outcome::Imported => "Imported a bundle.",
+                Outcome::Recovered => "Restored a bundle receipt.",
+                Outcome::Duplicate => "Bundle already recorded.",
+            },
+            "achan item list --json",
+        ),
+        Err(e) => refusal(e),
+    }
+}
+
+pub(super) fn scan(result: Result<Value>) -> Value {
+    match result {
+        Ok(mut report) if report["unavailable"].as_u64().unwrap_or_default() > 0 => {
+            report["ok"] = json!(false);
+            report["reason"] = json!("scan_incomplete");
+            report["message"] = json!("Some drop counts are unavailable.");
+            report["next"] = json!(
+                "Check for overlapping drop paths, unreadable files and invalid item manifests."
+            );
+            report
+        }
+        Ok(report) => success(
+            report,
+            "Counted residual files.",
+            "Review unlinked files before import.",
+        ),
+        Err(e) => refusal(e),
+    }
+}
+
+pub(super) fn run(root: &Path, action: &Item) -> Value {
+    read_workspace(root)
+        .and_then(|ws| match action {
+            Item::List {
+                channel,
+                limit,
+                offset,
+            } => ws.item_list(channel.as_deref(), *limit, *offset).map(|v| {
+                let next = if v["truncated"] == true {
+                    "Continue with --offset set to next_offset."
+                } else {
+                    "Check a selected ID with achan item check."
+                };
+                success(v, "Listed pending items.", next)
+            }),
+            Item::Check { id } => ws.item_check(id),
+            Item::Plan { id } => ws.item_plan(id),
+            Item::Apply { id, fingerprint } => ws.item_apply(id, fingerprint),
+            Item::Cleanup { fingerprint } => ws.cleanup(fingerprint.as_deref()).map(|v| {
+                if v["ok"] == false {
+                    v
+                } else if fingerprint.is_some() {
+                    success(
+                        v,
+                        "Moved confirmed copies to synthetic trash.",
+                        "Review the retained files.",
+                    )
+                } else {
+                    success(
+                        v,
+                        "Preview only. No files moved.",
+                        "Ask the person before confirming this cleanup fingerprint.",
+                    )
+                }
+            }),
+        })
+        .unwrap_or_else(refusal)
+}
+
+pub(super) fn render(title: &str, value: Value, report: &mut Report) -> (Value, bool) {
+    let failed = value["ok"] != true;
+    report.header("achan", title, None);
+    report.bullet(
+        if failed {
+            MarkerName::Fail
+        } else {
+            MarkerName::Ok
+        },
+        value["message"]
+            .as_str()
+            .unwrap_or("Check the result with --json."),
+        false,
+    );
+    for (key, data) in value.as_object().expect("command report").iter() {
+        if !matches!(key.as_str(), "message" | "ok" | "reason" | "next") {
+            // Escape controls even for human-readable filenames.
+            if let Some(rows) = data.as_array() {
+                report.section(key, None);
+                for row in rows {
+                    let _ = report.line(&row.to_string());
+                }
+            } else {
+                let _ = report.line(&format!("{key}  {data}"));
+            }
+        }
+    }
+    if let Some(next) = value["next"].as_str().filter(|s| !s.is_empty()) {
+        report.note(next, None);
+    }
+    (value, failed)
+}

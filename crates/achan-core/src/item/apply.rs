@@ -1,0 +1,267 @@
+use super::*;
+use crate::import::{create_dir, sync_dir};
+use std::io::Write;
+use tempfile::NamedTempFile;
+
+// Walk each component from an open parent. A directory that is swapped
+// for a link between a safety check and rename cannot redirect a write.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn parent(path: &Path) -> Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let mut dir = fs::File::open("/")?;
+    let parts = path
+        .parent()
+        .and_then(|p| p.strip_prefix("/").ok())
+        .ok_or(Error::Config)?;
+    for part in parts.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(Error::Config);
+        };
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        dir = openat(&dir, name, flags, Mode::empty())
+            .map_err(|_| Error::Config)?
+            .into();
+    }
+    Ok(dir)
+}
+
+// NOREPLACE covers directories too: a concurrent creator of an empty
+// directory must never lose it to a move into the terminal queue.
+pub(crate) fn publish(from: &Path, to: &Path) -> Result<()> {
+    check_path(from)?;
+    check_path(to)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{RenameFlags, renameat_with};
+        let source = parent(from)?;
+        let destination = parent(to)?;
+        renameat_with(
+            &source,
+            from.file_name().ok_or(Error::Input)?,
+            &destination,
+            to.file_name().ok_or(Error::Input)?,
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(|_| Error::Conflict)?;
+        destination.sync_all()?;
+        source.sync_all()?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        // Under the common writer lock. Directories cannot replace a
+        // directory on Windows, and hard_link exclusively creates its name.
+        if to.try_exists()? {
+            return Err(Error::Conflict);
+        }
+        if from.is_dir() {
+            fs::rename(from, to)?;
+        } else {
+            fs::hard_link(from, to)?;
+            fs::remove_file(from)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    Err(Error::Config)
+}
+
+fn stage(state: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
+    let mut file = NamedTempFile::new_in(state)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
+impl Workspace {
+    /// A human confirms the preview outside the CLI. This command only
+    /// rehearses the local filesystem transaction in a marked copy.
+    pub fn item_apply(&self, id: &str, fingerprint: &str) -> Result<Value> {
+        self.apply_checked(id, fingerprint, &|_| Ok(()))
+    }
+
+    pub(super) fn apply_checked(
+        &self,
+        id: &str,
+        fingerprint: &str,
+        step: &impl Fn(&str) -> Result<()>,
+    ) -> Result<Value> {
+        if !safe_leaf(id) {
+            return Ok(hold(&["invalid_id"]));
+        }
+        if self.require_synthetic().is_err() {
+            return Ok(report(
+                false,
+                "synthetic_required",
+                "Filing is disabled outside marked synthetic workspaces or settings changed.",
+                "Use a separate marked rehearsal copy and review a new plan.",
+            ));
+        }
+        let _lock = self.lock()?;
+        self.require_synthetic()?;
+        let receipts = self.filing_receipts()?;
+        let journal = self.filing_pin(id);
+        if overlaps(&journal, &self.receipts) || overlaps(&journal, &self.cursors) {
+            return Err(Error::Config);
+        }
+        check_path(&journal)?;
+        let saved = if journal.try_exists()? {
+            let bytes = read(&journal)?;
+            if digest(&bytes) != fingerprint {
+                return Ok(hold(&["unfinished_filing_changed"]));
+            }
+            Some(serde_json::from_slice::<Value>(&bytes).map_err(|_| Error::Conflict)?)
+        } else {
+            None
+        };
+        let run = format!("route:{fingerprint}");
+        let pending = self.pending.join(id);
+        let done = self.terminal[0].join(id);
+        check_path(&pending)?;
+        check_path(&done)?;
+        if let Some(row) = receipts
+            .rows()
+            .iter()
+            .find(|row| row["item_id"] == id && row["event"] == "route")
+        {
+            if row["run_id"] != run
+                || row["status"] != "done"
+                || !done.is_dir()
+                || pending.try_exists()?
+            {
+                return Ok(hold(&["terminal_conflict"]));
+            }
+            if saved.is_some() {
+                self.finish_filing(&journal)?;
+            }
+            return Ok(report(
+                true,
+                "already_applied",
+                "The route receipt is already recorded.",
+                "Keep the published copies.",
+            ));
+        }
+
+        let plan = match self.inspect_item(id, &receipts, saved.as_ref()) {
+            Ok(plan) => plan,
+            Err(status) => return Ok(status),
+        };
+        let bytes = plan.commitment.to_string();
+        if digest(&bytes) != fingerprint {
+            return Ok(hold(&["plan_changed"]));
+        }
+        if saved.is_none() {
+            let record = stage(&self.state, bytes.as_bytes())?;
+            publish(record.path(), &journal)?;
+            step("intent")?;
+        }
+
+        let target = self.base.join(&plan.route.destination);
+        let source = if plan.moved { &done } else { &pending };
+        // Recheck after publication and before moving the only item directory.
+        // On a retry an already-published file must still match the pinned hash.
+        let verify = |complete: bool| -> Result<()> {
+            self.require_synthetic()?;
+            let current = self
+                .inspect_item(id, &receipts, Some(&plan.commitment))
+                .map_err(|_| Error::SourceChanged)?;
+            if current.commitment != plan.commitment {
+                return Err(Error::SourceChanged);
+            }
+            if complete {
+                for file in &plan.files {
+                    if !target.join(&file.to).try_exists()? {
+                        return Err(Error::Conflict);
+                    }
+                }
+            }
+            Ok(())
+        };
+        verify(false)?;
+        if saved.is_none()
+            && plan.commitment["directory"]["leaf"].is_null()
+            && target.try_exists()?
+        {
+            return Err(Error::Conflict);
+        }
+        if !target.try_exists()? {
+            fs::create_dir(&target)?;
+            sync_dir(target.parent().ok_or(Error::Config)?)?;
+            step("destination")?;
+        }
+        let expected_dir = directory(&target)?;
+        for file in &plan.files {
+            let output = target.join(&file.to);
+            check_path(&output)?;
+            if output.try_exists()? {
+                if saved.is_none() || file_hash(&output)? != file.sha256 {
+                    return Err(Error::Conflict);
+                }
+                continue;
+            }
+            if plan.moved {
+                return Err(Error::Conflict);
+            }
+            let input = regular(&source.join(&self.raw).join(&file.from), RequestError::Io)
+                .map_err(|_| Error::Input)?;
+            let mut copy = NamedTempFile::new_in(&self.state)?;
+            if stream_digest(input, &mut copy, || Ok(()))? != file.sha256 {
+                return Err(Error::SourceChanged);
+            }
+            copy.as_file().sync_all()?;
+            step("staged copy")?;
+            self.require_synthetic()?;
+            if expected_dir != directory(&target)? {
+                return Err(Error::Conflict);
+            }
+            publish(copy.path(), &output)?;
+            step("published copy")?;
+            if file_hash(&output)? != file.sha256 {
+                return Err(Error::SourceChanged);
+            }
+        }
+        verify(true)?;
+        if !plan.moved {
+            create_dir(&self.terminal[0])?;
+            publish(&pending, &done)?;
+            step("terminal move")?;
+        }
+        let manifest = done.join(&self.manifest);
+        if plan.item.field("status") != "done" {
+            let changed = stage(&self.state, &plan.done)?;
+            verify(true)?;
+            changed.persist(&manifest).map_err(|_| Error::Io)?;
+            sync_dir(&done)?;
+            step("terminal status")?;
+        }
+        verify(true)?;
+        let row = json!({
+            "schema":"inbox-receipt/v1","event":"route","status":"done","run_id":run,
+            "item_id":id,"ts":chrono::Local::now().to_rfc3339(),
+            "channel":plan.item.field("channel"),"provider":plan.item.field("provider"),
+            "kind":plan.item.field("kind"),"dedupe_key":plan.item.field("dedupe_key"),
+            "source":plan.commitment["source"],"dest":plan.route.destination,
+            "destinations":plan.files.iter().map(|f|format!("{}/{}",plan.route.destination,f.to)).collect::<Vec<_>>(),
+            "project":plan.route.project,"classification":plan.route.classification,
+            "confidence":plan.route.confidence,
+        });
+        self.append_receipt(&receipts, &row, step)?;
+        self.finish_filing(&journal)?;
+        step("finished")?;
+        let mut status = report(
+            true,
+            "applied",
+            "Copies verified. The item and its route receipt are complete.",
+            "Review cleanup separately with achan item cleanup.",
+        );
+        status["destination"] = json!(plan.route.destination);
+        status["published"] = json!(plan.files.iter().map(|file| &file.to).collect::<Vec<_>>());
+        status["truncated"] = json!(false);
+        Ok(status)
+    }
+
+    fn finish_filing(&self, journal: &Path) -> Result<()> {
+        fs::remove_file(journal)?;
+        sync_dir(&self.state)
+    }
+}

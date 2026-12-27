@@ -16,7 +16,7 @@ relay = ["dep:achan-relay-kakao"]
 achan-relay-kakao = { path = "../achan-relay-kakao", optional = true, features = ["fixture"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "fs"] }
 
 [dependencies]
 achan-sanitize = { path = "../achan-sanitize" }
@@ -25,6 +25,7 @@ achan-meeting = { path = "../achan-meeting" }
 achan-core = { path = "../achan-core" }
 clap = { version = "4", features = ["derive"] }
 serde_json.workspace = true
+sha2 = "0.10"
 staix-cli-output = { git = "https://github.com/STAIxBWLB/cli-output.git", tag = "v0.1.7" }
 terminal_size = "0.4"
 
@@ -35,7 +36,6 @@ image.workspace = true
 jsonschema = { version = "0.33", default-features = false }
 lopdf.workspace = true
 zip.workspace = true
-sha2 = "0.10"
 tempfile.workspace = true
 unicode-normalization = "0.1"
 

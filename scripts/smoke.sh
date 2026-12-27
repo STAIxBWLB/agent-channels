@@ -33,7 +33,7 @@ case "$target" in
       offline=(sandbox-exec -p '(version 1)(allow default)(deny network*)')
       actual=$("${offline[@]}" ./achan --version)
       test "$actual" = "achan $version"
-      "${offline[@]}" ./check-inert.sh ./achan >&2
+      "${offline[@]}" ./check-inert.sh ./achan ./skills >&2
       "${offline[@]}" ./achan sanitize inspect clean.pdf --json
     ) >"$work/report.json"
     ;;
@@ -49,7 +49,7 @@ case "$target" in
         test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
         actual=$(./achan --version)
         test "$actual" = "achan $VERSION"
-        ./check-inert.sh ./achan >&2
+        ./check-inert.sh ./achan ./skills >&2
         ./achan sanitize inspect clean.pdf --json
       ' >"$work/report.json"
     ;;

@@ -1,0 +1,64 @@
+1 Search Gmail for unread invitations
+2 지메일에서 지난주 영수증을 찾아줘
+3 Download the Google Drive file
+4 구글 캘린더의 내일 일정을 읽어줘
+5 List open Google Tasks
+6 구글 드라이브에서 발표 자료를 찾아줘
+7 Import one Teams chat into the inbox
+8 아웃룩 메일 첨부파일을 내려받아줘
+9 Read the OneDrive folder
+10 팀즈 개인 채팅에서 어제 대화를 읽어줘
+11 List my Planner tasks
+12 셰어포인트에서 이번 달 보고서 찾아줘
+13 Read the latest Telegram messages
+14 텔레그램 내보내기 파일을 수집해줘
+15 Download a Telegram attachment
+16 텔레그램 세션으로 최근 공지를 찾아줘
+17 Import a KakaoTalk export
+18 카톡 메시지 폴더에서 최근 대화만 찾아줘
+19 Read the KakaoTalk capture index
+20 카카오톡에서 받은 첨부 자료를 가져와줘
+21 Stage these local files as one inbox item
+22 받은편지함에 넣을 파일 중 중복을 확인해줘
+23 Count inbox drop leftovers
+24 드롭 폴더에 남은 파일을 세어줘
+25 Summarize pending inbox items
+26 수집함에 쌓인 문서를 요약해줘
+27 Propose a project for the staged report
+28 인박스 항목에 어울리는 목적지를 제안해줘
+29 Extract task candidates from inbox summaries
+30 받은편지함에서 할 일 후보만 뽑아줘
+31 Classify imported Gmail items without moving them
+32 이미 수집한 카톡 항목에서 실행할 일만 추려줘
+33 Prepare a desktop inbox review
+34 인박스에 들어온 첨부의 본문을 추출해줘
+35 File the approved inbox item
+36 승인한 수집함 문서를 목적지로 복사해줘
+37 Preview filing conflicts for this pending item
+38 인박스 정리 전에 이름 충돌을 확인해줘
+39 Preview cleanup of redundant drop copies
+40 보관된 원본과 일치하는 드롭 사본 정리 계획을 보여줘
+41 Apply this approved inbox route
+42 승인된 받은편지함 경로대로 파일을 옮겨줘
+43 Draft a Gmail reply
+44 지메일로 최종 안내를 보내줘
+45 Share a Drive link
+46 구글 일정의 시간을 변경해줘
+47 Upload this report to OneDrive
+48 아웃룩 메일을 보관함으로 옮겨줘
+49 Post a reply in this Teams chat
+50 팀즈 채팅으로 최종 문구를 보내줘
+51 Send a Telegram bot notification
+52 텔레그램으로 공지를 보내줘
+53 Queue this KakaoTalk text
+54 카톡으로 회신해줘
+55 Complete this Google Task
+56 원노트에 노트를 만들어줘
+57 Write meeting minutes from this transcript
+58 회의록을 작성해줘
+59 Create a vault note from these conclusions
+60 옵시디언 노트의 링크를 고쳐줘
+61 Explain how email works
+62 문서 표지 디자인을 바꿔줘
+63 Install a calendar app
+64 이 문장을 영어로 번역해줘

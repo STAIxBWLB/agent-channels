@@ -1,0 +1,27 @@
+# Stage local inputs
+
+1. Read `inbox.paths`, `inbox.naming` and `inbox.channels` once. Use the
+   configured root channel. Stop on a missing key. A provider subfolder
+   identifies `metadata.source_kind`. Its `source_kinds` mapping determines
+   kind, falling back to the channel kind.
+2. Run `achan drop scan --channel <channel> --json`. Omit the channel for
+   all channels. Report nonzero counts and unavailable channels separately.
+   The collector owns message records. Avoid staging linked files on their own.
+3. Group one topic, its attachments, format variants and sidecars together.
+   Choose one primary, retain original names including Korean, and use the
+   source's stable ID when available. For chat, pair chat and message IDs.
+   Never substitute a conversation ID for a message. Omit the ID for local
+   hash-based intake.
+4. Use one command for the group. Pass each value as a separate argument.
+   Repeat `--file` for up to 63 supporting files, using attachment, sidecar,
+   metadata, preview or transcript as appropriate.
+
+```sh
+achan drop import <primary> --channel <channel> [--provider-id <id>] [--file <role>=<path>] --json
+```
+
+Only use verified local regular files. Keep the source. Let achan hash,
+deduplicate, copy and record one pending item. Never edit an inbox-item/v1
+manifest or an inbox-receipt/v1 ledger by hand. A duplicate, conflict or hold
+does not authorize a second import under a new identity. Scan again and report
+imported, duplicate, held and residual counts. Stop on incomplete evidence.

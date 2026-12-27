@@ -21,9 +21,11 @@ python3 - "$binary" "$work/LICENSE" "dist/achan-$tag-$target" <<'PY'
 import gzip
 import hashlib
 from pathlib import Path
+import runpy
 import sys
 import tarfile
 
+payload_files = runpy.run_path('scripts/verify-release.py')['payload_files']
 binary, license_file, stem = sys.argv[1:]
 archive = Path(stem + ".tar.gz")
 with archive.open("wb") as output, gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as gz:
@@ -32,6 +34,7 @@ with archive.open("wb") as output, gzip.GzipFile(filename="", mode="wb", fileobj
             (binary, "achan", 0o755),
             (license_file, "LICENSE", 0o644),
             ("console/plugin.ts", "console/plugin.ts", 0o644),
+            *payload_files(),
         ]:
             info = tarfile.TarInfo(name)
             info.uname = info.gname = "root"

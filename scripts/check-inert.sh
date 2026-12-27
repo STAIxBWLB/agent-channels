@@ -40,6 +40,15 @@ run() {
 state > "$base/before"
 run 0 --version
 run 0 manifest --json
+run 0 skills list --json
+run "0 1" tools check --json
+run 0 tools export "$base/tools" --json
+if [ -n "${2:-}" ]; then
+  run 0 skills export "$base/exported" --json
+  diff -r "$2" "$base/exported" >&2
+  diff -r "$2/../adapters" "$base/tools/adapters" >&2
+  diff "$2/../scripts/check-provider-tools.py" "$base/tools/scripts/check-provider-tools.py" >&2
+fi
 run 0 io list --json
 if grep -q '"runnable": *true' "$base/out"; then
   echo "A default install reports a runnable provider" >&2

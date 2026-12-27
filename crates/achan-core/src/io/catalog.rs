@@ -11,6 +11,16 @@ pub enum Provider {
 }
 
 impl Provider {
+    /// Only these named operations may use a provider-send binding.
+    pub fn outbound(self, operation: &str) -> bool {
+        matches!(
+            (self, operation),
+            (Self::Gws, "gmail.draft" | "gmail.send")
+                | (Self::Mso, "mail.draft" | "mail.send" | "teams.chat.send")
+                | (Self::Telegram, "message.send" | "bot.notify")
+        )
+    }
+
     pub const ALL: [Self; 4] = [Self::Gws, Self::Mso, Self::Telegram, Self::Kakao];
 
     pub const fn as_str(self) -> &'static str {

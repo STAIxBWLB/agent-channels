@@ -51,8 +51,15 @@ fn read_bounded(path: &Path, limit: u64, error: RequestError) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-fn keygen() -> Command {
-    let mut command = Command::new("ssh-keygen");
+fn keygen(namespace: &str) -> Command {
+    // An external delivery approval must not use a caller-selected verifier.
+    let mut command = if cfg!(unix) && namespace == crate::delivery::APPROVAL_NAMESPACE {
+        let mut system = Command::new("/usr/bin/ssh-keygen");
+        system.env_clear();
+        system
+    } else {
+        Command::new("ssh-keygen")
+    };
     command
         .env_remove("SSH_AUTH_SOCK")
         .env("LC_ALL", "C")
@@ -298,7 +305,7 @@ fn verify_with(
     bytes: &[u8],
 ) -> Result<(), RequestError> {
     let run = |mode: &str| -> Result<bool, RequestError> {
-        let mut command = keygen();
+        let mut command = keygen(namespace);
         let mut feeds = Vec::new();
         command.args(["-Y", mode, "-n", namespace, "-s"]);
         match signature {
@@ -348,7 +355,7 @@ fn verify_with(
         Ok(status.success() && fed && written.is_ok())
     };
     // Check support independently of the exit status for a particular file.
-    let usage = keygen()
+    let usage = keygen(namespace)
         .arg("-?")
         .stderr(Stdio::piped())
         .output()
