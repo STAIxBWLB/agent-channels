@@ -297,7 +297,7 @@ impl Session {
         let root = absolute(root)?;
         let (dirs, ids, live) = inspect(&root)?;
         if live {
-            return Err(Error::Marker);
+            return Err(Error::LiveRoot);
         }
         existing(&dirs, &ids)?;
         Ok(())
@@ -321,7 +321,7 @@ impl Session {
 
     pub(crate) fn recorded(&self) -> Result<()> {
         if self.live {
-            return Err(Error::Marker);
+            return Err(Error::LiveRoot);
         }
         Ok(())
     }
@@ -675,7 +675,7 @@ mod tests {
         let marker = root.join(".achan-relay");
         fs::write(&marker, LIVE).unwrap();
         // Whoever publishes a recording is refused before a binding exists.
-        refused(&root, Error::Marker);
+        refused(&root, Error::LiveRoot);
         assert!(!root.join("local/binding.json").exists());
         for (begun, other) in [(LIVE, MARKER), (MARKER, LIVE)] {
             fs::write(&marker, begun).unwrap();

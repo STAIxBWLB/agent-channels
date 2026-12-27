@@ -935,9 +935,27 @@ fn rollback_accepts_a_live_root_and_never_replays_into_it() {
         assert_eq!(fs::metadata(&journal).unwrap().ino(), written);
         assert!(r.manager.status(Role::Achan).unwrap().running);
 
+        // A late receipt is evidence even on this refusal. Only the
+        // takeover journal may change, and the relay never sends again.
+        set(
+            &r.path(DONE).join("maybe.json"),
+            &json!({"schema":"kakao-send/v1","id":"maybe"}),
+        );
+        let before = tree(&r.path("relay"));
+        let mut expected = get(&journal);
+        assert_eq!(expected["sends"]["maybe"], false);
+        expected["sends"]["maybe"] = json!(true);
+        assert_eq!(
+            collect(&r.root, &mut r.manager).err(),
+            Some(Error::Recording)
+        );
+        assert_eq!(get(&journal), expected);
+        assert!(tree(&r.path("relay")) == before);
+        assert!(r.manager.status(Role::Achan).unwrap().running);
+
         // The operator resumed it. The gate pauses it again without a time.
         let relay = r.path("relay");
-        assert_eq!(Session::acquire(&relay).err(), Some(Error::Marker));
+        assert_eq!(Session::acquire(&relay).err(), Some(Error::LiveRoot));
         let (session, ()) = Session::acquire_after(&relay, |_| Ok(())).unwrap();
         let (config, mut state) = loaded(&relay);
         state.set_pause(&config, &session, false, false).unwrap();

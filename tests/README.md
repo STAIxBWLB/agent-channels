@@ -1145,9 +1145,10 @@ Preserve local markers, results and receipts together across restarts.
 ## Synthetic Kakao relay producer
 
 Run `cargo test --locked --offline -p achan-relay-kakao -- --test-threads=2`
-on Unix. The relay library is gated by tests or the opt-in `fixture`
-feature. Only its tests depend on the portable reader. The Windows core
-job builds and tests that reader independently.
+on Unix. The library is gated by tests or an opt-in feature. The CLI selects
+only `fixture` for replay. Tests and the separate `live` feature also include
+the [offline transcript converter](../docs/relay-takeover.md#offline-transcript-checks).
+The Windows core job tests the portable reader independently.
 
 The [relay fixtures](fixtures/relay/) include a single observation and a
 finite, two-tick recording.

@@ -61,6 +61,14 @@ pub(crate) fn timestamp(s: &str) -> Result<DateTime<FixedOffset>> {
     Ok(at)
 }
 
+pub(crate) fn valid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 impl Snapshot {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > 16 * 1024 || !bytes.trim_ascii_start().starts_with(b"{") {
@@ -77,12 +85,7 @@ impl Snapshot {
             || room.chat_id.is_empty()
             || room.name.trim() != room.name
             || room.chat_id.trim() != room.chat_id
-            || room.slug.is_empty()
-            || room.slug.len() > 64
-            || !room
-                .slug
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || !valid_slug(&room.slug)
             || file.name.is_empty()
             || file.name.starts_with('.')
             || file.name.ends_with('.')

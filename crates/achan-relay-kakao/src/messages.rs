@@ -25,7 +25,7 @@ pub(crate) struct Row {
     pub file_name: Option<String>,
 }
 
-pub(crate) struct Event {
+pub struct Event {
     pub hash: String,
     /// The old form of `hash` that a failed attempt left in the retry list.
     pub retried: Option<String>,
@@ -42,7 +42,7 @@ pub(crate) struct Event {
 )]
 const ID_EXCLUSIONS: [char; 4] = ['​', '‌', '‍', '﻿'];
 
-fn canonical(s: &str) -> String {
+pub(crate) fn canonical(s: &str) -> String {
     s.replace(ID_EXCLUSIONS, "")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -130,24 +130,29 @@ impl Former {
 }
 
 /// Reads the `message` of every file in the room stored under one of these IDs.
-pub(crate) type Stored<'a> = dyn Fn(&[String; 2]) -> Result<Vec<Value>> + 'a;
+pub type Stored<'a> = dyn Fn(&[String; 2]) -> Result<Vec<Value>> + 'a;
 
-fn clock(raw: &str) -> String {
+pub(crate) fn parse_clock(raw: &str) -> Option<NaiveTime> {
     let label = raw.trim().replace("오전", "AM").replace("오후", "PM");
     ["%H:%M", "%p %I:%M", "%I:%M %p"]
         .iter()
         .find_map(|fmt| NaiveTime::parse_from_str(&label, fmt).ok())
-        .map_or_else(|| raw.trim().to_owned(), |t| t.format("%H:%M").to_string())
+}
+
+fn clock(raw: &str) -> String {
+    parse_clock(raw).map_or_else(|| raw.trim().to_owned(), |t| t.format("%H:%M").to_string())
 }
 
 fn contains(list: Option<&Vec<String>>, hash: &str) -> bool {
     list.is_some_and(|hashes| hashes.iter().any(|h| h == hash))
 }
 
-pub(crate) struct Scan {
+pub struct Scan {
     pub events: Vec<Event>,
     pub suppressed: Vec<Event>,
     pub gap: bool,
+    #[cfg(any(test, feature = "live"))]
+    pub(crate) history_confirmed: bool,
 }
 
 pub(crate) fn normalize(
@@ -173,6 +178,8 @@ pub(crate) fn normalize(
     let mut suppressed = Vec::new();
     let mut clipped = false;
     let mut overlap = false;
+    #[cfg(any(test, feature = "live"))]
+    let (mut matched_watermark, mut all_skips_verified) = (false, true);
     for (i, row) in rows.iter().enumerate() {
         let sent = timestamp(&row.sent_at)?;
         if sent > captured || (!row.preview && row.expanded.is_some()) {
@@ -262,6 +269,17 @@ pub(crate) fn normalize(
         if !ids.insert((day.clone(), hash.clone())) {
             return Err(Error::Conflict);
         }
+        // Replay skips both remembered IDs and unseen rows below the watermark.
+        // A confirmed watermark cannot vouch for another skipped row. The ring
+        // can include unfiled IDs, and an estimated day can hide a repeat.
+        #[cfg(any(test, feature = "live"))]
+        if seen || old {
+            let verified = !retry
+                && held(&state.rings, &hash)
+                && dates.and_then(|days| days.get(&hash)) == Some(&day);
+            all_skips_verified &= verified;
+            matched_watermark |= verified && mark.is_none_or(|water| sent == water);
+        }
         if seen {
             continue;
         }
@@ -320,6 +338,8 @@ pub(crate) fn normalize(
         events,
         suppressed,
         gap,
+        #[cfg(any(test, feature = "live"))]
+        history_confirmed: matched_watermark && all_skips_verified,
     })
 }
 
@@ -422,6 +442,19 @@ mod tests {
     fn file(id: &str, row: &Row) -> Value {
         json!({"id":format!("sha256:{id}"),"chat":ROOM,"sender":row.sender,"text":row.text,
             "sent_at":row.sent_at})
+    }
+
+    #[test]
+    fn an_ambiguous_legacy_id_can_suppress_replay_but_never_proves_overlap() {
+        let mut state = RelayState::default();
+        state.rings.insert(ROOM.into(), vec![OLD.into()]);
+        let dates = BTreeMap::from([(OLD.into(), "2026-01-10".into())]);
+        for row in piped_rows() {
+            let scan =
+                normalize(ROOM, "alpha", NOW, &[row], &mut state, Some(&dates), &none).unwrap();
+            assert!(scan.events.is_empty());
+            assert!(!scan.history_confirmed);
+        }
     }
 
     #[test]

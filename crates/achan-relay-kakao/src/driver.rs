@@ -4,7 +4,7 @@ use crate::{Error, Result};
 use serde::Deserialize;
 
 const MAX_RESPONSE: usize = 4096;
-const MAX_AGE_MS: u64 = 5000;
+pub(crate) const MAX_AGE_MS: u64 = 5000;
 // SHA-256 of the literal ASCII bytes "synthetic-swift-ax-helper-v1".
 const PIN: &str = "b75415d0f1a9d18eb043a97771a5c219a27d1671a36b714172328428926c9a20";
 

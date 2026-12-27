@@ -180,11 +180,7 @@ impl Runtime {
                 .any(|s| s.is_empty() || s.trim() != s.as_str() || s.chars().any(char::is_control))
                 || r.name.len() > 256
                 || r.chat_id.len() > 128
-                || r.slug.len() > 64
-                || !r
-                    .slug
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+                || !crate::bus::valid_slug(&r.slug)
                 || !matches!(r.priority.as_str(), "high" | "medium" | "low")
                 || !names.insert(&r.name)
                 || !ids.insert(&r.chat_id)

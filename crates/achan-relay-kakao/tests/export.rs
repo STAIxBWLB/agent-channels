@@ -152,8 +152,14 @@ fn export_writes_the_same_checkpoint_for_a_live_root() {
     let read = |name: &str| fs::read(s.r.path(name)).unwrap();
     assert!(read("recorded.json") == read(CHECKPOINT));
     let r = &mut s.r;
-    takeover(&r.root, &mut r.manager).unwrap();
-    rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(
+        takeover(&r.root, &mut r.manager).unwrap().phase,
+        Phase::Active
+    );
+    assert_eq!(
+        rollback(&r.root, &mut r.manager).unwrap().phase,
+        Phase::RolledBack
+    );
     assert_eq!(r.manager.sends(), 0);
 }
 

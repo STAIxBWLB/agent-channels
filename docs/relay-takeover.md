@@ -394,6 +394,77 @@ compatibility and these names.
 Unknown top-level and room fields are kept. An unknown field inside claims, counts,
 dedupe or file evidence is refused, because it could change their meaning.
 
+## Offline transcript checks
+
+The optional `live` library feature exposes a converter for synthetic Accessibility
+dumps. It has no command or helper process. The expected room, window, scan and
+time are checked independently of the dump. This fixture format does not settle
+the helper wire protocol or verify a device.
+
+The tests in `crates/achan-relay-kakao/tests/dump.rs` use text bubbles and
+named file rows with a Save control. A long preview keeps its visible text,
+`text_truncated: true` and `expanded: false`. A trailing ellipsis alone is
+literal. With an unlabeled button the read requires one identifiable expansion
+control below the text and a final ellipsis before any trailing whitespace.
+That whitespace stays in the message. A labeled button in the expansion
+position is ambiguous and refuses the read. In the synthetic text layout
+the sender precedes the body and the clock follows it. A clock-shaped
+label in the sender position refuses the read. Nothing is pressed or saved.
+
+In a synthetic file row the fixture marks each non-clock `AXStaticText`
+with `file_field` set to `filename`, `sender` or `metadata`. Exactly one
+`filename` value is required, even for an outgoing file. The name can lack
+an extension. Its path is null. The converter never guesses a filename from
+the order of labels, a sender, a date or a size. A missing or repeated
+filename, a blank value or a file annotation outside a file row refuses the
+read. The future helper protocol must establish how to identify these fields.
+
+Missing dates are estimated backwards in KST.
+A tooltip uses a four-digit year first or a US month/day/year with a two- or
+four-digit year. Two digits are in the 2000s. Dates before 2000 are refused.
+At least two framed rows with consecutive indices are required, counting the
+viewport aggregate if present. Only a last empty row with the exact frame of
+the transcript is a viewport aggregate. Other empty rows refuse the entire read.
+An incoming file needs a separate sender label. A file without a sender
+needs clear outgoing geometry. Date separators, join notices,
+photo-only rows, ambiguous labels and groups without a readable clock are not
+supported yet. Any of them refuses the read, even between valid messages. A name on
+an outgoing bubble contradicts its side. An undated last clock just one minute
+ahead of capture may have appeared during the read. Both refuse the read.
+An empty or partially drawn table is never a successful empty result.
+
+The converter accepts at most 100 messages, 64 items per row and 1 MiB of
+JSON. Rows, items and frames require named fields. With prior history,
+continuity requires a confirmed message at the watermark, or any confirmed
+message if there is no watermark. Every skipped row must also have its own
+committed record for the same room, ID and day, with no pending retry.
+The replay ring alone or an ambiguous legacy alias cannot prove a write.
+
+Occurrence numbers start at one in each view. If two identical messages
+arrive in one minute and the first scrolls out, the second can take its ID.
+With prior history the synthetic fixture must therefore indicate that the
+entire first minute is present (`first_minute_complete: true`). A missing,
+unknown or negative answer keeps the gap. The future helper must establish
+this from the view boundary. Consecutive row numbers alone cannot prove it.
+
+For example, the same text from the same sender at the same minute on
+two days can share an ID. An exact later date produces a new event.
+If replay skips the repeat and its estimated day conflicts with the
+filed day, the converter reports a gap even with the watermark in view.
+The check also flags a gap when the last filed message has disappeared.
+Replay suppression stays unchanged.
+
+A sender label identifies an incoming bubble even if it is wide.
+An unnamed bubble needs a clear side before it can inherit a clock or sender.
+The sender may have scrolled out even when the entire first minute is visible.
+An incoming message without a sender then keeps `(unknown)`. Its ID can
+change, so it may appear again. With prior history the read reports a gap
+instead of silently treating that ID as a new message in a complete view.
+
+The live reader still needs a signed, versioned helper, explicit per-room
+consent to opening a room, a bounded retry for stale reads and a recoverable
+publication loop. No stage of the takeover is advanced by the converter.
+
 ## Exporting the old relay's checkpoint
 
 ```sh

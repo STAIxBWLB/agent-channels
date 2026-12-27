@@ -1,9 +1,11 @@
 //! Replay a finite, synthetic Kakao session. No device or transport access.
-#![cfg(all(unix, any(test, feature = "fixture")))]
+#![cfg(all(unix, any(test, feature = "fixture", feature = "live")))]
 
 mod bus;
 mod cycle;
 mod driver;
+#[cfg(any(test, feature = "live"))]
+pub mod dump;
 mod files;
 mod messages;
 mod schedule;
@@ -62,6 +64,8 @@ pub enum Error {
     NonCanonical,
     MissingDirectory,
     Marker,
+    LiveRoot,
+    StaleDump,
     BindingCorrupt,
     IdentityUnavailable,
     Expired,
@@ -178,6 +182,14 @@ impl Error {
             MissingDirectory => (
                 "missing_directory",
                 "Missing fixture directory. Check the root, local and bus directories.",
+            ),
+            LiveRoot => (
+                "marker",
+                "This is a live relay root. This build can only replay recordings. Use an isolated fixture root and keep the live marker in place.",
+            ),
+            StaleDump => (
+                "stale_dump",
+                "Incomplete, ambiguous or unsupported transcript. Discard this read. For an incomplete table, check one fresh scan. Otherwise check the row format, labels and 100-message limit.",
             ),
             Marker => (
                 "marker",
