@@ -4000,6 +4000,30 @@ fn gate_lets_an_entry_leave_only_by_the_rule_of_its_list() {
     assert!(!open.reached(&list(&lost[..100])));
 }
 
+/// A retry recorded before IDs of messages with a pipe changed finishes under
+/// the new ID. The history then has the old one too.
+#[test]
+fn gate_accepts_a_retry_that_finished_under_its_new_id() {
+    use crate::messages::{Row, normalize, record};
+    let config = Runtime::parse(Some(RUNTIME.to_vec())).unwrap();
+    let old = "83a098b3365cc9bb0c2a5e0b8a2da00ad8d326c3d8fa88c99c4c3134cc37821c";
+    let room = "Fixture A";
+    let row: Row = serde_json::from_value(json!({"sender":"fixture-source",
+        "text":"left|right","sent_at":"2026-01-10T11:40:00+09:00"}))
+    .unwrap();
+    let mut state = Progress::default();
+    state.dedupe.retry.insert(room.into(), vec![old.into()]);
+    let before = evidence(&state, None, &config);
+    let (now, dedupe) = ("2026-01-10T11:45:00+09:00", &mut state.dedupe);
+    let scan = normalize(room, "alpha", now, &[row], dedupe, None, &|_| Ok(vec![])).unwrap();
+    record(dedupe, room, &scan.events[0], true).unwrap();
+    state.health.cycles += 1;
+    assert!(state.dedupe.retry[room].is_empty());
+    assert!(before.reached(&evidence(&state, None, &config)));
+    state.dedupe.rings.get_mut(room).unwrap().pop();
+    assert!(!before.reached(&evidence(&state, None, &config)));
+}
+
 /// Two recorded retries can change places. Both left a full list, by a
 /// success or by a cut, and then failed again in the other order. A list that
 /// was full before can even end with the same entries and nothing else changed.
@@ -4018,7 +4042,10 @@ fn gate_accepts_retries_that_failed_again_in_another_order() {
         let rows: Vec<_> = texts.iter().map(row).collect();
         let now = format!("2026-01-{day}T11:45:00+09:00");
         let dedupe = &mut state.dedupe;
-        let scan = normalize("Fixture A", "alpha", &now, &rows, dedupe, None).unwrap();
+        let scan = normalize("Fixture A", "alpha", &now, &rows, dedupe, None, &|_| {
+            Ok(vec![])
+        })
+        .unwrap();
         assert_eq!(scan.events.len(), texts.len());
         for event in &scan.events {
             record(dedupe, "Fixture A", event, success).unwrap();

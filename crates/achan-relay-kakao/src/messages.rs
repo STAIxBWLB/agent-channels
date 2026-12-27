@@ -27,6 +27,8 @@ pub(crate) struct Row {
 
 pub(crate) struct Event {
     pub hash: String,
+    /// The old form of `hash` that a failed attempt left in the retry list.
+    pub retried: Option<String>,
     pub day: String,
     pub name: String,
     pub envelope: Value,
@@ -48,6 +50,67 @@ fn canonical(s: &str) -> String {
         .nfc()
         .collect()
 }
+
+/// The ID of a message without its `sha256:` prefix. A pipe in the sender or
+/// the text would make the joined fields ambiguous, so each field then has its
+/// length before it.
+pub(crate) fn message_hash(room: &str, time: &str, sender: &str, text: &str) -> String {
+    if !piped(sender, text) {
+        return joined_hash(room, time, sender, text);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update([u8::MAX]);
+    for field in [room, time, sender, text] {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn piped(sender: &str, text: &str) -> bool {
+    sender.contains('|') || text.contains('|')
+}
+
+/// The only form before 2026-12-27.
+fn joined_hash(room: &str, time: &str, sender: &str, text: &str) -> String {
+    let key = format!("{room}|{time}|{sender}|{text}");
+    format!("{:x}", Sha256::digest(key.as_bytes()))
+}
+
+/// What the stored files tell about a message with a pipe under its old ID.
+#[derive(Default)]
+struct Former {
+    /// The old ID may stand for this message. It does not when every stored
+    /// file with that ID has another message.
+    fits: bool,
+    /// The ID of a stored file that is this very message.
+    stored: Option<String>,
+}
+
+impl Former {
+    fn new(room: &str, row: &Row, sender: &str, text: &str, files: &[Value]) -> Self {
+        // A clipped preview only starts the text that an expansion stored.
+        let clip = text.strip_suffix('…').map_or(text, str::trim_end);
+        let same = |msg: &&Value| {
+            let field = |name: &str| canonical(msg[name].as_str().unwrap_or_default());
+            let body = field("text");
+            field("sender") == sender
+                && (body == text || row.preview && !clip.is_empty() && body.starts_with(clip))
+        };
+        Self {
+            fits: files.is_empty() || files.iter().any(|msg| same(&msg)),
+            stored: files
+                .iter()
+                .filter(same)
+                .find(|msg| msg["chat"] == room && msg["sent_at"] == row.sent_at)
+                .and_then(|msg| msg["id"].as_str()?.strip_prefix("sha256:"))
+                .map(str::to_owned),
+        }
+    }
+}
+
+/// Reads the `message` of every file in the room stored under one of these IDs.
+pub(crate) type Stored<'a> = dyn Fn(&[String; 2]) -> Result<Vec<Value>> + 'a;
 
 fn clock(raw: &str) -> String {
     let label = raw.trim().replace("오전", "AM").replace("오후", "PM");
@@ -74,6 +137,7 @@ pub(crate) fn normalize(
     rows: &[Row],
     state: &mut RelayState,
     dates: Option<&BTreeMap<String, String>>,
+    stored: &Stored,
 ) -> Result<Scan> {
     let captured = timestamp(captured_at)?;
     let mark = state
@@ -121,19 +185,41 @@ pub(crate) fn normalize(
         } else {
             format!("#{n}")
         };
-        let key = format!("{room}|{time}{suffix}|{sender}|{preview}");
-        let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+        let time = format!("{time}{suffix}");
+        let hash = message_hash(room, &time, &sender, &preview);
+        let held = |lists: &BTreeMap<String, Vec<String>>, id: &str| contains(lists.get(room), id);
+        let day = sent.date_naive().to_string();
+        let [undated, dated] = [time.clone(), format!("{day}T{time}")]
+            .map(|time| joined_hash(room, &time, &sender, &preview));
+        let changed = undated != hash;
+        let retried = changed && held(&state.retry, &undated);
+        let remembered = held(&state.rings, &undated);
+        // Files are read only while the old ID can still decide something.
+        let former = if changed && !held(&state.rings, &hash) && (retried || remembered) {
+            Former::new(
+                room,
+                row,
+                &sender,
+                &preview,
+                &stored(&[undated.clone(), dated])?,
+            )
+        } else {
+            Former::default()
+        };
+        let remembered = former.fits && remembered;
         // The legacy hash has no date. Only an exact later day proves a
         // new occurrence. Estimated dates can shift between observations.
-        let day = sent.date_naive().to_string();
-        let filed = dates.and_then(|d| d.get(&hash));
+        let filed = dates.and_then(|d| {
+            d.get(&hash)
+                .or_else(|| d.get(&undated).filter(|_| remembered))
+        });
         let later = !row.sent_at_estimated
             && filed.map_or_else(
                 || mark.is_some_and(|m| sent.date_naive() > m.date_naive()),
                 |prior| &day > prior,
             );
-        let seen = contains(state.rings.get(room), &hash) && !later;
-        let retry = contains(state.retry.get(room), &hash);
+        let seen = (held(&state.rings, &hash) || remembered) && !later;
+        let retry = retried || held(&state.retry, &hash);
         let old = mark.is_some_and(|water| sent < water) && !retry && !(later && filed.is_some());
         if i < start {
             clipped |= !seen && !old;
@@ -147,10 +233,12 @@ pub(crate) fn normalize(
         if seen {
             continue;
         }
+        // A file that already has this message keeps its ID.
+        let id = former.stored.as_ref().unwrap_or(&hash);
         let whole = row.expanded.as_deref().filter(|s| !s.trim().is_empty());
         let mut envelope = json!({
             "schema":"kakao-msg/v1","provider":"kakao","kind":"message",
-            "message":{"id":format!("sha256:{hash}"),"chat":room,"room_slug":slug,
+            "message":{"id":format!("sha256:{id}"),"chat":room,"room_slug":slug,
                 "sender":row.sender,"is_me":sender == "(me)","text":whole.unwrap_or(&row.text),
                 "sent_at":row.sent_at,"sent_at_estimated":row.sent_at_estimated,
                 "captured_at":captured_at,"engine":"maru-kakao-driver","attachments":[]}
@@ -174,7 +262,8 @@ pub(crate) fn normalize(
         let batch = if old { &mut suppressed } else { &mut events };
         batch.push(Event {
             day,
-            name: format!("{}-{}.json", sent.format("%H%M%S"), &hash[..8]),
+            name: format!("{}-{}.json", sent.format("%H%M%S"), &id[..8]),
+            retried: retried.then_some(undated),
             hash,
             envelope,
             sent_at: row.sent_at.clone(),
@@ -214,7 +303,11 @@ pub(crate) fn record(
                 .insert(room.to_owned(), event.sent_at.clone());
         }
         if let Some(failed) = state.retry.get_mut(room) {
-            failed.retain(|h| h != &event.hash);
+            failed.retain(|h| h != &event.hash && Some(h) != event.retried.as_ref());
+        }
+        // The rollback check looks for a finished retry in the history.
+        if let Some(hash) = &event.retried {
+            remember(&mut state.rings, room, hash.clone());
         }
         &mut state.rings
     } else {
@@ -248,8 +341,165 @@ mod tests {
     }
 
     fn read(rows: &[Row], state: &RelayState) -> (Vec<Event>, bool) {
-        let scan = normalize(ROOM, "alpha", NOW, rows, &mut state.clone(), None).unwrap();
+        read_with(rows, state, &[])
+    }
+
+    fn read_with(rows: &[Row], state: &RelayState, files: &[Value]) -> (Vec<Event>, bool) {
+        let stored = |ids: &[String; 2]| {
+            let known = |msg: &&Value| ids.iter().any(|id| msg["id"] == format!("sha256:{id}"));
+            Ok(files.iter().filter(known).cloned().collect())
+        };
+        let state = &mut state.clone();
+        let scan = normalize(ROOM, "alpha", NOW, rows, state, None, &stored).unwrap();
         (scan.events, scan.gap)
+    }
+
+    fn none(_: &[String; 2]) -> Result<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
+    // Computed outside Rust for `ROOM`, the clock of `row` and `left|right`:
+    // the current ID, that of a second bubble, and the old ID without and with
+    // a date. The last ID is the current one of the twin, `fixture-source|left`
+    // with `right`, which has the same old IDs.
+    const PIPED: &str = "a505aa67c793094d0940a1a2264701c19ddba10046ed47f6e8764b5c6481e133";
+    const SECOND: &str = "7c0a2bb0a3dc3275194397cd25db6734da4d5e1625eeeb5e421754344d74a75c";
+    const OLD: &str = "83a098b3365cc9bb0c2a5e0b8a2da00ad8d326c3d8fa88c99c4c3134cc37821c";
+    const DATED: &str = "87093e82ff8d4d8b188c9588c85f5b66c2892bf182e06d673b58422f5313d3ef";
+    const TWIN: &str = "89ef2fa7aa2018c4fddfe285337f973d2f27650778e6e237ccca5236325f2ff9";
+
+    fn piped_rows() -> [Row; 2] {
+        let mut mine = row();
+        mine.text = "left|right".into();
+        let mut twin = row();
+        twin.sender = "fixture-source|left".into();
+        twin.text = "right".into();
+        [mine, twin]
+    }
+
+    fn file(id: &str, row: &Row) -> Value {
+        json!({"id":format!("sha256:{id}"),"chat":ROOM,"sender":row.sender,"text":row.text,
+            "sent_at":row.sent_at})
+    }
+
+    #[test]
+    fn a_pipe_in_the_sender_or_the_text_never_joins_two_messages() {
+        let hash = |sender, text| message_hash("Orchard", "2026-09-11T09:25", sender, text);
+        for (sender, text, expected) in [
+            (
+                "A|B",
+                "C",
+                "984299ecfd61fdda3834b7972e1dd5f51f1c262767637f9f182cf9042b45e752",
+            ),
+            (
+                "A",
+                "B|C",
+                "3076f4b709a47904dbae9c05936bba68df68693f3ed181f7c14eb491cecc5e25",
+            ),
+            (
+                "A",
+                "B",
+                "45c5fc18b1dc09296562f226b9ca745cd1968b135d1f79e00b42c79f4f72df91",
+            ),
+        ] {
+            assert_eq!(hash(sender, text), expected);
+        }
+        // A pipe in the room name alone keeps the ID.
+        assert_eq!(
+            message_hash("Fixture|A", "11:40", "fixture-source", "body"),
+            "86786dce6a585fed186c1576308e45c886f5b38b3ad9d450f7cc977f14634d2b"
+        );
+        let [mine, twin] = piped_rows();
+        let (events, gap) = read(&[mine.clone(), twin, mine], &RelayState::default());
+        let ids: Vec<_> = events.iter().map(|e| e.hash.as_str()).collect();
+        assert_eq!((ids, gap), (vec![PIPED, TWIN, SECOND], false));
+        assert_eq!(events[0].name, "114000-a505aa67.json");
+        assert_eq!(
+            events[0].envelope["message"]["id"],
+            format!("sha256:{PIPED}")
+        );
+    }
+
+    #[test]
+    fn a_remembered_old_id_hides_only_the_message_it_was_given_to() {
+        let [mine, twin] = piped_rows();
+        let mut state = RelayState::default();
+        state
+            .rings
+            .insert(ROOM.into(), vec![DATED.into(), OLD.into()]);
+        state.high_water.insert(ROOM.into(), row().sent_at);
+        let count = |row: &Row, files: &[Value]| {
+            let (events, _) = read_with(std::slice::from_ref(row), &state, files);
+            assert!(events.iter().all(|e| e.hash != OLD && e.retried.is_none()));
+            events.len()
+        };
+        // Without a file, the remembered ID still counts for both.
+        assert_eq!((count(&mine, &[]), count(&twin, &[])), (0, 0));
+        for id in [OLD, DATED] {
+            let files = [file(id, &mine)];
+            assert_eq!((count(&mine, &files), count(&twin, &files)), (0, 1));
+            let both = [file(id, &twin), file(id, &mine)];
+            assert_eq!((count(&mine, &both), count(&twin, &both)), (0, 0));
+        }
+        let mut shifted = mine.clone();
+        shifted.sent_at_estimated = true;
+        shifted.sent_at = NOW.into();
+        shifted.time_raw = Some("11:40".into());
+        assert_eq!(count(&shifted, &[file(OLD, &mine)]), 0);
+        assert_eq!(count(&shifted, &[file(OLD, &twin)]), 1);
+        // An exact later day is a new message, whatever the old ID says.
+        state
+            .high_water
+            .insert(ROOM.into(), "2026-01-09T11:40:00+09:00".into());
+        let mut before = mine.clone();
+        before.sent_at = "2026-01-09T11:40:00+09:00".into();
+        let (events, _) = read_with(std::slice::from_ref(&mine), &state, &[file(OLD, &before)]);
+        assert_eq!(
+            events[0].envelope["message"]["id"],
+            format!("sha256:{PIPED}")
+        );
+    }
+
+    #[test]
+    fn a_clipped_preview_fits_the_whole_text_in_its_file() {
+        let [mut clipped, _] = piped_rows();
+        clipped.text = "left|ri…".into();
+        let mut whole = clipped.clone();
+        whole.text = "left|right and more".into();
+        let id = joined_hash(ROOM, "11:40", &clipped.sender, &clipped.text);
+        let mut state = RelayState::default();
+        state.rings.insert(ROOM.into(), vec![id.clone()]);
+        let files = [file(&id, &whole)];
+        for (preview, expected) in [(true, 0), (false, 1)] {
+            clipped.preview = preview;
+            let (events, _) = read_with(std::slice::from_ref(&clipped), &state, &files);
+            assert_eq!(events.len(), expected);
+        }
+    }
+
+    #[test]
+    fn a_retry_under_the_old_id_is_recorded_once_below_the_watermark() {
+        let [mine, twin] = piped_rows();
+        let mut state = RelayState::default();
+        state.retry.insert(ROOM.into(), vec![OLD.into()]);
+        state.high_water.insert(ROOM.into(), NOW.into());
+        let rows = std::slice::from_ref(&mine);
+        for (files, id) in [
+            (vec![], PIPED),
+            (vec![file(OLD, &twin)], PIPED),
+            // It was stored, but the success was never recorded.
+            (vec![file(OLD, &mine)], OLD),
+        ] {
+            let mut state = state.clone();
+            let (events, _) = read_with(rows, &state, &files);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].name, format!("114000-{}.json", &id[..8]));
+            assert_eq!(events[0].envelope["message"]["id"], format!("sha256:{id}"));
+            record(&mut state, ROOM, &events[0], true).unwrap();
+            assert!(state.retry[ROOM].is_empty());
+            assert_eq!(state.rings[ROOM], [PIPED, OLD]);
+            assert!(read_with(rows, &state, &files).0.is_empty());
+        }
     }
 
     #[test]
@@ -282,10 +532,19 @@ mod tests {
     /// and the current one with it. The older one alone must carry a cutover.
     #[test]
     fn incumbent_history_with_dated_ids_neither_repeats_nor_hides_a_message() {
-        let id = |time: &str, text: &str| {
-            let key = format!("{ROOM}|{time}|fixture-source|{text}");
-            format!("{:x}", Sha256::digest(key.as_bytes()))
-        };
+        let old: fn(&str, &str, &str, &str) -> String = joined_hash;
+        for (hash, same) in [
+            (old, "same"),
+            (old, "same|pipe"),
+            (message_hash, "same|pipe"),
+        ] {
+            check_incumbent_history(hash, same);
+        }
+    }
+
+    fn check_incumbent_history(hash: fn(&str, &str, &str, &str) -> String, same: &str) {
+        let id = |time: &str, text: &str| hash(ROOM, time, "fixture-source", text);
+        let new = |time: &str| message_hash(ROOM, time, "fixture-source", same);
         let at = |day: &str, time: &str, text: &str| {
             let mut bubble = row();
             bubble.sent_at = format!("{day}T{time}:00+09:00");
@@ -297,10 +556,10 @@ mod tests {
         state.rings.insert(
             ROOM.into(),
             vec![
-                id("2026-01-09T11:40#2", "same"),
-                id("11:40#2", "same"),
-                id("2026-01-09T11:40", "same"),
-                id("11:40", "same"),
+                id("2026-01-09T11:40#2", same),
+                id("11:40#2", same),
+                id("2026-01-09T11:40", same),
+                id("11:40", same),
                 id("2026-01-09T09:00", "early"),
                 id("09:00", "early"),
             ],
@@ -310,21 +569,21 @@ mod tests {
             .insert(ROOM.into(), "2026-01-09T11:40:00+09:00".into());
         let filed = [
             at("2026-01-09", "09:00", "early"),
-            at("2026-01-09", "11:40", "same"),
-            at("2026-01-09", "11:40", "same"),
+            at("2026-01-09", "11:40", same),
+            at("2026-01-09", "11:40", same),
         ];
         assert!(read(&filed, &state).0.is_empty());
         let mut next = filed.to_vec();
-        next.push(at("2026-01-09", "11:40", "same"));
-        next.push(at("2026-01-10", "11:40", "same"));
+        next.push(at("2026-01-09", "11:40", same));
+        next.push(at("2026-01-10", "11:40", same));
         let (events, gap) = read(&next, &state);
         assert!(!gap);
         let filed: Vec<_> = events.iter().map(|e| (e.day.as_str(), &e.hash)).collect();
         assert_eq!(
             filed,
             [
-                ("2026-01-09", &id("11:40#3", "same")),
-                ("2026-01-10", &id("11:40", "same")),
+                ("2026-01-09", &new("11:40#3")),
+                ("2026-01-10", &new("11:40")),
             ]
         );
     }
@@ -448,13 +707,22 @@ mod tests {
         };
         let Scan {
             events, suppressed, ..
-        } = normalize(ROOM, "alpha", NOW, &[old.clone(), oldest], &mut state, None).unwrap();
+        } = normalize(
+            ROOM,
+            "alpha",
+            NOW,
+            &[old.clone(), oldest],
+            &mut state,
+            None,
+            &none,
+        )
+        .unwrap();
         assert!(events.is_empty());
         assert_eq!(suppressed.len(), 1);
         assert_eq!(state.rings[ROOM].len(), HISTORY);
         assert_eq!(state.rings[ROOM][0], initial[0].hash);
         let Scan { events: other, .. } =
-            normalize("Fixture B", "beta", NOW, &[old], &mut state, None).unwrap();
+            normalize("Fixture B", "beta", NOW, &[old], &mut state, None, &none).unwrap();
         assert_eq!(other.len(), 1);
         assert_ne!(other[0].hash, initial[0].hash);
     }
@@ -477,21 +745,13 @@ mod tests {
     }
 
     #[test]
-    fn refuse_future_dates_and_ambiguous_id_inputs() {
+    fn refuse_future_dates() {
         let mut state = RelayState::default();
         let mut bad = row();
         bad.sent_at = "2026-01-10T11:45:03+09:00".into();
         assert!(matches!(
-            normalize(ROOM, "alpha", NOW, &[bad], &mut state, None),
+            normalize(ROOM, "alpha", NOW, &[bad], &mut state, None, &none),
             Err(Error::Invalid)
-        ));
-        let mut a = row();
-        let mut b = row();
-        a.sender.push_str("|detail");
-        b.text = format!("detail|{}", b.text);
-        assert!(matches!(
-            normalize(ROOM, "alpha", NOW, &[a, b], &mut state, None),
-            Err(Error::Conflict)
         ));
     }
 }
