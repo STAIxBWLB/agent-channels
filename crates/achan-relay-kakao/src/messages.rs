@@ -25,7 +25,7 @@ pub(crate) struct Row {
     pub file_name: Option<String>,
 }
 
-pub(crate) struct Event {
+pub struct Event {
     pub hash: String,
     /// The old form of `hash` that a failed attempt left in the retry list.
     pub retried: Option<String>,
@@ -130,21 +130,24 @@ impl Former {
 }
 
 /// Reads the `message` of every file in the room stored under one of these IDs.
-pub(crate) type Stored<'a> = dyn Fn(&[String; 2]) -> Result<Vec<Value>> + 'a;
+pub type Stored<'a> = dyn Fn(&[String; 2]) -> Result<Vec<Value>> + 'a;
 
-fn clock(raw: &str) -> String {
+pub(crate) fn parse_clock(raw: &str) -> Option<NaiveTime> {
     let label = raw.trim().replace("오전", "AM").replace("오후", "PM");
     ["%H:%M", "%p %I:%M", "%I:%M %p"]
         .iter()
         .find_map(|fmt| NaiveTime::parse_from_str(&label, fmt).ok())
-        .map_or_else(|| raw.trim().to_owned(), |t| t.format("%H:%M").to_string())
+}
+
+fn clock(raw: &str) -> String {
+    parse_clock(raw).map_or_else(|| raw.trim().to_owned(), |t| t.format("%H:%M").to_string())
 }
 
 fn contains(list: Option<&Vec<String>>, hash: &str) -> bool {
     list.is_some_and(|hashes| hashes.iter().any(|h| h == hash))
 }
 
-pub(crate) struct Scan {
+pub struct Scan {
     pub events: Vec<Event>,
     pub suppressed: Vec<Event>,
     pub gap: bool,

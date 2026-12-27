@@ -1,0 +1,347 @@
+//! Offline conversion of a synthetic Accessibility transcript. The observation
+//! and the expected target are independent of the dump. No helper I/O here.
+use crate::{
+    Error, Observation, RelayState, Result, Target,
+    cycle::time,
+    driver::MAX_AGE_MS,
+    messages::{self, Row, parse_clock},
+};
+use chrono::{DateTime, NaiveDate, NaiveTime};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+pub use crate::messages::{Event, Scan, Stored};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Dump {
+    chat: String,
+    window_id: u64,
+    scan_id: u64,
+    fetched_at: String,
+    ready: bool,
+    transcript: Frame,
+    rows: Vec<Line>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Line {
+    index: usize,
+    frame: Option<Frame>,
+    items: Vec<Item>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Item {
+    role: String,
+    value: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
+    help: Option<String>,
+    frame: Option<Frame>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Frame {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl Frame {
+    fn valid(self) -> bool {
+        self.w > 0. && self.h > 0. && (self.x + self.w).is_finite() && (self.y + self.h).is_finite()
+    }
+}
+
+impl Item {
+    fn text(&self) -> &str {
+        [&self.value, &self.title, &self.description]
+            .into_iter()
+            .flatten()
+            .find(|s| !s.trim().is_empty())
+            .map_or("", String::as_str)
+    }
+
+    fn below(&self, area: Frame) -> bool {
+        self.role == "AXButton"
+            && self.text().is_empty()
+            && self.frame.is_some_and(|b| {
+                (30.0..=40.0).contains(&b.h)
+                    && (b.y - area.y - area.h).abs() <= 2.
+                    && b.x <= area.x
+                    && b.x + b.w >= area.x + area.w
+            })
+    }
+}
+
+struct Bubble<'a> {
+    author: Option<&'a str>,
+    own: Option<bool>,
+    body: &'a str,
+    file: bool,
+    preview: bool,
+    clock: Option<(&'a str, NaiveTime)>,
+    day: Option<NaiveDate>,
+}
+
+fn label(text: &str) -> &str {
+    let text = text.trim();
+    if let Some((count, rest)) = text.split_once('\n')
+        && count.parse::<u32>().is_ok()
+        && parse_clock(rest).is_some()
+    {
+        return rest.trim();
+    }
+    text
+}
+
+fn date(text: &str) -> Option<NaiveDate> {
+    ["%Y-%m-%d", "%Y. %m. %d.", "%Y/%m/%d", "%m/%d/%y"]
+        .iter()
+        .find_map(|fmt| NaiveDate::parse_from_str(text.trim(), fmt).ok())
+}
+
+impl Line {
+    fn bubble(&self, transcript: Frame) -> Result<Bubble<'_>> {
+        let mut body = None;
+        let mut labels = Vec::new();
+        let mut clock = None;
+        let mut stamp = None;
+        let mut day = None;
+        let mut file = false;
+        for item in &self.items {
+            if item.frame.is_some_and(|f| !f.valid()) {
+                return Err(Error::StaleDump);
+            }
+            let text = label(item.text());
+            match item.role.as_str() {
+                "AXTextArea" if !text.is_empty() && body.is_none() => body = Some(item),
+                "AXStaticText" if !text.is_empty() => {
+                    if let Some(t) = parse_clock(text) {
+                        if clock.replace((text, t)).is_some() {
+                            return Err(Error::StaleDump);
+                        }
+                        stamp = item.frame;
+                        day = item
+                            .help
+                            .as_deref()
+                            .map(|s| date(s).ok_or(Error::StaleDump))
+                            .transpose()?;
+                    } else if text.parse::<u32>().is_err()
+                        && !matches!(text, "Edited" | "수정됨")
+                        && !["Size:", "Expiry :", "크기:", "유효기간:"]
+                            .iter()
+                            .any(|p| text.starts_with(p))
+                    {
+                        labels.push(item);
+                    }
+                }
+                "AXButton" => {
+                    file |= matches!(text, "Save" | "Save As" | "저장" | "다른 이름으로 저장")
+                }
+                "AXImage" | "AXLink" => {}
+                _ => return Err(Error::StaleDump),
+            }
+        }
+        // File bubbles have a filename label in place of the text area.
+        // Unsupported or half-drawn rows invalidate the entire transcript.
+        let item = match (file, body) {
+            (true, None) => labels.pop(),
+            (false, Some(area)) => Some(area),
+            _ => None,
+        }
+        .ok_or(Error::StaleDump)?;
+        if labels.len() > 1 {
+            return Err(Error::StaleDump);
+        }
+        // A solitary sender label in a partly drawn file row is not a
+        // filename. Wait for an identifiable name rather than inventing one.
+        if file
+            && !item.text().rsplit_once('.').is_some_and(|(stem, ext)| {
+                !stem.is_empty() && !ext.is_empty() && !ext.contains(char::is_whitespace)
+            })
+        {
+            return Err(Error::StaleDump);
+        }
+        let author = labels.first().map(|v| v.text().trim());
+        let own = item.frame.and_then(|area| {
+            if let Some(t) = stamp {
+                if t.x + t.w <= area.x {
+                    return Some(true);
+                }
+                if t.x >= area.x + area.w {
+                    return Some(false);
+                }
+            }
+            let center = (area.x + area.w / 2. - transcript.x) / transcript.w;
+            if center <= 0.56 {
+                Some(false)
+            } else if center >= 0.62 {
+                Some(true)
+            } else {
+                None
+            }
+        });
+        let preview = !file
+            && item.text().ends_with('…')
+            && item.frame.is_some_and(|area| {
+                self.items
+                    .iter()
+                    .filter(|button| button.below(area))
+                    .count()
+                    == 1
+            });
+        Ok(Bubble {
+            author,
+            own,
+            body: item.text(),
+            file,
+            preview,
+            clock,
+            day,
+        })
+    }
+}
+
+impl Dump {
+    fn rows(&self, captured: &str) -> Result<Vec<Row>> {
+        let at = crate::bus::timestamp(captured)?;
+        let framed = self.rows.first().is_some_and(|r| r.frame.is_some());
+        if !self.ready || !self.transcript.valid() || framed && self.rows.len() < 2 {
+            return Err(Error::StaleDump);
+        }
+        let mut bubbles = Vec::new();
+        for (i, line) in self.rows.iter().enumerate() {
+            if line.frame.is_some() != framed
+                || line.frame.is_some_and(|f| !f.valid())
+                || i > 0 && self.rows[i - 1].index >= line.index
+                || line.items.len() > 64
+            {
+                return Err(Error::StaleDump);
+            }
+            if i + 1 == self.rows.len() && line.items.is_empty() {
+                break;
+            }
+            bubbles.push(line.bubble(self.transcript)?);
+        }
+        if bubbles.is_empty() || bubbles.len() > messages::WINDOW {
+            return Err(Error::StaleDump);
+        }
+        // The clock label can be on the last bubble of a run. Do not carry
+        // it across a side change or a new sender.
+        for i in (1..bubbles.len()).rev() {
+            let (above, below) = bubbles.split_at_mut(i);
+            let (prev, next) = (&mut above[i - 1], &below[0]);
+            if prev.clock.is_none()
+                && prev.own.is_some()
+                && prev.own == next.own
+                && next.author.is_none()
+            {
+                prev.clock = next.clock;
+                prev.day = next.day;
+            }
+        }
+        // Work backwards from the capture so a run straddling midnight
+        // stays ordered. A tooltip supplies an exact day.
+        let mut until = at.naive_local();
+        let mut times = Vec::with_capacity(bubbles.len());
+        for b in bubbles.iter().rev() {
+            let (_, clock) = b.clock.ok_or(Error::StaleDump)?;
+            let mut day = b.day.unwrap_or(until.date());
+            if b.day.is_none() && clock > until.time() {
+                day = day.pred_opt().ok_or(Error::Clock)?;
+            }
+            if day.and_time(clock) > until {
+                return Err(Error::StaleDump);
+            }
+            until = day.and_time(clock);
+            times.push((day, clock));
+        }
+        let mut rows = Vec::new();
+        let mut anchor = None;
+        for (b, (day, clock)) in bubbles.into_iter().zip(times.into_iter().rev()) {
+            let (raw, _) = b.clock.ok_or(Error::StaleDump)?;
+            let sender = b.author.unwrap_or_else(|| match b.own {
+                Some(true) => "(me)",
+                Some(false) => anchor
+                    .filter(|(_, d, t)| *d == day && *t <= clock)
+                    .map_or("(unknown)", |(name, _, _)| name),
+                None => "(unknown)",
+            });
+            anchor = (b.own == Some(false)).then_some((sender, day, clock));
+            rows.push(Row {
+                sender: sender.into(),
+                text: b.body.into(),
+                sent_at: format!("{day}T{clock}+09:00"),
+                sent_at_estimated: b.day.is_none(),
+                time_raw: Some(raw.into()),
+                preview: b.preview,
+                expanded: None,
+                file_name: b.file.then(|| b.body.to_owned()),
+            });
+        }
+        Ok(rows)
+    }
+}
+
+/// Convert a bounded synthetic read against an independently checked selection.
+/// The caller supplies a working copy of the room's history for the cycle.
+pub fn scan(
+    target: &Target,
+    observation: &Observation,
+    slug: &str,
+    bytes: &[u8],
+    state: &mut RelayState,
+    dates: Option<&BTreeMap<String, String>>,
+    stored: &Stored,
+) -> Result<Scan> {
+    observation.verify_at(target, target.now_ms)?;
+    if !crate::bus::valid_slug(slug) {
+        return Err(Error::Registry);
+    }
+    if bytes.len() > 1024 * 1024 || !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(Error::Invalid);
+    }
+    let dump: Dump = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+    if dump.chat != target.title
+        || dump.window_id != target.window_id
+        || dump.scan_id != target.scan_id
+    {
+        return Err(Error::Selection);
+    }
+    let ms = DateTime::parse_from_rfc3339(&dump.fetched_at)
+        .map_err(|_| Error::Clock)?
+        .timestamp_millis()
+        .try_into()
+        .map_err(|_| Error::Clock)?;
+    if target.now_ms.checked_sub(ms).ok_or(Error::Clock)? > MAX_AGE_MS {
+        return Err(Error::Expired);
+    }
+    let captured = time(ms)?;
+    let rows = dump.rows(&captured)?;
+    let prior = state.high_water.contains_key(&dump.chat)
+        || state
+            .rings
+            .get(&dump.chat)
+            .is_some_and(|ring| !ring.is_empty());
+    let mut scan = messages::normalize(&dump.chat, slug, &captured, &rows, state, dates, stored)?;
+    // With at most WINDOW rows only a remembered ID can disappear from
+    // both lists. Older, unseen rows below the watermark are not overlap.
+    scan.gap |= prior && rows.len() == scan.events.len() + scan.suppressed.len();
+    for event in scan.events.iter_mut().chain(&mut scan.suppressed) {
+        let msg = &mut event.envelope["message"];
+        if msg["text_truncated"] == true {
+            msg["expanded"] = false.into();
+        }
+    }
+    Ok(scan)
+}
+
+#[cfg(test)]
+#[path = "../tests/dump.rs"]
+mod tests;

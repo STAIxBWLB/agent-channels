@@ -1508,7 +1508,10 @@ fn no_command_replays_into_a_live_root_or_reads_live_in_a_fixture() {
         fs::write(root.join(INPUT), settings).unwrap();
         let before = files(&root);
         for action in [Doctor, Status, Once, Run, Pause, Resume, Panel(0)] {
-            assert_eq!(run(&root, action).err(), Some(Error::Marker));
+            let error = run(&root, action).unwrap_err();
+            assert_eq!(error, Error::LiveRoot);
+            assert_eq!(error.code(), "marker");
+            assert!(error.advice().contains("live relay root"));
         }
         assert!(files(&root) == before);
         // The old relay's mark still keeps every session out.

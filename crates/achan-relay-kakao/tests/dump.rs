@@ -1,0 +1,233 @@
+//! Synthetic AX inputs. The comparison message and v1 selection are pre-existing
+//! replay fixtures, independent of this converter.
+use super::*;
+use crate::{Driver, FakeDriver};
+use serde_json::{Value, json};
+
+const ROOM: &str = "Fixture A";
+
+fn sample() -> Value {
+    let frame = json!({"x":0,"y":0,"w":400,"h":60});
+    json!({
+        "chat": ROOM, "window_id":7, "scan_id":1, "ready":true,
+        "fetched_at":"2026-01-10T02:45:01.000Z", "transcript":frame,
+        "rows":[
+            {"index":10,"frame":frame,"items":[
+                {"role":"AXStaticText","value":"fixture-source"},
+                {"role":"AXTextArea","value":"SYNTHETIC_BODY","frame":{"x":5,"y":15,"w":170,"h":30}},
+                {"role":"AXStaticText","value":"2\n오전 11:40","help":"2026. 1. 10."}
+            ]},
+            {"index":11,"frame":frame,"items":[]}
+        ]
+    })
+}
+
+fn read(input: &Value, state: &mut RelayState, matches: usize) -> Result<Scan> {
+    let runtime: Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/relay/runtime.json")).unwrap();
+    let mut frame = runtime["ticks"][0]["scans"][0]["observation"].clone();
+    frame["matches"] = json!(matches);
+    let target = Target {
+        title: ROOM.into(),
+        id: "fixture-alpha".into(),
+        window_id: 7,
+        scan_id: 1,
+        now_ms: 1_768_013_101_000,
+    };
+    let mut driver = FakeDriver::from_json(&serde_json::to_vec(&frame).unwrap())?;
+    let obs = driver.observe(&target)?;
+    scan(
+        &target,
+        &obs,
+        "alpha",
+        &serde_json::to_vec(input).unwrap(),
+        state,
+        None,
+        &|_| Ok(Vec::new()),
+    )
+}
+
+fn first(input: &Value) -> Value {
+    let result = read(input, &mut RelayState::default(), 1).unwrap();
+    assert!(!result.gap);
+    result.events[0].envelope["message"].clone()
+}
+
+#[test]
+fn dump_preserves_the_replay_message_and_never_captures_a_file() {
+    let mut expected: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/io/kakao/bus/messages/alpha/2026-01-10/114000-2a53a97b.json"
+    ))
+    .unwrap();
+    expected["message"]["attachments"] = json!([]);
+    assert_eq!(first(&sample()), expected["message"]);
+
+    let mut input = sample();
+    input["rows"][0]["items"] = json!([
+        {"role":"AXStaticText","value":"fixture-source"},
+        {"role":"AXStaticText","value":"sample.txt"},
+        {"role":"AXStaticText","value":"Size: 12 KB"},
+        {"role":"AXButton","title":"저장"},
+        {"role":"AXStaticText","value":"11:40 AM"}
+    ]);
+    let message = first(&input);
+    assert_eq!(
+        message["attachments"],
+        json!([{"type":"file","name":"sample.txt","path":null}])
+    );
+    assert_eq!(message["text"], "sample.txt");
+    assert_eq!(message["sender"], "fixture-source");
+    assert_eq!(message["sent_at_estimated"], true);
+    let mut partial = input.clone();
+    partial["rows"][0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .remove(1);
+    assert_eq!(
+        read(&partial, &mut RelayState::default(), 1).err(),
+        Some(Error::StaleDump)
+    );
+    input["rows"][0]["items"][1]["value"] = json!("../sample.txt");
+    assert_eq!(
+        read(&input, &mut RelayState::default(), 1).err(),
+        Some(Error::Invalid)
+    );
+}
+
+#[test]
+fn dump_marks_only_a_preview_with_its_button_and_keeps_the_visible_text() {
+    let mut input = sample();
+    input["rows"][0]["items"][1]["value"] = json!("visible…");
+    assert!(first(&input).get("text_truncated").is_none());
+    input["rows"][0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"AXButton","frame":{"x":5,"y":45,"w":170,"h":36}}));
+    let message = first(&input);
+    assert_eq!(message["text_truncated"], true);
+    assert_eq!(message["expanded"], false);
+    assert_eq!(message["text"], "visible…");
+}
+
+#[test]
+fn dump_keeps_a_shared_clock_with_its_sender_and_resets_on_an_own_row() {
+    let mut input = sample();
+    let items = input["rows"][0]["items"].as_array_mut().unwrap();
+    let clock = items.pop().unwrap();
+    let area = items[1].clone();
+    let next =
+        |i, items: Value| json!({"index":i,"frame":{"x":0,"y":60,"w":400,"h":60},"items":items});
+    let lines = input["rows"].as_array_mut().unwrap();
+    lines.pop();
+    lines.push(next(11, json!([area, clock])));
+    lines.push(next(
+        12,
+        json!([{"role":"AXTextArea","value":"right",
+        "frame":{"x":300,"y":0,"w":70,"h":30}},{"role":"AXStaticText","value":"11:41"}]),
+    ));
+    lines.push(next(
+        13,
+        json!([area, {"role":"AXStaticText","value":"11:42"}]),
+    ));
+    let scan = read(&input, &mut RelayState::default(), 1).unwrap();
+    let messages: Vec<_> = scan.events.iter().map(|e| &e.envelope["message"]).collect();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0]["sent_at"], messages[1]["sent_at"]);
+    assert_eq!(messages[1]["sender"], "fixture-source");
+    assert_ne!(messages[0]["id"], messages[1]["id"]);
+    assert_eq!(messages[2]["is_me"], true);
+    assert_eq!(messages[3]["sender"], "(unknown)");
+}
+
+#[test]
+fn dump_never_converts_a_stale_or_wrong_read_into_an_empty_success() {
+    let mut state = RelayState::default();
+    assert!(read(&sample(), &mut state, 2).is_err());
+    for (pointer, value, reason) in [
+        ("/ready", json!(false), Error::StaleDump),
+        ("/rows", json!([]), Error::StaleDump),
+        ("/rows/0/items", json!([]), Error::StaleDump),
+        ("/rows/0/items/0/role", json!(""), Error::StaleDump),
+        ("/rows/0/items/1/value", json!(""), Error::StaleDump),
+        ("/rows/1/frame", Value::Null, Error::StaleDump),
+        ("/rows/1/index", json!(10), Error::StaleDump),
+        (
+            "/rows/1/items",
+            json!([{"role":"AXImage"}]),
+            Error::StaleDump,
+        ),
+        ("/chat", json!("Fixture B"), Error::Selection),
+        ("/window_id", json!(8), Error::Selection),
+        ("/scan_id", json!(2), Error::Selection),
+        (
+            "/fetched_at",
+            json!("2026-01-10T11:44:55+09:00"),
+            Error::Expired,
+        ),
+        (
+            "/fetched_at",
+            json!("2026-01-10T11:45:02+09:00"),
+            Error::Clock,
+        ),
+    ] {
+        let mut data = sample();
+        *data.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(read(&data, &mut state, 1).err(), Some(reason), "{pointer}");
+    }
+    let mut data = sample();
+    data["rows"].as_array_mut().unwrap().pop();
+    assert_eq!(read(&data, &mut state, 1).err(), Some(Error::StaleDump));
+    data["send"] = json!(true);
+    assert_eq!(read(&data, &mut state, 1).err(), Some(Error::Invalid));
+    assert!(state.rings.is_empty() && state.high_water.is_empty());
+}
+
+#[test]
+fn dump_requires_real_overlap_even_inside_the_replay_window() {
+    let mut state = RelayState::default();
+    let initial = read(&sample(), &mut state, 1).unwrap();
+    messages::record(&mut state, ROOM, &initial.events[0], true).unwrap();
+    let mut input = sample();
+    let mut lines = Vec::new();
+    for n in 0..60 {
+        let mut line = input["rows"][0].clone();
+        line["index"] = json!(n);
+        line["items"][1]["value"] = json!(format!("next-{n}"));
+        lines.push(line);
+    }
+    input["rows"] = json!(lines);
+    let next = read(&input, &mut state, 1).unwrap();
+    assert!(next.gap);
+    assert_eq!(next.events.len(), 60);
+    input["rows"][0]["items"][1]["value"] = json!("SYNTHETIC_BODY");
+    let overlapping = read(&input, &mut state, 1).unwrap();
+    assert!(!overlapping.gap);
+    assert_eq!(overlapping.events.len(), 59);
+    input["rows"][0]["items"][2]["value"] = json!("11:38");
+    let old = read(&input, &mut state, 1).unwrap();
+    assert!(old.gap);
+    assert_eq!(old.suppressed.len(), 1);
+}
+
+#[test]
+fn dump_dates_a_run_backwards_across_midnight_without_changing_the_clock_label() {
+    let mut input = sample();
+    let mut second = input["rows"][0].clone();
+    second["index"] = json!(11);
+    second["items"][2] = json!({"role":"AXStaticText","value":"오전 12:01"});
+    input["rows"][1] = second;
+    input["rows"][0]["items"][2] = json!({"role":"AXStaticText","value":"11:58 PM"});
+    let scan = read(&input, &mut RelayState::default(), 1).unwrap();
+    assert_eq!(scan.events[0].sent_at, "2026-01-09T23:58:00+09:00");
+    assert_eq!(scan.events[1].sent_at, "2026-01-10T00:01:00+09:00");
+    assert!(
+        scan.events
+            .iter()
+            .all(|e| e.envelope["message"]["sent_at_estimated"] == true)
+    );
+    input["rows"][0]["items"][2]["help"] = json!("2026-01-10");
+    assert_eq!(
+        read(&input, &mut RelayState::default(), 1).err(),
+        Some(Error::StaleDump)
+    );
+}

@@ -394,6 +394,27 @@ compatibility and these names.
 Unknown top-level and room fields are kept. An unknown field inside claims, counts,
 dedupe or file evidence is refused, because it could change their meaning.
 
+## Offline transcript checks
+
+The optional `live` library feature exposes a converter for synthetic Accessibility
+dumps. It has no command or helper process. The expected room, window, scan and
+time are checked independently of the dump. This fixture format does not settle
+the helper wire protocol or verify a device.
+
+The tests in `crates/achan-relay-kakao/tests/dump.rs` use text bubbles and
+named file rows with a Save control. A long preview keeps its visible text,
+`text_truncated: true` and `expanded: false`. A file keeps its name and a null
+path. Nothing is pressed or saved. Missing dates are estimated backwards in KST.
+Unsupported rows, including photo-only rows, incomplete file labels and groups
+without a readable clock, refuse the entire read. An empty or partially drawn
+table is never a successful empty result. The converter accepts at most 100
+messages and 1 MiB of JSON. With prior history, even a short transcript without
+a matching message ID reports a gap.
+
+The live reader still needs a signed, versioned helper, explicit per-room
+consent to opening a room, a bounded retry for stale reads and a recoverable
+publication loop. No stage of the takeover is advanced by the converter.
+
 ## Exporting the old relay's checkpoint
 
 ```sh
