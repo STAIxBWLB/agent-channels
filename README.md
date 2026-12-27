@@ -160,9 +160,42 @@ virtual environment path intact. Omit unrelated flags for a partial check.
 This separate probe runs trusted commands with a temporary home and
 bounded output. It skips the npm gws installer, checks Python package
 metadata without importing the packages and reports only version numbers
-and status. macOS denies network access through sandbox-exec. On Linux,
-run the probe in a network-disabled environment. No login or provider
-requests are needed.
+and status. macOS denies network access for child commands through
+sandbox-exec. On Linux use a network-disabled environment for offline
+checks. A service login is never required.
+
+#### Compare with the latest stable packages
+
+Add `--latest` to the exported probe for an explicit online comparison.
+
+```sh
+/usr/bin/python3 -IB ./channel-tools/scripts/check-provider-tools.py \
+  --gws "$GWS_BIN" --m365 "$M365_BIN" --node "$NODE_BIN" \
+  --python "$SKILL_PYTHON" --latest --json
+```
+
+Only this mode requests public npm latest and PyPI release metadata for
+the specified provider tools. It uses fixed package paths over HTTPS,
+without credentials, local versions or redirects. It never installs or
+updates software. Node.js, Python, Bash and SSH are runtime checks only.
+The local `status` stays separate from the registry `comparison`.
+Exit 0 requires successful probes and a `current` match for all selected
+packages. Exit 1 means a local check failed or a package needs review.
+
+| Comparison | Action |
+| --- | --- |
+| `current` | Installed and published versions match. Verify permissions separately. |
+| `update_available` | Test the new version in an isolated prefix or virtual environment before updating the managed installation. |
+| `ahead` | Check the installed build and registry. Never downgrade automatically. |
+| `unknown` | Check connectivity, metadata or missing tools. A failed check cannot establish freshness. |
+
+On 2026-12-27 the tested versions were [gws 0.22.5](https://github.com/googleworkspace/cli/releases/tag/v0.22.5),
+[m365 12.1.0](https://github.com/pnp/cli-microsoft365/releases/tag/v12.1.0),
+[Telethon 1.46.0](https://pypi.org/project/Telethon/1.46.0/) and
+[PyYAML 6.0.5](https://pypi.org/project/PyYAML/6.0.5/). Use Python 3.10+
+for that PyYAML release. The system adapter has its own Python requirement.
+See [the interface checks](tests/README.md#local-provider-tools) for
+coverage. Future registry results do not establish command compatibility.
 
 ### Prepare an outbound message
 

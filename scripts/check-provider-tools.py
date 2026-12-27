@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Probe only explicitly supplied, trusted local runtimes. No service calls."""
+"""Probe trusted local runtimes. Only --latest contacts public registries."""
 import argparse
+from contextlib import closing
+import http.client
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,9 @@ import tempfile
 import time
 
 LIMIT = 4096
+REGISTRY_LIMIT = 2 * 1024 * 1024
+PACKAGES = {"gws": "@googleworkspace/cli", "m365": "@pnp/cli-microsoft365",
+            "telethon": "telethon", "pyyaml": "pyyaml"}
 TIMEOUT = 10
 VERSION = r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}"
 # -S keeps site hooks and executable .pth files out of this check. A venv
@@ -142,13 +147,66 @@ def probe(name, path, node):
         return [row(name, "unavailable")]
 
 
+def latest_version(name):
+    """Read only the fixed public release feed. No local values leave the probe."""
+    package = PACKAGES[name]
+    npm = package.startswith("@")
+    host = "registry.npmjs.org" if npm else "pypi.org"
+    route = f"/{package}/latest" if npm else f"/pypi/{package}/json"
+    try:
+        with closing(http.client.HTTPSConnection(host, timeout=TIMEOUT)) as conn:
+            conn.request("GET", route, headers={"Accept": "application/json"})
+            response = conn.getresponse()
+            if response.status != 200:
+                return None
+            data = response.read(REGISTRY_LIMIT + 1)
+            if len(data) > REGISTRY_LIMIT or response.length not in (0, None):
+                return None
+        metadata = json.loads(data)
+        if not npm:
+            metadata = metadata["info"]
+            if metadata["yanked"] is not False:
+                return None
+        if metadata["name"].lower() != package or metadata.get("deprecated"):
+            return None
+        version = metadata["version"]
+        if re.fullmatch(VERSION, version):
+            return version
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError,
+            AttributeError, RecursionError):
+        return None
+    return None
+
+
+def compare(rows):
+    for item in rows:
+        name = item["name"]
+        if name not in PACKAGES:
+            continue
+        current = item["version"]
+        latest = latest_version(name)
+        item["latest"] = latest
+        if not latest or not current:
+            item["comparison"] = "unknown"
+        elif current == latest:
+            item["comparison"] = "current"
+        elif tuple(map(int, current.split("."))) < tuple(map(int, latest.split("."))):
+            item["comparison"] = "update_available"
+        else:
+            item["comparison"] = "ahead"
+
+
 def main():
     parser = Parser(prog="check-provider-tools.py", description=__doc__, allow_abbrev=False)
     names = ("gws", "m365", "node", "python", "bash", "ssh-keygen")
     for name in names:
         parser.add_argument("--" + name, type=Path, metavar="ABSOLUTE_PATH")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--latest", action="store_true",
+                        help="Compare specified provider packages with npm and PyPI over HTTPS.")
     args = parser.parse_args()
+    if args.latest and not (args.gws or args.m365 or args.python):
+        parser.error("Missing provider paths")
     rows = []
     for name in names:
         path = getattr(args, name.replace("-", "_"))
@@ -161,13 +219,21 @@ def main():
                   message="Checked local tools only. Account access remains unverified.",
                   next="Check separate account grants." if ok else
                        "Check trusted tool paths and missing dependencies.")
+    if args.latest:
+        compare(rows)
+        matches = ok and all(item.get("comparison", "current") == "current" for item in rows)
+        result.update(ok=matches, reason="current" if matches else "not_verified_current",
+                      message="Compared provider packages. Account access remains unverified.",
+                      next="Check separate account grants." if matches else
+                           "Review differences or unavailable metadata. Test upgrades in isolation.")
     if args.json:
         print(json.dumps(result))
     else:
         for item in rows:
-            print(item["name"], item["status"], item["version"] or "")
+            extra = ["latest", item["latest"] or "?", item["comparison"]] if "latest" in item else []
+            print(item["name"], item["status"], item["version"] or "", *extra)
         print(result["message"], result["next"])
-    return 0 if ok else 1
+    return 0 if result["ok"] else 1
 
 
 if __name__ == "__main__":

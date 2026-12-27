@@ -8,6 +8,9 @@ native folder enumeration. The personal drive is under me/drive.
 Confirmed scopes come from the catalog command map. Check inferred scopes
 locally before seeking consent. A plus requires all listed scopes.
 Stop on access denial. Do not request tenant administration or channel bodies.
+For v12 lists, `[]` is empty. Hold blank or unreadable output as unknown.
+Give `file add` an absolute folder URL. Never substitute `spo file add` or
+infer overwrite permission from CLI defaults. Stop on replacement risk.
 
 | Operation | Command or owner | Scope | Basis | Dedupe ID | Page | Stop on |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -30,7 +33,7 @@ Stop on access denial. Do not request tenant administration or channel bodies.
 | `sharepoint.search` | `search --queryText TERM --scopes driveItem --pageSize 25` | Files.Read.All | inferred | site + item | 25 | incomplete index |
 | `sharepoint.list` | `file list --webUrl SITE --folderUrl FOLDER` | Files.Read.All + Sites.Read.All | inferred | site + item | native | site required |
 | `sharepoint.metadata` | `GET sites/ID/drive/items/ITEM` | Sites.Read.All | inferred | site + item | 1 | site denied |
-| `sharepoint.download` | `spo file get --webUrl SITE --url RELATIVE` | AllSites.Read or Sites.Read.All | inferred | site + item | 1 | site denied |
+| `sharepoint.download` | `spo file get --webUrl SITE --url RELATIVE --asFile --path NEW_FILE` | AllSites.Read or Sites.Read.All | inferred | site + item | 1 | path exists or site denied |
 | `sharepoint.upload` | `file add --filePath FILE --folderUrl FOLDER` | Files.ReadWrite.All + Sites.ReadWrite.All | inferred | operation | 1 | folder denied |
 | `file.upload` | `file add --filePath FILE --folderUrl FOLDER` | Files.ReadWrite.All + Sites.ReadWrite.All | inferred | operation | 1 | target mismatch |
 | `file.share_link` | `POST me/drive/items/ID/createLink` | Files.ReadWrite | inferred | file + grant | 1 | audience mismatch |

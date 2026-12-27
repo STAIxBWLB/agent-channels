@@ -411,6 +411,9 @@ fn each_live_operation_has_one_exact_reference_and_scope_basis() {
                 .resolve(name)
                 .unwrap_or_else(|| panic!("Unknown operation {name}"));
             assert_eq!(op.name, name);
+            if name == "sharepoint.download" {
+                assert!(columns[1].contains("--asFile") && columns[1].contains("--path "));
+            }
             assert_eq!(
                 columns[1] == "`achan send --external`",
                 provider.outbound(name),

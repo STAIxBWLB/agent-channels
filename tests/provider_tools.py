@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic operator probes. No installed provider CLI or account is needed."""
+import io
 import json
 from pathlib import Path
 import runpy
@@ -107,6 +108,78 @@ esac""")
         self.assertEqual(rows["telethon"], ("missing", None))
         self.assertEqual(rows["bash"], ("ok", "3.2.12"))
         self.assertEqual(rows["ssh-keygen"], ("ok", None))
+
+    def test_default_is_offline_and_latest_only_sends_fixed_package_paths(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        gws = self.fake("PRIVATE_GWS", "echo 'gws 0.22.5'")
+        mso = self.fake("PRIVATE_MSO", "echo 'CLI for Microsoft 365 v12.1.0'")
+        python = self.fake("PRIVATE_RUNTIME", "printf '3.11.15\\n1.46.0\\n6.0.5\\n'")
+        args = [str(SCRIPT), "--gws", str(gws), "--m365", str(mso),
+                "--python", str(python), "--json"]
+
+        def invoke(flags, code):
+            with patch.object(sys, "argv", flags), patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(main(), code)
+            self.assertNotIn("PRIVATE", out.getvalue())
+            return json.loads(out.getvalue())
+
+        with patch("http.client.HTTPSConnection") as https:
+            self.assertNotIn("latest", invoke(args, 0)["tools"][0])
+            https.assert_not_called()
+            client = https.return_value
+            response = client.getresponse.return_value
+            response.status = 200
+            response.length = 0
+            response.read.side_effect = [
+                b'{"name":"@googleworkspace/cli","version":"0.22.5"}',
+                b'{"name":"@pnp/cli-microsoft365","version":"12.1.0"}',
+                b'{"info":{"name":"Telethon","version":"1.46.0","yanked":false}}',
+                b'{"info":{"name":"PyYAML","version":"6.0.5","yanked":false}}',
+            ]
+            result = invoke([*args, "--latest"], 0)
+            self.assertEqual(result["reason"], "current")
+            self.assertEqual([r["comparison"] for r in result["tools"] if "latest" in r],
+                             ["current"] * 4)
+            self.assertEqual([c.args[0] for c in https.call_args_list],
+                             ["registry.npmjs.org"] * 2 + ["pypi.org"] * 2)
+            self.assertEqual([c.args for c in client.request.call_args_list], [
+                ("GET", "/@googleworkspace/cli/latest"), ("GET", "/@pnp/cli-microsoft365/latest"),
+                ("GET", "/pypi/telethon/json"), ("GET", "/pypi/pyyaml/json")])
+            for request in client.request.call_args_list:
+                self.assertEqual(request.kwargs, {"headers": {"Accept": "application/json"}})
+            response.read.side_effect = [b'{"name":"@pnp/cli-microsoft365","version":"12.10.0"}',
+                                         TimeoutError("PRIVATE_FAILURE")]
+            for status in ("update_available", "unknown"):
+                result = invoke([str(SCRIPT), "--m365", str(mso), "--json", "--latest"], 1)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["tools"][0]["comparison"], status)
+            self.assertEqual(client.close.call_count, 6)
+
+    def test_unverified_metadata_and_other_versions_are_not_current(self):
+        module = runpy.run_path(str(SCRIPT))
+        latest = module["latest_version"]
+        with patch("http.client.HTTPSConnection") as https:
+            response = https.return_value.getresponse.return_value
+            response.status = 200
+            response.length = 0
+            for invalid in [b"not json", b'{}', b'{"name":"other","version":"0.22.5"}',
+                            b'{"name":"@googleworkspace/cli","version":"0.22.5-beta.1"}',
+                            b'{"name":"@googleworkspace/cli","version":"0.22.5","deprecated":"old"}',
+                            b"x" * (module["REGISTRY_LIMIT"] + 1)]:
+                response.read.return_value = invalid
+                self.assertIsNone(latest("gws"))
+            response.read.return_value = b'{"info":{"name":"PyYAML","version":"6.0.5","yanked":true}}'
+            self.assertIsNone(latest("pyyaml"))
+            response.status = 302
+            response.read.reset_mock()
+            self.assertIsNone(latest("gws"))
+            response.read.assert_not_called()
+        compare = module["compare"]
+        rows = [module["row"]("m365", "ok", v) for v in ("11.10.0", "12.1.0", "13.0.0", None)]
+        with patch.dict(compare.__globals__, latest_version=lambda _: "12.1.0"):
+            compare(rows)
+        self.assertEqual([r["comparison"] for r in rows], ["update_available", "current", "ahead", "unknown"])
+        self.check("--latest", "--node", "/bin/false", code=2)
 
     def test_excess_output_and_timeout(self):
         probe = runpy.run_path(str(SCRIPT))["probe"]

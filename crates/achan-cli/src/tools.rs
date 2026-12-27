@@ -187,7 +187,7 @@ fn check(scope: Option<&str>) -> Value {
     json!({"ok":ok,"reason":if ok {"present"} else {"missing_prerequisites"},
         "message":if ok {"Executable files found. Package versions and authorization are unchecked."}
             else {"One or more executable files are missing or unusable."},
-        "next":"Review the tool rows. Use achan tools export to obtain the offline version checker.",
+        "next":"Use achan tools export for the offline probe. Its optional --latest check contacts public registries.",
         "tools":tools,"requirements":requirements,"truncated":false,"authorized":false,"runnable":false})
 }
 

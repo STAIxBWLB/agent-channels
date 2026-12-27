@@ -887,6 +887,18 @@ synthetic runtimes and package metadata, including a missing native
 payload, timeouts, excessive output and a Python startup hook that must
 never run. The operator's optional local version check is documented in
 [the setup guide](../README.md#check-provider-tools). It is separate from CI.
+CI mocks the public registry responses, checks the complete set of request
+paths, and tests a redirect, timeout, malformed or oversized data, a
+prerelease, a withdrawn version and older and newer installations.
+
+For the 2026-12-27 comparison we checked 20 Microsoft CLI help screens
+including both file command families, plus the Telethon client methods
+used by the helper and a synthetic PyYAML read in an isolated environment.
+For Google we checked the native version and top-level help, then matched
+19 command rows to public [Discovery documents](https://developers.google.com/discovery/v1/using).
+Method help can require a discovery fetch on an empty cache. These
+checks cover the interfaces only. No login, account access, upload,
+external message or change to a shared runtime was tested.
 
 ## Outbound submission
 
