@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -23,12 +24,16 @@ from typing import Any, Callable
 # match wins. A subclass such as `AuthKeyUnregisteredError` counts as its base.
 FAILURES = [
     ("FloodWaitError", "rate_limited: Telegram asked to wait. Hold further calls until then"),
+    ("FloodPremiumWaitError", "rate_limited: Telegram asked to wait. Hold further calls until then"),
     ("UnauthorizedError", "auth_required: Telegram does not accept the session. Have its owner sign in again"),
     ("AuthKeyError", "auth_required: Telegram does not accept the session. Have its owner sign in again"),
     ("ForbiddenError", "access_denied: Telegram denied access. Ask the chat's owner to check the membership"),
     ("BadRequestError", "request_rejected: Telegram rejected the request. Check the chat or the sign-in details"),
     ("ConnectionError", "connection_failed: Telegram is not reachable. Check the network, then try again"),
     ("TimeoutError", "connection_failed: Telegram did not answer in time. Check the network, then try again"),
+    ("CancelledError", "connection_failed: The request ended without an answer. Check the network, then try again"),
+    ("ServerError", "provider_unavailable: Telegram has an internal fault. Wait, then try again"),
+    ("TimedOutError", "provider_unavailable: Telegram has an internal fault. Wait, then try again"),
 ]
 
 
@@ -42,7 +47,7 @@ class Parser(argparse.ArgumentParser):
         self.exit(2, "arguments_invalid: An option is unknown, missing or malformed. Run with --help\n")
 
 
-def failure(exc: Exception, fallback: str) -> str:
+def failure(exc: BaseException, fallback: str) -> str:
     names = [cls.__name__ for cls in type(exc).__mro__]
     for name, text in FAILURES:
         if name in names:
@@ -64,7 +69,7 @@ def run(job: Callable[[], None], fallback: str) -> int:
     except KeyboardInterrupt:
         print("interrupted: Stopped before the end. Run it again", file=sys.stderr)
         return 130
-    except Exception as exc:  # noqa: BLE001 - CLI boundary
+    except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - CLI boundary
         print(failure(exc, fallback), file=sys.stderr)
         return 1
     return 0
@@ -75,7 +80,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--once", action="store_true", help="Run one scan and exit")
     parser.add_argument("--output-json", action="store_true", help="Write normalized JSON to stdout")
     add_session_options(parser)
-    parser.add_argument("--chat", action="append", default=[], help="Chat username/id/title to scan")
+    parser.add_argument("--chat", action="append", default=[], help="Username, title or marked ID (-ID for a group, -100ID for a channel)")
     parser.add_argument("--limit", type=int, default=50, help="Most messages in total, at least 1")
     return parser.parse_args()
 
@@ -113,7 +118,8 @@ def open_client(args: argparse.Namespace) -> Any:
         session_file.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
         raise Refusal("session_unavailable: The session folder cannot be created. Check --session-file") from None
-    return TelegramClient(str(session_file), number, api_hash)
+    # Without the option, a failure of the provider ends as a ValueError, like an unknown chat.
+    return TelegramClient(str(session_file), number, api_hash, raise_last_call_error=True)
 
 
 def read_config_credentials(path: Path) -> tuple[str | None, str | None]:
@@ -183,6 +189,28 @@ def message_to_dict(message: Any, chat: Any, sender: Any) -> dict[str, Any]:
     }
 
 
+async def find_chats(client: Any, names: list[str]) -> list[Any]:
+    """Return each chat once, in the order given."""
+    from telethon import utils
+
+    chats: dict[int, Any] = {}  # by marked ID, which holds the type too
+    for name in names:
+        # Telethon takes a string of digits for a phone number.
+        number = int(name) if re.fullmatch(r"-?\d{1,18}", name.strip()) else None
+        try:
+            chat = await client.get_entity(name if number is None else number)
+        except ValueError:
+            chat = None
+        # Telethon can answer a number with a chat of another type.
+        if chat is None or number not in (None, utils.get_peer_id(chat)):
+            raise Refusal(
+                "chat_unavailable: A chat was not found for this session. "
+                "Pass its username, title or marked ID as --chat"
+            )
+        chats.setdefault(utils.get_peer_id(chat), chat)
+    return list(chats.values())
+
+
 async def scan(args: argparse.Namespace) -> list[dict[str, Any]]:
     client = open_client(args)
     await client.connect()
@@ -191,10 +219,7 @@ async def scan(args: argparse.Namespace) -> list[dict[str, Any]]:
             raise Refusal("auth_required: Telegram session is not authorized. Have its owner sign in with auth.py")
         messages: list[dict[str, Any]] = []
         if args.chat:
-            try:
-                chats = [await client.get_entity(chat) for chat in args.chat]
-            except ValueError:
-                raise Refusal("chat_unavailable: A chat was not found for this session. Check --chat") from None
+            chats = await find_chats(client, args.chat)
         else:
             dialogs = await client.get_dialogs(limit=min(args.limit, 20))
             chats = [dialog.entity for dialog in dialogs]
