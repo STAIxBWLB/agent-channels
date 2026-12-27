@@ -1395,3 +1395,132 @@ fn relay_timeout_keeps_other_rooms_capture_in_the_same_tick() {
     assert_eq!(run(&root, Status).unwrap().pending_files, 1);
     assert_eq!(read(&root, "bus/media/captured.jsonl")["room_slug"], "beta");
 }
+
+const LIVE_MARKER: &[u8] = b"achan-relay-live/v1\n";
+
+/// The fixture settings with another version and other forms. `None` removes
+/// the recording.
+fn form(schema: u8, ticks: Option<Value>, live: Option<Value>) -> Vec<u8> {
+    let mut config: Value = serde_json::from_slice(RUNTIME).unwrap();
+    config["schema"] = json!(format!("achan-relay-runtime/v{schema}"));
+    let config = config.as_object_mut().unwrap();
+    let recorded = config.remove("ticks").unwrap();
+    if let Some(ticks) = ticks {
+        let ticks = if ticks == json!("same") {
+            recorded
+        } else {
+            ticks
+        };
+        config.insert("ticks".into(), ticks);
+    }
+    if let Some(live) = live {
+        config.insert("live".into(), live);
+    }
+    serde_json::to_vec(config).unwrap()
+}
+
+fn files(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut all = Vec::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(files(&path));
+        } else {
+            all.push((path.clone(), fs::read(path).unwrap()));
+        }
+    }
+    all.sort();
+    all
+}
+
+#[test]
+fn a_recording_replays_the_same_under_both_versions() {
+    let publish = |settings: &[u8]| {
+        let (_tmp, root) = setup();
+        fs::write(root.join(INPUT), settings).unwrap();
+        run(&root, Run).unwrap();
+        let mut all = files(&root.join("bus"));
+        for (path, _) in &mut all {
+            *path = path.strip_prefix(&root).unwrap().to_owned();
+        }
+        assert!(all.iter().any(|(path, _)| path == Path::new(MESSAGE)));
+        (all, fs::read(root.join("local/progress.json")).unwrap())
+    };
+    let first = publish(RUNTIME);
+    // Taken from the code before the second version existed. A new value here
+    // means that a replay no longer writes the same bytes.
+    let mut hash = Sha256::new();
+    for (path, bytes) in &first.0 {
+        hash.update(format!("{} {}\n", path.display(), bytes.len()));
+        hash.update(bytes);
+    }
+    hash.update(&first.1);
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "841c44352059df493acf847433f70a104de2e2504ea57b54fb3299d8745f6e3f"
+    );
+    let second = form(2, Some(json!("same")), None);
+    assert!(first == publish(&second));
+}
+
+#[test]
+fn settings_name_exactly_one_form() {
+    let (_tmp, root) = setup();
+    let same = || Some(json!("same"));
+    let live = || Some(json!({}));
+    for (case, settings) in [
+        form(1, None, live()),
+        form(1, same(), live()),
+        form(1, None, None),
+        form(2, same(), live()),
+        form(2, None, None),
+        form(2, Some(Value::Null), live()),
+        form(2, same(), Some(Value::Null)),
+        form(2, Some(json!([])), None),
+        form(2, None, Some(json!([]))),
+        form(2, None, Some(json!({"room":"alpha"}))),
+        form(3, same(), None),
+        form(3, None, live()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        fs::write(root.join(INPUT), settings).unwrap();
+        let before = files(&root);
+        for action in [Doctor, Status] {
+            assert_eq!(
+                run(&root, action).err(),
+                Some(Error::Recording),
+                "case {case}"
+            );
+        }
+        assert!(files(&root) == before);
+    }
+}
+
+#[test]
+fn no_command_replays_into_a_live_root_or_reads_live_in_a_fixture() {
+    let live = form(2, None, Some(json!({})));
+    // A live root refuses every command before it creates its binding.
+    for settings in [RUNTIME, &live] {
+        let (_tmp, root) = setup();
+        fs::write(root.join(".achan-relay"), LIVE_MARKER).unwrap();
+        fs::write(root.join(INPUT), settings).unwrap();
+        let before = files(&root);
+        for action in [Doctor, Status, Once, Run, Pause, Resume, Panel(0)] {
+            assert_eq!(run(&root, action).err(), Some(Error::Marker));
+        }
+        assert!(files(&root) == before);
+        // The old relay's mark still keeps every session out.
+        fs::write(root.join("local/incumbent.running"), b"").unwrap();
+        assert_eq!(Session::acquire(&root).err(), Some(Error::Incumbent));
+    }
+    // So does a fixture root with the live form.
+    let (_tmp, root) = setup();
+    fs::write(root.join(INPUT), &live).unwrap();
+    let before = files(&root);
+    for action in [Doctor, Status, Once, Run, Pause, Resume, Panel(8765)] {
+        assert_eq!(run(&root, action).err(), Some(Error::Marker));
+    }
+    assert!(files(&root) == before);
+}

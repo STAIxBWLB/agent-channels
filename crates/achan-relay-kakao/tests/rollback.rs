@@ -2,7 +2,10 @@
 //! `fake.rs` and `service.rs` include it once for each manager, which they
 //! name `Subject`, open with `manage`, and excuse from a case in `CANNOT`.
 use super::*;
-use std::{fs, os::unix::fs::symlink};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, symlink},
+};
 
 #[path = "export.rs"]
 mod export;
@@ -189,6 +192,20 @@ impl Rehearsal {
 
     pub(super) fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
+    }
+
+    /// The relay directory names a live root, and its settings the live form.
+    pub(super) fn live(&self) {
+        fs::write(self.path("relay/.achan-relay"), b"achan-relay-live/v1\n").unwrap();
+        self.live_settings();
+    }
+
+    fn live_settings(&self) {
+        let mut settings = get(&self.path(SETTINGS));
+        settings["schema"] = json!("achan-relay-runtime/v2");
+        settings.as_object_mut().unwrap().remove("ticks").unwrap();
+        settings["live"] = json!({});
+        set(&self.path(SETTINGS), &settings);
     }
 
     pub(super) fn edit(&self, name: &str, pointer: &str, value: Value) {
@@ -880,6 +897,140 @@ fn rollback_before_the_import_creates_no_binding() {
     let found = rollback(&r.root, &mut r.manager).unwrap();
     assert_eq!(found.phase, Phase::RolledBack);
     assert!(!r.path("relay/local/binding.json").exists());
+}
+
+#[test]
+fn rollback_accepts_a_live_root_and_never_replays_into_it() {
+    // An old relay without a finished cycle leaves no time to report.
+    for first in [FIRST, 0] {
+        let mut r = Rehearsal::new();
+        if first == 0 {
+            r.edit(CHECKPOINT, "/last_tick_ms", json!(0));
+            r.edit(CHECKPOINT, "/last_cycle_finished", Value::Null);
+            r.edit(CHECKPOINT, "/claims/last_ms", json!(0));
+            r.edit(CHECKPOINT, "/claims/interval_ms", Value::Null);
+        }
+        r.live();
+        let original = get(&r.path(CHECKPOINT));
+        assert!(r.preview().compatible, "{:?}", r.preview());
+        assert_eq!(
+            takeover(&r.root, &mut r.manager).unwrap().phase,
+            Phase::Active
+        );
+        r.one_writer();
+        r.sending_off();
+
+        // There is nothing to collect from. The refusal stops no service,
+        // changes no relay state and writes no journal.
+        let found = preview_collection(&r.root, &r.manager).unwrap();
+        assert_eq!(found.blockers, ["relay_config"]);
+        let before = tree(&r.root);
+        let journal = r.path(JOURNAL);
+        let written = fs::metadata(&journal).unwrap().ino();
+        assert_eq!(
+            collect(&r.root, &mut r.manager).err(),
+            Some(Error::Recording)
+        );
+        assert!(tree(&r.root) == before);
+        assert_eq!(fs::metadata(&journal).unwrap().ino(), written);
+        assert!(r.manager.status(Role::Achan).unwrap().running);
+
+        // The operator resumed it. The gate pauses it again without a time.
+        let relay = r.path("relay");
+        assert_eq!(Session::acquire(&relay).err(), Some(Error::Marker));
+        let (session, ()) = Session::acquire_after(&relay, |_| Ok(())).unwrap();
+        let (config, mut state) = loaded(&relay);
+        state.set_pause(&config, &session, false, false).unwrap();
+        drop(session);
+        let found = rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(found.phase, Phase::RolledBack);
+        let status = get(&r.path("relay/bus/status/relay.json"));
+        assert_eq!(
+            (&status["state"], &status["send_enabled"]),
+            (&json!("paused"), &json!(false))
+        );
+        assert!(loaded(&relay).1.health.paused);
+        let rolled = get(&r.path(CHECKPOINT));
+        assert_eq!(rolled["claims"]["paused"], false);
+        for key in ["counts", "dedupe", "last_tick_ms", "rooms"] {
+            assert_eq!(rolled[key], original[key], "{key}");
+        }
+        assert_eq!(r.manager.sends(), 0);
+    }
+}
+
+#[test]
+fn a_session_refuses_a_marker_that_changed_after_the_check() {
+    let r = Rehearsal::new();
+    fs::remove_file(r.path("relay/local/incumbent.running")).unwrap();
+    let root = Root::open(&r.root).unwrap();
+    let path = root.relay_path();
+    for (marker, live) in [
+        (&b"achan-relay-live/v1\n"[..], false),
+        (b"achan-relay-fixture/v1\n", true),
+    ] {
+        fs::write(r.path("relay/.achan-relay"), marker).unwrap();
+        let locks = root.relay_locks().unwrap();
+        let before = tree(&r.root);
+        let adopted = Session::adopt(&path, &root.relay.root, locks, true, live);
+        let refused = adopted.err().map(|(error, _)| error);
+        assert_eq!(refused, Some(Error::Marker));
+        assert!(tree(&r.root) == before);
+    }
+}
+
+#[test]
+fn rollback_refuses_a_marker_of_the_other_kind() {
+    for live_marker in [true, false] {
+        let mismatch = |r: &Rehearsal| {
+            if live_marker {
+                fs::write(r.path("relay/.achan-relay"), b"achan-relay-live/v1\n").unwrap();
+            } else {
+                r.live_settings();
+            }
+        };
+        let mut r = Rehearsal::new();
+        mismatch(&r);
+        r.blocked("relay_marker");
+        let before = tree(&r.root);
+        assert_eq!(
+            takeover(&r.root, &mut r.manager).err(),
+            Some(Error::Blocked)
+        );
+        assert!(tree(&r.root) == before);
+
+        // Under a running owner it is a hold, as for any wrong marker.
+        let mut r = Rehearsal::new();
+        takeover(&r.root, &mut r.manager).unwrap();
+        mismatch(&r);
+        assert!(collect(&r.root, &mut r.manager).is_err());
+        let found = r.preview();
+        assert_eq!(found.phase, Phase::Held);
+        assert!(found.blockers.contains(&"relay_marker"), "{found:?}");
+        assert!(!r.manager.status(Role::Achan).unwrap().running);
+
+        // A rollback stops both services. The pause is not written into a
+        // root whose kind is in doubt. Only the send queue changes: it is
+        // switched off and a late request is taken out.
+        let mut r = Rehearsal::new();
+        takeover(&r.root, &mut r.manager).unwrap();
+        collect(&r.root, &mut r.manager).unwrap();
+        mismatch(&r);
+        set(&r.path(SWITCH), &json!({"enabled":true}));
+        r.request("late");
+        let mut before = tree(&r.path("relay"));
+        before.insert(r.path(SWITCH), b"{\"enabled\":false}\n".to_vec());
+        before.remove(&r.path(PENDING).join("late.json")).unwrap();
+        let found = rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(found.phase, Phase::Held);
+        assert!(found.blockers.contains(&"relay_marker"), "{found:?}");
+        assert!(tree(&r.path("relay")) == before);
+        assert_eq!(r.held(), ["late.json"]);
+        for role in [Role::Legacy, Role::Achan] {
+            assert!(!r.manager.status(role).unwrap().running);
+        }
+        r.sending_off();
+    }
 }
 
 #[test]
@@ -2610,7 +2761,8 @@ fn gate_reads_the_operators_pause_under_the_locks() {
         // A writer that finishes only after the rollback met its locks.
         let session = Session::acquire(&r.path("relay")).unwrap();
         assert_eq!(rollback(&r.root, &mut r.manager).err(), Some(Error::Busy));
-        execute(&r.path("relay"), Some(&session), last).unwrap();
+        let (config, mut state) = loaded(&r.path("relay"));
+        apply(&config, &mut state, Some(&session), last).unwrap();
         drop(session);
         // The gate's own pause must not count as the operator's on a retry.
         for step in ["sending_off", "export_written"] {
@@ -3430,11 +3582,13 @@ fn gate_tells_an_unreadable_relay_marker_from_a_missing_one() {
     let marker = r.path("relay/.achan-relay");
     let every = |expected: Error| {
         assert_eq!(Session::inspect_only(&relay), Err(expected));
-        assert_eq!(
-            Session::inspect_import(&relay, &Opened::at(&relay).unwrap()),
-            Err(expected)
-        );
         assert_eq!(Session::acquire(&relay).err(), Some(expected));
+        let found = preview(&r.root, &r.manager);
+        if expected == Error::Marker {
+            assert!(found.unwrap().blockers.contains(&"relay_marker"));
+        } else {
+            assert_eq!(found.err(), Some(expected));
+        }
     };
     let bytes = fs::read(&marker).unwrap();
     fs::set_permissions(&marker, fs::Permissions::from_mode(0o000)).unwrap();
@@ -4499,7 +4653,7 @@ fn gate_compares_the_opened_directories_with_the_path() {
     assert_eq!(Session::inspect_import(&path, &root.relay).err(), refused);
     fs::remove_file(r.path("relay/away/incumbent.running")).unwrap();
     let locks = root.relay_locks().unwrap();
-    let adopted = Session::adopt(&path, &root.relay.root, locks, true);
+    let adopted = Session::adopt(&path, &root.relay.root, locks, true, false);
     assert_eq!(adopted.err().map(|(error, _)| error), refused);
 
     // A manager that was opened on the other directory starts nothing.

@@ -102,7 +102,7 @@ fn authorize(session: &Session, id: &str, bytes: &[u8]) -> Result<(VerifiedReque
         .find(|r| r.chat_id == request.target && r.managed && r.send_allowed)
         .ok_or(Error::Forbidden)?;
     let tick = config
-        .ticks
+        .ticks()?
         .iter()
         .find(|t| t.at_ms == state.last_tick_ms)
         .ok_or(Error::Expired)?;

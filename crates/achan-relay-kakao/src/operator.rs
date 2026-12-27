@@ -41,7 +41,7 @@ enum Action {
 
 fn scan(config: &Runtime, state: &Progress) -> Result<Vec<String>> {
     let tick = config
-        .ticks
+        .ticks()?
         .iter()
         .find(|t| t.at_ms > state.last_tick_ms)
         .ok_or(Error::Exhausted)?;
@@ -274,6 +274,8 @@ pub(super) fn serve(root: &Path, port: u16) -> Result<Health> {
         return Err(Error::Invalid);
     }
     let (session, listener) = Session::acquire_after(root, |session| {
+        session.recorded()?;
+        session.opened()?.load()?;
         credential(session)?;
         TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(bind_error)
     })?;
@@ -285,7 +287,7 @@ pub(super) fn serve(root: &Path, port: u16) -> Result<Health> {
         // A lost response cannot roll back a committed operation.
         let _ = respond(stream, &op);
     }
-    execute(root, None, RelayAction::Status)
+    look(root, RelayAction::Status)
 }
 
 #[cfg(test)]

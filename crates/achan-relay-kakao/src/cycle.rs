@@ -74,7 +74,19 @@ struct Runtime {
     schema: String,
     rooms: Vec<Room>,
     schedule: Schedule,
-    ticks: Vec<Tick>,
+    #[serde(default, deserialize_with = "present")]
+    ticks: Option<Vec<Tick>>,
+    /// Reads the real app instead of a recording. It has no settings yet, and
+    /// one that this build does not know is refused.
+    #[serde(default, deserialize_with = "present")]
+    live: Option<BTreeMap<String, serde::de::IgnoredAny>>,
+}
+
+/// A key with `null` is present, so it cannot hide a mixture.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    value: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(value).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -119,6 +131,15 @@ impl Runtime {
         }
     }
 
+    pub(crate) fn is_live(&self) -> bool {
+        self.live.is_some()
+    }
+
+    /// The recording. A live root has none, so nothing can replay it.
+    fn ticks(&self) -> Result<&[Tick]> {
+        self.ticks.as_deref().ok_or(Error::Recording)
+    }
+
     fn managed_rooms(&self) -> Vec<&Room> {
         let mut rooms: Vec<_> = self.rooms.iter().filter(|r| r.managed).collect();
         rooms.sort_by_key(|room| match room.priority.as_str() {
@@ -134,9 +155,16 @@ impl Runtime {
     fn parse(bytes: Option<Vec<u8>>) -> Result<Self> {
         let bytes = bytes.ok_or(Error::Recording)?;
         let config: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Recording)?;
+        // Version 1 only has a recording. Version 2 has exactly one form.
+        let form = match (config.schema.as_str(), &config.ticks, &config.live) {
+            ("achan-relay-runtime/v1" | "achan-relay-runtime/v2", Some(ticks), None) => {
+                (1..=512).contains(&ticks.len())
+            }
+            ("achan-relay-runtime/v2", None, Some(live)) => live.is_empty(),
+            _ => false,
+        };
         if !bytes.trim_ascii_start().starts_with(b"{")
-            || config.schema != "achan-relay-runtime/v1"
-            || !(1..=512).contains(&config.ticks.len())
+            || !form
             || !(1..=32).contains(&config.rooms.len())
         {
             return Err(Error::Recording);
@@ -169,7 +197,7 @@ impl Runtime {
             return Err(Error::Registry);
         }
         let mut previous = 0;
-        for tick in &config.ticks {
+        for tick in config.ticks.iter().flatten() {
             if tick.at_ms <= previous {
                 return Err(Error::Clock);
             }
@@ -487,17 +515,21 @@ impl Progress {
     ) -> Result<()> {
         self.claims.paused = paused;
         self.paused_by_gate = by_gate;
-        self.heartbeat(&config.schedule, self.latest(config))?;
+        match self.latest(config) {
+            Some(at) => self.heartbeat(&config.schedule, at)?,
+            None => self.presence(),
+        }
         self.save(session, &mut || Ok(()))?;
         self.finish(session, &mut || Ok(()))
     }
 
-    fn latest(&self, config: &Runtime) -> u64 {
-        if self.last_tick_ms == 0 {
-            config.ticks[0].at_ms
-        } else {
-            self.last_tick_ms
+    /// The last time this state knows. A live root has none before its first
+    /// cycle.
+    fn latest(&self, config: &Runtime) -> Option<u64> {
+        if self.last_tick_ms > 0 {
+            return Some(self.last_tick_ms);
         }
+        config.ticks.iter().flatten().next().map(|tick| tick.at_ms)
     }
 
     fn save(&self, session: &Session, guard: &mut impl FnMut() -> Result<()>) -> Result<()> {
@@ -543,7 +575,7 @@ impl Progress {
         Ok(())
     }
 
-    fn heartbeat(&mut self, schedule: &Schedule, at: u64) -> Result<()> {
+    fn presence(&mut self) {
         self.health.paused = self.claims.paused;
         self.health.state = if self.claims.paused {
             "paused"
@@ -551,9 +583,13 @@ impl Progress {
             "running"
         }
         .into();
+        self.health.pending = self.pending.is_some();
+    }
+
+    fn heartbeat(&mut self, schedule: &Schedule, at: u64) -> Result<()> {
+        self.presence();
         self.health.heartbeat_at = time(at)?;
         self.health.schedule_due = self.claims.scheduled(schedule, at)?;
-        self.health.pending = self.pending.is_some();
         Ok(())
     }
     fn finish(&self, session: &Session, guard: &mut impl FnMut() -> Result<()>) -> Result<()> {
@@ -839,25 +875,30 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
     if let Panel(port) = action {
         return operator::serve(root, port);
     }
-    let read_only = matches!(action, Doctor | Status);
-    let session = if read_only {
-        None
-    } else {
-        Some(Session::acquire(root)?)
-    };
-    execute(root, session.as_ref(), action)
+    if matches!(action, Doctor | Status) {
+        return look(root, action);
+    }
+    // Settings that are refused leave no binding behind.
+    let (session, (config, mut state)) = Session::acquire_after(root, |session| {
+        session.recorded()?;
+        session.opened()?.load()
+    })?;
+    apply(&config, &mut state, Some(&session), action)
 }
 
-fn execute(root: &Path, session: Option<&Session>, action: RelayAction) -> Result<Health> {
-    let dirs = session.map_or_else(|| Opened::at(root), Session::opened)?;
-    let (config, mut state) = dirs.load()?;
-    apply(&config, &mut state, session, action)
+fn look(root: &Path, action: RelayAction) -> Result<Health> {
+    let (config, mut state) = Opened::at(root)?.load()?;
+    apply(&config, &mut state, None, action)
 }
 
 impl Opened {
     fn load(&self) -> Result<(Runtime, Progress)> {
         let file = |name: &str| fetch(&self.local, name.as_ref());
         let mut config = Runtime::parse(file("runtime.json")?)?;
+        // The marker and the settings must name the same kind of root.
+        if self.marked()? != config.is_live() {
+            return Err(Error::Marker);
+        }
         let state = Progress::parse(file, || empty(&self.bus), &mut config)?;
         Ok((config, state))
     }
@@ -870,29 +911,28 @@ fn apply(
     action: RelayAction,
 ) -> Result<Health> {
     use RelayAction::*;
-    let start = config
-        .ticks
-        .partition_point(|t| t.at_ms <= state.last_tick_ms);
-    let upcoming = config.ticks.get(start);
+    let ticks = config.ticks()?;
+    let start = ticks.partition_point(|t| t.at_ms <= state.last_tick_ms);
+    let upcoming = ticks.get(start);
     // Paused heartbeats can advance beyond an unfinished tick. Recover
     // that exact tick first, without replaying ticks skipped during pause.
     let pending = state
         .pending
         .as_ref()
         .map(|intent| {
-            config
-                .ticks
+            ticks
                 .iter()
                 .find(|t| t.at_ms == intent.at_ms)
                 .ok_or(Error::Conflict)
         })
         .transpose()?;
-    state.heartbeat(&config.schedule, state.latest(config))?;
+    let latest = state.latest(config).ok_or(Error::Recording)?;
+    state.heartbeat(&config.schedule, latest)?;
     let Some(session) = session else {
         if action == Doctor {
             let tick = pending
                 .or(upcoming)
-                .unwrap_or_else(|| config.ticks.last().unwrap());
+                .unwrap_or_else(|| ticks.last().unwrap());
             preflight(config, tick, &mut tick.clock(), &mut Frames(config, tick))
                 .map_err(|(reason, _)| reason)?;
             state.health.ready = true;
@@ -918,7 +958,7 @@ fn apply(
         state.save(session, &mut || Ok(()))?;
     }
     let retry = pending.filter(|_| !state.claims.paused || action == Once);
-    let ticks = config.ticks[start..]
+    let ticks = ticks[start..]
         .iter()
         .filter(|tick| retry.is_none_or(|t| tick.at_ms > t.at_ms));
     for tick in retry.into_iter().chain(ticks) {

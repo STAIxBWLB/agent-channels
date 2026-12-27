@@ -106,8 +106,21 @@ exactly this:
 | `.achan-rehearsal` | One line, `achan-rehearsal/v1`, with its line break |
 | `legacy/config.json` | `{"send_enabled":true}` or `{"send_enabled":false}`, as the old relay is set now. A takeover turns it off |
 | `legacy/held/`, `programs/`, `relay/bus/` | Empty directories |
-| `relay/.achan-relay` | One line, `achan-relay-fixture/v1`, with its line break |
-| `relay/local/runtime.json` | The new relay's whole `achan-relay-runtime/v1` file: `rooms`, `schedule` and `ticks`, 1 to 512 recorded ticks. Without `ticks` the export ends with `recording` |
+| `relay/.achan-relay` | One line, `achan-relay-fixture/v1`, with its line break. A live root has `achan-relay-live/v1` instead |
+| `relay/local/runtime.json` | The new relay's whole `achan-relay-runtime/v1` file: `rooms`, `schedule` and `ticks`, 1 to 512 recorded ticks. `achan-relay-runtime/v2` has either `ticks` or an empty `live` object. With both or neither the export ends with `recording` |
+
+The marker and the settings name the same kind of root: a fixture has `ticks`, a live root
+has `live`. Otherwise the takeover is refused with `relay_marker`. If the two differ later,
+a rollback stops both services and holds with that reason. Below `relay/` it still turns
+the send queue off and moves late requests out of it. It changes no state or status there.
+The export takes the rooms file alone, which may lie outside a relay directory, so it checks
+no marker. The takeover does that before it uses the exported checkpoint.
+
+The export, the takeover and the rollback accept a live root. No command of this build reads
+into one: `doctor`, `status`, `once`, `run`, `pause`, `resume` and `panel` end with `marker`
+and create no binding. `collect` shows `relay_config` in its preview, and ends with
+`recording` when it is applied. For a live root whose marker and settings agree, both mean
+only that this build collects from a recording. There is nothing to restore or repair.
 
 `legacy/checkpoint.json` is not there yet. The takeover reads the checkpoint from that path
 only, and the rooms from `relay/local/runtime.json` only, so the export must name exactly
@@ -344,12 +357,12 @@ and roll back.
 | `checkpoint_changed` | Both copies moved on since they last agreed. Find the second writer and restore the last agreed checkpoint |
 | `unfinished_publication` | The new relay pinned a batch it did not finish. Decide who completes it before changing owner |
 | `room_changes` | Rooms were registered or changed in the new relay. Apply them to the old configuration by hand |
-| `incompatible_protocol`, `room_mapping`, `relay_config` | The checkpoint and the relay settings no longer match. Restore the ones used for the takeover |
+| `incompatible_protocol`, `room_mapping`, `relay_config` | The checkpoint and the relay settings no longer match. Restore the ones used for the takeover. `relay_config` in the preview of `collect` on a live root is [no fault](#the-takeover-directory) |
 | `file_evidence`, `checkpoint` | Evidence is damaged or missing. Restore verified files together with their bus |
 | `send_evidence` | A completion does not match its request, or the marker or result of a verified attempt is gone or changed. Check by hand whether it was sent, then restore the right file |
 | `dual_ownership`, `respawn`, `untrusted_program`, `service_definitions` | A service changed around a start. Restore its definition and program |
 | `send_setting` | The setting is missing or unreadable. Restore it with sending off |
-| `relay_marker`, `relay_binding`, `relay_state_present` | The relay directory is not the one that was taken over, or holds unknown state. Restore it |
+| `relay_marker`, `relay_binding`, `relay_state_present` | The relay directory is not the one that was taken over, its marker and settings name different kinds of root, or it holds unknown state. Restore it |
 | `sending_on` | Sending was on right after a start or before a collection. Find the writer of the setting and block it first |
 | `start_failed` | A start, or a check after it, failed. Check both services and the setting. After `start_timeout`, check the conditions under which the definition starts the program |
 

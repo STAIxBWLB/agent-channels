@@ -15,6 +15,7 @@ use std::{
 };
 
 const MARKER: &[u8] = b"achan-relay-fixture/v1\n";
+const LIVE: &[u8] = b"achan-relay-live/v1\n";
 const LEGACY: &str = "achan-relay-binding/v1";
 const CURRENT: &str = "achan-relay-binding/v2";
 type Identity = (u64, u64);
@@ -129,9 +130,11 @@ impl Opened {
         Ok(())
     }
 
-    fn marked(&self) -> Result<()> {
+    /// Whether the marker names a live root.
+    pub(crate) fn marked(&self) -> Result<bool> {
         match fetch(&self.root, ".achan-relay".as_ref()) {
-            Ok(Some(bytes)) if bytes == MARKER => Ok(()),
+            Ok(Some(bytes)) if bytes == MARKER => Ok(false),
+            Ok(Some(bytes)) if bytes == LIVE => Ok(true),
             Err(error @ (Error::Storage | Error::Isolation)) => Err(error),
             _ => Err(Error::Marker),
         }
@@ -170,11 +173,11 @@ fn locate(root: &Path) -> Result<Observation> {
     })
 }
 
-fn inspect(root: &Path) -> Result<(Opened, Observation)> {
+fn inspect(root: &Path) -> Result<(Opened, Observation, bool)> {
     let (opened, ids) = Opened::observed(root)?;
-    opened.marked()?;
+    let live = opened.marked()?;
     opened.vacant()?;
-    Ok((opened, ids))
+    Ok((opened, ids, live))
 }
 
 fn binding(ids: &[Persistent; 3]) -> Result<Vec<u8>> {
@@ -280,49 +283,65 @@ pub struct Session {
     local: PathBuf,
     bus: PathBuf,
     ids: Observation,
+    /// The kind of root when the session began. It cannot change under it.
+    live: bool,
     dir: File,
     pub(crate) locks: [Lock; 2],
 }
 
 impl Session {
     /// Check an uninitialized copy or verify its existing evidence without
-    /// taking ownership, creating a binding, or upgrading a v1 binding.
+    /// taking ownership, creating a binding, or upgrading a v1 binding. Every
+    /// command that starts here replays a recording, so it refuses a live root.
     pub(crate) fn inspect_only(root: &Path) -> Result<()> {
         let root = absolute(root)?;
-        let (dirs, ids) = inspect(&root)?;
+        let (dirs, ids, live) = inspect(&root)?;
+        if live {
+            return Err(Error::Marker);
+        }
         existing(&dirs, &ids)?;
         Ok(())
     }
 
     /// Read-only prerequisites of an import. The old relay may still run. The
-    /// path only has to lead to the directories the caller already opened.
+    /// path only has to lead to the directories the caller already opened. The
+    /// caller has read the marker.
     pub(crate) fn inspect_import(root: &Path, dirs: &Opened) -> Result<()> {
         let ids = locate(&absolute(root)?)?;
         dirs.is(&ids)?;
-        dirs.marked()?;
         existing_or(dirs, &ids, true)?;
         Ok(())
     }
 
+    /// Own a fixture root. Whoever starts here publishes recorded input, so a
+    /// live root is refused.
     pub fn acquire(root: &Path) -> Result<Self> {
-        Self::acquire_after(root, |_| Ok(())).map(|(session, ())| session)
+        Self::acquire_after(root, Self::recorded).map(|(session, ())| session)
+    }
+
+    pub(crate) fn recorded(&self) -> Result<()> {
+        if self.live {
+            return Err(Error::Marker);
+        }
+        Ok(())
     }
 
     /// Continue under locks the caller already holds. They come back with an
     /// error, so a refused session never opens a gap. An import may bind a
-    /// bus that the old relay filled.
+    /// bus that the old relay filled. `live` is the kind of root the caller
+    /// checked, so a marker that changed since then is refused.
     pub(crate) fn adopt(
         root: &Path,
         dir: &File,
         locks: [Lock; 2],
         import: bool,
+        live: bool,
     ) -> std::result::Result<Self, (Error, [Lock; 2])> {
         let found = (|| {
             let (root, dir) = (absolute(root)?, dir.try_clone()?);
             let ids = locate(&root)?;
             let dirs = opened(&dir, &locks)?;
             dirs.is(&ids)?;
-            dirs.marked()?;
             dirs.vacant()?;
             Ok((root, ids, dir))
         })();
@@ -335,6 +354,7 @@ impl Session {
             bus: root.join("bus"),
             root,
             ids,
+            live,
             dir,
             locks,
         };
@@ -349,18 +369,20 @@ impl Session {
     }
 
     /// Finish the caller's startup checks under both locks before creating
-    /// or upgrading a binding, so a refused start changes no relay state.
+    /// or upgrading a binding, so a refused start changes no relay state. This
+    /// accepts both kinds of root, so a replay also needs `recorded`.
     pub(crate) fn acquire_after<T>(
         root: &Path,
         ready: impl FnOnce(&Self) -> Result<T>,
     ) -> Result<(Self, T)> {
         let root = absolute(root)?;
-        let (dirs, ids) = inspect(&root)?;
+        let (dirs, ids, live) = inspect(&root)?;
         let session = Self {
             local: root.join("local"),
             bus: root.join("bus"),
             root,
             ids,
+            live,
             dir: dirs.root,
             locks: [Lock::acquire(dirs.local)?, Lock::acquire(dirs.bus)?],
         };
@@ -396,7 +418,9 @@ impl Session {
             return Err(Error::Binding);
         }
         let dirs = self.opened()?;
-        dirs.marked()?;
+        if dirs.marked()? != self.live {
+            return Err(Error::Marker);
+        }
         dirs.vacant()?;
         existing_or(&dirs, &self.ids, import)
     }
@@ -475,7 +499,7 @@ mod tests {
     fn only_the_exact_v1_binding_can_upgrade_under_both_locks() {
         let (_tmp, root) = fixture();
         let file = root.join("local/binding.json");
-        let (_, ids) = inspect(&root).unwrap();
+        let (_, ids, _) = inspect(&root).unwrap();
         let legacy = serde_json::to_vec(&("achan-relay-binding/v1", ids.runtime)).unwrap();
         fs::write(&file, &legacy).unwrap();
         let bus = Lock::acquire(File::open(root.join("bus")).unwrap()).unwrap();
@@ -643,5 +667,22 @@ mod tests {
         fs::write(root.join("copy"), MARKER).unwrap();
         symlink("copy", marker).unwrap();
         assert!(matches!(Session::acquire(&root), Err(Error::Isolation)));
+    }
+
+    #[test]
+    fn a_session_keeps_the_kind_of_root_it_began_with() {
+        let (_tmp, root) = fixture();
+        let marker = root.join(".achan-relay");
+        fs::write(&marker, LIVE).unwrap();
+        // Whoever publishes a recording is refused before a binding exists.
+        refused(&root, Error::Marker);
+        assert!(!root.join("local/binding.json").exists());
+        for (begun, other) in [(LIVE, MARKER), (MARKER, LIVE)] {
+            fs::write(&marker, begun).unwrap();
+            let (session, ()) = Session::acquire_after(&root, |_| Ok(())).unwrap();
+            session.verify_binding().unwrap();
+            fs::write(&marker, other).unwrap();
+            assert_eq!(session.verify_binding(), Err(Error::Marker));
+        }
     }
 }
