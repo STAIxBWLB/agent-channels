@@ -7,12 +7,12 @@ use serde_json::{Value, json};
 const ROOM: &str = "Fixture A";
 
 fn sample() -> Value {
-    let frame = json!({"x":0,"y":0,"w":400,"h":60});
+    let frame = json!({"x":0,"y":0,"w":400,"h":640});
     json!({
         "chat": ROOM, "window_id":7, "scan_id":1, "ready":true,
         "fetched_at":"2026-01-10T02:45:01.000Z", "transcript":frame,
         "rows":[
-            {"index":10,"frame":frame,"items":[
+            {"index":10,"frame":{"x":0,"y":0,"w":400,"h":60},"items":[
                 {"role":"AXStaticText","value":"fixture-source"},
                 {"role":"AXTextArea","value":"SYNTHETIC_BODY","frame":{"x":5,"y":15,"w":170,"h":30}},
                 {"role":"AXStaticText","value":"2\n오전 11:40","help":"2026. 1. 10."}
@@ -327,4 +327,77 @@ fn dump_refuses_a_name_on_a_right_side_bubble() {
         read(&input, &mut RelayState::default(), 1).err(),
         Some(Error::StaleDump)
     );
+}
+
+#[test]
+fn dump_only_ignores_a_viewport_aggregate_after_an_already_seen_message() {
+    let mut data = sample();
+    data["rows"][0]["items"][2]["help"] = Value::Null;
+    let mut state = RelayState::default();
+    let initial = read(&data, &mut state, 1).unwrap();
+    messages::record(&mut state, ROOM, &initial.events[0], true).unwrap();
+    let repeated = read(&data, &mut state, 1).unwrap();
+    assert!(repeated.events.is_empty() && !repeated.gap);
+    let before = json!(state);
+    for frame in [
+        json!({"x":0,"y":60,"w":400,"h":60}),
+        json!({"x":0,"y":1,"w":400,"h":640}),
+        Value::Null,
+    ] {
+        if frame.is_null() {
+            data["rows"][0]["frame"] = Value::Null;
+        }
+        data["rows"][1]["frame"] = frame;
+        assert_eq!(read(&data, &mut state, 1).err(), Some(Error::StaleDump));
+        assert_eq!(json!(state), before);
+    }
+}
+
+#[test]
+fn dump_does_not_take_a_dotted_sender_for_a_missing_file() {
+    let mut data = sample();
+    data["rows"][0]["items"] = json!([
+        {"role":"AXStaticText","value":"fixture.source"},
+        {"role":"AXStaticText","value":"Size: 12 KB"},
+        {"role":"AXButton","title":"Save"},
+        {"role":"AXStaticText","value":"11:40"}
+    ]);
+    assert_eq!(
+        read(&data, &mut RelayState::default(), 1).err(),
+        Some(Error::StaleDump)
+    );
+}
+
+#[test]
+fn dump_accepts_a_filename_without_a_sender_only_on_the_own_side() {
+    let mut data = sample();
+    data["rows"][0]["items"] = json!([
+        {"role":"AXStaticText","value":"sample.txt","frame":{"x":310,"y":0,"w":60,"h":18}},
+        {"role":"AXButton","title":"Save"},
+        {"role":"AXStaticText","value":"11:40"}
+    ]);
+    let message = first(&data);
+    assert_eq!(message["is_me"], true);
+    assert_eq!(message["attachments"][0]["name"], "sample.txt");
+    data["rows"][0]["items"][0]["frame"]["x"] = json!(20);
+    assert_eq!(
+        read(&data, &mut RelayState::default(), 1).err(),
+        Some(Error::StaleDump)
+    );
+}
+
+#[test]
+fn dump_refuses_unsupported_date_separators_and_notices() {
+    for items in [
+        json!([{"role":"AXButton"}]),
+        json!([{"role":"AXTextArea","value":"2026-01-10"}]),
+        json!([{"role":"AXStaticText","value":"synthetic notice"}]),
+    ] {
+        let mut data = sample();
+        data["rows"][0]["items"] = items;
+        assert_eq!(
+            read(&data, &mut RelayState::default(), 1).err(),
+            Some(Error::StaleDump)
+        );
+    }
 }

@@ -407,8 +407,12 @@ named file rows with a Save control. A long preview keeps its visible text,
 path. Nothing is pressed or saved. Missing dates are estimated backwards in KST.
 A tooltip uses a four-digit year first or a US month/day/year with a two- or
 four-digit year. Two digits are in the 2000s. Dates before 2000 are refused.
-Row indices must be consecutive. Photo-only rows, ambiguous sender or file
-labels and groups without a readable clock refuse the entire read. A name on
+Row indices must be consecutive. Only a last empty row with the exact frame of
+the transcript is a viewport aggregate. Other empty rows refuse the entire read.
+An incoming file needs a sender label and a distinct filename label. A single
+filename label needs clear outgoing geometry. Date separators, join notices,
+photo-only rows, ambiguous labels and groups without a readable clock are not
+supported yet. Any of them refuses the read, even between valid messages. A name on
 an outgoing bubble contradicts its side. An undated last clock just one minute
 ahead of capture may have appeared during the read. Both refuse the read.
 An empty or partially drawn table is never a successful empty result.

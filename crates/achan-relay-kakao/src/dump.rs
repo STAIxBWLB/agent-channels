@@ -43,7 +43,7 @@ struct Item {
     frame: Option<Frame>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Frame {
     x: f64,
@@ -225,7 +225,11 @@ impl Line {
                 None
             }
         });
-        if own == Some(true) && author.is_some() {
+        // An incoming file needs both labels. A dotted display name
+        // alone is indistinguishable from a filename while drawing.
+        if (own == Some(true) && author.is_some())
+            || (file && author.is_none() && own != Some(true))
+        {
             return Err(Error::StaleDump);
         }
         let preview = !file
@@ -265,8 +269,13 @@ impl Dump {
             {
                 return Err(Error::StaleDump);
             }
-            if i + 1 == self.rows.len() && line.items.is_empty() {
-                break;
+            // Only the viewport-sized aggregate may be childless. An
+            // empty last bubble can hide new work even after a known ID.
+            if line.items.is_empty() {
+                if i + 1 == self.rows.len() && line.frame == Some(self.transcript) {
+                    break;
+                }
+                return Err(Error::StaleDump);
             }
             bubbles.push(line.bubble(self.transcript)?);
         }
