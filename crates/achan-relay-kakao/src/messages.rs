@@ -83,12 +83,19 @@ struct Former {
     /// The old ID may stand for this message. It does not when every stored
     /// file with that ID has another message.
     fits: bool,
-    /// The ID of a stored file that is this very message.
-    stored: Option<String>,
+    /// A stored file that is this very message.
+    stored: Option<Value>,
 }
 
 impl Former {
-    fn new(room: &str, row: &Row, sender: &str, text: &str, files: &[Value]) -> Self {
+    fn new(
+        room: &str,
+        row: &Row,
+        sender: &str,
+        text: &str,
+        files: &[Value],
+        free: impl Fn(&Value) -> bool,
+    ) -> Self {
         // A clipped preview only starts the text that an expansion stored.
         let clip = text.strip_suffix('…').map_or(text, str::trim_end);
         let same = |msg: &&Value| {
@@ -97,14 +104,27 @@ impl Former {
             field("sender") == sender
                 && (body == text || row.preview && !clip.is_empty() && body.starts_with(clip))
         };
+        let own = || files.iter().filter(same).filter(|msg| msg["chat"] == room);
+        let day = |at: &str| timestamp(at).ok().map(|at| at.date_naive());
+        // An estimate can move between reads. Only an exact later day proves
+        // another message.
+        let moved = |msg: &&Value| {
+            let stored = msg["sent_at"].as_str().and_then(day);
+            stored.is_some()
+                && free(msg)
+                && (row.sent_at_estimated
+                    || msg["sent_at_estimated"] == true && day(&row.sent_at) <= stored)
+        };
         Self {
             fits: files.is_empty() || files.iter().any(|msg| same(&msg)),
-            stored: files
-                .iter()
-                .filter(same)
-                .find(|msg| msg["chat"] == room && msg["sent_at"] == row.sent_at)
-                .and_then(|msg| msg["id"].as_str()?.strip_prefix("sha256:"))
-                .map(str::to_owned),
+            stored: own()
+                .find(|msg| msg["sent_at"] == row.sent_at)
+                .or_else(|| {
+                    own()
+                        .filter(moved)
+                        .max_by_key(|msg| msg["sent_at"].as_str().and_then(|at| timestamp(at).ok()))
+                })
+                .cloned(),
         }
     }
 }
@@ -148,6 +168,7 @@ pub(crate) fn normalize(
     let start = rows.len().saturating_sub(WINDOW);
     let mut occurrences = BTreeMap::new();
     let mut ids = BTreeSet::new();
+    let mut taken: Vec<Value> = Vec::new();
     let mut events = Vec::new();
     let mut suppressed = Vec::new();
     let mut clipped = false;
@@ -196,12 +217,23 @@ pub(crate) fn normalize(
         let remembered = held(&state.rings, &undated);
         // Files are read only while the old ID can still decide something.
         let former = if changed && !held(&state.rings, &hash) && (retried || remembered) {
+            // No two rows of a scan are the same file. The one with its exact
+            // time comes first.
+            let free = |msg: &Value| {
+                !taken.contains(msg)
+                    && !rows.iter().any(|other| {
+                        msg["sent_at"] == other.sent_at
+                            && canonical(&other.sender) == sender
+                            && canonical(&other.text) == preview
+                    })
+            };
             Former::new(
                 room,
                 row,
                 &sender,
                 &preview,
                 &stored(&[undated.clone(), dated])?,
+                free,
             )
         } else {
             Former::default()
@@ -233,14 +265,24 @@ pub(crate) fn normalize(
         if seen {
             continue;
         }
-        // A file that already has this message keeps its ID.
-        let id = former.stored.as_ref().unwrap_or(&hash);
+        // A file that already has this message keeps its ID and its time.
+        let mut id = hash.clone();
+        let mut sent_at = row.sent_at.clone();
+        let mut estimated = row.sent_at_estimated;
+        if let Some(msg) = former.stored {
+            let field = |name: &str| msg[name].as_str().ok_or(Error::Invalid);
+            id = field("id")?.trim_start_matches("sha256:").to_owned();
+            sent_at = field("sent_at")?.to_owned();
+            estimated = msg["sent_at_estimated"].as_bool().unwrap_or(estimated);
+            taken.push(msg);
+        }
+        let sent = timestamp(&sent_at)?;
         let whole = row.expanded.as_deref().filter(|s| !s.trim().is_empty());
         let mut envelope = json!({
             "schema":"kakao-msg/v1","provider":"kakao","kind":"message",
             "message":{"id":format!("sha256:{id}"),"chat":room,"room_slug":slug,
                 "sender":row.sender,"is_me":sender == "(me)","text":whole.unwrap_or(&row.text),
-                "sent_at":row.sent_at,"sent_at_estimated":row.sent_at_estimated,
+                "sent_at":sent_at,"sent_at_estimated":estimated,
                 "captured_at":captured_at,"engine":"maru-kakao-driver","attachments":[]}
         });
         if let Some(name) = &row.file_name {
@@ -261,12 +303,12 @@ pub(crate) fn normalize(
         }
         let batch = if old { &mut suppressed } else { &mut events };
         batch.push(Event {
-            day,
+            day: sent.date_naive().to_string(),
             name: format!("{}-{}.json", sent.format("%H%M%S"), &id[..8]),
             retried: retried.then_some(undated),
             hash,
             envelope,
-            sent_at: row.sent_at.clone(),
+            sent_at,
         });
     }
     // Delay eviction until all rows have seen the same pre-scan ring.
@@ -500,6 +542,54 @@ mod tests {
             assert_eq!(state.rings[ROOM], [PIPED, OLD]);
             assert!(read_with(rows, &state, &files).0.is_empty());
         }
+    }
+
+    #[test]
+    fn a_retry_with_a_moved_estimate_keeps_its_file() {
+        let at = |day: &str, estimated: bool| {
+            let mut row = piped_rows()[0].clone();
+            row.sent_at = format!("2026-01-{day}T11:40:00+09:00");
+            row.sent_at_estimated = estimated;
+            row
+        };
+        let stored = |row: &Row| {
+            let mut msg = file(OLD, row);
+            msg["sent_at_estimated"] = json!(row.sent_at_estimated);
+            msg
+        };
+        let mut state = RelayState::default();
+        state.retry.insert(ROOM.into(), vec![OLD.into()]);
+        let places = |rows: &[Row], files: &[Value]| -> Vec<_> {
+            let (events, _) = read_with(rows, &state, files);
+            for event in &events {
+                let msg = &event.envelope["message"];
+                assert_eq!(msg["sent_at"], event.sent_at);
+                assert_eq!(msg["id"].as_str().unwrap()[7..15], event.name[7..15]);
+                assert_eq!(event.hash, PIPED);
+            }
+            let place = |e: &Event| format!("{} {}", &e.day[8..], &e.name[7..15]);
+            events.iter().map(place).collect()
+        };
+        // The day of the row, that of the file, and whether each is estimated.
+        for (row, file, expected) in [
+            (("10", true), ("09", true), "09 83a098b3"),
+            (("10", true), ("09", false), "09 83a098b3"),
+            (("09", false), ("10", true), "10 83a098b3"),
+            // An exact later day, or two exact days, are two messages.
+            (("10", false), ("09", true), "10 a505aa67"),
+            (("09", false), ("10", false), "09 a505aa67"),
+        ] {
+            let files = [stored(&at(file.0, file.1))];
+            assert_eq!(places(&[at(row.0, row.1)], &files), [expected]);
+        }
+        // The nearest file wins, and one file is never two rows.
+        let files = [stored(&at("08", true)), stored(&at("07", true))];
+        assert_eq!(places(&[at("10", true)], &files), ["08 83a098b3"]);
+        let rows = [at("09", true), at("10", true)];
+        assert_eq!(places(&rows, &files[..1]), ["08 83a098b3", "10 a505aa67"]);
+        let rows = [at("09", true), at("10", false)];
+        let files = [stored(&at("10", false))];
+        assert_eq!(places(&rows, &files), ["09 a505aa67", "10 83a098b3"]);
     }
 
     #[test]
