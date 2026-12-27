@@ -15,7 +15,8 @@ SCRIPTS = Path(os.environ.get("ACHAN_SKILLS_DIR", SKILLS)).resolve() / "achan-fe
 # Always comes first on the path, so that an installed Telethon is never reached.
 # Leaves a mark when a client is made. `FAIL` names the step that raises, and what.
 FAKE = '''
-import asyncio, builtins, datetime, logging, os, pathlib, types
+import asyncio, builtins, datetime, logging, os, pathlib
+from types import SimpleNamespace
 try:
     import sqlite3
 except ImportError:  # the real one goes on too, with a session in memory
@@ -54,10 +55,14 @@ def step(name):
         raise asyncio.CancelledError("PRIVATE_ERROR")
     raise (globals().get(kind) or getattr(sqlite3, kind, None) or getattr(builtins, kind))("PRIVATE_ERROR")
 
-def chat(marked, title, username=None, more=()):
-    return types.SimpleNamespace(
+KINDS = ["User", "Chat", "Channel", "UserEmpty", "ChatEmpty", "ChatForbidden", "ChannelForbidden"]
+types = SimpleNamespace(**{name: type(name, (SimpleNamespace,), {}) for name in KINDS})
+
+def chat(marked, title, username=None, more=(), kind=None):
+    kind = kind or ("User" if marked > 0 else "Channel" if marked < -1000000000000 else "Chat")
+    return getattr(types, kind)(
         id=abs(marked) % 1000000000000, title=title, username=username, marked=marked,
-        usernames=[types.SimpleNamespace(username=name, active=name != "Sold") for name in more] or None)
+        usernames=[SimpleNamespace(username=name, active=name != "Sold") for name in more] or None)
 
 # A user, a group and a channel share the number 9. A title can look like any other form.
 KNOWN = {c.marked: c for c in [
@@ -66,33 +71,39 @@ KNOWN = {c.marked: c for c in [
 GROUPS = [chat(-9, "group"), chat(-1000000000009, "channel"), chat(9, "Fixture chat")] + [
     chat(-100 - i, f"Chat {i}") for i in range(17)]
 KNOWN.update((c.marked, c) for c in GROUPS if c.marked not in KNOWN)
+CLOSED = [chat(41, "", kind="UserEmpty"), chat(-41, "", kind="ChatEmpty"),
+          chat(-42, "closed", kind="ChatForbidden"), chat(-1000000000041, "closed", kind="ChannelForbidden")]
+KNOWN.update((c.marked, c) for c in CLOSED)
+# The account left the one, and the other moved to a supergroup. Their history can still be open.
+KNOWN[-1000000000043], KNOWN[-43] = chat(-1000000000043, "left"), chat(-43, "moved")
+KNOWN[-1000000000043].left = KNOWN[-43].deactivated = True
 KNOWN[35] = KNOWN[9]  # an answer for another chat than the one asked for
 HANDLES = {"@fixture_user": KNOWN[9], "@second": KNOWN[-1000000000009], "@renamed": KNOWN[9], "@sold": KNOWN[-1000000000009], "@private_chat": chat(77, "", "PRIVATE_CHAT")}
 
 def resolve_id(marked):
     kind = "user" if marked > 0 else "channel" if marked < -1000000000000 else "group"
-    return abs(marked) % 1000000000000, lambda number: types.SimpleNamespace(kind=kind, number=number)
+    return abs(marked) % 1000000000000, lambda number: SimpleNamespace(kind=kind, number=number)
 
 class Stored:
     async def get_input_entity(self, peer):
         marked = {"user": peer.number, "group": -peer.number, "channel": -1000000000000 - peer.number}[peer.kind]
         if marked not in KNOWN and peer.kind != "group":  # the real one passes any group number on
             raise ValueError("PRIVATE_ERROR")
-        return types.SimpleNamespace(marked=marked)
+        return SimpleNamespace(marked=marked)
 
 async def maybe_async(value): return await value
 
-utils = types.SimpleNamespace(get_peer_id=lambda chat: chat.marked, resolve_id=resolve_id, maybe_async=maybe_async)
+utils = SimpleNamespace(get_peer_id=lambda chat: chat.marked, resolve_id=resolve_id, maybe_async=maybe_async)
 
 def dialog(entity):
-    return types.SimpleNamespace(id=entity.marked, name=entity.title, entity=entity)
+    return SimpleNamespace(id=entity.marked, name=entity.title, entity=entity)
 
 class Message:
     def __init__(self, id):
         self.id, self.message, self.date = id, f"text {id}", datetime.datetime(2026, 1, 2)
     async def get_sender(self):
         step("sender")
-        return types.SimpleNamespace(first_name="Fixture", last_name="Sender")
+        return SimpleNamespace(first_name="Fixture", last_name="Sender")
 
 class TelegramClient:
     def __init__(self, session, api_id, api_hash, raise_last_call_error=False):
@@ -109,7 +120,7 @@ class TelegramClient:
             raise asyncio.CancelledError("PRIVATE_ERROR")
     async def is_user_authorized(self): return os.environ.get("FAIL") != "authorized"
     async def start(self): step("start")
-    async def get_me(self): return types.SimpleNamespace(username="PRIVATE_NAME")
+    async def get_me(self): return SimpleNamespace(username="PRIVATE_NAME")
     async def get_entity(self, name):
         try:
             step("entity")
@@ -192,6 +203,7 @@ class Session(unittest.TestCase):
         for chats, titles in [
             (["9", "@fixture_user", "@Fixture_User", "9"], ["Fixture chat"]),
             ([channel, "-9", "9", "@second"], ["channel", "group", "Fixture chat"]),
+            (["-1000000000043", "-43"], ["left", "moved"]),
             (["@second"], ["channel"]),  # a further username, and the title of another chat
         ]:
             found = self.scan(*[part for chat in chats for part in ("--chat", chat)], "--limit", "100")
@@ -208,9 +220,16 @@ class Session(unittest.TestCase):
             self.mark.unlink(missing_ok=True)
             self.refused("chat_unavailable", "telegram_monitor.py", "--chat", "9", "--chat", chat, code=2)
             self.assertTrue({"messages", "dialogs"}.isdisjoint(self.steps()), chat)
+        # Closed to the account, then the last number of each range. The limit ends the scan at the first chat.
+        for chat in ("41", "-41", "-42", "-1000000000041", "1099511627775", "-999999999999", "-1000000000001",
+                     "-1997852516352", "-2002147483649", "-4000000000000"):
+            self.mark.unlink(missing_ok=True)
+            self.refused("chat_unavailable", "telegram_monitor.py", "--limit", "1", "--chat", "9", "--chat", chat, code=2)
+            self.assertTrue({"messages", "dialogs"}.isdisjoint(self.steps()), chat)
         self.mark.unlink()
         self.session.parent.rmdir()
-        for chat in ("Fixture chat", "fixture_user", "group", "+1 555 0100", "+9", "(9)", " 9 ", "09", "0", "9" * 19, "٩", "",
+        for chat in ("Fixture chat", "fixture_user", "group", "+1 555 0100", "+9", "(9)", " 9 ", "09", "0", "9" * 19, "1099511627776",
+                     "-1000000000000", "-1997852516353", "-2002147483648", "-4000000000001", "1555010000000", "٩", "",
                      "@", "@-9", "@me", "@a__b", "@first\n", "https://t.me/first", "t.me/first", "me", "PRIVATE_CHAT"):
             self.refused("chat_invalid", "telegram_monitor.py", "--chat", "9", "--chat", chat, code=2, client=False)
 
@@ -255,7 +274,8 @@ class Session(unittest.TestCase):
 
             check("session_path_invalid", session="PRIVATE.session")
             check("credentials_missing", **empty)
-            check("credentials_invalid", TELEGRAM_API_ID="PRIVATE_ID")
+            for number in ("PRIVATE_ID", "0", "-1", "2147483648"):
+                check("credentials_invalid", TELEGRAM_API_ID=number)
             check("config_missing", "--config-file", "PRIVATE_CONFIG")
             check("arguments_invalid", "--PRIVATE_OPTION")
             config.write_bytes(b"telegram: PRIVATE \xff\n")

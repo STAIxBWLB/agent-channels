@@ -43,7 +43,9 @@ FAILURES = [
 
 
 # A peerId, or a username in the form that Telegram accepts.
-CHAT = re.compile(r"-?[1-9][0-9]{0,17}|@[a-z](?:(?!__)[a-z0-9_]){1,30}[a-z0-9]", re.IGNORECASE | re.ASCII)
+CHAT = re.compile(r"-?[1-9][0-9]{0,12}|@[a-z](?:(?!__)[a-z0-9_]){1,30}[a-z0-9]", re.IGNORECASE | re.ASCII)
+# From https://core.telegram.org/api/bots/ids: users, groups, channels, direct messages of channels.
+PEER_IDS = [(1, 1099511627775), (-999999999999, -1), (-1997852516352, -1000000000001), (-4000000000000, -2002147483649)]
 
 
 class Refusal(Exception):
@@ -114,7 +116,9 @@ def open_client(args: argparse.Namespace) -> Any:
     try:
         number = int(api_id)
     except ValueError:
-        raise Refusal("credentials_invalid: The api_id is not a number. Check TELEGRAM_API_ID") from None
+        number = 0
+    if not 0 < number < 2**31:
+        raise Refusal("credentials_invalid: The api_id is not a valid number. Check TELEGRAM_API_ID")
     try:
         import sqlite3  # noqa: F401 - without it Telethon only warns, and keeps no session
 
@@ -215,14 +219,21 @@ async def session(args: argparse.Namespace) -> AsyncIterator[Any]:
     await client.disconnect()
 
 
+def selects_a_chat(name: str) -> bool:
+    if not CHAT.fullmatch(name):
+        return False
+    return name.startswith("@") or any(low <= int(name) <= high for low, high in PEER_IDS)
+
+
 async def find_chats(client: Any, names: list[str]) -> list[Any]:
     """Return each chat once, in the order given.
 
     Telethon guesses what a string is: a phone number, a username or a title. So
     an ID is resolved here, with its type, from what the session file knows, and
-    the chat found for a username has to carry it.
+    the chat found for a username has to carry it. Telegram answers for a chat that
+    is closed to the account with a placeholder of another type and the same ID.
     """
-    from telethon import utils
+    from telethon import types, utils
 
     chats: dict[int, Any] = {}  # by marked ID, which holds the type too
     for name in names:
@@ -238,9 +249,9 @@ async def find_chats(client: Any, names: list[str]) -> list[Any]:
                 known = utils.get_peer_id(chat) == int(name)
         except (ValueError, KeyError):  # not in the session, or not in the answer
             known = False
-        if not known:
+        if not known or not isinstance(chat, (types.User, types.Chat, types.Channel)):
             raise Refusal(
-                "chat_unavailable: A chat was not found for this session. "
+                "chat_unavailable: A chat is unknown or closed to this session. "
                 "Ask the session's owner to check its @username or peerId"
             )
         chats.setdefault(utils.get_peer_id(chat), chat)
@@ -276,7 +287,7 @@ def main() -> int:
     def job() -> None:
         if args.limit < 1:
             raise Refusal("limit_invalid: The total limit is below 1. Pass a --limit of at least 1")
-        if not all(CHAT.fullmatch(name) for name in args.chat):
+        if not all(selects_a_chat(name) for name in args.chat):
             raise Refusal("chat_invalid: A --chat is neither a peerId nor an @username. Ask the session's owner for one of them")
         messages = asyncio.run(scan(args))
         if args.output_json:
