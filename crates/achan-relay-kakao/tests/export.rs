@@ -537,6 +537,31 @@ fn export_checks_the_last_cycle_with_news() {
     s.blocked(&["cycle_missing", "cycle_unreadable"]);
 }
 
+/// A record without its last ended cycle is damaged, not absent.
+#[test]
+fn export_refuses_a_record_without_its_last_cycle() {
+    let s = Source::new();
+    let mut record = cycle("2026-01-10T11:45:01+09:00");
+    record["last_ended"] = Value::Null;
+    set(&s.r.path(CYCLE), &record);
+    s.blocked(&["cycle_missing", "cycle_unreadable"]);
+    record.as_object_mut().unwrap().remove("last_ended");
+    set(&s.r.path(CYCLE), &record);
+    s.blocked(&["cycle_missing", "cycle_unreadable"]);
+}
+
+/// A dated claim may be empty. Damaged text in it is not passed over.
+#[test]
+fn export_refuses_a_damaged_daily_claim() {
+    let s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    let day = s.r.path("copy/state/daily-claimed-2026-01-10");
+    fs::write(&day, b"\xea\xb0").unwrap();
+    s.blocked(&["claim_unreadable"]);
+    fs::write(&day, "2026-01-10\n").unwrap();
+    assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
+}
+
 /// The replacement's history counts clipped rooms. The old relay's does not.
 #[test]
 fn export_takes_the_history_of_both_relays() {

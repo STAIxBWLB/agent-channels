@@ -188,7 +188,7 @@ struct Files {
 #[derive(Deserialize)]
 struct Cycles {
     schema: String,
-    last_ended: Option<Object<Ended>>,
+    last_ended: Object<Ended>,
     /// The incumbent always writes this one, also when there is none.
     #[serde(deserialize_with = "Option::deserialize")]
     last_with_news: Option<Object<Ended>>,
@@ -554,7 +554,7 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
         blockers.when(c.schema != "kakao-cycle/v1", "cycle_unreadable");
         c.schema == "kakao-cycle/v1"
     });
-    let (ended, news) = cycles.map_or((None, None), |c| (c.last_ended, c.last_with_news));
+    let (ended, news) = cycles.map_or((None, None), |c| (Some(c.last_ended), c.last_with_news));
     let ended = ended.map(|Object(ended)| ended);
     // The incumbent keeps its interval's start in memory only, and a manual
     // cycle does not move it. So no file tells when the next cycle is due.
@@ -771,8 +771,11 @@ fn claimed(state: &File, blockers: &mut Blockers) -> Result<Option<chrono::Naive
         } else {
             let day = name.strip_prefix(CLAIMED_DAY).and_then(date);
             if day.is_some() {
-                // The name is the claim. Only a plain file counts as one.
-                blockers.bytes(state, &name, "claim_unreadable")?;
+                // The name is the claim, and an empty file is one too. Only a
+                // plain file counts, and damage in it is not passed over.
+                let text = blockers.bytes(state, &name, "claim_unreadable")?;
+                let text = text.unwrap_or_default();
+                blockers.when(str::from_utf8(&text).is_err(), "claim_unreadable");
             }
             day
         };

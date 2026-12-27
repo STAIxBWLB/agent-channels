@@ -421,8 +421,11 @@ What the export leaves out, or cannot know:
 
 - A cycle that was started by hand and whose record was not saved is known only from the
   status that the old relay writes every minute and starts anew after a restart. After the
-  last cycle ended, leave the old relay running for at least two more minutes. Only then
-  stop it or copy, and copy before it is started again.
+  last cycle ended, leave the old relay running for at least two more minutes. If another
+  cycle starts in that time, wait again after its end. Only then stop it or copy, and copy
+  before it is started again. Then look at `heartbeat_at` in `bus/status/relay.json` of the
+  copy. It must be later than the end of that last cycle. If it is not, the status was not
+  saved: do not use the copy, and keep the old relay in service until the cause is settled.
 - The old relay remembers up to 400 IDs per room and the new one 200. The newest 200 are
   kept and `messages_left_out` counts the rest. The old relay writes two IDs per
   message, with and without its date, and the new one only knows the undated one. So the
