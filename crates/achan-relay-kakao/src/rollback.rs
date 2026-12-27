@@ -1619,7 +1619,7 @@ impl Gate {
             return Err(Error::Busy);
         };
         let (path, dir) = (self.root.relay_path(), &self.root.relay.root);
-        let (done, locks) = match Session::adopt(&path, dir, locks, false) {
+        let (done, locks) = match Session::adopt(&path, dir, locks, false, relay.config.is_live()) {
             Ok(session) => {
                 let (state, config) = (&mut relay.state, &relay.config);
                 let done = state.set_pause(config, &session, true, true);
@@ -1680,14 +1680,19 @@ impl Gate {
         self.save()?;
         step("import_planned")?;
         let locks = self.locks.take().ok_or(Error::Busy)?;
-        let session =
-            match Session::adopt(&self.root.relay_path(), &self.root.relay.root, locks, true) {
-                Ok(session) => session,
-                Err((error, locks)) => {
-                    self.locks = Some(locks);
-                    return Err(error);
-                }
-            };
+        let session = match Session::adopt(
+            &self.root.relay_path(),
+            &self.root.relay.root,
+            locks,
+            true,
+            config.is_live(),
+        ) {
+            Ok(session) => session,
+            Err((error, locks)) => {
+                self.locks = Some(locks);
+                return Err(error);
+            }
+        };
         let mut write = || {
             let mut guard = || Ok(());
             if let Some(claims) = &saved.file_claims {
@@ -2182,8 +2187,11 @@ fn collect_checked(
         .and_then(|evidence| {
             let relay = gate.relay_ready(&seen)?;
             let (path, dir) = (gate.root.relay_path(), &gate.root.relay.root);
-            let session = Session::adopt(&path, dir, locks, false)
-                .map_err(|(error, _)| because("forward_state")(error))?;
+            let session = Session::adopt(&path, dir, locks, false, relay.config.is_live())
+                .map_err(|(error, _)| match error {
+                    Error::Marker => Stop::Hold("relay_marker"),
+                    error => because("forward_state")(error),
+                })?;
             gate.raise(&evidence);
             Ok((session, relay))
         });

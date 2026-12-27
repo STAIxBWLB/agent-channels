@@ -328,23 +328,24 @@ impl Session {
 
     /// Continue under locks the caller already holds. They come back with an
     /// error, so a refused session never opens a gap. An import may bind a
-    /// bus that the old relay filled.
+    /// bus that the old relay filled. `live` is the kind of root the caller
+    /// checked, so a marker that changed since then is refused.
     pub(crate) fn adopt(
         root: &Path,
         dir: &File,
         locks: [Lock; 2],
         import: bool,
+        live: bool,
     ) -> std::result::Result<Self, (Error, [Lock; 2])> {
         let found = (|| {
             let (root, dir) = (absolute(root)?, dir.try_clone()?);
             let ids = locate(&root)?;
             let dirs = opened(&dir, &locks)?;
             dirs.is(&ids)?;
-            let live = dirs.marked()?;
             dirs.vacant()?;
-            Ok((root, ids, live, dir))
+            Ok((root, ids, dir))
         })();
-        let (root, ids, live, dir) = match found {
+        let (root, ids, dir) = match found {
             Ok(found) => found,
             Err(e) => return Err((e, locks)),
         };

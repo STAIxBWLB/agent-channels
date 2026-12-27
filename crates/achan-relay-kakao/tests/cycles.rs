@@ -1446,8 +1446,21 @@ fn a_recording_replays_the_same_under_both_versions() {
         assert!(all.iter().any(|(path, _)| path == Path::new(MESSAGE)));
         (all, fs::read(root.join("local/progress.json")).unwrap())
     };
+    let first = publish(RUNTIME);
+    // Taken from the code before the second version existed. A new value here
+    // means that a replay no longer writes the same bytes.
+    let mut hash = Sha256::new();
+    for (path, bytes) in &first.0 {
+        hash.update(format!("{} {}\n", path.display(), bytes.len()));
+        hash.update(bytes);
+    }
+    hash.update(&first.1);
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "841c44352059df493acf847433f70a104de2e2504ea57b54fb3299d8745f6e3f"
+    );
     let second = form(2, Some(json!("same")), None);
-    assert!(publish(RUNTIME) == publish(&second));
+    assert!(first == publish(&second));
 }
 
 #[test]
@@ -1455,7 +1468,7 @@ fn settings_name_exactly_one_form() {
     let (_tmp, root) = setup();
     let same = || Some(json!("same"));
     let live = || Some(json!({}));
-    for settings in [
+    for (case, settings) in [
         form(1, None, live()),
         form(1, same(), live()),
         form(1, None, None),
@@ -1468,15 +1481,17 @@ fn settings_name_exactly_one_form() {
         form(2, None, Some(json!({"room":"alpha"}))),
         form(3, same(), None),
         form(3, None, live()),
-    ] {
-        fs::write(root.join(INPUT), &settings).unwrap();
+    ]
+    .iter()
+    .enumerate()
+    {
+        fs::write(root.join(INPUT), settings).unwrap();
         let before = files(&root);
         for action in [Doctor, Status] {
             assert_eq!(
                 run(&root, action).err(),
                 Some(Error::Recording),
-                "{}",
-                String::from_utf8_lossy(&settings)
+                "case {case}"
             );
         }
         assert!(files(&root) == before);

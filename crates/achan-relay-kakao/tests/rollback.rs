@@ -960,6 +960,26 @@ fn rollback_accepts_a_live_root_and_never_replays_into_it() {
 }
 
 #[test]
+fn a_session_refuses_a_marker_that_changed_after_the_check() {
+    let r = Rehearsal::new();
+    fs::remove_file(r.path("relay/local/incumbent.running")).unwrap();
+    let root = Root::open(&r.root).unwrap();
+    let path = root.relay_path();
+    for (marker, live) in [
+        (&b"achan-relay-live/v1\n"[..], false),
+        (b"achan-relay-fixture/v1\n", true),
+    ] {
+        fs::write(r.path("relay/.achan-relay"), marker).unwrap();
+        let locks = root.relay_locks().unwrap();
+        let before = tree(&r.root);
+        let adopted = Session::adopt(&path, &root.relay.root, locks, true, live);
+        let refused = adopted.err().map(|(error, _)| error);
+        assert_eq!(refused, Some(Error::Marker));
+        assert!(tree(&r.root) == before);
+    }
+}
+
+#[test]
 fn rollback_refuses_a_marker_of_the_other_kind() {
     for live_marker in [true, false] {
         let mismatch = |r: &Rehearsal| {
@@ -990,16 +1010,22 @@ fn rollback_refuses_a_marker_of_the_other_kind() {
         assert!(!r.manager.status(Role::Achan).unwrap().running);
 
         // A rollback stops both services. The pause is not written into a
-        // root whose kind is in doubt.
+        // root whose kind is in doubt. Only the send queue changes: it is
+        // switched off and a late request is taken out.
         let mut r = Rehearsal::new();
         takeover(&r.root, &mut r.manager).unwrap();
         collect(&r.root, &mut r.manager).unwrap();
         mismatch(&r);
-        let before = tree(&r.path("relay"));
+        set(&r.path(SWITCH), &json!({"enabled":true}));
+        r.request("late");
+        let mut before = tree(&r.path("relay"));
+        before.insert(r.path(SWITCH), b"{\"enabled\":false}\n".to_vec());
+        before.remove(&r.path(PENDING).join("late.json")).unwrap();
         let found = rollback(&r.root, &mut r.manager).unwrap();
         assert_eq!(found.phase, Phase::Held);
         assert!(found.blockers.contains(&"relay_marker"), "{found:?}");
         assert!(tree(&r.path("relay")) == before);
+        assert_eq!(r.held(), ["late.json"]);
         for role in [Role::Legacy, Role::Achan] {
             assert!(!r.manager.status(role).unwrap().running);
         }
@@ -4627,7 +4653,7 @@ fn gate_compares_the_opened_directories_with_the_path() {
     assert_eq!(Session::inspect_import(&path, &root.relay).err(), refused);
     fs::remove_file(r.path("relay/away/incumbent.running")).unwrap();
     let locks = root.relay_locks().unwrap();
-    let adopted = Session::adopt(&path, &root.relay.root, locks, true);
+    let adopted = Session::adopt(&path, &root.relay.root, locks, true, false);
     assert_eq!(adopted.err().map(|(error, _)| error), refused);
 
     // A manager that was opened on the other directory starts nothing.

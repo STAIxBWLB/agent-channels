@@ -217,7 +217,7 @@ impl Error {
             ),
             Recording => (
                 "recording",
-                "Missing or invalid runtime recording. Check the local fixture schema and limits.",
+                "Missing or invalid runtime recording. Check the local fixture schema and limits. A live root has none, and this build cannot collect there.",
             ),
             Blocked => (
                 "blocked",
