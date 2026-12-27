@@ -191,8 +191,12 @@ The release builder and compiler read the same sorted [allowlist](../skills/bund
 The listing digest covers each skill-relative path, NUL, its file bytes and
 NUL in that order. The native smoke step compares a fresh export to the
 verified archive. Python, Bash and Telethon remain external dependencies.
-The Telegram login, scan, interpreter launcher and legacy Kakao queue helper
-are carried over from the catalog without modifying their bytes.
+The interpreter launcher and legacy Kakao queue helper are carried over from
+the catalog without modifying their bytes. The Telegram login and scan
+helpers were too, until #126 changed them. They now refuse a total limit
+below 1 before any access and report a failure as an error class, a cause and
+a next step, without names, chat IDs, paths or provider text. The output of a
+successful scan is the same. The login no longer names the account itself.
 
 Agent Suite source at `340fa2e` accepts package-relative skill paths in
 `suite-catalog/src/manifest.rs`, extracts regular archive entries in

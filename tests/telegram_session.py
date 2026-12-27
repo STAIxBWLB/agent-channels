@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Offline tests of the Telegram session helpers with a fake client."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+# `skills.rs` checks that an export has the same bytes. Set the variable to test one.
+SKILLS = Path(__file__).resolve().parents[1] / "skills"
+SCRIPTS = Path(os.environ.get("ACHAN_SKILLS_DIR", SKILLS)).resolve() / "achan-fetch/scripts"
+
+# Always comes first on the path, so that an installed Telethon is never reached.
+# Leaves a mark when a client is made. `FAIL` names the step that raises, and what.
+FAKE = '''
+import builtins, datetime, logging, os, pathlib, sqlite3, types
+
+if os.environ.get("FAIL") == "import":
+    raise ImportError("PRIVATE_ERROR")
+
+class RPCError(Exception): pass
+class FloodError(RPCError): pass
+class FloodWaitError(FloodError): seconds = 77
+class UnauthorizedError(RPCError): pass
+class AuthKeyUnregisteredError(UnauthorizedError): pass
+class ForbiddenError(RPCError): pass
+class BadRequestError(RPCError): pass
+
+def step(name):
+    where, _, kind = os.environ.get("FAIL", "").partition(":")
+    if where != name:
+        return
+    logging.getLogger("telethon").error("PRIVATE_LOG")
+    if kind == "interrupt":
+        raise KeyboardInterrupt("PRIVATE_ERROR")
+    raise (globals().get(kind) or getattr(sqlite3, kind, None) or getattr(builtins, kind))("PRIVATE_ERROR")
+
+class Message:
+    def __init__(self, id):
+        self.id, self.message, self.date = id, f"text {id}", datetime.datetime(2026, 1, 2)
+    async def get_sender(self):
+        step("sender")
+        return types.SimpleNamespace(first_name="Fixture", last_name="Sender")
+
+class TelegramClient:
+    def __init__(self, session, api_id, api_hash):
+        pathlib.Path(os.environ["MARK"]).touch()
+        assert (api_id, api_hash) == (4242, "PRIVATE_HASH")
+        step("open")
+    async def connect(self): step("connect")
+    async def disconnect(self): pass
+    async def is_user_authorized(self): return os.environ.get("FAIL") != "authorized"
+    async def start(self): step("start")
+    async def get_me(self): return types.SimpleNamespace(username="PRIVATE_NAME")
+    async def get_entity(self, chat):
+        step("entity")
+        return types.SimpleNamespace(id=9, title="Fixture chat")
+    async def get_dialogs(self, limit):
+        return [types.SimpleNamespace(entity=types.SimpleNamespace(id=i, title=f"Chat {i}"))
+                for i in range(min(limit, 30))]
+    async def iter_messages(self, chat, limit):
+        step("messages")
+        for i in range(min(limit, 30)):
+            yield Message(i)
+'''
+
+
+class Session(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="PRIVATE_PATH")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        (self.root / "lib").mkdir()
+        (self.root / "lib/telethon.py").write_text(FAKE)
+        self.mark = self.root / "client"
+        self.session = self.root / "sessions/PRIVATE.session"
+
+    def run_script(self, name, *args, session=None, **env):
+        keys = dict(TELEGRAM_API_ID="4242", TELEGRAM_API_HASH="PRIVATE_HASH")
+        env = {**keys, **env, "PYTHONPATH": str(self.root / "lib"), "MARK": str(self.mark)}
+        return subprocess.run(
+            [sys.executable, "-B", SCRIPTS / name, "--session-file", str(session or self.session), *args],
+            cwd=self.root, capture_output=True, text=True, timeout=30, env=env)
+
+    def refused(self, kind, name, *args, code=1, client=True, **kw):
+        result = self.run_script(name, *args, **kw)
+        self.assertEqual(result.returncode, code, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("PRIVATE", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        # One line with the class, the cause and the next step.
+        self.assertRegex(result.stderr, rf"\A{kind}: [A-Z][^\n]+\. [A-Z][^\n]+\n\Z")
+        self.assertEqual((self.mark.exists(), self.session.parent.exists()), (client, client))
+        return result.stderr
+
+    def scan(self, *args):
+        result = self.run_script("telegram_monitor.py", "--once", "--output-json", *args)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        return json.loads(result.stdout)["messages"]
+
+    def test_a_limit_below_one_stops_before_any_access(self):
+        for limit in ("0", "-1"):
+            for chat in ([], ["--chat", "PRIVATE_CHAT"]):
+                for keys in ({}, dict(TELEGRAM_API_ID="", TELEGRAM_API_HASH="")):
+                    self.refused("limit_invalid", "telegram_monitor.py", "--limit", limit, *chat,
+                                 "--config-file", "PRIVATE_CONFIG", code=2, client=False, **keys)
+
+    def test_total_and_per_chat_limits_and_the_output(self):
+        self.assertEqual(self.scan("--chat", "a", "--limit", "1"), [{
+            "id": "9:0", "chatId": "9", "chatTitle": "Fixture chat", "sender": "Fixture Sender",
+            "text": "text 0", "date": "2026-01-02T00:00:00", "permalink": None}])
+        for args, count in [(["--chat", "a"], 20), (["--chat", "a", "--chat", "b"], 40),
+                            (["--chat", "a", "--chat", "b", "--limit", "25"], 25), ([], 50),
+                            (["--limit", "3"], 3), (["--limit", "1000"], 400)]:
+            self.assertEqual(len(self.scan(*args)), count, args)
+        quiet = self.run_script("telegram_monitor.py", "--once")
+        self.assertEqual((quiet.returncode, quiet.stdout, quiet.stderr), (0, "", ""))
+
+    def test_a_provider_failure_shows_its_class_and_no_content(self):
+        for fail, kind in [
+            ("open:OperationalError", "session_unavailable"),
+            ("connect:ConnectionError", "connection_failed"),
+            ("connect:ConnectionResetError", "connection_failed"),
+            ("connect:TimeoutError", "connection_failed"),
+            ("entity:BadRequestError", "request_rejected"),
+            ("messages:FloodWaitError", "rate_limited"),
+            ("messages:AuthKeyUnregisteredError", "auth_required"),
+            ("messages:ForbiddenError", "access_denied"),
+            ("sender:RPCError", "telegram_failed"),
+            ("sender:RuntimeError", "telegram_failed"),
+        ]:
+            text = self.refused(kind, "telegram_monitor.py", "--chat", "PRIVATE_CHAT", FAIL=fail)
+            self.assertEqual("77 seconds" in text, kind == "rate_limited")
+        for fail, kind in [("entity:ValueError", "chat_unavailable"), ("authorized", "auth_required")]:
+            self.refused(kind, "telegram_monitor.py", "--chat", "PRIVATE_CHAT", code=2, FAIL=fail)
+        self.refused("interrupted", "telegram_monitor.py", code=130, FAIL="messages:interrupt")
+
+    def test_settings_are_checked_before_a_client_is_made(self):
+        config = self.root / "PRIVATE.yaml"
+        flags = ["--config-file", str(config)]
+        empty = dict(TELEGRAM_API_ID="", TELEGRAM_API_HASH="")
+        for name in ("telegram_monitor.py", "auth.py"):
+            def check(kind, *args, **kw):
+                self.refused(kind, name, *args, code=2, client=False, **kw)
+
+            check("session_path_invalid", session="PRIVATE.session")
+            check("credentials_missing", **empty)
+            check("credentials_invalid", TELEGRAM_API_ID="PRIVATE_ID")
+            check("config_missing", "--config-file", "PRIVATE_CONFIG")
+            check("arguments_invalid", "--PRIVATE_OPTION")
+            config.write_bytes(b"telegram: PRIVATE \xff\n")
+            check("config_unreadable", *flags)
+            check("runtime_missing", FAIL="import")
+        self.refused("arguments_invalid", "telegram_monitor.py", "--limit", "PRIVATE", code=2, client=False)
+        self.session.parent.write_text("")
+        for name in ("telegram_monitor.py", "auth.py"):
+            result = self.run_script(name)
+            self.assertRegex(result.stderr, r"\Asession_unavailable: [^\n]+\n\Z")
+            self.assertNotIn("PRIVATE", result.stderr)
+        self.session.parent.unlink()
+        config.write_text("telegram:\n  api_id: 4242\n  api_hash: PRIVATE_HASH\n")
+        result = self.run_script("telegram_monitor.py", *flags, **empty)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def test_login_names_neither_the_account_nor_the_error(self):
+        result = self.run_script("auth.py")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "Telegram session ready\n", ""))
+        for fail, kind in [("start:RuntimeError", "telegram_auth_failed"), ("start:FloodWaitError", "rate_limited"),
+                           ("start:BadRequestError", "request_rejected")]:
+            self.refused(kind, "auth.py", FAIL=fail)
+        self.refused("interrupted", "auth.py", code=130, FAIL="start:interrupt")
+
+
+if __name__ == "__main__":
+    unittest.main()

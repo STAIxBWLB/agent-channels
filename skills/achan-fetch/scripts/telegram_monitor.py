@@ -2,7 +2,9 @@
 """Telegram reader for the io-telegram skill.
 
 Default mode is JSON-only: no inbox/drop writes happen unless another wrapper
-chooses to persist the returned messages.
+chooses to persist the returned messages. A failure prints one line to stderr:
+a stable error class, the cause and the next step. Names, chat IDs, paths and the
+provider's own error text stay out of it.
 """
 
 from __future__ import annotations
@@ -10,55 +12,124 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
+import sqlite3
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+# By class name, so that Telethon is not needed to report a failure. The first
+# match wins. A subclass such as `AuthKeyUnregisteredError` counts as its base.
+FAILURES = [
+    ("FloodWaitError", "rate_limited: Telegram asked to wait. Hold further calls until then"),
+    ("UnauthorizedError", "auth_required: Telegram does not accept the session. Have its owner sign in again"),
+    ("AuthKeyError", "auth_required: Telegram does not accept the session. Have its owner sign in again"),
+    ("ForbiddenError", "access_denied: Telegram denied access. Ask the chat's owner to check the membership"),
+    ("BadRequestError", "request_rejected: Telegram rejected the request. Check the chat or the sign-in details"),
+    ("ConnectionError", "connection_failed: Telegram is not reachable. Check the network, then try again"),
+    ("TimeoutError", "connection_failed: Telegram did not answer in time. Check the network, then try again"),
+]
+
+
+class Refusal(Exception):
+    """A cause that this script found itself. The text is safe to print."""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # type: ignore[override]
+        # The original message repeats the rejected value.
+        self.exit(2, "arguments_invalid: An option is unknown, missing or malformed. Run with --help\n")
+
+
+def failure(exc: Exception, fallback: str) -> str:
+    names = [cls.__name__ for cls in type(exc).__mro__]
+    for name, text in FAILURES:
+        if name in names:
+            seconds = getattr(exc, "seconds", None)
+            return f"{text} ({seconds} seconds)" if isinstance(seconds, int) else text
+    if isinstance(exc, sqlite3.Error):
+        return "session_unavailable: The session file cannot be used. Close other programs that use it and check it"
+    return f"{fallback}: Unexpected {'provider ' if 'RPCError' in names else ''}error. Stop and report this step"
+
+
+def run(job: Callable[[], None], fallback: str) -> int:
+    """Run `job` and return the exit code. No error text of a library gets out."""
+    logging.disable(logging.CRITICAL)
+    try:
+        job()
+    except Refusal as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("interrupted: Stopped before the end. Run it again", file=sys.stderr)
+        return 130
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
+        print(failure(exc, fallback), file=sys.stderr)
+        return 1
+    return 0
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Read recent Telegram messages")
+    parser = Parser(description="Read recent Telegram messages")
     parser.add_argument("--once", action="store_true", help="Run one scan and exit")
     parser.add_argument("--output-json", action="store_true", help="Write normalized JSON to stdout")
-    parser.add_argument("--session-file", required=True, help="Absolute Telethon session file path")
-    parser.add_argument("--config-file", help="YAML config containing telegram.api_id/api_hash")
-    parser.add_argument("--api-id", default=os.environ.get("TELEGRAM_API_ID"))
-    parser.add_argument("--api-hash", default=os.environ.get("TELEGRAM_API_HASH"))
+    add_session_options(parser)
     parser.add_argument("--chat", action="append", default=[], help="Chat username/id/title to scan")
-    parser.add_argument("--limit", type=int, default=50)
+    parser.add_argument("--limit", type=int, default=50, help="Most messages in total, at least 1")
     return parser.parse_args()
 
 
-def require_runtime(args: argparse.Namespace) -> Path:
+def add_session_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--session-file", required=True, help="Absolute Telethon session file path")
+    parser.add_argument("--config-file", help="YAML config containing telegram.api_id/api_hash")
+    parser.add_argument("--api-id", help="Default: TELEGRAM_API_ID, then the config file")
+    parser.add_argument("--api-hash", help="Default: TELEGRAM_API_HASH, then the config file")
+
+
+def open_client(args: argparse.Namespace) -> Any:
     session_file = Path(args.session_file).expanduser()
     if not session_file.is_absolute():
-        raise SystemExit("session-file must be absolute")
-    apply_config_file(args)
-    if not args.api_id or not args.api_hash:
-        raise SystemExit("api_id/api_hash missing. Set TELEGRAM_API_ID and TELEGRAM_API_HASH.")
-    return session_file
-
-
-def apply_config_file(args: argparse.Namespace) -> None:
-    if not args.config_file:
-        return
-    api_id, api_hash = read_config_credentials(Path(args.config_file).expanduser())
-    args.api_id = args.api_id or api_id
-    args.api_hash = args.api_hash or api_hash
+        raise Refusal("session_path_invalid: The session path is relative. Pass an absolute --session-file")
+    api_id = args.api_id or os.environ.get("TELEGRAM_API_ID")
+    api_hash = args.api_hash or os.environ.get("TELEGRAM_API_HASH")
+    if args.config_file:
+        config = read_config_credentials(Path(args.config_file).expanduser())
+        api_id, api_hash = api_id or config[0], api_hash or config[1]
+    if not api_id or not api_hash:
+        raise Refusal("credentials_missing: No api_id or api_hash. Set TELEGRAM_API_ID and TELEGRAM_API_HASH")
+    try:
+        number = int(api_id)
+    except ValueError:
+        raise Refusal("credentials_invalid: The api_id is not a number. Check TELEGRAM_API_ID") from None
+    try:
+        from telethon import TelegramClient
+    except ImportError:
+        raise Refusal(
+            "runtime_missing: Telethon is not installed for this Python. "
+            "Run `askill env sync --apply` to build the shared environment"
+        ) from None
+    try:
+        session_file.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        raise Refusal("session_unavailable: The session folder cannot be created. Check --session-file") from None
+    return TelegramClient(str(session_file), number, api_hash)
 
 
 def read_config_credentials(path: Path) -> tuple[str | None, str | None]:
     if not path.is_file():
-        raise SystemExit(f"config file not found: {path}")
-    text = path.read_text(encoding="utf-8")
+        raise Refusal("config_missing: The config file does not exist. Check --config-file")
     try:
-        import yaml  # type: ignore[import-untyped]
-
+        text = path.read_text(encoding="utf-8")
+        try:
+            import yaml  # type: ignore[import-untyped]
+        except ImportError:
+            return read_simple_yaml_credentials(text)
         data = yaml.safe_load(text) or {}
         telegram = data.get("telegram", data) if isinstance(data, dict) else {}
         return _string_value(telegram.get("api_id")), _string_value(telegram.get("api_hash"))
-    except ImportError:
-        return read_simple_yaml_credentials(text)
+    except Exception:  # noqa: BLE001 - a parser error quotes the file
+        raise Refusal("config_unreadable: The config file cannot be read as YAML. Check --config-file") from None
 
 
 def read_simple_yaml_credentials(text: str) -> tuple[str | None, str | None]:
@@ -113,21 +184,17 @@ def message_to_dict(message: Any, chat: Any, sender: Any) -> dict[str, Any]:
 
 
 async def scan(args: argparse.Namespace) -> list[dict[str, Any]]:
-    try:
-        from telethon import TelegramClient
-    except ImportError as exc:
-        raise SystemExit(f"telethon is not installed for {sys.executable}. Run `askill env sync --apply` to build the shared environment.") from exc
-
-    session_file = require_runtime(args)
-    session_file.parent.mkdir(parents=True, exist_ok=True)
-    client = TelegramClient(str(session_file), int(args.api_id), args.api_hash)
+    client = open_client(args)
     await client.connect()
     try:
         if not await client.is_user_authorized():
-            raise SystemExit("auth_required: Telegram session is not authorized")
+            raise Refusal("auth_required: Telegram session is not authorized. Have its owner sign in with auth.py")
         messages: list[dict[str, Any]] = []
         if args.chat:
-            chats = [await client.get_entity(chat) for chat in args.chat]
+            try:
+                chats = [await client.get_entity(chat) for chat in args.chat]
+            except ValueError:
+                raise Refusal("chat_unavailable: A chat was not found for this session. Check --chat") from None
         else:
             dialogs = await client.get_dialogs(limit=min(args.limit, 20))
             chats = [dialog.entity for dialog in dialogs]
@@ -147,17 +214,15 @@ async def scan(args: argparse.Namespace) -> list[dict[str, Any]]:
 
 def main() -> int:
     args = parse_args()
-    try:
+
+    def job() -> None:
+        if args.limit < 1:
+            raise Refusal("limit_invalid: The total limit is below 1. Pass a --limit of at least 1")
         messages = asyncio.run(scan(args))
-    except SystemExit as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-    except Exception as exc:  # noqa: BLE001 - CLI boundary
-        print(f"telegram_failed: {exc}", file=sys.stderr)
-        return 1
-    if args.output_json:
-        print(json.dumps({"messages": messages}, ensure_ascii=False))
-    return 0
+        if args.output_json:
+            print(json.dumps({"messages": messages}, ensure_ascii=False))
+
+    return run(job, "telegram_failed")
 
 
 if __name__ == "__main__":
