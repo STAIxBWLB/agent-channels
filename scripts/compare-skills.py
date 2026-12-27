@@ -40,7 +40,7 @@ def measure():
         ("Teams import", "MCIHRY", "fetch", ["mso", "staging"]),
         ("Telegram scan", "T", "fetch", ["telegram"]),
         ("Kakao bus", "KL", "fetch", ["kakao"]),
-        ("Outlook send", "MC", "send", ["mso"]),
+        ("Outlook send", "MC", "send", ["mso", "outbox"]),
         ("Desktop review", "PHSDV", "triage", ["proposal", "review"]),
         ("Task candidates", "PHA", "triage", ["tasks"]),
         ("Approved filing", "PHDR", "file", []),
@@ -62,11 +62,11 @@ def score():
     if len(rows) < 60 or [r["id"] for r in rows] != [p.split()[0] for p in prompts]:
         raise SystemExit("Missing selection results")
     errors = {}
-    for stage in ("old", "initial", "final"):
+    for stage in ("old", "initial", "final", "outbound"):
         expected = "old_expected" if stage == "old" else "new_expected"
         errors[stage] = [r["id"] for r in rows if r[stage + "_selected"] != r[expected]]
         print(stage, len(rows) - len(errors[stage]), "/", len(rows), "misses", errors[stage])
-    if len(errors["final"]) > len(errors["old"]):
+    if len(errors["outbound"]) > len(errors["old"]):
         raise SystemExit("Selection regression")
 
 

@@ -114,6 +114,10 @@ enum Command {
         #[arg(long, conflicts_with = "receipts")]
         provider: Option<String>,
     },
+    Outbox {
+        #[command(subcommand)]
+        action: Option<delivery::Outbox>,
+    },
     Prepare {
         file: Option<String>,
     },
@@ -121,6 +125,10 @@ enum Command {
         file: Option<String>,
         #[arg(long)]
         bound: bool,
+        #[arg(long, requires = "fingerprint", conflicts_with = "bound")]
+        external: bool,
+        #[arg(long, requires = "external")]
+        fingerprint: Option<String>,
     },
     Settlement {
         file: Option<String>,
@@ -273,7 +281,11 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             "request",
             "Record a signed request or query inbox counts once.",
         ),
-        ("prepare", "Fingerprint an offline delivery request."),
+        (
+            "outbox",
+            "Stage a verified copy or save a private local request.",
+        ),
+        ("prepare", "Fingerprint a request for separate approval."),
         ("send", "Run a separately approved delivery plan."),
         ("settlement", "Read stored delivery evidence. No attempt."),
         ("skills", "List or export the bundled channel skills."),
@@ -315,6 +327,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         let topic = match topic {
             "classify" => "classify report",
             "drop" => "drop import",
+            "outbox stage" | "outbox compose" => "outbox",
             "skills list" | "skills export" => "skills",
             "item list" | "item check" | "item plan" | "item apply" | "item cleanup" => "item",
             #[cfg(all(feature = "relay", target_os = "macos"))]
@@ -360,6 +373,8 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             (" <intake|status> <file.json>", " status sample.json --json")
         } else if matches!(topic, "prepare" | "send" | "settlement") {
             (" <file.json>", " sample.json --json")
+        } else if topic == "outbox" {
+            (" <stage|compose> [arguments]", " stage clean.pdf --json")
         } else if topic == "skills" {
             (" <list|export DIR>", " list --json")
         } else if topic == "item" {
@@ -483,7 +498,14 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 "  A separate human surface signs the prepared fingerprint.",
             ]);
         }
+        if topic == "outbox" {
+            flags.extend([
+                "  stage SOURCE [--as NAME]    Inspect and copy a clean workspace file",
+                "  compose FILE.json           Read a private v2 request from stdin, up to 1 MiB",
+            ]);
+        }
         if topic == "send" {
+            flags.push("  --external --fingerprint FP  Submit a signed v2 request once through provider-send");
             flags.push(
                 "  --bound                     Run a fixture in a marked .achan-delivery workspace",
             );
@@ -841,6 +863,7 @@ fn main() -> ExitCode {
                 Some(Command::Sanitize { .. }) => "sanitize",
                 Some(Command::Status { .. }) => "status",
                 Some(Command::Doctor { .. }) => "doctor",
+                Some(Command::Outbox { .. }) => "outbox",
                 Some(Command::Prepare { .. }) => "prepare",
                 Some(Command::Send { .. }) => "send",
                 Some(Command::Settlement { .. }) => "settlement",
@@ -1015,13 +1038,29 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some(Command::Outbox {
+            action: Some(action),
+        }) => inbox::render(
+            "Outbox",
+            delivery::outbox(&args.workspace, action),
+            &mut report,
+        ),
         Some(Command::Prepare { file: Some(file) }) => {
-            delivery::run(&args.workspace, file, false, false, &mut report)
+            delivery::run(&args.workspace, file, false, false, None, &mut report)
         }
         Some(Command::Send {
             file: Some(file),
             bound,
-        }) => delivery::run(&args.workspace, file, true, *bound, &mut report),
+            external,
+            fingerprint,
+        }) if *external == fingerprint.is_some() => delivery::run(
+            &args.workspace,
+            file,
+            true,
+            *bound,
+            fingerprint.as_deref(),
+            &mut report,
+        ),
         Some(Command::Settlement { file: Some(file) }) => {
             delivery::settlement(&args.workspace, file, &mut report)
         }

@@ -1,6 +1,7 @@
 # Opt-in transports
 
-Status: two runtime kinds exist, `fixture` and `provider-command`. Release
+The source build adds [external submission](#external-submission) through
+a third, separately gated runtime kind, `provider-send`. Release
 v0.1.3 supports only `fixture`. A `provider-command` needs v0.1.4 or later and is
 `unsupported_runtime` before that. No live
 provider has been contacted or verified through this path. The checks use only
@@ -44,7 +45,7 @@ checks the managed selection and its exclusions. An explicit `io read` or
   directories. Links are refused. It is limited to 1 MiB.
 - `program` is a file name directly inside `operator/transports/`. Links are
   refused. The path is never searched for provider tools.
-- `kind` is `fixture` or `provider-command`. See "Provider commands" below.
+- `kind` is `fixture`, read-only `provider-command` or outbound `provider-send`.
 - `os` and `arch` must match the running `achan` build. Unix only.
 - Telegram requires `"helper": "telegram-helper/v1"`. Others require null.
 - The program must be a script whose first line is exactly `#!/bin/sh`. Everything
@@ -91,6 +92,74 @@ applies to both kinds except these two points.
   evidence of a live read.
 - Credentials stay with the provider command. Never put one in the adapter, the
   binding or a page. `achan` never logs in.
+
+## External submission
+
+This source feature is disabled until an operator separately enables a
+reviewed route. The CLI does not install a provider or obtain credentials.
+A workspace is trusted local operator storage. Keep its settings, signers,
+transport directory, delivery state and provider profiles inaccessible to
+untrusted writers. The lock serializes achan processes. It cannot coordinate
+an old sender or a second workspace. Settle outstanding IDs and stop any
+prior writer before a separately authorized cutover.
+
+### Operator contract
+
+- Require one exact capability in `io.providers` and one direct, enabled
+  and granted rule in the [v2 delivery policy](../tests/README.md#named-write-simulations).
+  Use the exact provider, account, operation, ordered targets, scopes and
+  optional `bcc` array. Mail CC must equal the operator's `required_cc`.
+  An owner notification additionally requires the single `owner_target`.
+  The policy's existing `response` field is simulation data only.
+- A regular owner-only `operator/external.enabled` file must contain exactly
+  `achan-external/v1` followed by LF. A fixture marker cannot opt in.
+  The operator supplies one binding of kind `provider-send` in the format
+  above. The program is pinned by SHA-256 and has the same limited environment
+  and timeout as a provider read. Only a Telegram binding uses the helper
+  discriminator. No other runtime may serve this request.
+- The allowed names are `gmail.draft`, `gmail.send`, `mail.draft`, `mail.send`,
+  `teams.chat.send`, `message.send` (Telegram only) and `bot.notify`.
+  Every other operation is outside this adapter. Keep Kakao on its own queue.
+  See the [reference adapter](../adapters/README.md) for resource limits
+  and profile requirements. Its copy in the archive is inert. Only an operator
+  can provision a binding and independently verify the approved identity.
+- Use a local Unix host with the system OpenSSH verifier in `/usr/bin`.
+  Neither the skills nor the adapter sign approvals.
+
+### One operation
+
+1. `achan outbox stage SOURCE [--as NAME]` inspects a private snapshot of
+   a clean attachment. The copy and its receipt use `delivery/files` and
+   `delivery/staged`. An exact repeat reuses the copy. No overwrites.
+2. `achan outbox compose FILE.json` accepts the [v2 request](../skills/achan-send/references/outbox.md)
+   on private stdin (1 MiB maximum). This creates only a local draft in
+   `delivery/requests`. Keep its unique operation ID for all inquiries.
+3. `achan prepare FILE.json` checks the policy, attachment reports and
+   binding without invoking the program. Review the private request,
+   attachments and resulting fingerprint before the separate human
+   signature. The fingerprint commits to the external options, operator
+   binding, launch environment, workspace location and configuration in
+   addition to the existing plan fields. A moved workspace needs a new review.
+4. After separate human approval, only
+   `achan send FILE.json --external --fingerprint APPROVED` may submit.
+   The same [detached approval](../tests/README.md#signed-approval-and-simulated-delivery)
+   format and 15-minute ceiling apply. A launch rechecks approval, expiry,
+   quiet hours, settings, files and binding after recording intent.
+   Neither plain send nor a fixture can initiate an external submission.
+5. Use `achan settlement FILE.json --json` after any interruption.
+   An external attempt exposes a separate `submission` field. Complete
+   matching local records yield `submitted` or `rejected`. Unknown attempts
+   remain held. The local reply is unsigned and `outcome` stays null.
+   Even a provider acceptance does not prove delivery. A repeated operation
+   reconciles its saved evidence without contacting the provider again.
+   Never retry an uncertain effect or switch to another sender.
+
+The program receives `--achan-transport-v1` and the fixture framing below,
+with the additional `external` object from the request. A reply must be
+one JSON object with schema `achan-provider-result/v1`, the same
+`operation_id` and `fingerprint`, and status `submitted`, `rejected` or
+`unknown`. An unrecognized, mismatched or missing response is uncertain.
+No raw exception or provider payload belongs in a receipt.
 
 ## Write and send fixtures
 

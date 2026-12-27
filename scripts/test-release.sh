@@ -92,7 +92,8 @@ export GIT_DIR
 mkdir -p "$work/bin" "$work/tested/dist" "$work/tested/evidence"
 mkdir "$work/scripts"
 cp scripts/{check-versions.sh,draft-release.sh,verify-release.py} "$work/scripts/"
-mkdir "$work/console"
+mkdir "$work/console" "$work/adapters"
+cp adapters/{provider-send.sh,README.md} "$work/adapters/"
 cp console/plugin.ts "$work/console/"
 # Copy the allowlist and only its listed inputs into the synthetic checkout.
 python3 - "$work" <<'PYTHON'
@@ -175,7 +176,7 @@ import runpy
 import sys
 import tarfile
 
-skill_files = runpy.run_path("scripts/verify-release.py")["skill_files"]
+payload_files = runpy.run_path("scripts/verify-release.py")["payload_files"]
 for system in ("apple-darwin", "unknown-linux-gnu"):
     for arch in ("aarch64", "x86_64"):
         target = arch + "-" + system
@@ -186,7 +187,7 @@ for system in ("apple-darwin", "unknown-linux-gnu"):
                 ("achan", b"fixture", 0o755),
                 ("LICENSE", b"Third-party notices for achan\nRust standard library\nstaix-cli-output", 0o644),
                 ("console/plugin.ts", Path("console/plugin.ts").read_bytes(), 0o644),
-                *((name, source.read_bytes(), mode) for source, name, mode in skill_files()),
+                *((name, source.read_bytes(), mode) for source, name, mode in payload_files()),
             ]:
                 item = tarfile.TarInfo(name)
                 item.size, item.mode = len(data), mode
@@ -208,8 +209,13 @@ mv original console/plugin.ts
 cp skills/shared/errors.md original
 echo changed >> skills/shared/errors.md
 reject "${verify[@]}"
-grep -q "Skill file differs" "$work/rejected"
+grep -q "Bundled file differs" "$work/rejected"
 mv original skills/shared/errors.md
+cp adapters/provider-send.sh original
+echo changed >> adapters/provider-send.sh
+reject "${verify[@]}"
+grep -q "Bundled file differs" "$work/rejected"
+mv original adapters/provider-send.sh
 proof=tested/evidence/aarch64-apple-darwin
 sed 's/signed=true/signed=false/' "$proof" > unsigned
 mv unsigned "$proof"

@@ -1,8 +1,10 @@
-//! Local preparation, simulated dispatch and verified queue reconciliation.
-//! Explicitly bound sends can run an operator-selected fixture for a signed
-//! named plan. Operator policy and trust files stay outside request drops.
+//! Local preparation, simulation, verified queues and explicit external submissions.
+//! Operator policy, executable bindings and trust files stay outside request drops.
 mod bound;
+mod external;
+pub mod stage;
 pub use bound::Launcher;
+pub use external::compose;
 pub mod queue;
 use crate::{
     Error, RequestError, Workspace,
@@ -24,7 +26,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 const LIMIT: u64 = 1024 * 1024;
-const APPROVAL_NAMESPACE: &str = "achan-delivery-approval";
+pub(crate) const APPROVAL_NAMESPACE: &str = "achan-delivery-approval";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +40,9 @@ pub enum DeliveryError {
     #[serde(rename = "invalid")]
     InvalidBinding,
     DeliveryMarker,
+    ExternalDisabled,
+    ExternalBinding,
+    ExternalMode,
     Unbound,
     InvalidPolicy,
     Unsupported,
@@ -64,6 +69,7 @@ type Result<T> = std::result::Result<T, DeliveryError>;
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Prepared,
+    Submitted,
     Simulated,
     Delegated,
     Replayed,
@@ -93,6 +99,7 @@ pub enum Evidence {
 pub struct Settlement {
     /// An attempt was recorded, whatever became of it.
     pub intent: bool,
+    pub submission: Option<&'static str>,
     pub evidence: Evidence,
     /// Present only with valid evidence.
     pub outcome: Option<queue::Status>,
@@ -102,6 +109,8 @@ pub struct Settlement {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    external: Option<external::Options>,
     schema: String,
     operation_id: String,
     provider: String,
@@ -154,6 +163,8 @@ struct Attachment {
 
 #[derive(Serialize, Deserialize)]
 struct Delivery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    external: Option<external::External>,
     schema: String,
     operation_id: String,
     provider: String,
@@ -320,22 +331,15 @@ impl Delivery {
     }
 
     fn from_request(dir: &Path, r: Request, policy: &Policy, inspect: Inspector) -> Result<Self> {
-        if r.schema != "achan-delivery/v1"
-            || !valid(&r.operation_id)
-            || !valid(&r.account)
-            || r.recipients.is_empty()
-            || !distinct(&r.recipients)
-            || !distinct(&r.cc)
-            || r.cc.iter().any(|cc| r.recipients.contains(cc))
-            || r.body.trim().is_empty()
-        {
-            return Err(InvalidInput);
+        r.validate()?;
+        if r.external.is_some() && policy.rules.is_none() {
+            return Err(InvalidPolicy);
         }
-        instant(&r.expires_at, InvalidInput)?;
         let plan = if let Some(rules) = &policy.rules {
-            let mut candidates = rules
-                .iter()
-                .filter(|rule| rule.matches(&r.provider, &r.account, &r.action, &r.recipients));
+            let bcc = r.external.as_ref().map_or(&[][..], |e| e.bcc.as_slice());
+            let mut candidates = rules.iter().filter(|rule| {
+                rule.bcc == bcc && rule.matches(&r.provider, &r.account, &r.action, &r.recipients)
+            });
             let rule = candidates.next().ok_or(Unsupported)?;
             if candidates.next().is_some() {
                 return Err(InvalidPolicy);
@@ -353,6 +357,7 @@ impl Delivery {
             match plan.adapter {
                 Adapter::Mail if r.cc != policy.required_cc => return Err(MissingCc),
                 Adapter::Mail => {}
+                Adapter::Text | Adapter::Notification if r.external.is_some() => {}
                 Adapter::Upload if r.cc.is_empty() && r.attachments.len() == 1 => {}
                 Adapter::Upload => return Err(Unsupported),
                 _ if !r.cc.is_empty() || !r.attachments.is_empty() => return Err(Unsupported),
@@ -372,7 +377,18 @@ impl Delivery {
             }
             None
         };
+        let external = if let Some(options) = r.external {
+            let root = dir.parent().ok_or(InvalidInput)?;
+            let program = external::resolve(root, &r.provider, &r.account, &r.action)?;
+            Some(external::External {
+                options,
+                binding: external::identity(&program, root)?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
+            external,
             schema: "achan-prepared/v1".into(),
             plan,
             queue_id: None,
@@ -565,6 +581,8 @@ fn dispatch(
     let result_path = state.join("result.json");
     let receipt_path = state.join("receipt.json");
     let started = matches_record(&intent_path, &intent)?;
+    let external = delivery.external.is_some();
+    let mut reported = None;
     if !started {
         if present(&receipt_path)? || present(&result_path)? {
             return Err(Held);
@@ -574,12 +592,29 @@ fn dispatch(
         publish(&intent_path, &intent)?;
         // The durable write can cross an expiry or quiet-hours boundary.
         authorize().map_err(|_| Held)?;
-        if transport.attempt(delivery).map_err(|_| Held)? != delivery.expected() {
+        let response = transport.attempt(delivery).unwrap_or(Response::Unknown);
+        if external {
+            reported = Some(match response {
+                Response::Success => "submitted",
+                Response::Rejected => "rejected",
+                _ => "unknown",
+            });
+        } else if response == Response::Unknown || response != delivery.expected() {
             return Err(Held);
         }
     }
     // A changed result must never repair a receipt as success.
-    let status = delivery.final_status().ok_or(Held)?;
+    let status = if external && started {
+        let result = read(&result_path, Held)?;
+        ["submitted", "rejected"]
+            .into_iter()
+            .find(|s| trace.result(s).is_ok_and(|bytes| bytes == result))
+            .ok_or(Held)?
+    } else if external {
+        reported.ok_or(Held)?
+    } else {
+        delivery.final_status().ok_or(Held)?
+    };
     let result = trace.result(status)?;
     let receipt = trace.receipt(status)?;
     if started {
@@ -590,9 +625,15 @@ fn dispatch(
         publish(&result_path, &result)?;
     }
     if !matches_record(&receipt_path, &receipt)? {
+        // An unsigned provider response alone cannot repair an interrupted receipt.
+        if external && started {
+            return Err(Held);
+        }
         publish(&receipt_path, &receipt)?;
     }
     match status {
+        "unknown" => Err(Held),
+        "submitted" if !started => Ok(Outcome::Submitted),
         "rejected" => Err(Rejected),
         "deferred" => Err(Deferred),
         "notification_deferred" => Err(NotificationDeferred),
@@ -788,11 +829,28 @@ fn settlement_checked(
                 intent,
                 evidence,
                 outcome: None,
+                submission: None,
                 fingerprint: None,
             });
         }
     };
-    let (intent, evidence, outcome) = if let Some(id) = saved.delivery.queue_id.as_deref() {
+    let mut submission = None;
+    let (intent, evidence, outcome) = if saved.delivery.external.is_some() {
+        let intent = local("intent.json")?;
+        during();
+        let trace = Trace {
+            operation_id: &id,
+            fingerprint: &saved.fingerprint,
+        };
+        let (evidence, status) = external::evidence(
+            &trace,
+            intent.as_deref(),
+            result.as_deref(),
+            receipt.as_deref(),
+        );
+        submission = status;
+        (intent, evidence, None)
+    } else if let Some(id) = saved.delivery.queue_id.as_deref() {
         let found = queue::Found::read(&root, &state, id, receipt, published)?;
         let intent = local("intent.json")?;
         let (evidence, outcome) = queue::settled(
@@ -817,6 +875,7 @@ fn settlement_checked(
     };
     Ok(Settlement {
         intent: intent.is_some(),
+        submission,
         evidence,
         outcome,
         fingerprint: Some(saved.fingerprint),
@@ -830,6 +889,7 @@ fn run(
     clock: Clock<'_>,
     send: bool,
     launch: Option<bound::Launch<'_>>,
+    external_fp: Option<&str>,
 ) -> Result<(Outcome, String)> {
     request_name(name)?;
     let root = root.canonicalize().map_err(|_| InvalidInput)?;
@@ -850,6 +910,9 @@ fn run(
             delivery,
             fingerprint,
         } = Prepared::parse(&read(&plan, Held)?, &operation_id)?;
+        if external_fp.is_some_and(|fp| delivery.external.is_none() || fp != fingerprint) {
+            return Err(Held);
+        }
         let outcome = if let Some(id) = delivery.queue_id.as_deref() {
             queue::publish_or_reconcile(&root, name, &state, id, &fingerprint, clock)?
         } else {
@@ -890,6 +953,12 @@ fn run(
         if send {
             return Err(NotPrepared);
         }
+    }
+    if send
+        && (delivery.external.is_some() != external_fp.is_some()
+            || external_fp.is_some_and(|fp| fp != fingerprint || launch.is_none()))
+    {
+        return Err(ExternalMode);
     }
     let mut bound = launch
         .map(|launch| bound::Bound::new(&root, &delivery, &raw, &fingerprint, launch))
@@ -947,7 +1016,7 @@ fn run(
 
 /// Freeze and fingerprint an offline request without issuing an approval.
 pub fn prepare(root: &Path, name: &str, inspect: Inspector) -> Result<(Outcome, String)> {
-    run(root, name, inspect, &Utc::now, false, None)
+    run(root, name, inspect, &Utc::now, false, None, None)
 }
 
 /// Execute an approved named plan through an explicitly selected fixture.
@@ -957,12 +1026,39 @@ pub fn send_bound(
     inspect: Inspector,
     mut launch: impl FnMut(&crate::io::transport::Program, Vec<u8>) -> Option<Vec<u8>>,
 ) -> Result<(Outcome, String)> {
-    run(root, name, inspect, &Utc::now, true, Some(&mut launch))
+    run(
+        root,
+        name,
+        inspect,
+        &Utc::now,
+        true,
+        Some(&mut launch),
+        None,
+    )
 }
 
 /// Simulate an approved request without selecting a provider executable.
 pub fn send(root: &Path, name: &str, inspect: Inspector) -> Result<(Outcome, String)> {
-    run(root, name, inspect, &Utc::now, true, None)
+    run(root, name, inspect, &Utc::now, true, None, None)
+}
+
+/// Only this entry point can select an external provider for an approved v2 request.
+pub fn send_external(
+    root: &Path,
+    name: &str,
+    inspect: Inspector,
+    fingerprint: &str,
+    mut launch: impl FnMut(&crate::io::transport::Program, Vec<u8>) -> Option<Vec<u8>>,
+) -> Result<(Outcome, String)> {
+    run(
+        root,
+        name,
+        inspect,
+        &Utc::now,
+        true,
+        Some(&mut launch),
+        Some(fingerprint),
+    )
 }
 
 #[cfg(test)]
@@ -998,6 +1094,7 @@ mod tests {
 
     fn sample() -> Delivery {
         Delivery {
+            external: None,
             schema: "achan-prepared/v1".into(),
             operation_id: "one".into(),
             provider: "kakao".into(),

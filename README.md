@@ -88,7 +88,7 @@ limits of this rehearsal. These additions are not in the v0.1.4 download.
 | Find mail, read chats, download or stage files | `achan-fetch` | Can create pending items |
 | Summarize, propose a route or extract task candidates | `achan-triage` | Proposals stay in the item. Task extraction is read-only |
 | Preview an approved filing or review leftover copies | `achan-file` | Writes only in an isolated synthetic rehearsal |
-| Draft, reply, upload, share or change a remote resource | `achan-send` | One human decision per change. No live send through achan |
+| Draft, reply, upload, share or change a remote resource | `achan-send` | Separate signed approval and an opt-in adapter for outbound messages |
 
 ```sh
 achan skills list --json
@@ -106,10 +106,37 @@ call is part of discovery or export.
 
 Use `--operation` when the request names a specific operation. Without it
 the provider report lists every operation. The catalog's `route` is still
-`provider`, `delegated` or `unsupported`. Each row's `live_route` is currently
-`skill`. It identifies the owner and grants no access. A tool refusal ends
+`provider`, `delegated` or `unsupported`. Each row's `live_route` selects `tool` for the seven
+outbound operations below and `skill` for other operations. On Unix
+`implemented` reports the available outbound code independently of the
+account's authorization. Discovery grants no access. A tool refusal ends
 the attempt. Settings cannot promote a route. Use the row's `next` guidance
 and check `doctor --provider` on failure.
+
+### Prepare an outbound message
+
+The source build routes Gmail and Outlook drafts and sends, Teams chat
+messages and Telegram messages and owner notifications through achan.
+No operator adapter is installed or enabled automatically. The
+[reference adapter](adapters/README.md) is a separate archive resource.
+The [outbox guide](skills/achan-send/references/outbox.md) specifies the
+private input format and the [transport contract](docs/io-transports.md#external-submission)
+covers account selection, approval and recovery.
+
+```sh
+achan io describe mso --operation mail.send --json
+achan outbox stage report.pdf --as final.pdf --json
+achan outbox compose sample.json --json < private-request.json
+achan prepare sample.json --json
+achan settlement sample.json --json
+```
+
+These commands do not contact recipients. Only a separately signed v2 plan
+can use `send --external --fingerprint`. A provider accepting the request
+is a submission. Treat an interruption, unknown outcome or missing evidence
+after intent as a hold. Never resubmit it under another ID. Default
+simulation, fixture runs, Kakao verified queues and external submission
+are distinct. MCP has no authority to prepare, approve or submit.
 
 ### Rehearse a filing
 

@@ -12,7 +12,7 @@ owners. It does not certify a live migration.
 | Find a message or stage its files | [achan-fetch](../skills/achan-fetch/SKILL.md) | Intake ends at pending |
 | Summarize, choose a proposed location or mine tasks | [achan-triage](../skills/achan-triage/SKILL.md) | In-item proposals only, task extraction read-only |
 | Check an approved plan or remove redundant copies | [achan-file](../skills/achan-file/SKILL.md) | Separate decisions, writes only in a marked synthetic workspace |
-| Draft, send or change a remote resource | [achan-send](../skills/achan-send/SKILL.md) | One approved change, no live achan write route |
+| Draft, send or change a remote resource | [achan-send](../skills/achan-send/SKILL.md) | Seven tool routes require an operator binding and one signed approval |
 
 The [bundle inventory](../skills/bundle.txt) places shared sources inside
 each exported skill. The old skills remain available during the transition.
@@ -36,6 +36,23 @@ be bypassed by changing routes.
 | [io-telegram](../skills/shared/telegram.md) | Fetch owns session reads, message scans, exports and attachment intake. Interactive login and scan helpers retain the shared interpreter launcher. Bot notification and explicitly configured message changes belong with send. | The scanner only returns text, at most 20 per chat, 20 dialogs by default and 50 total by default. Results are partial. It supplies no general attachment downloader, bot sender or complete history. |
 | [io-kakao](../skills/shared/kakao.md) | Fetch reads status, rooms, message envelopes, exports and attachment references. The relay owns status, rooms, messages, media and completed requests. Consumers own pending requests and their attachments. | Local notification remains delegated. Existing text queueing stays with io-kakao until cutover. The packaged script alone provides no permission. The older attachment option conflicts with the receiver and is unsupported. The original request ID remains the key for checking results. |
 | All providers | Exact capabilities, local credentials, account choice, source-native IDs and resource access remain local. The shared [error guide](../skills/shared/errors.md) distinguishes granted scopes, inferred scopes, access denial, expired sessions, rate limits and partial results. | Repeated boot steps merge into discovery and doctor. Positive scope hints cannot prove consent. Even a provider draft needs approval. Final targets, CC, files, text and policy must match the decision. An uncertain attempt is held to prevent duplicates. |
+
+## Outgoing files and results
+
+The outbound amendment to #123 moves seven message and mail operations
+to `live_route=tool`. The provider tables contain no direct alternative
+for them. The [outbox](../skills/achan-send/references/outbox.md) also
+covers these requests from neighboring workflows.
+
+| Former workflow | In achan | Remaining difference |
+| --- | --- | --- |
+| Prepare a copy for sharing | Stage a clean file under its outgoing name with a local digest receipt. The skill chooses a title from context. | Export format conversion remains with the document tools. Private delivery storage is separate from the shared monthly archive. No public copy or link is created. |
+| Report results to the owner | Mail and Telegram use the same request, file checks and approval as third-party delivery. A notification must target the configured owner. | One effect per approval. No implicit default target, automatic splitting, truncation, receipt import or partial resume. A Telegram document and its caption form one message. |
+| Change a provider | Draft and send have distinct grants and independent operation IDs. A Teams chat cannot grant a channel post. | Non-message resource changes keep their existing owners. The reference adapter uses a bot for Telegram and plain text for mail. No native reply threading, personal-session sends or Kakao memo API. The Kakao relay stays separate. |
+
+The existing catalog remains available for work that has not migrated.
+Do not switch senders to recover an interrupted operation. There is no
+production account, token or destination in this change.
 
 ## Intake rules
 
@@ -128,7 +145,9 @@ received the descriptions and the option to abstain, without the answer
 key. Catalog descriptions scored 62/64. Both errors assigned cleanup to
 intake. The first four-skill draft scored 60/64. Its misses covered Google
 Tasks, Planner, staged attachment extraction and OneNote. Naming those
-tasks in the descriptions brought the repeat to 64/64. These are
+tasks in the descriptions brought the repeat to 64/64. Another reader
+scored 64/64 after adding explicit outbox and result delivery triggers.
+These are
 development-set observations after tuning. They do not measure routing on
 unseen requests or actual host selection. The [saved trials](../tests/fixtures/skills/selections.tsv)
 use suffixes, with `none` for abstention.
@@ -141,19 +160,20 @@ program execution. It measures the cost of loading instructions only.
 
 | Fixed task | Catalog bytes | Bundled bytes | Catalog reads | Bundled reads |
 | --- | ---: | ---: | ---: | ---: |
-| Search Gmail | 1,417 | 6,306 | 1 | 2 |
-| Import one Teams chat | 22,351 | 10,142 | 6 | 3 |
-| Read recent Telegram messages | 1,766 | 4,305 | 1 | 2 |
+| Search Gmail | 1,417 | 6,290 | 1 | 2 |
+| Import one Teams chat | 22,351 | 10,122 | 6 | 3 |
+| Read recent Telegram messages | 1,766 | 4,294 | 1 | 2 |
 | Inspect the Kakao bus | 6,820 | 4,969 | 2 | 2 |
-| Send approved Outlook mail | 12,579 | 8,582 | 2 | 2 |
+| Send approved Outlook mail | 12,579 | 11,715 | 2 | 3 |
 | Prepare desktop review | 26,722 | 7,279 | 5 | 3 |
 | Extract task candidates | 22,794 | 3,608 | 3 | 2 |
 | File one approved item | 24,678 | 2,924 | 4 | 1 |
-| Total | 119,127 | 48,115 | 24 | 17 |
+| Total | 119,127 | 51,201 | 24 | 18 |
 
 Gmail and Telegram load more text because the new references include
 operation-specific access checks, limits and failure guidance. The largest
 savings come from separating filing and task extraction from review.
+Outlook submission includes the third read for the private request format.
 
 ### Desktop format check
 

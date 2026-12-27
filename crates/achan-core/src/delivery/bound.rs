@@ -1,4 +1,4 @@
-//! Synthetic writes reuse the read runner. Only the verified snapshot and
+//! Fixture and external writes reuse the read runner. Only the verified snapshot and
 //! private stdin bytes cross the CLI boundary.
 use super::*;
 use crate::io::transport::{self, Program, Refusal};
@@ -50,7 +50,11 @@ impl<'a> Bound<'a> {
         if delivery.provider == "kakao" {
             return Err(UnsupportedBinding);
         }
-        let identity = resolve(root, delivery)?.identity().to_owned();
+        let identity = if let Some(e) = &delivery.external {
+            e.binding.clone()
+        } else {
+            resolve(root, delivery)?.identity().to_owned()
+        };
         // The request was parsed and inspected under the workspace lock.
         // Keep a private copy of the exact approved file contents, never a
         // filename for the subprocess to reopen.
@@ -70,7 +74,7 @@ impl<'a> Bound<'a> {
             budget -= bytes.len() as u64;
             files.push(bytes);
         }
-        let mut input = encode(&json!({
+        let mut header = json!({
             "schema": transport::PROTOCOL, "provider":delivery.provider,
             "account":delivery.account, "operation":delivery.action,
             "operation_id":delivery.operation_id, "fingerprint":fingerprint,
@@ -78,7 +82,11 @@ impl<'a> Bound<'a> {
             "cc":delivery.cc, "body":request.body,
             "attachments":delivery.attachments.iter().zip(&files)
                 .map(|(a,b)|json!({"name":a.name,"size":b.len(),"sha256":a.sha256})).collect::<Vec<_>>()
-        }))?;
+        });
+        if let Some(e) = &delivery.external {
+            header["external"] = json!(e.options);
+        }
+        let mut input = encode(&header)?;
         if input.len() as u64 > LIMIT {
             return Err(InvalidInput);
         }
@@ -96,6 +104,18 @@ impl<'a> Bound<'a> {
     }
 
     fn current(&self, delivery: &Delivery) -> Result<Program> {
+        if delivery.external.is_some() {
+            let program = external::resolve(
+                self.root,
+                &delivery.provider,
+                &delivery.account,
+                &delivery.action,
+            )?;
+            if external::identity(&program, self.root)? != self.identity {
+                return Err(Changed);
+            }
+            return Ok(program);
+        }
         let program = resolve(self.root, delivery)?;
         if program.identity() != self.identity {
             return Err(Unbound);
@@ -119,6 +139,10 @@ impl Transport for Bound<'_> {
         }
         let program = self.current(delivery)?;
         let bytes = (self.launch)(&program, std::mem::take(&mut self.input)).ok_or(Held)?;
+        if delivery.external.is_some() {
+            self.current(delivery)?;
+            return external::reply(&bytes, &delivery.operation_id, self.fingerprint);
+        }
         let reply: Reply = decode(&bytes, Held)?;
         if reply.schema != "achan-write-result/v1" || reply.fingerprint != self.fingerprint {
             return Err(Held);

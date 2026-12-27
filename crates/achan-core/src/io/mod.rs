@@ -148,13 +148,16 @@ impl ProviderReport {
                 };
                 // Discovery has no transport or trusted authorization evidence.
                 // A matching scope hint cannot upgrade an operation to runnable.
+                let outbound = provider.outbound(op.name);
                 OperationReport {
                     operation: op,
-                    live_route: "skill",
-                    next: state.next(),
+                    live_route: if outbound { "tool" } else { "skill" },
+                    next: if outbound && state == State::ReadinessUnknown {
+                        "Use achan outbox compose and prepare for separate signed approval. Never fall back to a direct command."
+                    } else {state.next()},
                     state,
                     declared,
-                    implemented: false,
+                    implemented: outbound && cfg!(unix),
                     authorized: false,
                     runnable: false,
                 }

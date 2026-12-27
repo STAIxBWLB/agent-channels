@@ -1,4 +1,7 @@
 //! End-to-end CLI checks with a disposable signer outside the workspace.
+#[cfg(unix)]
+#[path = "delivery/external.rs"]
+mod external;
 use super::*;
 use chrono::{TimeDelta, Utc};
 use image::{ImageFormat, Rgb, RgbImage};
@@ -1358,7 +1361,7 @@ mod bound {
         )
     }
 
-    fn starts(f: &Fixture) -> usize {
+    pub(super) fn starts(f: &Fixture) -> usize {
         fs::read_to_string(f.keys.path().join("starts")).map_or(0, |v| v.lines().count())
     }
 
@@ -1369,7 +1372,7 @@ mod bound {
         format!("echo '{response}'")
     }
 
-    fn bind(f: &Fixture, body: &str) -> Value {
+    pub(super) fn bind(f: &Fixture, body: &str) -> Value {
         bind_program(f, body, true)
     }
 
@@ -1401,7 +1404,7 @@ mod bound {
         row
     }
 
-    fn save(f: &Fixture, rows: Value) {
+    pub(super) fn save(f: &Fixture, rows: Value) {
         fs::write(
             f.work.path().join(CONFIG),
             json!({"schema":"achan-transports/v1","transports":rows}).to_string(),

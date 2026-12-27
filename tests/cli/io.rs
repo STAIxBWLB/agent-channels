@@ -38,7 +38,7 @@ fn lists_all_providers_without_settings_or_runnable_operations() {
         assert!(!operations.is_empty());
         for op in operations {
             assert_eq!(op["declared"], false);
-            assert_eq!(op["implemented"], false);
+            assert_eq!(op["implemented"], cfg!(unix) && op["live_route"] == "tool");
             assert_eq!(op["authorized"], false);
             assert_eq!(op["runnable"], false);
         }
@@ -229,7 +229,7 @@ fn mismatched_skill_and_missing_scope_cannot_launch_a_command() {
     assert_eq!(send["state"], "missing_scope");
     assert_eq!(send["declared"], true);
     assert_eq!(send["authorized"], false);
-    assert_eq!(send["implemented"], false);
+    assert_eq!(send["implemented"], cfg!(unix));
     assert_eq!(send["runnable"], false);
 }
 
@@ -377,7 +377,13 @@ fn old_and_omitted_skill_names_choose_identical_live_routes_without_authority() 
         assert_eq!(describe("skill: achan-fetch")["state"], "invalid_alias");
         assert_eq!(describe("skill: io-other")["state"], "invalid_alias");
         for op in normal["operations"].as_array().unwrap() {
-            assert_eq!(op["live_route"], "skill");
+            let outbound = matches!(
+                (key, op["name"].as_str().unwrap()),
+                ("gws", "gmail.draft" | "gmail.send")
+                    | ("mso", "mail.draft" | "mail.send" | "teams.chat.send")
+                    | ("telegram", "message.send" | "bot.notify")
+            );
+            assert_eq!(op["live_route"], if outbound { "tool" } else { "skill" });
             assert!(!op["next"].as_str().unwrap().is_empty());
             assert_eq!(op["authorized"], false);
             assert_eq!(op["runnable"], false);
@@ -405,6 +411,11 @@ fn each_live_operation_has_one_exact_reference_and_scope_basis() {
                 .resolve(name)
                 .unwrap_or_else(|| panic!("Unknown operation {name}"));
             assert_eq!(op.name, name);
+            assert_eq!(
+                columns[1] == "`achan send --external`",
+                provider.outbound(name),
+                "{name}"
+            );
             if !op.required_scopes.is_empty() || !op.any_of_scopes.is_empty() {
                 let expected = if op.required_scopes.is_empty() {
                     op.any_of_scopes.join(" or ")

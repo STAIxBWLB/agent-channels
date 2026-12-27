@@ -13,5 +13,5 @@ the named operation. An interactive login belongs to the person.
 | `session.read` | `telegram_monitor.py` | session | policy | chat + message | 50 | expired session |
 | `export.import` | `achan drop import` | local | policy | export row | 1 | partial export |
 | `attachment.download` | `configured download adapter` | session | policy | chat + message + part | 1 | no adapter |
-| `bot.notify` | `configured bot sendMessage` | bot | policy | operation | 1 | rate limited |
-| `message.send` | `configured send adapter` | session | policy | operation | 1 | unknown result |
+| `bot.notify` | `achan send --external` | bot | policy | operation | 1 | rate limited |
+| `message.send` | `achan send --external` | bot | policy | operation | 1 | unknown result |

@@ -80,7 +80,8 @@ new name preview and recovery of a partially published group.
 
 The delivery fixture suite checks zero program starts without approval
 and one attempt for an unknown outcome. A refused bound read has a direct
-command decoy. No live operation has moved to a tool. The exported examples
+command decoy. The seven tool routes are exercised with synthetic
+programs in `tests/cli/delivery/external.rs`. The exported examples
 exercise the desktop schemas. These checks do not launch a desktop app,
 link a host skill, authenticate, schedule work or contact recipients.
 
@@ -873,6 +874,18 @@ The smoke test expects [clean.pdf](fixtures/sanitize/clean.pdf) to report
 `achan sanitize strip tests/fixtures/sanitize/pypdf.pdf -o clean.pdf`
 from the repository root and compare the result with the committed fixture.
 The source is the synthetic one-page pypdf drawing.
+
+## Outbound submission
+
+```sh
+cargo test --locked --offline -p achan-cli --test cli -- delivery::external:: outbox:: --test-threads=2
+python3 -IB tests/provider_send.py
+```
+
+The Rust tests run private scripts against disposable signers. The Python
+tests replace the HTTPS client and block DNS. No profile or service is
+needed. Check the [outbound contract](../docs/io-transports.md#external-submission)
+for v2 requests. The examples below describe v1 requests and simulations.
 
 ## Signed approval and simulated delivery
 

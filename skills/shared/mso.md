@@ -15,9 +15,9 @@ Stop on access denial. Do not request tenant administration or channel bodies.
 | `mail.read` | `outlook message get --id ID` | Mail.ReadBasic | confirmed | message | 1 | basic fields only |
 | `mail.attachment_download` | `GET me/messages/ID/attachments/PART` | Mail.Read | inferred | message + part | 1 | missing bytes |
 | `mail.move` | `outlook message move --id ID --targetFolderName NAME` | Mail.ReadWrite | confirmed | operation | 1 | folder missing |
-| `mail.draft` | `POST me/messages` | Mail.ReadWrite | inferred | draft | 1 | send not approved |
+| `mail.draft` | `achan send --external` | Mail.ReadWrite | inferred | draft | 1 | send not approved |
 | `mail.category` | `PATCH me/messages/ID` | Mail.ReadWrite | inferred | message + category | 1 | unknown category |
-| `mail.send` | `outlook mail send` | Mail.Send | confirmed | operation | 1 | unknown receipt |
+| `mail.send` | `achan send --external` | Mail.Send | confirmed | operation | 1 | unknown receipt |
 | `mailbox.settings.read` | `outlook mailbox settings get` | MailboxSettings.Read | confirmed | mailbox | 1 | access denied |
 | `mailbox.settings.write` | `outlook mailbox settings set` | MailboxSettings.ReadWrite | confirmed | operation | 1 | invalid settings |
 | `calendar.read` | `GET me/events?$top=25` | Calendars.Read | inferred | event | 25 | time zone mismatch |
@@ -36,7 +36,7 @@ Stop on access denial. Do not request tenant administration or channel bodies.
 | `file.share_link` | `POST me/drive/items/ID/createLink` | Files.ReadWrite | inferred | file + grant | 1 | audience mismatch |
 | `teams.chat.list` | `teams chat list` | Chat.Read | inferred | chat | native | partial page |
 | `teams.chat.read` | `teams chat message list --chatId ID` | ChatMessage.Read | confirmed | chat + message | native | personal only |
-| `teams.chat.send` | `teams chat message send --chatId ID --message TEXT` | Chat.Read + ChatMessage.Send | confirmed | operation | 1 | unknown result |
+| `teams.chat.send` | `achan send --external` | Chat.Read + ChatMessage.Send | confirmed | operation | 1 | unknown result |
 | `teams.directory.read` | `teams team list and teams channel list --teamId ID` | Team.ReadBasic.All + Channel.ReadBasic.All | inferred | team + channel | native | membership |
 | `teams.channel.list` | `teams channel list --teamId ID` | Channel.ReadBasic.All | inferred | team + channel | native | membership |
 | `teams.channel.read` | `stop` | none | unsupported | none | 0 | unsupported |

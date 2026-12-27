@@ -1,7 +1,53 @@
 use achan_core::delivery::{self, DeliveryError::*, Evidence, Outcome, QueryError, queue::Status};
 use serde_json::{Value, json};
 use staix_cli_output::{MarkerName, Report};
-use std::path::Path;
+use std::{
+    io::{self, IsTerminal, Read},
+    path::{Path, PathBuf},
+};
+
+#[derive(clap::Subcommand)]
+pub(super) enum Outbox {
+    Stage {
+        source: PathBuf,
+        #[arg(long = "as")]
+        name: Option<String>,
+    },
+    Compose {
+        file: String,
+    },
+}
+
+pub(super) fn outbox(root: &Path, command: &Outbox) -> Value {
+    let result = match command {
+        Outbox::Stage { source, name } => {
+            delivery::stage::stage_copy(root, source, name.as_deref(), inspect)
+        }
+        Outbox::Compose { file } => {
+            let mut bytes = Vec::new();
+            if io::stdin().is_terminal()
+                || io::stdin()
+                    .lock()
+                    .take(1024 * 1024 + 1)
+                    .read_to_end(&mut bytes)
+                    .is_err()
+            {
+                Err(InvalidInput)
+            } else {
+                delivery::compose(root, file, &bytes)
+            }
+        }
+    };
+    result.unwrap_or_else(|reason|{
+        let next=match reason{
+            UncleanAttachment=>"Check metadata on a separate copy with achan sanitize inspect.",
+            Changed|Held=>"Keep the original and compare the existing request, file and local record.",
+            Expired=>"Check the request expiration before preparing a new draft.",
+            _=>"Check the workspace, source, outgoing basename and v2 request on private stdin.",
+        };
+        json!({"ok":false,"reason":reason,"message":"Could not stage the local outbox entry.","next":next})
+    })
+}
 
 fn inspect(root: &Path, name: &Path) -> Option<Value> {
     serde_json::to_value(achan_sanitize::inspect(root, name).ok()?).ok()
@@ -55,29 +101,46 @@ pub fn settlement(root: &Path, file: &str, report: &mut Report) -> (Value, bool)
             "Only unsigned local simulation records exist.",
         ),
     };
+    let message = match found.submission {
+        Some("submitted") => "The adapter reported submission. Delivery remains unconfirmed.",
+        Some("rejected") => "The adapter reported rejection. Inspect the local record.",
+        Some(_) => "Submission uncertain. Keep the operation ID and reconcile without retrying.",
+        None => message,
+    };
     report.bullet(marker, message, false);
     if let Some(fingerprint) = &found.fingerprint {
         report.kv(&[("Fingerprint", fingerprint)], 2, &Default::default());
     }
     let intent = if found.intent { "stored" } else { "missing" };
-    (
-        json!({
-            "ok":true, "query":"complete", "intent":intent, "evidence":found.evidence,
-            "outcome":found.outcome, "fingerprint":found.fingerprint
-        }),
-        false,
-    )
+    let mut result = json!({
+        "ok":true, "query":"complete", "intent":intent, "evidence":found.evidence,
+        "outcome":found.outcome, "fingerprint":found.fingerprint
+    });
+    if let Some(value) = found.submission {
+        result["submission"] = json!(value);
+    }
+    (result, false)
 }
 
-pub fn run(root: &Path, file: &str, send: bool, bound: bool, report: &mut Report) -> (Value, bool) {
+pub fn run(
+    root: &Path,
+    file: &str,
+    send: bool,
+    bound: bool,
+    external: Option<&str>,
+    report: &mut Report,
+) -> (Value, bool) {
     report.header("achan", "Delivery", None);
     // Reconciliation can finish without invoking the selected launcher.
     let mut launched = false;
-    let result = if bound {
-        delivery::send_bound(root, file, inspect, |program, request| {
-            launched = true;
-            crate::provider_io::runner::launch(program, request, true).ok()
-        })
+    let launch = |program: &achan_core::io::transport::Program, request| {
+        launched = true;
+        crate::provider_io::runner::launch(program, request, true).ok()
+    };
+    let result = if let Some(fp) = external {
+        delivery::send_external(root, file, inspect, fp, launch)
+    } else if bound {
+        delivery::send_bound(root, file, inspect, launch)
     } else if send {
         delivery::send(root, file, inspect)
     } else {
@@ -86,6 +149,9 @@ pub fn run(root: &Path, file: &str, send: bool, bound: bool, report: &mut Report
     match result {
         Ok((outcome, fingerprint)) => {
             let message = match outcome {
+                Outcome::Submitted => {
+                    "The adapter reported submission. Recipient delivery is unconfirmed."
+                }
                 Outcome::Prepared => "Prepared for separate human approval.",
                 Outcome::Simulated if launched => "The bound fixture ran and reported success.",
                 Outcome::Delegated if launched => {
@@ -94,14 +160,19 @@ pub fn run(root: &Path, file: &str, send: bool, bound: bool, report: &mut Report
                 Outcome::Simulated if bound => "Verified the signed queue result. No new attempt.",
                 Outcome::Simulated => "Simulated once. No external delivery.",
                 Outcome::Delegated => "Simulated owner handoff. No external delivery.",
-                Outcome::Replayed => "Verified an existing result. No new attempt.",
+                Outcome::Replayed => {
+                    "Replayed a stored result. No new attempt or delivery confirmation."
+                }
             };
             report.bullet(MarkerName::Ok, message, false);
             report.kv(&[("Fingerprint", &fingerprint)], 2, &Default::default());
-            (
-                json!({"ok":true, "outcome":outcome, "fingerprint":fingerprint}),
-                false,
-            )
+            let mut data = json!({"ok":true, "outcome":outcome, "fingerprint":fingerprint});
+            if external.is_some() {
+                data["message"] = json!(message);
+                data["reason"] = json!(outcome);
+                data["next"] = json!("Use achan settlement with this request. Do not retry.");
+            }
+            (data, false)
         }
         Err(reason) => {
             let guidance = match reason {
@@ -116,6 +187,15 @@ pub fn run(root: &Path, file: &str, send: bool, bound: bool, report: &mut Report
                 }
                 MismatchedResult => {
                     "Relay result identifies another request. Reconcile the UUID and fingerprint."
+                }
+                ExternalDisabled => {
+                    "External sending is disabled. Ask the operator to verify the explicit opt-in."
+                }
+                ExternalBinding => {
+                    "Check the exact provider-send binding, program digest and runtime with the operator."
+                }
+                ExternalMode => {
+                    "Check request version, --external and the exact signed --fingerprint. No fallback."
                 }
                 DeliveryMarker => {
                     "Missing or invalid delivery marker. Check .achan-delivery in the isolated workspace root."
@@ -152,13 +232,21 @@ pub fn run(root: &Path, file: &str, send: bool, bound: bool, report: &mut Report
                 Rejected => "The recorded result is a refusal. Review the plan.",
                 Deferred => "Delivery was deferred. Check the receipt.",
                 NotificationDeferred => "The owner notification was deferred. Check the receipt.",
+                Held if external.is_some() => {
+                    "Submission uncertain. Keep the operation ID. Use achan settlement and do not retry."
+                }
                 Held if !send => {
                     "Operation on hold. Check local evidence and use send with the original operation ID to reconcile an existing intent."
                 }
                 Held => "Operation on hold. Check local evidence before taking further action.",
             };
             report.bullet(MarkerName::Fail, guidance, false);
-            (json!({"ok":false,"reason":reason,"error":guidance}), true)
+            let mut data = json!({"ok":false,"reason":reason,"error":guidance});
+            if external.is_some() {
+                data["message"] = json!(guidance);
+                data["next"] = json!("Check achan settlement before taking any further action.");
+            }
+            (data, true)
         }
     }
 }

@@ -37,6 +37,16 @@ def skill_files():
         yield file, "skills/" + name, 0o755 if name.endswith(".sh") else 0o644
 
 
+def payload_files():
+    yield from skill_files()
+    root = Path(__file__).resolve().parents[1]
+    # These are operator resources. No skill export or link can install them.
+    for name in ("adapters/provider-send.sh", "adapters/README.md"):
+        file = root / name
+        require(file.is_file() and file.resolve() == file, "Unsafe adapter resource")
+        yield file, name, 0o644
+
+
 def verify(directory, stem):
     archive = directory / (stem + ".tar.gz")
     checksum = directory / (stem + ".sha256")
@@ -45,7 +55,7 @@ def verify(directory, stem):
             f"Incorrect checksum or filename for {stem}")
     with tarfile.open(archive, "r:gz") as tar:
         plugin = "console/plugin.ts"
-        skills = list(skill_files())
+        skills = list(payload_files())
         require(tar.getnames() == ["achan", "LICENSE", plugin] + [name for _, name, _ in skills],
                 "Unexpected archive members")
         modes = [0o755, 0o644, 0o644] + [mode for _, _, mode in skills]
@@ -58,7 +68,7 @@ def verify(directory, stem):
                 "Console plugin differs from the release source. Rebuild the archive.")
         for source, name, _ in skills:
             require(tar.extractfile(name).read() == source.read_bytes(),
-                    f"Skill file differs from the release source. Rebuild {name}.")
+                    f"Bundled file differs from the release source. Rebuild {name}.")
         license_text = tar.extractfile("LICENSE").read()
         require(b"Third-party notices for achan" in license_text and
                 b"Rust standard library" in license_text and b"staix-cli-output" in license_text,

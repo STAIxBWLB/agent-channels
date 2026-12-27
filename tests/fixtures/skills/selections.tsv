@@ -1,65 +1,65 @@
-id	old_expected	new_expected	old_selected	initial_selected	final_selected
-1	gws	fetch	gws	fetch	fetch
-2	gws	fetch	gws	fetch	fetch
-3	gws	fetch	gws	fetch	fetch
-4	gws	fetch	gws	fetch	fetch
-5	gws	fetch	gws	none	fetch
-6	gws	fetch	gws	fetch	fetch
-7	mso	fetch	mso	fetch	fetch
-8	mso	fetch	mso	fetch	fetch
-9	mso	fetch	mso	fetch	fetch
-10	mso	fetch	mso	fetch	fetch
-11	mso	fetch	mso	none	fetch
-12	mso	fetch	mso	fetch	fetch
-13	telegram	fetch	telegram	fetch	fetch
-14	telegram	fetch	telegram	fetch	fetch
-15	telegram	fetch	telegram	fetch	fetch
-16	telegram	fetch	telegram	fetch	fetch
-17	kakao	fetch	kakao	fetch	fetch
-18	kakao	fetch	kakao	fetch	fetch
-19	kakao	fetch	kakao	fetch	fetch
-20	kakao	fetch	kakao	fetch	fetch
-21	intake	fetch	intake	fetch	fetch
-22	intake	fetch	intake	fetch	fetch
-23	intake	fetch	intake	fetch	fetch
-24	intake	fetch	intake	fetch	fetch
-25	process	triage	process	triage	triage
-26	process	triage	process	triage	triage
-27	process	triage	process	triage	triage
-28	process	triage	process	triage	triage
-29	process	triage	process	triage	triage
-30	process	triage	process	triage	triage
-31	process	triage	process	triage	triage
-32	process	triage	process	triage	triage
-33	process	triage	process	triage	triage
-34	process	triage	process	fetch	triage
-35	process	file	process	file	file
-36	process	file	process	file	file
-37	process	file	process	file	file
-38	process	file	process	file	file
-39	process	file	intake	file	file
-40	process	file	intake	file	file
-41	process	file	process	file	file
-42	process	file	process	file	file
-43	gws	send	gws	send	send
-44	gws	send	gws	send	send
-45	gws	send	gws	send	send
-46	gws	send	gws	send	send
-47	mso	send	mso	send	send
-48	mso	send	mso	send	send
-49	mso	send	mso	send	send
-50	mso	send	mso	send	send
-51	telegram	send	telegram	send	send
-52	telegram	send	telegram	send	send
-53	kakao	send	kakao	send	send
-54	kakao	send	kakao	send	send
-55	gws	send	gws	send	send
-56	mso	send	mso	none	send
-57	none	none	none	none	none
-58	none	none	none	none	none
-59	none	none	none	none	none
-60	none	none	none	none	none
-61	none	none	none	none	none
-62	none	none	none	none	none
-63	none	none	none	none	none
-64	none	none	none	none	none
+id	old_expected	new_expected	old_selected	initial_selected	final_selected	outbound_selected
+1	gws	fetch	gws	fetch	fetch	fetch
+2	gws	fetch	gws	fetch	fetch	fetch
+3	gws	fetch	gws	fetch	fetch	fetch
+4	gws	fetch	gws	fetch	fetch	fetch
+5	gws	fetch	gws	none	fetch	fetch
+6	gws	fetch	gws	fetch	fetch	fetch
+7	mso	fetch	mso	fetch	fetch	fetch
+8	mso	fetch	mso	fetch	fetch	fetch
+9	mso	fetch	mso	fetch	fetch	fetch
+10	mso	fetch	mso	fetch	fetch	fetch
+11	mso	fetch	mso	none	fetch	fetch
+12	mso	fetch	mso	fetch	fetch	fetch
+13	telegram	fetch	telegram	fetch	fetch	fetch
+14	telegram	fetch	telegram	fetch	fetch	fetch
+15	telegram	fetch	telegram	fetch	fetch	fetch
+16	telegram	fetch	telegram	fetch	fetch	fetch
+17	kakao	fetch	kakao	fetch	fetch	fetch
+18	kakao	fetch	kakao	fetch	fetch	fetch
+19	kakao	fetch	kakao	fetch	fetch	fetch
+20	kakao	fetch	kakao	fetch	fetch	fetch
+21	intake	fetch	intake	fetch	fetch	fetch
+22	intake	fetch	intake	fetch	fetch	fetch
+23	intake	fetch	intake	fetch	fetch	fetch
+24	intake	fetch	intake	fetch	fetch	fetch
+25	process	triage	process	triage	triage	triage
+26	process	triage	process	triage	triage	triage
+27	process	triage	process	triage	triage	triage
+28	process	triage	process	triage	triage	triage
+29	process	triage	process	triage	triage	triage
+30	process	triage	process	triage	triage	triage
+31	process	triage	process	triage	triage	triage
+32	process	triage	process	triage	triage	triage
+33	process	triage	process	triage	triage	triage
+34	process	triage	process	fetch	triage	triage
+35	process	file	process	file	file	file
+36	process	file	process	file	file	file
+37	process	file	process	file	file	file
+38	process	file	process	file	file	file
+39	process	file	intake	file	file	file
+40	process	file	intake	file	file	file
+41	process	file	process	file	file	file
+42	process	file	process	file	file	file
+43	gws	send	gws	send	send	send
+44	gws	send	gws	send	send	send
+45	gws	send	gws	send	send	send
+46	gws	send	gws	send	send	send
+47	mso	send	mso	send	send	send
+48	mso	send	mso	send	send	send
+49	mso	send	mso	send	send	send
+50	mso	send	mso	send	send	send
+51	telegram	send	telegram	send	send	send
+52	telegram	send	telegram	send	send	send
+53	kakao	send	kakao	send	send	send
+54	kakao	send	kakao	send	send	send
+55	gws	send	gws	send	send	send
+56	mso	send	mso	none	send	send
+57	none	none	none	none	none	none
+58	none	none	none	none	none	none
+59	none	none	none	none	none	none
+60	none	none	none	none	none	none
+61	none	none	none	none	none	none
+62	none	none	none	none	none	none
+63	none	none	none	none	none	none
+64	none	none	none	none	none	none

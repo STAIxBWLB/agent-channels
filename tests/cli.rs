@@ -20,6 +20,8 @@ mod item;
 mod kakao;
 #[path = "cli/mcp.rs"]
 mod mcp;
+#[path = "cli/outbox.rs"]
+mod outbox;
 #[path = "cli/pending.rs"]
 mod pending;
 #[path = "cli/read.rs"]

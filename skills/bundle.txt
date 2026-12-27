@@ -15,6 +15,7 @@ achan-send/references/errors.md shared/errors.md
 achan-send/references/gws.md shared/gws.md
 achan-send/references/kakao.md shared/kakao.md
 achan-send/references/mso.md shared/mso.md
+achan-send/references/outbox.md
 achan-send/references/telegram.md shared/telegram.md
 achan-send/scripts/kakao_send.py
 achan-triage/SKILL.md

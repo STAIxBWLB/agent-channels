@@ -13,8 +13,8 @@ access. Only the owner workflow may synchronize calendars or tasks.
 | `gmail.thread.read` | `gws gmail users threads get` | gmail.readonly | inferred | message | 1 thread | thread-only key |
 | `gmail.read` | `gws gmail users messages get` | gmail.readonly | inferred | message | 1 | missing body |
 | `gmail.attachment_download` | `gws gmail users messages attachments get` | gmail.readonly | inferred | message + part | 1 | digest mismatch |
-| `gmail.draft` | `gws gmail users drafts create` | gmail.compose | inferred | draft | 1 | send not approved |
-| `gmail.send` | `gws gmail users messages send` | gmail.send | inferred | operation | 1 | unknown receipt |
+| `gmail.draft` | `achan send --external` | gmail.compose | inferred | draft | 1 | send not approved |
+| `gmail.send` | `achan send --external` | gmail.send | inferred | operation | 1 | unknown receipt |
 | `gmail.label` | `gws gmail users messages modify` | gmail.modify | inferred | message + label | 1 | label missing |
 | `drive.search` | `gws drive files list with q` | drive.readonly | inferred | file | 25 | incomplete search |
 | `drive.list` | `gws drive files list` | drive.readonly | inferred | file | 25 | page token |
