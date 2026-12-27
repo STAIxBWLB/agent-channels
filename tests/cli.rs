@@ -34,6 +34,8 @@ mod request;
 mod rollback;
 #[path = "cli/skills.rs"]
 mod skills;
+#[path = "cli/tools.rs"]
+mod tools;
 #[path = "cli/transport.rs"]
 mod transport;
 

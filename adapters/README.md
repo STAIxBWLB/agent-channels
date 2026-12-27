@@ -1,7 +1,6 @@
 # Reference outbound adapter
 
-`provider-send.sh` implements the seven addressed operations in the
-[transport contract](../docs/io-transports.md). The program is opt-in.
+`provider-send.sh` implements the seven opt-in operations listed below.
 It requires a Unix host and Python 3.9 or later at `/usr/bin/python3`.
 The launcher uses isolated mode and the standard library only.
 

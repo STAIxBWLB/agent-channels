@@ -12,7 +12,7 @@ first. Give the person the failed step, stable reason and next action. Treat
 | Independently confirmed expired session | Have the person renew it through the usual login flow. |
 | Rate limit | Report the provider's retry window. Hold further calls. |
 | Partial page, truncated list, missing file or unreadable input | Report affected coverage and the last verified position. Leave the cursor unchanged. Unavailable counts stay unknown. |
-| Missing interpreter or package | Name the missing dependency for the operator. Leave the environment unchanged. |
+| Missing command, interpreter or package | Run `achan tools check --provider <provider> --json`. Name the gap and any unchecked packages. Leave provisioning to the operator. |
 | Stale plan, changed inputs or conflict | Obtain a fresh preview, then a new human decision. Never overwrite a destination. |
 | Uncertain write or interrupted publication | Preserve the operation ID, existing copies and receipts. Inspect stored evidence with the owner before any further action. |
 

@@ -113,6 +113,57 @@ account's authorization. Discovery grants no access. A tool refusal ends
 the attempt. Settings cannot promote a route. Use the row's `next` guidance
 and check `doctor --provider` on failure.
 
+### Check provider tools
+
+```sh
+achan tools check --json
+achan tools check --provider mso --json
+achan tools export ./channel-tools --json
+```
+
+The local inventory inspects executable files without running them or
+reading workspace settings, sessions or grants. It checks absolute PATH
+entries and fixed system paths. A missing command, a non-executable file
+and a missing native gws binary have separate statuses. The package list
+stays unchecked until the separate probe below. Even a successful inventory
+reports `authorized: false` and `runnable: false`.
+
+| Provider | Local prerequisites and setup |
+| --- | --- |
+| `gws` | Supply the native `gws` executable or install `@googleworkspace/cli` through npm with Node.js and its native payload. Preserve the configured `io.providers.gws.gws_binary` wrapper. |
+| `mso` | Install Node.js and the npm package `@pnp/cli-microsoft365` for the `m365` command. Preserve the configured `io.providers.mso.command` wrapper. |
+| `telegram` | Session reads use Bash and the shared Python environment with Telethon and PyYAML. If absent, provision the shared environment with `askill env sync --apply`. The bot adapter uses the system Python standard library. |
+| `kakao` | Local bus replay is built into `achan io kakao`. Live relay setup and the verified queue have separate owners. |
+| Shared | Supply system OpenSSH with `/usr/bin/ssh-keygen -Y verify` support for approvals. The outbound adapter requires `/bin/sh` and Python 3.9 or later at `/usr/bin/python3`. |
+
+Check existing installations first. Keep the workspace's serializing
+wrappers in place for provider reads. Inventory checks the underlying
+commands only. It cannot verify a wrapper, token, active account or
+service. Do not bypass a wrapper when a provider operation fails.
+
+On Unix, export writes the [adapter and setup guide](adapters/README.md)
+and a version probe as non-executable files. It reports SHA-256 digests,
+accepts identical files and refuses links and conflicts. Choose a new
+directory outside skill and operator directories. This never enables a
+binding or creates credentials.
+
+For a version check, set the variables below to reviewed absolute paths.
+Use the shared interpreter selected by the Telegram helper, keeping its
+virtual environment path intact. Omit unrelated flags for a partial check.
+
+```sh
+/usr/bin/python3 -IB ./channel-tools/scripts/check-provider-tools.py \
+  --gws "$GWS_BIN" --m365 "$M365_BIN" --node "$NODE_BIN" \
+  --python "$SKILL_PYTHON" --bash /bin/bash --ssh-keygen /usr/bin/ssh-keygen --json
+```
+
+This separate probe runs trusted commands with a temporary home and
+bounded output. It skips the npm gws installer, checks Python package
+metadata without importing the packages and reports only version numbers
+and status. macOS denies network access through sandbox-exec. On Linux,
+run the probe in a network-disabled environment. No login or provider
+requests are needed.
+
 ### Prepare an outbound message
 
 The source build routes Gmail and Outlook drafts and sends, Teams chat

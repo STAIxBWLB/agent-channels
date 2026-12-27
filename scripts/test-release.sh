@@ -91,7 +91,7 @@ GIT_DIR=$(git rev-parse --absolute-git-dir)
 export GIT_DIR
 mkdir -p "$work/bin" "$work/tested/dist" "$work/tested/evidence"
 mkdir "$work/scripts"
-cp scripts/{check-versions.sh,draft-release.sh,verify-release.py} "$work/scripts/"
+cp scripts/{check-versions.sh,draft-release.sh,verify-release.py,check-provider-tools.py} "$work/scripts/"
 mkdir "$work/console" "$work/adapters"
 cp adapters/{provider-send.sh,README.md} "$work/adapters/"
 cp console/plugin.ts "$work/console/"
@@ -211,11 +211,13 @@ echo changed >> skills/shared/errors.md
 reject "${verify[@]}"
 grep -q "Bundled file differs" "$work/rejected"
 mv original skills/shared/errors.md
-cp adapters/provider-send.sh original
-echo changed >> adapters/provider-send.sh
-reject "${verify[@]}"
-grep -q "Bundled file differs" "$work/rejected"
-mv original adapters/provider-send.sh
+for resource in adapters/provider-send.sh scripts/check-provider-tools.py; do
+  cp "$resource" original
+  echo changed >> "$resource"
+  reject "${verify[@]}"
+  grep -q "Bundled file differs" "$work/rejected"
+  mv original "$resource"
+done
 proof=tested/evidence/aarch64-apple-darwin
 sed 's/signed=true/signed=false/' "$proof" > unsigned
 mv unsigned "$proof"

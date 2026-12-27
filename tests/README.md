@@ -875,6 +875,19 @@ The smoke test expects [clean.pdf](fixtures/sanitize/clean.pdf) to report
 from the repository root and compare the result with the committed fixture.
 The source is the synthetic one-page pypdf drawing.
 
+## Local provider tools
+
+```sh
+cargo test --locked --offline -p achan-cli --test cli -- tools:: --test-threads=2
+python3 -IB tests/provider_tools.py
+```
+
+The inventory sees decoys on an isolated PATH. The probe tests use
+synthetic runtimes and package metadata, including a missing native
+payload, timeouts, excessive output and a Python startup hook that must
+never run. The operator's optional local version check is documented in
+[the setup guide](../README.md#check-provider-tools). It is separate from CI.
+
 ## Outbound submission
 
 ```sh

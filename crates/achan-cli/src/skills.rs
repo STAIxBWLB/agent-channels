@@ -45,15 +45,20 @@ pub(super) fn list() -> Value {
 }
 
 pub(super) fn export(dir: &Path) -> Value {
+    export_payload(dir, FILES, || {
+        let mut result = list();
+        result["message"] = json!("Exported skills.");
+        result["next"] = json!("Inspect the exported files before linking through Agent Suite.");
+        result
+    })
+}
+
+pub(super) type Payload = &'static [(&'static str, &'static [u8])];
+
+pub(super) fn export_payload(dir: &Path, files: Payload, report: impl FnOnce() -> Value) -> Value {
     #[cfg(unix)]
-    match write_tree(dir) {
-        Ok(()) => {
-            let mut result = list();
-            result["message"] = json!("Exported skills.");
-            result["next"] =
-                json!("Inspect the exported files before linking through Agent Suite.");
-            result
-        }
+    match write_tree(dir, files) {
+        Ok(()) => report(),
         Err(error) => {
             let reason = match error.kind() {
                 std::io::ErrorKind::AlreadyExists => "export_conflict",
@@ -67,14 +72,14 @@ pub(super) fn export(dir: &Path) -> Value {
     }
     #[cfg(not(unix))]
     {
-        let _ = dir;
+        let _ = (dir, files, report);
         json!({"ok":false, "reason":"unsupported_platform", "message":"Secure export needs Unix.",
             "next":"Use a macOS or Linux release."})
     }
 }
 
 #[cfg(unix)]
-fn write_tree(dir: &Path) -> std::io::Result<()> {
+fn write_tree(dir: &Path, files: Payload) -> std::io::Result<()> {
     use rustix::{
         fs::{self, Mode, OFlags},
         io::Errno,
@@ -86,6 +91,9 @@ fn write_tree(dir: &Path) -> std::io::Result<()> {
         path::Component,
     };
 
+    fn executable(key: &str) -> bool {
+        key.ends_with(".sh") && key.starts_with("achan-")
+    }
     // Pin every directory, including the user-supplied ancestors. A renamed
     // or replaced link must never redirect a later open or create.
     fn descend(root: &File, path: &Path, create: bool) -> Result<Option<File>> {
@@ -119,7 +127,7 @@ fn write_tree(dir: &Path) -> std::io::Result<()> {
 
     // Check existing contents before publishing any file. An unexpected
     // script or link inside a skill makes the whole export unsafe to use.
-    fn inspect(dir: &File, prefix: &str) -> Result<usize> {
+    fn inspect(dir: &File, prefix: &str, files: Payload) -> Result<usize> {
         let mut count = 0;
         for entry in fs::Dir::read_from(dir)? {
             let entry = entry?;
@@ -131,7 +139,7 @@ fn write_tree(dir: &Path) -> std::io::Result<()> {
                 continue;
             }
             let key = format!("{prefix}/{name}");
-            if let Some((_, expected)) = FILES.iter().find(|(file, _)| *file == key) {
+            if let Some((_, expected)) = files.iter().find(|(file, _)| *file == key) {
                 let file = File::from(fs::openat(
                     dir,
                     name,
@@ -143,7 +151,8 @@ fn write_tree(dir: &Path) -> std::io::Result<()> {
                 if !meta.is_file()
                     || meta.nlink() != 1
                     || meta.len() != expected.len() as u64
-                    || (key.ends_with(".sh") && meta.mode() & 0o100 == 0)
+                    || (executable(&key) && meta.mode() & 0o100 == 0)
+                    || (!executable(&key) && meta.mode() & 0o111 != 0)
                 {
                     return Err(ErrorKind::AlreadyExists.into());
                 }
@@ -152,12 +161,12 @@ fn write_tree(dir: &Path) -> std::io::Result<()> {
                     return Err(ErrorKind::AlreadyExists.into());
                 }
                 count += 1;
-            } else if FILES
+            } else if files
                 .iter()
                 .any(|(file, _)| Path::new(file).starts_with(&key))
             {
                 let child = descend(dir, Path::new(name), false)?.ok_or(ErrorKind::NotFound)?;
-                count += inspect(&child, &key)?;
+                count += inspect(&child, &key, files)?;
             } else {
                 return Err(ErrorKind::AlreadyExists.into());
             }
@@ -182,17 +191,21 @@ fn write_tree(dir: &Path) -> std::io::Result<()> {
     }) {
         return Err(ErrorKind::InvalidInput.into());
     }
+    let roots = files
+        .iter()
+        .map(|(name, _)| name.split_once('/').unwrap().0)
+        .collect::<std::collections::BTreeSet<_>>();
     let root = descend(&File::open("/")?, absolute.strip_prefix("/").unwrap(), true)?
         .ok_or(ErrorKind::NotFound)?;
-    for name in names() {
+    for name in &roots {
         if let Some(skill) = descend(&root, Path::new(name), false)? {
-            inspect(&skill, name)?;
+            inspect(&skill, name, files)?;
         }
     }
-    for &(key, bytes) in FILES {
+    for &(key, bytes) in files {
         let path = Path::new(key);
         let parent = descend(&root, path.parent().unwrap(), true)?.ok_or(ErrorKind::NotFound)?;
-        let mode = if key.ends_with(".sh") {
+        let mode = if executable(key) {
             Mode::RWXU
         } else {
             Mode::RUSR | Mode::WUSR
@@ -210,11 +223,11 @@ fn write_tree(dir: &Path) -> std::io::Result<()> {
         }
     }
     let mut verified = 0;
-    for name in names() {
+    for name in &roots {
         let skill = descend(&root, Path::new(name), false)?.ok_or(ErrorKind::NotFound)?;
-        verified += inspect(&skill, name)?;
+        verified += inspect(&skill, name, files)?;
     }
-    if verified != FILES.len() {
+    if verified != files.len() {
         return Err(ErrorKind::NotFound.into());
     }
     Ok(())

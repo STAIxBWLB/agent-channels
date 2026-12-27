@@ -10,6 +10,7 @@ mod provider_io;
 mod relay;
 mod sanitize;
 mod skills;
+mod tools;
 
 mod delivery;
 use achan_core::{Drop, Error, Outcome, RequestError, RequestStatus, Workspace};
@@ -113,6 +114,10 @@ enum Command {
         receipts: bool,
         #[arg(long, conflicts_with = "receipts")]
         provider: Option<String>,
+    },
+    Tools {
+        #[command(subcommand)]
+        action: Option<tools::Tools>,
     },
     Outbox {
         #[command(subcommand)]
@@ -288,6 +293,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         ("prepare", "Fingerprint a request for separate approval."),
         ("send", "Run a separately approved delivery plan."),
         ("settlement", "Read stored delivery evidence. No attempt."),
+        ("tools", "Check local tools or export inert operator files."),
         ("skills", "List or export the bundled channel skills."),
         (
             "drop scan",
@@ -327,6 +333,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         let topic = match topic {
             "classify" => "classify report",
             "drop" => "drop import",
+            "tools check" | "tools export" => "tools",
             "outbox stage" | "outbox compose" => "outbox",
             "skills list" | "skills export" => "skills",
             "item list" | "item check" | "item plan" | "item apply" | "item cleanup" => "item",
@@ -373,6 +380,11 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             (" <intake|status> <file.json>", " status sample.json --json")
         } else if matches!(topic, "prepare" | "send" | "settlement") {
             (" <file.json>", " sample.json --json")
+        } else if topic == "tools" {
+            (
+                " <check [--provider NAME]|export DIR>",
+                " check --provider mso --json",
+            )
         } else if topic == "outbox" {
             (" <stage|compose> [arguments]", " stage clean.pdf --json")
         } else if topic == "skills" {
@@ -497,6 +509,12 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 "  Default delivery is simulated. No approval command.",
                 "  A separate human surface signs the prepared fingerprint.",
             ]);
+        }
+        if topic == "tools" {
+            flags.push("  check                       Check executable files only. No login or program launch.");
+            flags.push(
+                "  export DIR                  Write inert tools for separate operator review",
+            );
         }
         if topic == "outbox" {
             flags.extend([
@@ -863,6 +881,7 @@ fn main() -> ExitCode {
                 Some(Command::Sanitize { .. }) => "sanitize",
                 Some(Command::Status { .. }) => "status",
                 Some(Command::Doctor { .. }) => "doctor",
+                Some(Command::Tools { .. }) => "tools",
                 Some(Command::Outbox { .. }) => "outbox",
                 Some(Command::Prepare { .. }) => "prepare",
                 Some(Command::Send { .. }) => "send",
@@ -910,6 +929,9 @@ fn main() -> ExitCode {
         Some(Command::Stage {
             handle: Some(handle),
         }) => provider_io::run(&args.workspace, Query::Stage(handle), &mut report),
+        Some(Command::Tools {
+            action: Some(action),
+        }) => inbox::render("Tools", tools::run(action), &mut report),
         Some(Command::Skills {
             action: Some(action),
         }) => {
