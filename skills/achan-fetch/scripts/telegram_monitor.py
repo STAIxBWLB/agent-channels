@@ -25,18 +25,25 @@ from typing import Any, AsyncIterator, Callable
 FAILURES = [
     ("FloodWaitError", "rate_limited: Telegram asked to wait. Hold further calls until then"),
     ("FloodPremiumWaitError", "rate_limited: Telegram asked to wait. Hold further calls until then"),
+    ("PhonePasswordFloodError", "rate_limited: Telegram limits the sign-in attempts. Hold further attempts for now"),
+    ("PhoneNumberFloodError", "rate_limited: Telegram limits the sign-in attempts. Hold further attempts for now"),
+    ("UpdateAppToLoginError", "client_outdated: Telegram asks for a newer client. Ask the operator to update Telethon"),
     ("UnauthorizedError", "auth_required: Telegram does not accept the session. Have its owner sign in again"),
     ("AuthKeyError", "auth_required: Telegram does not accept the session. Have its owner sign in again"),
     ("ForbiddenError", "access_denied: Telegram denied access. Ask the chat's owner to check the membership"),
     ("ChannelPrivateError", "access_denied: Telegram denied access. Ask the chat's owner to check the membership"),
     ("BadRequestError", "request_rejected: Telegram rejected the request. Check the chat or the sign-in details"),
+    ("ServerError", "provider_unavailable: Telegram has an internal fault. Wait, then try again"),
+    ("TimedOutError", "provider_unavailable: Telegram has an internal fault. Wait, then try again"),
     ("ConnectionError", "connection_failed: Telegram is not reachable. Check the network, then try again"),
     ("TimeoutError", "connection_failed: Telegram did not answer in time. Check the network, then try again"),
     ("CancelledError", "connection_failed: The request ended without an answer. Check the network, then try again"),
-    ("ServerError", "provider_unavailable: Telegram has an internal fault. Wait, then try again"),
-    ("TimedOutError", "provider_unavailable: Telegram has an internal fault. Wait, then try again"),
     ("DatabaseError", "session_unavailable: The session file cannot be used. Close other programs that use it"),
 ]
+
+
+# A peerId, or a username in the form that Telegram accepts.
+CHAT = re.compile(r"-?[1-9][0-9]{0,17}|@[a-z](?:(?!__)[a-z0-9_]){1,30}[a-z0-9]", re.IGNORECASE | re.ASCII)
 
 
 class Refusal(Exception):
@@ -81,8 +88,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-json", action="store_true", help="Write normalized JSON to stdout")
     add_session_options(parser)
     parser.add_argument("--chat", action="append", default=[],
-                        help="@username, or the exact title, username or marked ID of a dialog"
-                             " (-ID for a group, -100ID for a channel; `peerId` in the output)")
+                        help="@username, or the peerId that a scan without --chat shows. Can be repeated")
     parser.add_argument("--limit", type=int, default=50, help="Most messages in total, at least 1")
     return parser.parse_args()
 
@@ -203,7 +209,7 @@ async def session(args: argparse.Namespace) -> AsyncIterator[Any]:
     try:
         yield client
     except BaseException:
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception, asyncio.CancelledError):
             await client.disconnect()
         raise
     await client.disconnect()
@@ -212,40 +218,32 @@ async def session(args: argparse.Namespace) -> AsyncIterator[Any]:
 async def find_chats(client: Any, names: list[str]) -> list[Any]:
     """Return each chat once, in the order given.
 
-    Telethon guesses what a string is: a phone number, a public username or a
-    title. So only an explicit `@username` goes there. Anything else has to match
-    one dialog of this session.
+    Telethon guesses what a string is: a phone number, a username or a title. So
+    an ID is resolved here, with its type, from what the session file knows, and
+    the chat found for a username has to carry it.
     """
     from telethon import utils
 
     chats: dict[int, Any] = {}  # by marked ID, which holds the type too
-    dialogs = None
-    for name in map(str.strip, names):
-        if name.startswith("@") and utils.parse_username(name)[0]:
-            try:
-                found = [await client.get_entity(name)]
-            except ValueError:
-                found = []
-        else:
-            if dialogs is None:
-                dialogs = await client.get_dialogs(limit=None, ignore_migrated=True)
-            if re.fullmatch(r"-?\d+", name):  # never a title: anyone can choose one
-                found = [dialog.entity for dialog in dialogs if name == str(dialog.id)]
-            else:  # an empty name would match a deleted account
-                found = [
-                    dialog.entity
-                    for dialog in dialogs
-                    if name and (name == dialog.name
-                                 or name.lower() == (getattr(dialog.entity, "username", None) or "").lower())
-                ]
-        if not found:
+    for name in names:
+        try:
+            if name.startswith("@"):
+                chat = await client.get_entity(name)
+                handles = [chat, *(getattr(chat, "usernames", None) or [])]
+                known = name[1:].lower() in [(getattr(item, "username", None) or "").lower() for item in handles]
+            else:
+                number, kind = utils.resolve_id(int(name))
+                peer = await utils.maybe_async(client.session.get_input_entity(kind(number)))
+                chat = await client.get_entity(peer)
+                known = utils.get_peer_id(chat) == int(name)
+        except (ValueError, KeyError):  # not in the session, or not in the answer
+            known = False
+        if not known:
             raise Refusal(
                 "chat_unavailable: A chat was not found for this session. "
-                "Pass its marked ID, its exact title or its @username as --chat"
+                "Check its @username, or take the peerId from a scan without --chat"
             )
-        if len(found) > 1:
-            raise Refusal("chat_ambiguous: Several chats match one --chat. Pass the marked ID or the @username")
-        chats.setdefault(utils.get_peer_id(found[0]), found[0])
+        chats.setdefault(utils.get_peer_id(chat), chat)
     return list(chats.values())
 
 
@@ -278,6 +276,8 @@ def main() -> int:
     def job() -> None:
         if args.limit < 1:
             raise Refusal("limit_invalid: The total limit is below 1. Pass a --limit of at least 1")
+        if not all(CHAT.fullmatch(name) for name in args.chat):
+            raise Refusal("chat_invalid: A --chat is neither a peerId nor an @username. Take one from a scan without --chat")
         messages = asyncio.run(scan(args))
         if args.output_json:
             print(json.dumps({"messages": messages}, ensure_ascii=False))

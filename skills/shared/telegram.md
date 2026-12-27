@@ -5,8 +5,9 @@ configured runtime before use. Use the session launcher in achan-fetch.
 The default limit is 50 text messages total, up to 20 per chat. Omitting chat
 can include 20 dialogs. Always report partial coverage. Never advance a cursor
 from this scan. Use the configured adapter only if explicitly available for
-the named operation. `--chat` takes an `@username`, or the exact title or
-`peerId` of one of the session's dialogs. An interactive login belongs to the person.
+the named operation. `--chat` takes an `@username` or a `peerId`, never a
+title. A scan without it shows the `peerId` of recent dialogs. An interactive login
+belongs to the person.
 
 | Operation | Command or owner | Scope | Basis | Dedupe ID | Page | Stop on |
 | --- | --- | --- | --- | --- | --- | --- |

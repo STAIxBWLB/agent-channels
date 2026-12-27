@@ -910,7 +910,7 @@ A fake `telethon` module comes first on the path, so no test reaches the
 network, an account or a session. Every simulated secret, path, chat and
 provider error holds a sentinel that must not appear in a diagnostic. To test
 an exported copy, set `ACHAN_SKILLS_DIR` to the folder given to
-`achan skills export`. Against the helpers before #126, all six tests fail.
+`achan skills export`. Against the helpers before #126, all seven tests fail.
 The prompts, the retry notices and the greeting that Telethon prints during an
 interactive login are its own and are not covered.
 
