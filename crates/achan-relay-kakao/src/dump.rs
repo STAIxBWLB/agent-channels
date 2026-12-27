@@ -217,7 +217,9 @@ impl Line {
                 }
             }
             let center = (area.x + area.w / 2. - transcript.x) / transcript.w;
-            if center <= 0.56 {
+            // A centered notice cannot borrow a sender or a clock from
+            // adjacent bubbles. Require a clear side for an unnamed row.
+            if center < 0.44 {
                 Some(false)
             } else if center >= 0.62 {
                 Some(true)
@@ -228,6 +230,7 @@ impl Line {
         // An incoming file needs both labels. A dotted display name
         // alone is indistinguishable from a filename while drawing.
         if (own == Some(true) && author.is_some())
+            || (own.is_none() && author.is_none())
             || (file && author.is_none() && own != Some(true))
         {
             return Err(Error::StaleDump);
@@ -383,11 +386,12 @@ pub fn scan(
     }
     let captured = time(ms)?;
     let rows = dump.rows(&captured)?;
+    // An outstanding retry is prior work, but only a filed message can
+    // establish continuity, even if the retry is still on screen.
     let prior = state.high_water.contains_key(&dump.chat)
-        || state
-            .rings
-            .get(&dump.chat)
-            .is_some_and(|ring| !ring.is_empty());
+        || [&state.rings, &state.retry]
+            .iter()
+            .any(|history| history.get(&dump.chat).is_some_and(|ids| !ids.is_empty()));
     let mut scan = messages::normalize(&dump.chat, slug, &captured, &rows, state, dates, stored)?;
     // Short transcripts need positive history evidence, even below WINDOW.
     scan.gap |= prior && !scan.matched_history;

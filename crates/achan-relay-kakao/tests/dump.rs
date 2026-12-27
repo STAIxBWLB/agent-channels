@@ -433,3 +433,50 @@ fn dump_refuses_the_next_minute_across_midnight_before_suppressing_any_rows() {
         assert_eq!(json!(state), before);
     }
 }
+
+#[test]
+fn dump_cannot_lend_a_clock_and_sender_to_a_notice_between_bubbles() {
+    let mut data = sample();
+    let first = data["rows"][0].clone();
+    let mut last = first.clone();
+    last["index"] = json!(12);
+    last["items"].as_array_mut().unwrap().remove(0);
+    for label in ["2026-01-10", "synthetic notice"] {
+        let mut middle = first.clone();
+        middle["index"] = json!(11);
+        middle["items"] =
+            json!([{"role":"AXTextArea","value":label,"frame":{"x":150,"y":65,"w":100,"h":15}}]);
+        data["rows"] = json!([first, middle, last]);
+        assert_eq!(
+            read(&data, &mut RelayState::default(), 1).err(),
+            Some(Error::StaleDump)
+        );
+    }
+}
+
+#[test]
+fn dump_needs_side_evidence_for_an_unnamed_body() {
+    let mut data = sample();
+    let items = data["rows"][0]["items"].as_array_mut().unwrap();
+    items.remove(0);
+    items[0]["frame"] = Value::Null;
+    assert_eq!(
+        read(&data, &mut RelayState::default(), 1).err(),
+        Some(Error::StaleDump)
+    );
+}
+
+#[test]
+fn dump_does_not_mistake_a_retry_for_a_filed_message() {
+    let mut state = RelayState::default();
+    let mut data = sample();
+    let first = read(&data, &mut state, 1).unwrap();
+    messages::record(&mut state, ROOM, &first.events[0], false).unwrap();
+    assert!(state.high_water.is_empty() && state.rings.is_empty());
+    for text in ["SYNTHETIC_BODY", "other"] {
+        data["rows"][0]["items"][1]["value"] = json!(text);
+        let scan = read(&data, &mut state, 1).unwrap();
+        assert!(scan.gap);
+        assert_eq!(scan.events.len(), 1);
+    }
+}

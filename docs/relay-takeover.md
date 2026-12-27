@@ -420,6 +420,9 @@ An empty or partially drawn table is never a successful empty result.
 The converter accepts at most 100 messages and 1 MiB of JSON. With prior
 history, even a short transcript without a matching message ID reports a gap.
 An exact date must also match the filed day, since IDs omit the date.
+A pending retry counts as prior work but cannot prove that a message was
+filed. A bubble without a name needs a clear side before it can inherit
+another bubble's clock or sender.
 
 The live reader still needs a signed, versioned helper, explicit per-room
 consent to opening a room, a bounded retry for stale reads and a recoverable
