@@ -255,15 +255,21 @@ def selects_a_chat(name: str) -> bool:
     return name.startswith("@") or any(low <= int(name) <= high for low, high in PEER_IDS)
 
 
+def is_open(chat: Any) -> bool:
+    """Telegram answers for a chat that is closed to the account with a placeholder of another type and the same ID."""
+    from telethon import types
+
+    return isinstance(chat, (types.User, types.Chat, types.Channel, types.Community))
+
+
 async def find_chats(client: Any, names: list[str]) -> list[Any]:
     """Return each chat once, in the order given.
 
     Telethon guesses what a string is: a phone number, a username or a title. So
     an ID is resolved here, with its type, from what the session file knows, and
-    the chat found for a username has to carry it. Telegram answers for a chat that
-    is closed to the account with a placeholder of another type and the same ID.
+    the chat found for a username has to carry it.
     """
-    from telethon import types, utils
+    from telethon import utils
 
     chats: dict[int, Any] = {}  # by marked ID, which holds the type too
     for name in names:
@@ -279,7 +285,7 @@ async def find_chats(client: Any, names: list[str]) -> list[Any]:
                 known = utils.get_peer_id(chat) == int(name)
         except (ValueError, KeyError):  # not in the session, or not in the answer
             known = False
-        if not known or not isinstance(chat, (types.User, types.Chat, types.Channel)):
+        if not known or not is_open(chat):
             raise Refusal(
                 "chat_unavailable: A chat is unknown or closed to this session. "
                 "Ask the session's owner to check its @username or peerId"
@@ -290,8 +296,6 @@ async def find_chats(client: Any, names: list[str]) -> list[Any]:
 
 async def scan(args: argparse.Namespace) -> dict[str, Any]:
     async with session(args) as client:
-        from telethon import types
-
         await client.connect()
         if not await client.is_user_authorized():
             raise Refusal("auth_required: Telegram session is not authorized. Have its owner sign in with auth.py")
@@ -301,8 +305,8 @@ async def scan(args: argparse.Namespace) -> dict[str, Any]:
             chats = await find_chats(client, args.chat)
         else:
             dialogs = await client.get_dialogs(limit=min(args.limit, 20))
-            chats = [dialog.entity for dialog in dialogs if isinstance(dialog.entity, (types.User, types.Chat, types.Channel))]
-            skipped = len(dialogs) - len(chats)  # closed to the account
+            chats = [dialog.entity for dialog in dialogs if is_open(dialog.entity)]
+            skipped = len(dialogs) - len(chats)
         result = {"messages": messages, "skippedDialogs": skipped}
         per_chat = max(1, min(args.limit, 20))
         for chat in chats:

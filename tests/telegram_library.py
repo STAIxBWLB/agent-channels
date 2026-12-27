@@ -39,10 +39,15 @@ def channel(number):
     return types.Channel(id=number, title="channel", photo=types.ChatPhotoEmpty(), date=DATE, access_hash=number + 2)
 
 
+def community(number):
+    return types.Community(id=number, title="community", photo=types.ChatPhotoEmpty(), date=DATE, access_hash=number + 3)
+
+
 OWNER = user(9, is_self=True)
 LARGE = user(1099511627775)  # the last ID of a user
 DIRECT = channel(2500000000000)  # in the range of the direct messages of channels
-CHATS = {"user": [OWNER, user(10), LARGE], "group": [group(9)], "channel": [channel(9), DIRECT]}
+CHATS = {"user": [OWNER, user(10), LARGE], "group": [group(9)], "channel": [channel(9), DIRECT, community(11)]}
+CLOSED = [types.ChatForbidden(12, "closed"), types.ChannelForbidden(13, 14, "closed"), types.CommunityForbidden(14, 15, "closed")]
 
 
 class Sender:
@@ -112,6 +117,12 @@ class Sender:
             author = types.PeerUser(10) if isinstance(peer, types.PeerChat) else None
             message = types.Message(id=1, peer_id=peer, from_id=author, date=DATE, message="text", post=isinstance(peer, types.PeerChannel))
             return types.messages.Messages([message], [], CHATS["group"] + CHATS["channel"], CHATS["user"])
+        if isinstance(request, functions.messages.GetDialogsRequest):
+            open_chats = CHATS["group"] + CHATS["channel"]
+            peers = [types.PeerChat(one.id) if isinstance(one, (types.Chat, types.ChatForbidden)) else types.PeerChannel(one.id)
+                     for one in CLOSED + open_chats] + [types.PeerUser(one.id) for one in CHATS["user"]]
+            dialogs = [types.Dialog(peer, 1, 0, 0, 0, 0, 0, 0, types.PeerNotifySettings()) for peer in peers]
+            return types.messages.Dialogs(dialogs, [], CLOSED + open_chats, CHATS["user"])
         if isinstance(request, functions.updates.GetStateRequest):
             return types.updates.State(pts=5, qts=0, date=DATE, seq=1, unread_count=0)
         if isinstance(request, functions.updates.GetDifferenceRequest):
@@ -148,7 +159,9 @@ class Library(unittest.TestCase):
         args = [part for chat in chats for part in ("--chat", chat)]
         code, out, err = self.run_main(telegram_monitor, "--output-json", *args)
         self.assertEqual((code, err), (0, ""))
-        return [message["peerId"] for message in json.loads(out)["messages"]]
+        result = json.loads(out)
+        self.assertEqual(result["skippedDialogs"], 0 if chats else len(CLOSED))
+        return [message["peerId"] for message in result["messages"]]
 
     def assert_no_updates(self):
         self.assertTrue(Sender.requests)
@@ -204,6 +217,13 @@ class Library(unittest.TestCase):
             Sender.failures = {"GetHistoryRequest": error(None)}
             code, _, err = self.run_main(telegram_monitor, "--chat", "10")
             self.assertEqual((code, err.split(":")[0]), (1, "account_restricted"))
+
+    def test_each_type_of_open_chat_is_read(self):
+        found = self.scan()  # the recent dialogs, with the closed ones first
+        self.assertEqual(found, ["-9", "-1000000000009", "-3500000000000", "-1000000000011", "9", "10", str(LARGE.id)])
+        self.assert_no_updates()
+        for peer in found:  # the session file holds each now
+            self.assertEqual(self.scan(peer), [peer])
 
     def test_large_ids_are_read(self):
         self.store(LARGE, chats=[DIRECT])

@@ -57,7 +57,7 @@ def step(name):
         raise asyncio.CancelledError("PRIVATE_ERROR")
     raise (globals().get(kind) or getattr(sqlite3, kind, None) or getattr(builtins, kind))("PRIVATE_ERROR")
 
-KINDS = ["User", "Chat", "Channel", "UserEmpty", "ChatEmpty", "ChatForbidden", "ChannelForbidden"]
+KINDS = ["User", "Chat", "Channel", "Community", "UserEmpty", "ChatEmpty", "ChatForbidden", "ChannelForbidden", "CommunityForbidden"]
 types = SimpleNamespace(**{name: type(name, (SimpleNamespace,), {}) for name in KINDS})
 
 def split(marked):
