@@ -88,7 +88,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-json", action="store_true", help="Write normalized JSON to stdout")
     add_session_options(parser)
     parser.add_argument("--chat", action="append", default=[],
-                        help="@username, or the peerId that a scan without --chat shows. Can be repeated")
+                        help="@username or peerId of an approved chat. Can be repeated. Without it, up to 20 recent dialogs are read")
     parser.add_argument("--limit", type=int, default=50, help="Most messages in total, at least 1")
     return parser.parse_args()
 
@@ -229,8 +229,8 @@ async def find_chats(client: Any, names: list[str]) -> list[Any]:
         try:
             if name.startswith("@"):
                 chat = await client.get_entity(name)
-                handles = [chat, *(getattr(chat, "usernames", None) or [])]
-                known = name[1:].lower() in [(getattr(item, "username", None) or "").lower() for item in handles]
+                more = [item.username for item in getattr(chat, "usernames", None) or [] if item.active]
+                known = name[1:].lower() in [(handle or "").lower() for handle in (getattr(chat, "username", None), *more)]
             else:
                 number, kind = utils.resolve_id(int(name))
                 peer = await utils.maybe_async(client.session.get_input_entity(kind(number)))
@@ -241,7 +241,7 @@ async def find_chats(client: Any, names: list[str]) -> list[Any]:
         if not known:
             raise Refusal(
                 "chat_unavailable: A chat was not found for this session. "
-                "Check its @username, or take the peerId from a scan without --chat"
+                "Ask the session's owner to check its @username or peerId"
             )
         chats.setdefault(utils.get_peer_id(chat), chat)
     return list(chats.values())
@@ -277,7 +277,7 @@ def main() -> int:
         if args.limit < 1:
             raise Refusal("limit_invalid: The total limit is below 1. Pass a --limit of at least 1")
         if not all(CHAT.fullmatch(name) for name in args.chat):
-            raise Refusal("chat_invalid: A --chat is neither a peerId nor an @username. Take one from a scan without --chat")
+            raise Refusal("chat_invalid: A --chat is neither a peerId nor an @username. Ask the session's owner for one of them")
         messages = asyncio.run(scan(args))
         if args.output_json:
             print(json.dumps({"messages": messages}, ensure_ascii=False))

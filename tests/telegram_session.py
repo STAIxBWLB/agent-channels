@@ -57,14 +57,17 @@ def step(name):
 def chat(marked, title, username=None, more=()):
     return types.SimpleNamespace(
         id=abs(marked) % 1000000000000, title=title, username=username, marked=marked,
-        usernames=[types.SimpleNamespace(username=name) for name in more] or None)
+        usernames=[types.SimpleNamespace(username=name, active=name != "Sold") for name in more] or None)
 
 # A user, a group and a channel share the number 9. A title can look like any other form.
 KNOWN = {c.marked: c for c in [
-    chat(9, "Fixture chat", "Fixture_User"), chat(-9, "group"), chat(-1000000000009, "channel", None, ["first", "Second"]),
+    chat(9, "Fixture chat", "Fixture_User"), chat(-9, "group"), chat(-1000000000009, "channel", None, ["first", "Second", "Sold"]),
     chat(31, "8"), chat(32, "@second"), chat(33, "+1 555 0100"), chat(34, "https://t.me/first")]}
+GROUPS = [chat(-9, "group"), chat(-1000000000009, "channel"), chat(9, "Fixture chat")] + [
+    chat(-100 - i, f"Chat {i}") for i in range(17)]
+KNOWN.update((c.marked, c) for c in GROUPS if c.marked not in KNOWN)
 KNOWN[35] = KNOWN[9]  # an answer for another chat than the one asked for
-HANDLES = {"@fixture_user": KNOWN[9], "@second": KNOWN[-1000000000009], "@renamed": KNOWN[9], "@private_chat": chat(77, "", "PRIVATE_CHAT")}
+HANDLES = {"@fixture_user": KNOWN[9], "@second": KNOWN[-1000000000009], "@renamed": KNOWN[9], "@sold": KNOWN[-1000000000009], "@private_chat": chat(77, "", "PRIVATE_CHAT")}
 
 def resolve_id(marked):
     kind = "user" if marked > 0 else "channel" if marked < -1000000000000 else "group"
@@ -73,7 +76,7 @@ def resolve_id(marked):
 class Stored:
     async def get_input_entity(self, peer):
         marked = {"user": peer.number, "group": -peer.number, "channel": -1000000000000 - peer.number}[peer.kind]
-        if marked not in KNOWN:
+        if marked not in KNOWN and peer.kind != "group":  # the real one passes any group number on
             raise ValueError("PRIVATE_ERROR")
         return types.SimpleNamespace(marked=marked)
 
@@ -120,7 +123,7 @@ class TelegramClient:
         return HANDLES[name.lower()]
     async def get_dialogs(self, limit):
         step("dialogs")
-        return [dialog(chat(i, f"Chat {i}")) for i in range(min(limit, 30))]
+        return [dialog(entity) for entity in [*GROUPS, *KNOWN.values()][:limit]]
     async def iter_messages(self, chat, limit):
         step("messages")
         for i in range(min(limit, 30)):
@@ -194,14 +197,14 @@ class Session(unittest.TestCase):
             found = self.scan(*[part for chat in chats for part in ("--chat", chat)], "--limit", "100")
             self.assertEqual([message["chatTitle"] for message in found], [t for t in titles for _ in range(20)])
             self.assertNotIn("dialogs", self.steps())
-        found = self.scan("--chat", "9", "--chat", "-9", "--chat", channel, "--limit", "60")
+        found = self.scan("--limit", "60")  # the first three dialogs share the number 9
         self.assertEqual({(message["chatId"], message["peerId"]) for message in found},
                          {("9", "9"), ("9", "-9"), ("9", channel)})
         for peer in {message["peerId"] for message in found}:  # the output selects the same chat again
             self.assertEqual({message["peerId"] for message in self.scan("--chat", peer)}, {peer})
 
     def test_no_chat_is_read_when_one_is_refused(self):
-        for chat in ("8", "-8", "35", "@renamed"):
+        for chat in ("8", "-8", "-1000000000008", "35", "@renamed", "@sold"):
             self.mark.unlink(missing_ok=True)
             self.refused("chat_unavailable", "telegram_monitor.py", "--chat", "9", "--chat", chat, code=2)
             self.assertTrue({"messages", "dialogs"}.isdisjoint(self.steps()), chat)

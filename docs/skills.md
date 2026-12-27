@@ -162,13 +162,13 @@ program execution. It measures the cost of loading instructions only.
 | --- | ---: | ---: | ---: | ---: |
 | Search Gmail | 1,417 | 6,290 | 1 | 2 |
 | Import one Teams chat | 22,351 | 10,383 | 6 | 3 |
-| Read recent Telegram messages | 1,766 | 4,418 | 1 | 2 |
+| Read recent Telegram messages | 1,766 | 4,423 | 1 | 2 |
 | Inspect the Kakao bus | 6,820 | 4,969 | 2 | 2 |
 | Send approved Outlook mail | 12,579 | 12,175 | 2 | 3 |
 | Prepare desktop review | 26,722 | 7,279 | 5 | 3 |
 | Extract task candidates | 22,794 | 3,608 | 3 | 2 |
 | File one approved item | 24,678 | 2,924 | 4 | 1 |
-| Total | 119,127 | 52,046 | 24 | 18 |
+| Total | 119,127 | 52,051 | 24 | 18 |
 
 Gmail and Telegram load more text because the new references include
 operation-specific access checks, limits and failure guidance. The largest
