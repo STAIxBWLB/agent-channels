@@ -390,8 +390,8 @@ achan relay kakao export --copy <dir> --rooms <file> --out <file>
 All three paths are absolute and free of links. Making the copy needs its own approval.
 
 - `--copy` is a private copy (mode 0700) of the old relay's `state` and `bus`
-  directories and its `config.yaml`. Copy while the relay is stopped or idle between two
-  cycles. The command reads names and contents, never file times, and does not change
+  directories and its `config.yaml`. Copy in the order below, and let nothing else write to
+  the copy. The command reads names and contents, never file times, and does not change
   the copy. It does not follow a bus path from the settings.
 - `--rooms` is the runtime file of the new relay. Its rooms and schedule decide what is
   exported, in that order. A difference in name, slug, chat ID, send permission or
@@ -409,14 +409,32 @@ The output has only counts and blocker names. A blocked export writes nothing.
 | --- | --- |
 | `file_pending`, `resume_pending`, `send_in_flight`, `cycle_unfinished` | Let the old relay finish its work, then copy again. Do not edit the copy |
 | `cycle_missing` | The old relay has not finished a cycle. Wait for one, then copy again |
+| `cycle_blocked`, `cycle_paused` | The last cycle of the old relay stopped early, so it may have left rooms unread. Settle the cause or resume the old relay, let it complete a cycle, then copy again |
+| `cycle_stale` | The old relay started or finished a later cycle, and its record is not there. The cycle is still running, it could not start, or its record could not be saved. Settle why in the old relay, let it complete a cycle, then copy again |
 | `cycle_manual` | With a number of seconds between cycles, only a scheduled cycle shows when the next one is due. The last one was started by hand. Wait for a scheduled cycle, then copy again |
 | `file_saving_on` | The old relay keeps no record of confirmed files that can be carried over. Decide on file saving in the old relay first. File claims are never made up |
 | `room_renamed` | The history belongs to a room with another name. Settle the rename in the old relay |
 | `room_difference`, `room_missing`, `room_unlisted`, `room_ambiguous`, `schedule_difference` | Align the new relay's rooms and schedule with the old relay |
-| `settings_unreadable`, `files_unreadable`, `cycle_unreadable`, `claim_unreadable`, `rooms_unreadable`, `history_unreadable`, `failures_unreadable`, `request_unreadable` | Evidence is missing, damaged or has an unknown form. Copy again. If it stays, keep the old relay in service and settle the cause |
+| `settings_unreadable`, `files_unreadable`, `cycle_unreadable`, `claim_unreadable`, `rooms_unreadable`, `history_unreadable`, `failures_unreadable`, `request_unreadable` | Evidence is missing, damaged, too large, has an unknown form or may not be read by you. Each file is checked as a whole, also the parts that the export does not use. Copy again. If it stays, keep the old relay in service and settle the cause |
 
 What the export leaves out, or cannot know:
 
+- A cycle that was started by hand and whose record was not saved is known only from the
+  status that the old relay writes every minute and starts anew after a restart. So copy in
+  this order:
+  1. After a cycle completed, and while none is running, pause the old relay and note the
+     time. Do the same if it is paused already. From then on leave it running and start no
+     cycle by hand. While it is paused it starts no scheduled cycle, but still writes the
+     status.
+  2. Wait until `bus/status/relay.json` has the `state` `paused` and a `heartbeat_at` more
+     than one minute later than the time that you noted. The time in `state/paused` will not
+     do: a second pause does not renew it. An earlier status can miss an attempt that could
+     not start. If it takes more than three minutes, the status is not saved: do not copy,
+     and settle the cause first.
+  3. Copy, or stop the old relay and then copy. Do not start it again before the copy.
+  4. Resume the old relay if it stays in service.
+  If the pause cut a cycle short, the export says `cycle_paused` or `cycle_stale`. Resume,
+  and begin again after the next completed cycle. The pause needs approval like the copy.
 - The old relay remembers up to 400 IDs per room and the new one 200. The newest 200 are
   kept and `messages_left_out` counts the rest. The old relay writes two IDs per
   message, with and without its date, and the new one only knows the undated one. So the

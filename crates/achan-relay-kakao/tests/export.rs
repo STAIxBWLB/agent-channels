@@ -6,8 +6,13 @@ const SLOT: u64 = 1_768_013_100_000;
 const DAY: u64 = 86_400_000;
 const HISTORY_FILE: &str = "copy/state/dedupe.json";
 const CYCLE: &str = "copy/bus/status/last-cycle.json";
+const NIGHTS: &str = "copy/state/cycle-history.json";
+const HEARTBEAT: &str = "copy/bus/status/relay.json";
 const ROOMS: &str = "copy/bus/rooms/rooms.json";
 const FAILING: &str = "copy/state/rooms-failing.json";
+const CONFIG: &str = "copy/config.yaml";
+const CLAIM: &str = "copy/state/daily-claimed-kst-date";
+const SENT: &str = "copy/bus/outbox/done/sent.json";
 const SETTINGS_YAML: &str = "schedule:\n  time: \"11:45\"\nui:\n  token: PRIVATE_TOKEN\n\
     chats:\n  - name: Fixture A\n    enabled: true\n    priority: high\n    note: kept\n";
 
@@ -19,7 +24,7 @@ fn id(time: &str, text: &str) -> String {
 fn cycle(finished: &str) -> Value {
     json!({"schema":"kakao-cycle/v1","last_ended":{"cycle_id":"c","kind":"scheduled",
         "outcome":"completed","started_at":finished,"finished_at":finished,"rooms_read":1,
-        "rooms_failed":0,"new_messages":1,"files_captured":0}})
+        "rooms_failed":0,"new_messages":1,"files_captured":0},"last_with_news":null})
 }
 
 struct Source {
@@ -76,6 +81,14 @@ impl Source {
     fn export(&self, out: &str) -> Result<super::super::Export> {
         let r = &self.r;
         export(&r.path("copy"), &r.path(SETTINGS), &r.path(out))
+    }
+
+    /// Both sides run every 300 seconds instead of once a day.
+    fn interval(&self) {
+        let text = SETTINGS_YAML.replace("schedule:\n  time: \"11:45\"\n", "");
+        fs::write(self.r.path("copy/config.yaml"), text).unwrap();
+        let schedule = json!({"mode":"interval","seconds":300});
+        self.r.edit(SETTINGS, "/schedule", schedule);
     }
 
     /// Every blocker is found, nothing is written and nothing is changed.
@@ -203,6 +216,438 @@ fn export_carries_a_matching_interval() {
     assert_eq!(collect(&r.root, &mut r.manager).unwrap().messages, 2);
     rollback(&r.root, &mut r.manager).unwrap();
     assert!(hashes(&get(&r.path(CHECKPOINT))).is_superset(&hashes(&saved)));
+}
+
+#[test]
+fn export_needs_a_last_cycle_that_completed() {
+    let s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    let ended = |kind: &str, outcome: Value| {
+        let mut record = cycle("2026-01-10T11:45:01+09:00");
+        record["last_ended"]["kind"] = json!(kind);
+        record["last_ended"]["outcome"] = outcome;
+        set(&s.r.path(CYCLE), &record);
+    };
+    for interval in [false, true] {
+        if interval {
+            s.interval();
+        }
+        for (outcome, reason) in [("blocked", "cycle_blocked"), ("paused", "cycle_paused")] {
+            ended("scheduled", json!(outcome));
+            s.blocked(&[reason]);
+            // Only an interval also refuses a cycle that was started by hand.
+            ended("manual", json!(outcome));
+            let mut reasons = vec![reason];
+            reasons.extend(interval.then_some("cycle_manual"));
+            reasons.sort_unstable();
+            s.blocked(&reasons);
+        }
+        // Anything but a known word is damage, also an object that names one.
+        for outcome in [
+            json!("other"),
+            json!(null),
+            json!({"completed":null}),
+            json!({"blocked":null}),
+        ] {
+            ended("scheduled", outcome);
+            s.blocked(&["cycle_missing", "cycle_unreadable"]);
+        }
+        ended("scheduled", json!("completed"));
+        s.r.edit(CYCLE, "/last_ended/kind", json!({"scheduled":null}));
+        s.blocked(&["cycle_missing", "cycle_unreadable"]);
+        ended("scheduled", json!("completed"));
+        assert!(s.export(CHECKPOINT).unwrap().written);
+        fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    }
+}
+
+/// The incumbent saves the night first, and only logs a record it cannot write.
+#[test]
+fn export_refuses_a_cycle_record_older_than_the_history() {
+    let s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    let night = |finished: &str, outcome: Value| {
+        json!({"date":&finished[..10],"outcome":outcome,"finished_at":finished,
+            "rooms_read":1,"rooms_failed":0,"new_messages":1,"files_captured":0,
+            "duration_seconds":1})
+    };
+    let earlier = night("2026-01-09T11:45:01+09:00", json!("blocked"));
+    let passes = || {
+        assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
+        fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    };
+    for interval in [false, true] {
+        if interval {
+            s.interval();
+        }
+        for outcome in ["completed", "blocked", "paused"] {
+            set(&s.r.path(CYCLE), &cycle("2026-01-10T11:45:01+09:00"));
+            let later = night("2026-01-10T11:50:01+09:00", json!(outcome));
+            set(&s.r.path(NIGHTS), &json!([earlier, later]));
+            s.blocked(&["cycle_stale"]);
+            // The next cycle completed and its record was saved.
+            set(&s.r.path(CYCLE), &cycle("2026-01-10T11:55:01+09:00"));
+            passes();
+        }
+        // The same cycle in both files, and a history that was not saved.
+        set(&s.r.path(CYCLE), &cycle("2026-01-10T11:45:01+09:00"));
+        let same = night("2026-01-10T11:45:01+09:00", json!("completed"));
+        for nights in [json!([]), json!([earlier]), json!([earlier, same])] {
+            set(&s.r.path(NIGHTS), &nights);
+            passes();
+        }
+        let mut unknown = same.clone();
+        unknown["other"] = json!(1);
+        for nights in [
+            json!({}),
+            json!([[]]),
+            json!([unknown]),
+            json!([night("yesterday!", json!("completed"))]),
+            json!([night("2026-01-10T11:45:01+09:00", json!("other"))]),
+        ] {
+            set(&s.r.path(NIGHTS), &nights);
+            s.blocked(&["cycle_unreadable"]);
+        }
+        // The incumbent writes every field, each in one form.
+        for field in same.as_object().unwrap().keys() {
+            let mut night = same.clone();
+            night[field] = json!(-1.5);
+            set(&s.r.path(NIGHTS), &json!([night]));
+            s.blocked(&["cycle_unreadable"]);
+            night.as_object_mut().unwrap().remove(field);
+            set(&s.r.path(NIGHTS), &json!([night]));
+            s.blocked(&["cycle_unreadable"]);
+        }
+        for field in [
+            "rooms_read",
+            "rooms_failed",
+            "new_messages",
+            "files_captured",
+        ] {
+            let mut night = same.clone();
+            night[field] = json!(-1);
+            set(&s.r.path(NIGHTS), &json!([night]));
+            s.blocked(&["cycle_unreadable"]);
+        }
+        fs::remove_file(s.r.path(NIGHTS)).unwrap();
+        passes();
+    }
+}
+
+/// A manual cycle is not in the history. Only the heartbeat tells of one whose
+/// record was not saved.
+#[test]
+fn export_refuses_a_cycle_record_older_than_the_heartbeat() {
+    let s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    let status = |started: Value, finished: Value| {
+        let status = json!({"state":"running","last_cycle_started":started,
+            "last_cycle_finished":finished,"last_cycle_summary":null,
+            "last_error":"PRIVATE_ERROR"});
+        set(&s.r.path(HEARTBEAT), &status);
+    };
+    let heartbeat = |finished: Value| status(json!("2026-01-10T11:45:00+09:00"), finished);
+    let passes = || {
+        assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
+        fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    };
+    for interval in [false, true] {
+        if interval {
+            s.interval();
+        }
+        set(&s.r.path(CYCLE), &cycle("2026-01-10T11:45:01+09:00"));
+        heartbeat(json!("2026-01-10T11:50:01+09:00"));
+        s.blocked(&["cycle_stale"]);
+        // A retry started and cleared the end of the one before it.
+        status(json!("2026-01-10T11:51:01+09:00"), Value::Null);
+        s.blocked(&["cycle_stale"]);
+        // Nothing ran since the old relay was started again.
+        status(Value::Null, Value::Null);
+        passes();
+        // The next cycle completed and its record was saved. The heartbeat
+        // is up to a minute behind.
+        set(&s.r.path(CYCLE), &cycle("2026-01-10T11:55:01+09:00"));
+        passes();
+        for finished in [json!("2026-01-10T11:55:01+09:00"), Value::Null] {
+            heartbeat(finished);
+            passes();
+        }
+        for finished in [json!("yesterday!"), json!(1)] {
+            heartbeat(finished.clone());
+            s.blocked(&["cycle_unreadable"]);
+            status(finished, Value::Null);
+            s.blocked(&["cycle_unreadable"]);
+        }
+        for damaged in [
+            json!({}),
+            json!([]),
+            json!({"last_cycle_started":null}),
+            json!({"last_cycle_finished":null}),
+        ] {
+            set(&s.r.path(HEARTBEAT), &damaged);
+            s.blocked(&["cycle_unreadable"]);
+        }
+        fs::remove_file(s.r.path(HEARTBEAT)).unwrap();
+        passes();
+    }
+}
+
+/// A file that cannot be read is a blocker like the others. It does not hide
+/// them, and it is not an error of the command.
+#[test]
+fn export_names_a_file_without_the_right_to_read_it() {
+    let s = Source::new();
+    let mut record = cycle("2026-01-10T11:45:01+09:00");
+    record["last_ended"]["outcome"] = json!("blocked");
+    set(&s.r.path(CYCLE), &record);
+    set(&s.r.path(NIGHTS), &json!([]));
+    set(
+        &s.r.path(HEARTBEAT),
+        &json!({"last_cycle_started":null,"last_cycle_finished":null}),
+    );
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    fs::write(s.r.path(CLAIM), "2026-01-10\n").unwrap();
+    for (file, reason) in [
+        (NIGHTS, "cycle_unreadable"),
+        (HEARTBEAT, "cycle_unreadable"),
+        (ROOMS, "rooms_unreadable"),
+        (HISTORY_FILE, "history_unreadable"),
+        (SENT, "request_unreadable"),
+        (CONFIG, "settings_unreadable"),
+        (CLAIM, "claim_unreadable"),
+        ("copy/state/daily-claimed-2026-01-10", "claim_unreadable"),
+    ] {
+        let path = s.r.path(file);
+        let bytes = fs::read(&path).unwrap();
+        let refused = || {
+            let found = s.export("blocked.json").unwrap();
+            assert!(found.blockers.contains(&"cycle_blocked"), "{file}");
+            assert!(found.blockers.contains(&reason), "{file}: {found:?}");
+            assert!(!found.written && !s.r.path("blocked.json").exists());
+        };
+        let mode = |bits| fs::set_permissions(&path, fs::Permissions::from_mode(bits)).unwrap();
+        mode(0o000);
+        // The superuser can read it.
+        if fs::read(&path).is_err() {
+            refused();
+        }
+        mode(0o600);
+        // Over the size limit.
+        let long = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        long.set_len((8 << 20) + 1).unwrap();
+        refused();
+        fs::write(&path, bytes).unwrap();
+        s.blocked(&["cycle_blocked"]);
+    }
+}
+
+/// A part that the export does not use is checked too. Damage there says that
+/// the rest may be damaged as well.
+#[test]
+fn export_refuses_a_file_that_is_damaged_anywhere() {
+    let s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    set(
+        &s.r.path(HEARTBEAT),
+        &json!({"last_cycle_started":null,"last_cycle_finished":null}),
+    );
+    set(&s.r.path(FAILING), &json!({"rooms":{}}));
+    for (file, reason) in [
+        (CYCLE, "cycle_unreadable"),
+        (HEARTBEAT, "cycle_unreadable"),
+        (ROOMS, "rooms_unreadable"),
+        (HISTORY_FILE, "history_unreadable"),
+        (FAILING, "failures_unreadable"),
+        (SENT, "request_unreadable"),
+        (CONFIG, "settings_unreadable"),
+    ] {
+        let path = s.r.path(file);
+        let whole = fs::read(&path).unwrap();
+        // One more field that nobody asks for.
+        let with = |extra: &[u8]| {
+            let bytes = if file == CONFIG {
+                [&whole, &b"ignored: "[..], extra, b"\n"].concat()
+            } else {
+                assert_eq!(whole[0], b'{');
+                [b"{\"ignored\":", extra, b",", &whole[1..]].concat()
+            };
+            fs::write(&path, bytes).unwrap();
+        };
+        with("[0,-1,2.5,1e30,18446744073709551615,null,true,{\"a\":\"가\",\"b\":{}}]".as_bytes());
+        let found = s.export(CHECKPOINT).unwrap();
+        assert_eq!(found.blockers, [""; 0], "{file}");
+        fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+        for damaged in [
+            &b"\"\xea\xb0\""[..],
+            b"{\"\xff\":1}",
+            b"[\"\\ud800\"]",
+            b"[{\"a\":1,\"a\":1}]",
+        ] {
+            with(damaged);
+            let found = s.export("blocked.json").unwrap();
+            assert!(found.blockers.contains(&reason), "{file}: {found:?}");
+            assert!(!found.written);
+        }
+        fs::write(&path, whole).unwrap();
+    }
+}
+
+/// Of two values with one key, neither is taken.
+#[test]
+fn export_refuses_a_room_whose_history_is_there_twice() {
+    let s = Source::new();
+    let text = fs::read_to_string(s.r.path(HISTORY_FILE)).unwrap();
+    let twice = text.replacen("\"rings\":{", "\"rings\":{\"Fixture A\":[],", 1);
+    assert_ne!(twice, text);
+    fs::write(s.r.path(HISTORY_FILE), twice).unwrap();
+    s.blocked(&["history_unreadable"]);
+}
+
+/// Keys of the settings are the same when YAML reads the same value from them.
+#[test]
+fn export_compares_the_keys_of_the_settings_as_yaml() {
+    let s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    let with = |extra: &str| {
+        let text = format!("{SETTINGS_YAML}\nignored: {extra}\n");
+        fs::write(s.r.path(CONFIG), text).unwrap();
+    };
+    for twice in [
+        "{null: true, ~: false}",
+        "{1: a, 0x1: b}",
+        "{a: 1, \"a\": 2}",
+    ] {
+        with(twice);
+        s.blocked(&["settings_unreadable"]);
+    }
+    with("{null: true, \"null\": false, 1: a, \"1\": b}");
+    assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
+}
+
+/// The record names the last cycle with news beside the last one.
+#[test]
+fn export_checks_the_last_cycle_with_news() {
+    let s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    let whole = cycle("2026-01-10T11:45:01+09:00");
+    let news = |entry: Value| {
+        let mut record = whole.clone();
+        record["last_with_news"] = entry;
+        set(&s.r.path(CYCLE), &record);
+    };
+    news(whole["last_ended"].clone());
+    assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    let mut later = cycle("2026-01-10T11:45:02+09:00")["last_ended"].clone();
+    later["cycle_id"] = json!("later");
+    news(later);
+    s.blocked(&["cycle_stale"]);
+    // Two entries of one cycle say the same. An older cycle may differ.
+    let mut other = whole["last_ended"].clone();
+    other["outcome"] = json!("blocked");
+    news(other.clone());
+    s.blocked(&["cycle_unreadable"]);
+    other["cycle_id"] = json!("older");
+    news(other);
+    assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    for field in whole["last_ended"].as_object().unwrap().keys() {
+        let mut entry = whole["last_ended"].clone();
+        entry[field] = json!(-1.5);
+        news(entry.clone());
+        s.blocked(&["cycle_missing", "cycle_unreadable"]);
+        entry.as_object_mut().unwrap().remove(field);
+        news(entry);
+        s.blocked(&["cycle_missing", "cycle_unreadable"]);
+    }
+    let mut late = whole["last_ended"].clone();
+    late["started_at"] = json!("yesterday");
+    for damaged in [json!([]), json!("c"), late] {
+        news(damaged);
+        s.blocked(&["cycle_missing", "cycle_unreadable"]);
+    }
+    let mut record = whole.clone();
+    record.as_object_mut().unwrap().remove("last_with_news");
+    set(&s.r.path(CYCLE), &record);
+    s.blocked(&["cycle_missing", "cycle_unreadable"]);
+}
+
+/// A record without its last ended cycle is damaged, not absent.
+#[test]
+fn export_refuses_a_record_without_its_last_cycle() {
+    let s = Source::new();
+    let mut record = cycle("2026-01-10T11:45:01+09:00");
+    record["last_ended"] = Value::Null;
+    set(&s.r.path(CYCLE), &record);
+    s.blocked(&["cycle_missing", "cycle_unreadable"]);
+    record.as_object_mut().unwrap().remove("last_ended");
+    set(&s.r.path(CYCLE), &record);
+    s.blocked(&["cycle_missing", "cycle_unreadable"]);
+}
+
+/// A dated claim may be empty. Damaged text in it is not passed over.
+#[test]
+fn export_refuses_a_damaged_daily_claim() {
+    let s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    let day = s.r.path("copy/state/daily-claimed-2026-01-10");
+    fs::write(&day, b"\xea\xb0").unwrap();
+    s.blocked(&["claim_unreadable"]);
+    fs::write(&day, "2026-01-10\n").unwrap();
+    assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
+}
+
+/// The replacement's history counts clipped rooms. The old relay's does not.
+#[test]
+fn export_takes_the_history_of_both_relays() {
+    let s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    let night = |extra: Option<Value>| {
+        let mut night = json!({"date":"2026-01-10","outcome":"completed",
+            "finished_at":"2026-01-10T11:45:01+09:00","duration_seconds":1,"rooms_read":1,
+            "rooms_failed":0,"new_messages":1,"files_captured":0});
+        if let Some(extra) = extra {
+            night["peak_rooms_truncated"] = extra;
+        }
+        night
+    };
+    for extra in [None, Some(json!(0)), Some(json!(3))] {
+        set(&s.r.path(NIGHTS), &json!([night(extra)]));
+        assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
+        fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    }
+    for extra in [Value::Null, json!(-1), json!("3")] {
+        set(&s.r.path(NIGHTS), &json!([night(Some(extra))]));
+        s.blocked(&["cycle_unreadable"]);
+    }
+    for (field, damaged) in [
+        ("date", json!("yesterday")),
+        ("duration_seconds", json!(-1)),
+    ] {
+        let mut night = night(None);
+        night[field] = damaged;
+        set(&s.r.path(NIGHTS), &json!([night]));
+        s.blocked(&["cycle_unreadable"]);
+    }
+}
+
+/// The record of the last cycle has every field too.
+#[test]
+fn export_needs_a_whole_cycle_record() {
+    let s = Source::new();
+    let whole = cycle("2026-01-10T11:45:01+09:00");
+    for field in whole["last_ended"].as_object().unwrap().keys() {
+        let mut record = whole.clone();
+        record["last_ended"][field] = json!(-1.5);
+        set(&s.r.path(CYCLE), &record);
+        let found = s.export("blocked.json").unwrap();
+        assert!(found.blockers.contains(&"cycle_unreadable"), "{field}");
+        let ended = record["last_ended"].as_object_mut().unwrap();
+        ended.remove(field);
+        set(&s.r.path(CYCLE), &record);
+        let found = s.export("blocked.json").unwrap();
+        assert!(found.blockers.contains(&"cycle_unreadable"), "{field}");
+    }
 }
 
 #[test]
