@@ -77,26 +77,8 @@ impl Machine for Host {
     }
 
     fn processes(&self) -> Result<Vec<Process>> {
-        let mut found = Vec::new();
-        // The new relay's program may be the one that runs this command, which
-        // is not a relay.
-        let own = std::process::id() as i32;
-        for pid in pids(self.uid())?.into_iter().filter(|pid| *pid != own) {
-            let Some(info) = info(pid)? else { continue };
-            // The longer of the two names. Both are cut at a fixed length.
-            let [long, short] = [text(&info.pbi_name), text(&info.pbi_comm)];
-            let process = Process {
-                pid,
-                start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
-                path: path(pid),
-                name: if long.is_empty() { short } else { long },
-            };
-            // One that ended while it was read is not running.
-            if process.path.is_some() || self::info(pid)?.is_some() {
-                found.push(process);
-            }
-        }
-        Ok(found)
+        let uid = self.uid();
+        look(uid, pids(uid)?)
     }
 
     fn now(&self) -> Duration {
@@ -106,6 +88,32 @@ impl Machine for Host {
     fn pause(&self) {
         sleep(LOOK);
     }
+}
+
+/// Read the processes that were just listed for `uid`.
+fn look(uid: u32, listed: Vec<i32>) -> Result<Vec<Process>> {
+    let mut found = Vec::new();
+    // The new relay's program may be the one that runs this command, which
+    // is not a relay.
+    let own = std::process::id() as i32;
+    for pid in listed.into_iter().filter(|pid| *pid != own) {
+        let Some(info) = info(uid, pid)? else {
+            continue;
+        };
+        // The longer of the two names. Both are cut at a fixed length.
+        let [long, short] = [text(&info.pbi_name), text(&info.pbi_comm)];
+        let process = Process {
+            pid,
+            start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+            path: path(pid),
+            name: if long.is_empty() { short } else { long },
+        };
+        // One that ended while it was read is not running.
+        if process.path.is_some() || self::info(uid, pid)?.is_some() {
+            found.push(process);
+        }
+    }
+    Ok(found)
 }
 
 fn pids(uid: u32) -> Result<Vec<i32>> {
@@ -130,8 +138,8 @@ fn pids(uid: u32) -> Result<Vec<i32>> {
     }
 }
 
-/// `None` if the process has ended.
-fn info(pid: i32) -> Result<Option<libc::proc_bsdinfo>> {
+/// `None` if the process has ended or is no longer one of `uid`.
+fn info(uid: u32, pid: i32) -> Result<Option<libc::proc_bsdinfo>> {
     // SAFETY: plain numbers and arrays, for which zero is valid.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = size_of_val(&info) as i32;
@@ -143,6 +151,9 @@ fn info(pid: i32) -> Result<Option<libc::proc_bsdinfo>> {
     }
     match io::Error::last_os_error().raw_os_error() {
         Some(libc::ESRCH) => Ok(None),
+        // Since the list it has started a program that runs as another user,
+        // such as `ps` or `sudo`. One that is still listed is never left out.
+        Some(libc::EPERM) if !pids(uid)?.contains(&pid) => Ok(None),
         _ => Err(Error::Service),
     }
 }

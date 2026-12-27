@@ -73,7 +73,7 @@ fn check(out: Output, code: i32) -> String {
             "sensitive output"
         );
     }
-    assert_eq!(out.status.code(), Some(code));
+    assert_eq!(out.status.code(), Some(code), "{out:?}");
     if code == 0 {
         assert!(out.stderr.is_empty());
     }

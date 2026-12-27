@@ -60,6 +60,25 @@ fn host_reads_only_the_exit_code_within_its_limit() {
     assert_eq!(code(ended(), now), Err(Error::Service));
 }
 
+/// The first process of the system belongs to root, so reading it is refused.
+#[test]
+fn host_leaves_out_only_a_process_that_changed_its_user() {
+    // SAFETY: takes nothing and always succeeds.
+    let (uid, first) = (unsafe { libc::geteuid() }, 1);
+    assert_ne!(uid, 0, "root may read every process");
+    let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let mine = child.id() as i32;
+    // It was listed for this user, and is root's when it is read.
+    let changed = look(uid, vec![first, mine]);
+    // It is still listed for the same user.
+    let kept = look(0, vec![first]);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let found: Vec<_> = changed.unwrap().iter().map(|p| p.pid).collect();
+    assert_eq!(found, [mine]);
+    assert_eq!(kept, Err(Error::Service));
+}
+
 #[test]
 #[ignore = "the program that the next test starts"]
 fn host_sleeper() {

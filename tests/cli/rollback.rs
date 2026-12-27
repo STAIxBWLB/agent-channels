@@ -198,7 +198,10 @@ esac
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path().canonicalize().unwrap();
             let program = std::env::current_exe().unwrap();
-            let digest = |path: &Path| format!("{:x}", Sha256::digest(fs::read(path).unwrap()));
+            let digest = |path: &Path| {
+                let bytes = fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                format!("{:x}", Sha256::digest(bytes))
+            };
             let mut binding = json!({"schema":"achan-service-binding/v1"});
             for role in ["legacy", "achan"] {
                 let name = format!("synthetic.{role}");
