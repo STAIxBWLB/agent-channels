@@ -95,7 +95,7 @@ applies to both kinds except these two points.
 
 ## External submission
 
-This source feature is disabled until an operator separately enables a
+From v0.1.5, this feature is available but disabled until an operator separately enables a
 reviewed route. The CLI does not install a provider or obtain credentials.
 A workspace is trusted local operator storage. Keep its settings, signers,
 transport directory, delivery state and provider profiles inaccessible to

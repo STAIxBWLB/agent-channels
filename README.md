@@ -31,10 +31,11 @@ For the [Channels panel](#channel-status), uncomment the line that extracts
   trap 'rm -rf "$work"' EXIT
   cd "$work"
   gh release download "$tag" --repo "$repo" -p "$stem.tar.gz" -p "$stem.sha256"
-  if command -v sha256sum >/dev/null; then
-    sha256sum -c "$stem.sha256"
-  else
+  # The macOS sha256sum accepts an empty checksum file, so prefer shasum.
+  if command -v shasum >/dev/null; then
     shasum -a 256 -c "$stem.sha256"
+  else
+    sha256sum -c "$stem.sha256"
   fi
   gh attestation verify "$stem.tar.gz" --repo "$repo" --source-ref "refs/tags/$tag"
   tar -xzf "$stem.tar.gz" achan LICENSE
