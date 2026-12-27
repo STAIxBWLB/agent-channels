@@ -10,6 +10,7 @@ fn sample() -> Value {
     let frame = json!({"x":0,"y":0,"w":400,"h":640});
     json!({
         "chat": ROOM, "window_id":7, "scan_id":1, "ready":true,
+        "first_minute_complete":true,
         "fetched_at":"2026-01-10T02:45:01.000Z", "transcript":frame,
         "rows":[
             {"index":10,"frame":{"x":0,"y":0,"w":400,"h":60},"items":[
@@ -826,6 +827,41 @@ fn dump_an_estimated_tail_cannot_move_yesterdays_filed_view_past_the_watermark()
     data["rows"][1]["items"][2]["help"] = Value::Null;
     let stale = read_dated(&data, &mut state, 1, Some(&dates)).unwrap();
     assert!(stale.gap && stale.events.is_empty());
+}
+
+#[test]
+fn dump_clipping_the_first_of_two_identical_bubbles_cannot_confirm_overlap() {
+    let mut state = RelayState::default();
+    let initial = read(&sample(), &mut state, 1).unwrap();
+    let anchor = &initial.events[0];
+    messages::record(&mut state, ROOM, anchor, true).unwrap();
+    let dates = BTreeMap::from([(anchor.hash.clone(), anchor.day.clone())]);
+
+    let mut view = sample();
+    let mut second = view["rows"][0].clone();
+    second["index"] = json!(11);
+    let mut later = second.clone();
+    later["index"] = json!(12);
+    later["items"][2]["value"] = json!("11:41");
+    view["rows"][1] = second;
+    view["rows"].as_array_mut().unwrap().push(later);
+    let full = read_dated(&view, &mut state, 1, Some(&dates)).unwrap();
+    assert!(!full.gap);
+    assert_eq!(full.events.len(), 2);
+    assert_ne!(full.events[0].hash, anchor.hash);
+
+    // Occurrence numbering now restarts at one. The remaining bubble
+    // gets the filed ID, but the clipped read cannot establish continuity.
+    view["rows"].as_array_mut().unwrap().remove(0);
+    view.as_object_mut()
+        .unwrap()
+        .remove("first_minute_complete");
+    let clipped = read_dated(&view, &mut state, 1, Some(&dates)).unwrap();
+    assert!(clipped.gap);
+    assert_eq!(clipped.events.len(), 1);
+    assert_eq!(clipped.events[0].hash, full.events[1].hash);
+    view["first_minute_complete"] = json!(false);
+    assert!(read_dated(&view, &mut state, 1, Some(&dates)).unwrap().gap);
 }
 
 #[test]

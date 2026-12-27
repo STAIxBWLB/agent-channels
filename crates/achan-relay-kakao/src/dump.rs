@@ -21,6 +21,7 @@ struct Dump {
     scan_id: u64,
     fetched_at: String,
     ready: bool,
+    first_minute_complete: Option<bool>,
     transcript: Object<Frame>,
     rows: Vec<Object<Line>>,
 }
@@ -416,7 +417,9 @@ pub fn scan(
             .iter()
             .any(|history| history.get(&dump.chat).is_some_and(|ids| !ids.is_empty()));
     let mut scan = messages::normalize(&dump.chat, slug, &captured, &rows, state, dates, stored)?;
-    scan.gap |= prior && !scan.history_confirmed;
+    // A clipped first minute can renumber a repeat as occurrence one,
+    // even with an otherwise exact match for the filed ID and day.
+    scan.gap |= prior && (dump.first_minute_complete != Some(true) || !scan.history_confirmed);
     for event in scan.events.iter_mut().chain(&mut scan.suppressed) {
         let msg = &mut event.envelope["message"];
         if msg["text_truncated"] == true {

@@ -440,6 +440,13 @@ message if there is no watermark. Every skipped row must also have its own
 committed record for the same room, ID and day, with no pending retry.
 The replay ring alone or an ambiguous legacy alias cannot prove a write.
 
+Occurrence numbers start at one in each view. If two identical messages
+arrive in one minute and the first scrolls out, the second can take its ID.
+With prior history the synthetic fixture must therefore indicate that the
+entire first minute is present (`first_minute_complete: true`). A missing,
+unknown or negative answer keeps the gap. The future helper must establish
+this from the view boundary. Consecutive row numbers alone cannot prove it.
+
 For example, the same text from the same sender at the same minute on
 two days can share an ID. An exact later date produces a new event.
 If replay skips the repeat and its estimated day conflicts with the
