@@ -6,7 +6,7 @@
 
 ### Standalone from a release
 
-This example uses GitHub CLI to download [achan v0.1.4](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.4),
+This example uses GitHub CLI to download [achan v0.1.5](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.5),
 verify the checksum and build provenance, and install `achan` in
 `$HOME/.local/bin`. Use macOS 13 or later or Linux with glibc 2.17 or later.
 Alternatively, [build from source](#standalone-from-source).
@@ -18,7 +18,7 @@ For the [Channels panel](#channel-status), uncomment the line that extracts
 (
   set -eu
   repo=STAIxBWLB/agent-channels
-  tag=v0.1.4
+  tag=v0.1.5
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target=aarch64-apple-darwin ;;
     Darwin-x86_64) target=x86_64-apple-darwin ;;
@@ -31,10 +31,11 @@ For the [Channels panel](#channel-status), uncomment the line that extracts
   trap 'rm -rf "$work"' EXIT
   cd "$work"
   gh release download "$tag" --repo "$repo" -p "$stem.tar.gz" -p "$stem.sha256"
-  if command -v sha256sum >/dev/null; then
-    sha256sum -c "$stem.sha256"
-  else
+  # The macOS sha256sum accepts an empty checksum file, so prefer shasum.
+  if command -v shasum >/dev/null; then
     shasum -a 256 -c "$stem.sha256"
+  else
+    sha256sum -c "$stem.sha256"
   fi
   gh attestation verify "$stem.tar.gz" --repo "$repo" --source-ref "refs/tags/$tag"
   tar -xzf "$stem.tar.gz" achan LICENSE
@@ -66,7 +67,10 @@ With Agent Suite 0.1.29 or later, run `asuite install achan` to install
 To use a specific workspace, set `workspace` under `[tools.achan]` in the
 Suite configuration. Preview registration of the read-only MCP server with
 `asuite sync --tools achan`, then run `asuite sync --tools achan --apply`
-to register it. For workspace and sync details, see the README for your
+to register it. From v0.1.5, sync also links the four
+[channel skills](#channel-skills-and-inbox-commands) into the selected hosts,
+even without `--tools achan`. Review the skill rows in the preview before
+`--apply`. For workspace and sync details, see the README for your
 installed Suite version, for example
 [Install achan on request in Suite 0.1.29](https://github.com/STAIxBWLB/agent-suite/blob/v0.1.29/README.md#install-achan-on-request).
 
@@ -77,11 +81,11 @@ steps in [Channel status](#channel-status).
 From v0.1.1, `achan manifest --json` prints the tool name, package version,
 read-only MCP tools and console plugin declaration without a workspace.
 
-## Channel skills and inbox commands (source build)
+## Channel skills and inbox commands
 
 Choose a skill by the effect of the request. The [migration guide](docs/skills.md)
 maps the existing provider and inbox rules to commands and documents the
-limits of this rehearsal. These additions are not in the v0.1.4 download.
+limits of this rehearsal. Use v0.1.5 or later for these additions.
 
 | Goal | Skill | Boundary |
 | --- | --- | --- |
@@ -199,7 +203,7 @@ coverage. Future registry results do not establish command compatibility.
 
 ### Prepare an outbound message
 
-The source build routes Gmail and Outlook drafts and sends, Teams chat
+From v0.1.5, `achan` routes Gmail and Outlook drafts and sends, Teams chat
 messages and Telegram messages and owner notifications through achan.
 No operator adapter is installed or enabled automatically. The
 [reference adapter](adapters/README.md) is a separate archive resource.

@@ -1,6 +1,6 @@
 # Opt-in transports
 
-The source build adds [external submission](#external-submission) through
+v0.1.5 adds [external submission](#external-submission) through
 a third, separately gated runtime kind, `provider-send`. Release
 v0.1.3 supports only `fixture`. A `provider-command` needs v0.1.4 or later and is
 `unsupported_runtime` before that. No live
@@ -95,7 +95,7 @@ applies to both kinds except these two points.
 
 ## External submission
 
-This source feature is disabled until an operator separately enables a
+From v0.1.5, this feature is available but disabled until an operator separately enables a
 reviewed route. The CLI does not install a provider or obtain credentials.
 A workspace is trusted local operator storage. Keep its settings, signers,
 transport directory, delivery state and provider profiles inaccessible to
