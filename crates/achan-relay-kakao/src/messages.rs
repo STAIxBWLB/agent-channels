@@ -152,7 +152,7 @@ pub struct Scan {
     pub suppressed: Vec<Event>,
     pub gap: bool,
     #[cfg(any(test, feature = "live"))]
-    pub(crate) matched_history: bool,
+    pub(crate) history_confirmed: bool,
 }
 
 pub(crate) fn normalize(
@@ -179,7 +179,7 @@ pub(crate) fn normalize(
     let mut clipped = false;
     let mut overlap = false;
     #[cfg(any(test, feature = "live"))]
-    let mut matched_history = false;
+    let (mut matched_watermark, mut all_skips_verified) = (false, true);
     for (i, row) in rows.iter().enumerate() {
         let sent = timestamp(&row.sent_at)?;
         if sent > captured || (!row.preview && row.expanded.is_some()) {
@@ -269,19 +269,18 @@ pub(crate) fn normalize(
         if !ids.insert((day.clone(), hash.clone())) {
             return Err(Error::Conflict);
         }
+        // Replay skips both remembered IDs and unseen rows below the watermark.
+        // A confirmed watermark cannot vouch for another skipped row. The ring
+        // can include unfiled IDs, and an estimated day can hide a repeat.
+        #[cfg(any(test, feature = "live"))]
+        if seen || old {
+            let verified = !retry
+                && held(&state.rings, &hash)
+                && dates.and_then(|days| days.get(&hash)) == Some(&day);
+            all_skips_verified &= verified;
+            matched_watermark |= verified && mark.is_none_or(|water| sent == water);
+        }
         if seen {
-            // The replay ring also remembers suppressed rows. Only a committed
-            // day for this ID proves continuity, even for estimated dates.
-            // An ambiguous legacy alias can suppress replay but proves no ID.
-            #[cfg(any(test, feature = "live"))]
-            {
-                // When a watermark exists, prove it with the same row.
-                // A separate undated tail can look newer than it really is.
-                matched_history |= !retry
-                    && mark.is_none_or(|water| sent == water)
-                    && held(&state.rings, &hash)
-                    && dates.and_then(|days| days.get(&hash)) == Some(&day);
-            }
             continue;
         }
         // A file that already has this message keeps its ID and its time.
@@ -340,7 +339,7 @@ pub(crate) fn normalize(
         suppressed,
         gap,
         #[cfg(any(test, feature = "live"))]
-        matched_history,
+        history_confirmed: matched_watermark && all_skips_verified,
     })
 }
 
@@ -454,7 +453,7 @@ mod tests {
             let scan =
                 normalize(ROOM, "alpha", NOW, &[row], &mut state, Some(&dates), &none).unwrap();
             assert!(scan.events.is_empty());
-            assert!(!scan.matched_history);
+            assert!(!scan.history_confirmed);
         }
     }
 

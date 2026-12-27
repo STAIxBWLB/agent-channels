@@ -434,15 +434,20 @@ ahead of capture may have appeared during the read. Both refuse the read.
 An empty or partially drawn table is never a successful empty result.
 
 The converter accepts at most 100 messages, 64 items per row and 1 MiB of
-JSON. Rows, items and frames require named fields. With prior
-history, even a short transcript reports a gap unless a remembered message
-has a committed filing record for the same room, ID and day. This applies to
-both exact and estimated dates. The replay ring also remembers skipped rows.
-Neither that ring alone, an ambiguous legacy alias nor a pending retry proves
-continuity. When a watermark exists, the matching filed message must be at
-that timestamp. An earlier match followed by a newer estimate can still
-describe yesterday's screen. This conservative check can flag a gap if the
-last filed message has disappeared. A sender label identifies an incoming bubble even if it is wide.
+JSON. Rows, items and frames require named fields. With prior history,
+continuity requires a confirmed message at the watermark, or any confirmed
+message if there is no watermark. Every skipped row must also have its own
+committed record for the same room, ID and day, with no pending retry.
+The replay ring alone or an ambiguous legacy alias cannot prove a write.
+
+For example, the same text from the same sender at the same minute on
+two days can share an ID. An exact later date produces a new event.
+If replay skips the repeat and its estimated day conflicts with the
+filed day, the converter reports a gap even with the watermark in view.
+The check also flags a gap when the last filed message has disappeared.
+Replay suppression stays unchanged.
+
+A sender label identifies an incoming bubble even if it is wide.
 An unnamed bubble needs a clear side before it can inherit a clock or sender.
 
 The live reader still needs a signed, versioned helper, explicit per-room

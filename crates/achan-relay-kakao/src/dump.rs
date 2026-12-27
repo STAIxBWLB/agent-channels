@@ -416,7 +416,7 @@ pub fn scan(
             .iter()
             .any(|history| history.get(&dump.chat).is_some_and(|ids| !ids.is_empty()));
     let mut scan = messages::normalize(&dump.chat, slug, &captured, &rows, state, dates, stored)?;
-    scan.gap |= prior && !scan.matched_history;
+    scan.gap |= prior && !scan.history_confirmed;
     for event in scan.events.iter_mut().chain(&mut scan.suppressed) {
         let msg = &mut event.envelope["message"];
         if msg["text_truncated"] == true {

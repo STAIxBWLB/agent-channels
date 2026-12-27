@@ -829,6 +829,67 @@ fn dump_an_estimated_tail_cannot_move_yesterdays_filed_view_past_the_watermark()
 }
 
 #[test]
+fn dump_a_verified_watermark_cannot_hide_a_repeat_from_another_day() {
+    // The original message and today's watermark were both committed.
+    // Repeating the sender, text and minute reproduces the original ID.
+    for (clock, position) in [("11:39", 0), ("11:41", 1)] {
+        let mut original = sample();
+        original["rows"][0]["items"][2] =
+            json!({"role":"AXStaticText","value":clock,"help":"2026-01-09"});
+        let mut state = RelayState::default();
+        let mut dates = BTreeMap::new();
+        for input in [&original, &sample()] {
+            let scan = read_dated(input, &mut state, 1, Some(&dates)).unwrap();
+            assert_eq!(scan.events.len(), 1);
+            let event = &scan.events[0];
+            messages::record(&mut state, ROOM, event, true).unwrap();
+            dates.insert(event.hash.clone(), event.day.clone());
+        }
+        let mut view = sample();
+        view["rows"][1 - position] = sample()["rows"][0].clone();
+        view["rows"][position] = original["rows"][0].clone();
+        view["rows"][0]["index"] = json!(10);
+        view["rows"][1]["index"] = json!(11);
+        view["rows"][position]["items"][2]["help"] = Value::Null;
+        let before = json!(state);
+        let uncertain = read_dated(&view, &mut state, 1, Some(&dates)).unwrap();
+        assert!(uncertain.gap, "{clock}");
+        assert!(uncertain.events.is_empty() && uncertain.suppressed.is_empty());
+        assert_eq!(json!(state), before);
+
+        // An exact date proves a later occurrence. Keep replay's event.
+        view["rows"][position]["items"][2]["help"] = json!("2026-01-10");
+        let exact = read_dated(&view, &mut state, 1, Some(&dates)).unwrap();
+        assert!(!exact.gap);
+        assert_eq!(exact.events.len(), 1);
+        assert_eq!(exact.events[0].day, "2026-01-10");
+        assert_eq!(dates[&exact.events[0].hash], "2026-01-09");
+    }
+}
+
+#[test]
+fn dump_checks_each_skip_even_when_the_watermark_is_in_view() {
+    let mut state = RelayState::default();
+    let first = read(&sample(), &mut state, 1).unwrap();
+    let anchor = &first.events[0];
+    messages::record(&mut state, ROOM, anchor, true).unwrap();
+    let mut dates = BTreeMap::from([(anchor.hash.clone(), anchor.day.clone())]);
+    let mut view = sample();
+    view["rows"][1] = view["rows"][0].clone();
+    view["rows"][1]["index"] = json!(11);
+    view["rows"][0]["items"][2]["value"] = json!("11:39");
+    let old = read_dated(&view, &mut state, 1, Some(&dates)).unwrap();
+    assert!(old.gap && old.events.is_empty());
+    let id = old.suppressed[0].hash.clone();
+    // The second read finds the skipped ID in the ring but still lacks a write.
+    assert!(read_dated(&view, &mut state, 1, Some(&dates)).unwrap().gap);
+    dates.insert(id.clone(), anchor.day.clone());
+    assert!(!read_dated(&view, &mut state, 1, Some(&dates)).unwrap().gap);
+    state.retry.insert(ROOM.into(), vec![id]);
+    assert!(read_dated(&view, &mut state, 1, Some(&dates)).unwrap().gap);
+}
+
+#[test]
 fn dump_repeated_suppression_never_proves_that_a_message_was_filed() {
     for estimated in [true, false] {
         let mut state = RelayState::default();
