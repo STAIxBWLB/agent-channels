@@ -36,6 +36,7 @@ struct Line {
 #[serde(deny_unknown_fields)]
 struct Item {
     role: String,
+    file_field: Option<FileField>,
     value: Option<String>,
     title: Option<String>,
     description: Option<String>,
@@ -130,41 +131,20 @@ fn date(text: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(year, month.parse().ok()?, day.parse().ok()?)
 }
 
-// A size or expiry can be drawn before the filename. Its dots are not
-// evidence of an extension. No need to interpret the actual size or date.
-fn file_metadata(text: &str) -> bool {
-    if let Some((head, _)) = text.split_once(':') {
-        let head = head.trim();
-        if head.eq_ignore_ascii_case("size")
-            || matches!(head, "크기" | "Expiry" | "만료" | "유효기간")
-        {
-            return true;
-        }
-    }
-    if let Some((head, value)) = text.split_once('~') {
-        let value = value.trim();
-        return matches!(head.trim(), "" | "Expiry" | "만료" | "유효기간")
-            && value.bytes().any(|b| b.is_ascii_digit())
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'/'));
-    }
-    let Some(unit) = text.find(|c: char| c.is_ascii_alphabetic()) else {
-        return false;
-    };
-    matches!(
-        text[unit..].to_ascii_uppercase().as_str(),
-        "B" | "KB" | "MB" | "GB"
-    ) && text[..unit]
-        .trim()
-        .parse::<f64>()
-        .is_ok_and(|n| n.is_finite() && n >= 0.)
+// Only the synthetic fixture supplies these annotations. Never infer a
+// filename from label order, punctuation or a list of known metadata.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum FileField {
+    Filename,
+    Sender,
+    Metadata,
 }
 
 impl Line {
     fn bubble(&self, transcript: Frame) -> Result<Bubble<'_>> {
         let mut body = None;
-        let mut labels = Vec::new();
+        let mut author = None;
         let mut clock = None;
         let mut stamp = None;
         let mut day = None;
@@ -179,9 +159,27 @@ impl Line {
             if item.frame.is_some_and(|f| !f.valid()) {
                 return Err(Error::StaleDump);
             }
+            if let Some(field) = &item.file_field {
+                if !file || item.role != "AXStaticText" {
+                    return Err(Error::StaleDump);
+                }
+                // An absent value cannot borrow a title or description.
+                let value = item
+                    .value
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or(Error::StaleDump)?;
+                match field {
+                    FileField::Filename if body.is_none() => body = Some(item),
+                    FileField::Sender if author.is_none() => author = Some(value.trim()),
+                    FileField::Metadata => {}
+                    _ => return Err(Error::StaleDump),
+                }
+                continue;
+            }
             let text = label(item.text());
             match item.role.as_str() {
-                "AXTextArea" if !text.is_empty() && body.is_none() => body = Some(item),
+                "AXTextArea" if !file && !text.is_empty() && body.is_none() => body = Some(item),
                 "AXStaticText" if !text.is_empty() => {
                     if let Some(t) = parse_clock(text) {
                         if clock.replace((text, t)).is_some() {
@@ -194,40 +192,23 @@ impl Line {
                             .filter(|s| !s.trim().is_empty())
                             .map(|s| date(s).ok_or(Error::StaleDump))
                             .transpose()?;
-                    } else if text.parse::<u32>().is_ok() || matches!(text, "Edited" | "수정됨")
+                    } else if file
+                        || author.is_some()
+                        || text.parse::<u32>().is_ok()
+                        || matches!(text, "Edited" | "수정됨")
                     {
                         // A standalone count or edit label could be a display name.
                         // Never let it disappear into a different sender's run.
                         return Err(Error::StaleDump);
-                    } else if !file || !file_metadata(text) {
-                        labels.push(item);
+                    } else {
+                        author = Some(item.text().trim());
                     }
                 }
                 "AXButton" | "AXImage" | "AXLink" => {}
                 _ => return Err(Error::StaleDump),
             }
         }
-        // File bubbles have a filename label in place of the text area.
-        // Unsupported or half-drawn rows invalidate the entire transcript.
-        let item = match (file, body) {
-            (true, None) => labels.pop(),
-            (false, Some(area)) => Some(area),
-            _ => None,
-        }
-        .ok_or(Error::StaleDump)?;
-        if labels.len() > 1 {
-            return Err(Error::StaleDump);
-        }
-        // A solitary sender label in a partly drawn file row is not a
-        // filename. Wait for an identifiable name rather than inventing one.
-        if file
-            && !item.text().rsplit_once('.').is_some_and(|(stem, ext)| {
-                !stem.is_empty() && !ext.is_empty() && !ext.contains(char::is_whitespace)
-            })
-        {
-            return Err(Error::StaleDump);
-        }
-        let author = labels.first().map(|v| v.text().trim());
+        let item = body.ok_or(Error::StaleDump)?;
         if author
             .is_some_and(|name| matches!(messages::canonical(name).as_str(), "(me)" | "(unknown)"))
         {
@@ -253,8 +234,8 @@ impl Line {
                 None
             }
         });
-        // An incoming file needs both labels. A dotted display name
-        // alone is indistinguishable from a filename while drawing.
+        // An incoming file needs a distinct sender. Only the outgoing
+        // side can omit that label.
         if (own == Some(true) && author.is_some())
             || (own.is_none() && author.is_none())
             || (file && author.is_none() && own != Some(true))
@@ -267,13 +248,20 @@ impl Line {
         // An ellipsis alone can be literal. With an unlabeled control it
         // is safe to classify only a single, fully drawn expansion button.
         let mut preview = false;
-        if !file && item.text().ends_with('…') {
-            for button in self
-                .items
-                .iter()
-                .filter(|b| b.role == "AXButton" && b.text().is_empty())
-            {
-                if preview || !item.frame.is_some_and(|area| button.below(area)) {
+        if !file {
+            // AXButton values can describe state. The title and description
+            // identify a labeled control independently of that value.
+            for button in self.items.iter().filter(|b| {
+                b.role == "AXButton"
+                    && [&b.title, &b.description]
+                        .into_iter()
+                        .flatten()
+                        .all(|s| s.trim().is_empty())
+            }) {
+                if preview
+                    || !item.text().trim_end().ends_with('…')
+                    || !item.frame.is_some_and(|area| button.below(area))
+                {
                     return Err(Error::StaleDump);
                 }
                 preview = true;

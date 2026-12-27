@@ -405,16 +405,25 @@ The tests in `crates/achan-relay-kakao/tests/dump.rs` use text bubbles and
 named file rows with a Save control. A long preview keeps its visible text,
 `text_truncated: true` and `expanded: false`. A trailing ellipsis alone is
 literal. With an unlabeled button the read requires one identifiable expansion
-control below the text. A file keeps its name and a null
-path. Nothing is pressed or saved. Missing dates are estimated backwards in KST.
+control below the text and a final ellipsis before any trailing whitespace.
+That whitespace stays in the message. Nothing is pressed or saved.
+
+In a synthetic file row the fixture marks each non-clock `AXStaticText`
+with `file_field` set to `filename`, `sender` or `metadata`. Exactly one
+`filename` value is required, even for an outgoing file. The name can lack
+an extension. Its path is null. The converter never guesses a filename from
+the order of labels, a sender, a date or a size. A missing or repeated
+filename, a blank value or a file annotation outside a file row refuses the
+read. The future helper protocol must establish how to identify these fields.
+
+Missing dates are estimated backwards in KST.
 A tooltip uses a four-digit year first or a US month/day/year with a two- or
 four-digit year. Two digits are in the 2000s. Dates before 2000 are refused.
 At least two framed rows with consecutive indices are required, counting the
 viewport aggregate if present. Only a last empty row with the exact frame of
 the transcript is a viewport aggregate. Other empty rows refuse the entire read.
-An incoming file needs a sender label and a distinct filename label. Size
-and expiry metadata, including bare sizes and tilde dates, do not count. A single
-filename label needs clear outgoing geometry. Date separators, join notices,
+An incoming file needs a separate sender label. A file without a sender
+needs clear outgoing geometry. Date separators, join notices,
 photo-only rows, ambiguous labels and groups without a readable clock are not
 supported yet. Any of them refuses the read, even between valid messages. A name on
 an outgoing bubble contradicts its side. An undated last clock just one minute

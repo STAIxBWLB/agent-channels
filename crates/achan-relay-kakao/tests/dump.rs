@@ -92,9 +92,9 @@ fn dump_preserves_the_replay_message_and_never_captures_a_file() {
 
     let mut input = sample();
     input["rows"][0]["items"] = json!([
-        {"role":"AXStaticText","value":"fixture-source"},
-        {"role":"AXStaticText","value":"sample.txt"},
-        {"role":"AXStaticText","value":"Size: 12 KB"},
+        {"role":"AXStaticText","file_field":"sender","value":"fixture-source"},
+        {"role":"AXStaticText","file_field":"filename","value":"sample.txt"},
+        {"role":"AXStaticText","file_field":"metadata","value":"Size: 12 KB"},
         {"role":"AXButton","title":"저장"},
         {"role":"AXStaticText","value":"11:40 AM"}
     ]);
@@ -135,6 +135,15 @@ fn dump_marks_only_a_preview_with_its_button_and_keeps_the_visible_text() {
     assert_eq!(message["text_truncated"], true);
     assert_eq!(message["expanded"], false);
     assert_eq!(message["text"], "visible…");
+    for text in ["visible… ", "visible…\n"] {
+        let mut with_space = input.clone();
+        with_space["rows"][0]["items"][1]["value"] = json!(text);
+        with_space["rows"][0]["items"][3]["value"] = json!("0");
+        let message = first(&with_space);
+        assert_eq!(message["text_truncated"], true);
+        assert_eq!(message["expanded"], false);
+        assert_eq!(message["text"], text);
+    }
     for i in [1, 3] {
         let mut partial = input.clone();
         partial["rows"][0]["items"][i]["frame"] = Value::Null;
@@ -148,6 +157,19 @@ fn dump_marks_only_a_preview_with_its_button_and_keeps_the_visible_text() {
         .as_array_mut()
         .unwrap()
         .push(duplicate);
+    assert_eq!(
+        read(&input, &mut RelayState::default(), 1).err(),
+        Some(Error::StaleDump)
+    );
+}
+
+#[test]
+fn dump_rejects_an_expansion_control_without_a_preview() {
+    let mut input = sample();
+    input["rows"][0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"AXButton","frame":{"x":5,"y":45,"w":170,"h":36}}));
     assert_eq!(
         read(&input, &mut RelayState::default(), 1).err(),
         Some(Error::StaleDump)
@@ -426,8 +448,8 @@ fn dump_only_ignores_a_viewport_aggregate_after_an_already_seen_message() {
 fn dump_does_not_take_a_dotted_sender_for_a_missing_file() {
     let mut data = sample();
     data["rows"][0]["items"] = json!([
-        {"role":"AXStaticText","value":"fixture.source"},
-        {"role":"AXStaticText","value":"Size: 12 KB"},
+        {"role":"AXStaticText","file_field":"sender","value":"fixture.source"},
+        {"role":"AXStaticText","file_field":"metadata","value":"Size: 12 KB"},
         {"role":"AXButton","title":"Save"},
         {"role":"AXStaticText","value":"11:40"}
     ]);
@@ -440,6 +462,10 @@ fn dump_does_not_take_a_dotted_sender_for_a_missing_file() {
 #[test]
 fn dump_never_takes_file_metadata_for_an_undrawn_filename() {
     for text in [
+        "1,024.5KB",
+        "2026.8.26",
+        "만료 2026.8.26",
+        "sample.txt",
         "2.0MB",
         "4.2kb",
         "~2026.8.26",
@@ -448,7 +474,7 @@ fn dump_never_takes_file_metadata_for_an_undrawn_filename() {
     ] {
         let mut data = sample();
         data["rows"][0]["items"] = json!([
-            {"role":"AXStaticText","value":"fixture-source"},
+            {"role":"AXStaticText","file_field":"sender","value":"fixture-source"},
             {"role":"AXStaticText","value":text},
             {"role":"AXButton","title":"저장"},
             {"role":"AXStaticText","value":"11:40"}
@@ -458,6 +484,11 @@ fn dump_never_takes_file_metadata_for_an_undrawn_filename() {
             Some(Error::StaleDump),
             "{text}"
         );
+        data["rows"][0]["items"][1]["file_field"] = json!("metadata");
+        assert_eq!(
+            read(&data, &mut RelayState::default(), 1).err(),
+            Some(Error::StaleDump)
+        );
     }
 }
 
@@ -466,10 +497,10 @@ fn dump_keeps_a_filename_with_korean_or_bare_metadata() {
     for (size, expiry) in [("크기: 4 KB", "만료 : ~2026.8.26"), ("2.0MB", "~2026.8.26")] {
         let mut data = sample();
         data["rows"][0]["items"] = json!([
-            {"role":"AXStaticText","value":"fixture-source"},
-            {"role":"AXStaticText","value":"sample.txt"},
-            {"role":"AXStaticText","value":expiry},
-            {"role":"AXStaticText","value":size},
+            {"role":"AXStaticText","file_field":"metadata","value":expiry},
+            {"role":"AXStaticText","file_field":"filename","value":"sample.txt"},
+            {"role":"AXStaticText","file_field":"sender","value":"fixture-source"},
+            {"role":"AXStaticText","file_field":"metadata","value":size},
             {"role":"AXButton","title":"저장"},
             {"role":"AXStaticText","value":"11:40"}
         ]);
@@ -483,16 +514,62 @@ fn dump_keeps_a_filename_with_korean_or_bare_metadata() {
 fn dump_accepts_a_filename_without_a_sender_only_on_the_own_side() {
     let mut data = sample();
     data["rows"][0]["items"] = json!([
-        {"role":"AXStaticText","value":"sample.txt","frame":{"x":310,"y":0,"w":60,"h":18}},
+        {"role":"AXStaticText","file_field":"filename","value":"sample.txt","frame":{"x":310,"y":0,"w":60,"h":18}},
         {"role":"AXButton","title":"Save"},
         {"role":"AXStaticText","value":"11:40"}
     ]);
     let message = first(&data);
     assert_eq!(message["is_me"], true);
     assert_eq!(message["attachments"][0]["name"], "sample.txt");
+    data["rows"][0]["items"][0]["file_field"] = Value::Null;
+    assert_eq!(
+        read(&data, &mut RelayState::default(), 1).err(),
+        Some(Error::StaleDump)
+    );
+    data["rows"][0]["items"][0]["file_field"] = json!("filename");
     data["rows"][0]["items"][0]["frame"]["x"] = json!(20);
     assert_eq!(
         read(&data, &mut RelayState::default(), 1).err(),
+        Some(Error::StaleDump)
+    );
+}
+
+#[test]
+fn dump_requires_one_explicit_filename_value_on_a_file_row() {
+    let mut input = sample();
+    input["rows"][0]["items"] = json!([
+        {"role":"AXStaticText","file_field":"sender","value":"fixture.source"},
+        {"role":"AXStaticText","file_field":"filename","value":"README"},
+        {"role":"AXButton","title":"Save"},
+        {"role":"AXStaticText","value":"11:40"}
+    ]);
+    assert_eq!(
+        first(&input)["attachments"],
+        json!([{"type":"file","name":"README","path":null}])
+    );
+    for (index, field, value) in [
+        (0, "file_field", json!("filename")),
+        (1, "file_field", json!("sender")),
+        (1, "role", json!("AXTextArea")),
+        (1, "value", json!("   ")),
+        (2, "file_field", json!("filename")),
+        (2, "title", json!("other")),
+    ] {
+        let mut bad = input.clone();
+        if field == "value" {
+            bad["rows"][0]["items"][1]["title"] = json!("fallback.txt");
+        }
+        bad["rows"][0]["items"][index][field] = value;
+        assert_eq!(
+            read(&bad, &mut RelayState::default(), 1).err(),
+            Some(Error::StaleDump),
+            "{index} {field}"
+        );
+    }
+    let mut text = sample();
+    text["rows"][0]["items"][0]["file_field"] = json!("filename");
+    assert_eq!(
+        read(&text, &mut RelayState::default(), 1).err(),
         Some(Error::StaleDump)
     );
 }
