@@ -5,6 +5,7 @@ use crate::{
     cycle::time,
     driver::MAX_AGE_MS,
     messages::{self, Row, parse_clock},
+    storage::Object,
 };
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime};
 use serde::Deserialize;
@@ -20,28 +21,28 @@ struct Dump {
     scan_id: u64,
     fetched_at: String,
     ready: bool,
-    transcript: Frame,
-    rows: Vec<Line>,
+    transcript: Object<Frame>,
+    rows: Vec<Object<Line>>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Line {
     index: usize,
-    frame: Option<Frame>,
-    items: Vec<Item>,
+    frame: Option<Object<Frame>>,
+    items: Vec<Object<Item>>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Item {
     role: String,
-    file_field: Option<FileField>,
+    file_field: Option<String>,
     value: Option<String>,
     title: Option<String>,
     description: Option<String>,
     help: Option<String>,
-    frame: Option<Frame>,
+    frame: Option<Object<Frame>>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
@@ -69,7 +70,7 @@ impl Item {
     }
 
     fn below(&self, area: Frame) -> bool {
-        self.frame.is_some_and(|b| {
+        self.frame.is_some_and(|Object(b)| {
             (30.0..=40.0).contains(&b.h)
                 && (b.y - area.y - area.h).abs() <= 2.
                 && b.x <= area.x
@@ -131,16 +132,6 @@ fn date(text: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(year, month.parse().ok()?, day.parse().ok()?)
 }
 
-// Only the synthetic fixture supplies these annotations. Never infer a
-// filename from label order, punctuation or a list of known metadata.
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum FileField {
-    Filename,
-    Sender,
-    Metadata,
-}
-
 impl Line {
     fn bubble(&self, transcript: Frame) -> Result<Bubble<'_>> {
         let mut body = None;
@@ -148,7 +139,7 @@ impl Line {
         let mut clock = None;
         let mut stamp = None;
         let mut day = None;
-        let file = self.items.iter().any(|item| {
+        let file = self.items.iter().any(|Object(item)| {
             item.role == "AXButton"
                 && [&item.title, &item.description, &item.value]
                     .into_iter()
@@ -160,11 +151,12 @@ impl Line {
                         )
                     })
         });
-        for item in &self.items {
-            if item.frame.is_some_and(|f| !f.valid()) {
+        for Object(item) in &self.items {
+            if item.frame.is_some_and(|Object(f)| !f.valid()) {
                 return Err(Error::StaleDump);
             }
-            if let Some(field) = &item.file_field {
+            // The synthetic fixture supplies field identity, not label order or spelling.
+            if let Some(field) = item.file_field.as_deref() {
                 if !file || item.role != "AXStaticText" {
                     return Err(Error::StaleDump);
                 }
@@ -175,9 +167,9 @@ impl Line {
                     .filter(|s| !s.trim().is_empty())
                     .ok_or(Error::StaleDump)?;
                 match field {
-                    FileField::Filename if body.is_none() => body = Some(item),
-                    FileField::Sender if author.is_none() => author = Some(value.trim()),
-                    FileField::Metadata => {}
+                    "filename" if body.is_none() => body = Some(item),
+                    "sender" if author.is_none() => author = Some(value.trim()),
+                    "metadata" => {}
                     _ => return Err(Error::StaleDump),
                 }
                 continue;
@@ -192,7 +184,7 @@ impl Line {
                         if (!file && body.is_none()) || clock.replace((text, t)).is_some() {
                             return Err(Error::StaleDump);
                         }
-                        stamp = item.frame;
+                        stamp = item.frame.map(|f| f.0);
                         day = item
                             .help
                             .as_deref()
@@ -222,7 +214,7 @@ impl Line {
         {
             return Err(Error::StaleDump);
         }
-        let own = item.frame.and_then(|area| {
+        let own = item.frame.and_then(|Object(area)| {
             if let Some(t) = stamp {
                 if t.x + t.w <= area.x {
                     return Some(true);
@@ -259,8 +251,8 @@ impl Line {
         if !file {
             // AXButton values can describe state. The title and description
             // identify a labeled control independently of that value.
-            for button in self.items.iter().filter(|b| b.role == "AXButton") {
-                let below = item.frame.is_some_and(|area| button.below(area));
+            for Object(button) in self.items.iter().filter(|Object(b)| b.role == "AXButton") {
+                let below = item.frame.is_some_and(|Object(area)| button.below(area));
                 let labeled = [&button.title, &button.description]
                     .into_iter()
                     .flatten()
@@ -289,13 +281,13 @@ impl Line {
 impl Dump {
     fn rows(&self, captured: &str) -> Result<Vec<Row>> {
         let at = crate::bus::timestamp(captured)?;
-        if !self.ready || !self.transcript.valid() || self.rows.len() < 2 {
+        if !self.ready || !self.transcript.0.valid() || self.rows.len() < 2 {
             return Err(Error::StaleDump);
         }
         let mut bubbles = Vec::new();
-        for (i, line) in self.rows.iter().enumerate() {
-            if !line.frame.is_some_and(Frame::valid)
-                || i > 0 && self.rows[i - 1].index.checked_add(1) != Some(line.index)
+        for (i, Object(line)) in self.rows.iter().enumerate() {
+            if !line.frame.is_some_and(|Object(f)| f.valid())
+                || i > 0 && self.rows[i - 1].0.index.checked_add(1) != Some(line.index)
                 || line.items.len() > 64
             {
                 return Err(Error::StaleDump);
@@ -308,7 +300,7 @@ impl Dump {
                 }
                 return Err(Error::StaleDump);
             }
-            bubbles.push(line.bubble(self.transcript)?);
+            bubbles.push(line.bubble(self.transcript.0)?);
         }
         if bubbles.is_empty() || bubbles.len() > messages::WINDOW {
             return Err(Error::StaleDump);
@@ -423,15 +415,8 @@ pub fn scan(
         || [&state.rings, &state.retry]
             .iter()
             .any(|history| history.get(&dump.chat).is_some_and(|ids| !ids.is_empty()));
-    // An older viewport can be entirely filed yet omit the newest writes.
-    let behind = match (state.high_water.get(&dump.chat), rows.last()) {
-        (Some(mark), Some(last)) => {
-            crate::bus::timestamp(&last.sent_at)? < crate::bus::timestamp(mark)?
-        }
-        _ => false,
-    };
     let mut scan = messages::normalize(&dump.chat, slug, &captured, &rows, state, dates, stored)?;
-    scan.gap |= behind || (prior && !scan.matched_history);
+    scan.gap |= prior && !scan.matched_history;
     for event in scan.events.iter_mut().chain(&mut scan.suppressed) {
         let msg = &mut event.envelope["message"];
         if msg["text_truncated"] == true {

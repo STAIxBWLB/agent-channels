@@ -386,6 +386,38 @@ fn dump_limits_cover_bytes_slug_items_and_messages() {
 }
 
 #[test]
+fn dump_rejects_positional_rows_items_and_frames() {
+    let frame = json!([0, 0, 400, 640]);
+    let row = sample()["rows"][0].clone();
+    for (pointer, replacement) in [
+        ("/transcript", frame.clone()),
+        ("/rows/1/frame", frame.clone()),
+        ("/rows/0/items/1/frame", frame),
+        ("/rows/0", json!([10, row["frame"], row["items"]])),
+        (
+            "/rows/0/items/0",
+            json!([
+                "AXStaticText",
+                null,
+                "fixture-source",
+                null,
+                null,
+                null,
+                null
+            ]),
+        ),
+    ] {
+        let mut data = sample();
+        *data.pointer_mut(pointer).unwrap() = replacement;
+        assert_eq!(
+            read(&data, &mut RelayState::default(), 1).err(),
+            Some(Error::Invalid),
+            "{pointer}"
+        );
+    }
+}
+
+#[test]
 fn dump_requires_real_overlap_even_inside_the_replay_window() {
     let mut state = RelayState::default();
     let initial = read(&sample(), &mut state, 1).unwrap();
@@ -772,6 +804,31 @@ fn dump_does_not_mistake_a_retry_for_a_filed_message() {
 }
 
 #[test]
+fn dump_an_estimated_tail_cannot_move_yesterdays_filed_view_past_the_watermark() {
+    let mut data = sample();
+    let mut tail = data["rows"][0].clone();
+    data["rows"][0]["items"][1]["value"] = json!("earlier");
+    data["rows"][0]["items"][2]["help"] = json!("2026-01-09");
+    tail["index"] = json!(11);
+    tail["items"][0]["value"] = json!("fixture-other");
+    tail["items"][2] = json!({"role":"AXStaticText","value":"11:42","help":"2026-01-09"});
+    data["rows"][1] = tail;
+    let mut state = RelayState::default();
+    let mut dates = BTreeMap::new();
+    for input in [&data, &sample()] {
+        let scan = read_dated(input, &mut state, 1, Some(&dates)).unwrap();
+        for event in scan.events {
+            messages::record(&mut state, ROOM, &event, true).unwrap();
+            dates.insert(event.hash, event.day);
+        }
+    }
+    assert_eq!(state.high_water[ROOM], "2026-01-10T11:40:00+09:00");
+    data["rows"][1]["items"][2]["help"] = Value::Null;
+    let stale = read_dated(&data, &mut state, 1, Some(&dates)).unwrap();
+    assert!(stale.gap && stale.events.is_empty());
+}
+
+#[test]
 fn dump_repeated_suppression_never_proves_that_a_message_was_filed() {
     for estimated in [true, false] {
         let mut state = RelayState::default();
@@ -813,9 +870,23 @@ fn dump_repeated_suppression_never_proves_that_a_message_was_filed() {
         newer["items"][2]["value"] = json!("11:45");
         data["rows"][1] = newer;
         assert!(read(&data, &mut state, 1).unwrap().gap);
-        assert!(!read_dated(&data, &mut state, 1, Some(&proof)).unwrap().gap);
-        state.retry.insert(ROOM.into(), vec![id]);
+        // A newer row alone cannot bridge the missing 11:44 watermark.
         assert!(read_dated(&data, &mut state, 1, Some(&proof)).unwrap().gap);
+        let mut at_last_write = state.clone();
+        at_last_write
+            .high_water
+            .insert(ROOM.into(), "2026-01-10T11:40:00+09:00".into());
+        assert!(
+            !read_dated(&data, &mut at_last_write, 1, Some(&proof))
+                .unwrap()
+                .gap
+        );
+        at_last_write.retry.insert(ROOM.into(), vec![id]);
+        assert!(
+            read_dated(&data, &mut at_last_write, 1, Some(&proof))
+                .unwrap()
+                .gap
+        );
     }
 }
 

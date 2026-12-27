@@ -3,12 +3,12 @@
 //! never from file times. State without an equal in a checkpoint is a blocker,
 //! and a blocked export writes nothing.
 use super::*;
-use crate::storage::{absent, create, entries, regular};
+use crate::storage::{Object, absent, create, entries, regular};
 use serde::de::{
     DeserializeOwned, DeserializeSeed, Deserializer, Error as _, IgnoredAny, IntoDeserializer,
-    MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer,
+    MapAccess, SeqAccess, Visitor,
 };
-use std::{marker::PhantomData, os::unix::fs::PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 
 /// The prefix of the incumbent's daily markers, and its older single file.
 const CLAIMED_DAY: &str = "daily-claimed-";
@@ -289,29 +289,6 @@ struct Outcome {
     #[serde(rename = "error")]
     _error: Option<String>,
     sent_at: Option<String>,
-}
-
-/// A struct that the file writes as an object. Without this, a list with the
-/// values in the right order would pass for one.
-struct Object<T>(T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
-        struct Only<T>(PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for Only<T> {
-            type Value = Object<T>;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("an object")
-            }
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
-            }
-        }
-        from.deserialize_map(Only(PhantomData))
-    }
 }
 
 /// An enum that the file writes as a string. Without this, an object with the

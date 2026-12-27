@@ -275,7 +275,10 @@ pub(crate) fn normalize(
             // An ambiguous legacy alias can suppress replay but proves no ID.
             #[cfg(any(test, feature = "live"))]
             {
+                // When a watermark exists, prove it with the same row.
+                // A separate undated tail can look newer than it really is.
                 matched_history |= !retry
+                    && mark.is_none_or(|water| sent == water)
                     && held(&state.rings, &hash)
                     && dates.and_then(|days| days.get(&hash)) == Some(&day);
             }
