@@ -162,6 +162,7 @@ impl Line {
                         day = item
                             .help
                             .as_deref()
+                            .filter(|s| !s.trim().is_empty())
                             .map(|s| date(s).ok_or(Error::StaleDump))
                             .transpose()?;
                     } else if text.parse::<u32>().is_ok() || matches!(text, "Edited" | "수정됨")
@@ -235,6 +236,9 @@ impl Line {
         {
             return Err(Error::StaleDump);
         }
+        // A sender label identifies an incoming bubble even when its width
+        // makes the center inconclusive. Explicit contradictions failed above.
+        let own = own.or(author.map(|_| false));
         let preview = !file
             && item.text().ends_with('…')
             && item.frame.is_some_and(|area| {
@@ -352,14 +356,15 @@ impl Dump {
 }
 
 /// Convert a bounded synthetic read against an independently checked selection.
-/// The caller supplies a working copy of the room's history for the cycle.
+/// Pass a working copy of the cycle history and the committed filing dates
+/// indexed by room and message ID. Never include planned writes in filed_days.
 pub fn scan(
     target: &Target,
     observation: &Observation,
     slug: &str,
     bytes: &[u8],
     state: &mut RelayState,
-    dates: Option<&BTreeMap<String, String>>,
+    filed_days: &BTreeMap<String, BTreeMap<String, String>>,
     stored: &Stored,
 ) -> Result<Scan> {
     observation.verify_at(target, target.now_ms)?;
@@ -388,7 +393,9 @@ pub fn scan(
     let rows = dump.rows(&captured)?;
     // An outstanding retry is prior work, but only a filed message can
     // establish continuity, even if the retry is still on screen.
-    let prior = state.high_water.contains_key(&dump.chat)
+    let dates = filed_days.get(&dump.chat);
+    let prior = dates.is_some_and(|days| !days.is_empty())
+        || state.high_water.contains_key(&dump.chat)
         || [&state.rings, &state.retry]
             .iter()
             .any(|history| history.get(&dump.chat).is_some_and(|ids| !ids.is_empty()));

@@ -270,11 +270,14 @@ pub(crate) fn normalize(
             return Err(Error::Conflict);
         }
         if seen {
-            // Unlike replay, a short transcript cannot prove overlap from
-            // age alone. Require a matching filed day for an exact date.
+            // The replay ring also remembers suppressed rows. Only a committed
+            // day for this ID proves continuity, even for estimated dates.
+            // An ambiguous legacy alias can suppress replay but proves no ID.
             #[cfg(any(test, feature = "live"))]
             {
-                matched_history |= row.sent_at_estimated || filed == Some(&day);
+                matched_history |= !retry
+                    && held(&state.rings, &hash)
+                    && dates.and_then(|days| days.get(&hash)) == Some(&day);
             }
             continue;
         }
@@ -437,6 +440,19 @@ mod tests {
     fn file(id: &str, row: &Row) -> Value {
         json!({"id":format!("sha256:{id}"),"chat":ROOM,"sender":row.sender,"text":row.text,
             "sent_at":row.sent_at})
+    }
+
+    #[test]
+    fn an_ambiguous_legacy_id_can_suppress_replay_but_never_proves_overlap() {
+        let mut state = RelayState::default();
+        state.rings.insert(ROOM.into(), vec![OLD.into()]);
+        let dates = BTreeMap::from([(OLD.into(), "2026-01-10".into())]);
+        for row in piped_rows() {
+            let scan =
+                normalize(ROOM, "alpha", NOW, &[row], &mut state, Some(&dates), &none).unwrap();
+            assert!(scan.events.is_empty());
+            assert!(!scan.matched_history);
+        }
     }
 
     #[test]

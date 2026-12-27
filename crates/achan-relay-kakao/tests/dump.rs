@@ -32,14 +32,17 @@ fn read_dated(
     matches: usize,
     dates: Option<&BTreeMap<String, String>>,
 ) -> Result<Scan> {
-    read_at(input, state, matches, dates, 1_768_013_101_000)
+    let filed_days = dates
+        .map(|days| BTreeMap::from([(ROOM.to_owned(), days.clone())]))
+        .unwrap_or_default();
+    read_at(input, state, matches, &filed_days, 1_768_013_101_000)
 }
 
 fn read_at(
     input: &Value,
     state: &mut RelayState,
     matches: usize,
-    dates: Option<&BTreeMap<String, String>>,
+    filed_days: &BTreeMap<String, BTreeMap<String, String>>,
     now_ms: u64,
 ) -> Result<Scan> {
     let runtime: Value =
@@ -62,7 +65,7 @@ fn read_at(
         "alpha",
         &serde_json::to_vec(input).unwrap(),
         state,
-        dates,
+        filed_days,
         &|_| Ok(Vec::new()),
     )
 }
@@ -347,7 +350,8 @@ fn dump_only_ignores_a_viewport_aggregate_after_an_already_seen_message() {
     let mut state = RelayState::default();
     let initial = read(&data, &mut state, 1).unwrap();
     messages::record(&mut state, ROOM, &initial.events[0], true).unwrap();
-    let repeated = read(&data, &mut state, 1).unwrap();
+    let dates = BTreeMap::from([(initial.events[0].hash.clone(), "2026-01-10".to_owned())]);
+    let repeated = read_dated(&data, &mut state, 1, Some(&dates)).unwrap();
     assert!(repeated.events.is_empty() && !repeated.gap);
     let before = json!(state);
     for frame in [
@@ -427,7 +431,7 @@ fn dump_refuses_the_next_minute_across_midnight_before_suppressing_any_rows() {
         input["fetched_at"] = json!(at);
         input["rows"][0]["items"][2] = json!({"role":"AXStaticText","value":"오전 12:00"});
         assert_eq!(
-            read_at(&input, &mut state, 1, None, now_ms).err(),
+            read_at(&input, &mut state, 1, &BTreeMap::new(), now_ms).err(),
             Some(Error::StaleDump)
         );
         assert_eq!(json!(state), before);
@@ -478,5 +482,70 @@ fn dump_does_not_mistake_a_retry_for_a_filed_message() {
         let scan = read(&data, &mut state, 1).unwrap();
         assert!(scan.gap);
         assert_eq!(scan.events.len(), 1);
+    }
+}
+
+#[test]
+fn dump_repeated_suppression_never_proves_that_a_message_was_filed() {
+    for estimated in [true, false] {
+        let mut state = RelayState::default();
+        state
+            .high_water
+            .insert(ROOM.into(), "2026-01-10T11:44:00+09:00".into());
+        let mut data = sample();
+        if estimated {
+            data["rows"][0]["items"][2]["help"] = Value::Null;
+        }
+        let old = read(&data, &mut state, 1).unwrap();
+        assert!(old.gap && old.events.is_empty());
+        let id = old.suppressed[0].hash.clone();
+        assert!(state.rings[ROOM].contains(&id));
+        let yesterday = BTreeMap::from([(id.clone(), "2026-01-09".to_owned())]);
+        let unrelated = BTreeMap::from([("unrelated".to_owned(), "2026-01-10".to_owned())]);
+        // An exact later day is a new occurrence under the replay rules.
+        // It still cannot establish continuity with the previous day.
+        for (dates, expected) in [
+            (BTreeMap::new(), 0),
+            (yesterday, usize::from(!estimated)),
+            (unrelated, 0),
+        ] {
+            let repeated = read_dated(&data, &mut state, 1, Some(&dates)).unwrap();
+            assert!(repeated.gap && repeated.suppressed.is_empty());
+            assert_eq!(repeated.events.len(), expected);
+        }
+        let proof = BTreeMap::from([(id.clone(), "2026-01-10".to_owned())]);
+        let elsewhere = BTreeMap::from([("Fixture B".to_owned(), proof.clone())]);
+        assert!(
+            read_at(&data, &mut state, 1, &elsewhere, 1_768_013_101_000)
+                .unwrap()
+                .gap
+        );
+        assert!(!read_dated(&data, &mut state, 1, Some(&proof)).unwrap().gap);
+        state.retry.insert(ROOM.into(), vec![id]);
+        assert!(read_dated(&data, &mut state, 1, Some(&proof)).unwrap().gap);
+    }
+}
+
+#[test]
+fn dump_a_wide_named_bubble_anchors_the_following_incoming_message() {
+    let mut data = sample();
+    let mut next = data["rows"][0].clone();
+    next["index"] = json!(11);
+    next["items"].as_array_mut().unwrap().remove(0);
+    data["rows"][0]["items"][1]["frame"]["w"] = json!(370);
+    data["rows"][1] = next;
+    let scan = read(&data, &mut RelayState::default(), 1).unwrap();
+    assert_eq!(
+        scan.events[1].envelope["message"]["sender"],
+        "fixture-source"
+    );
+}
+
+#[test]
+fn dump_blank_tooltip_has_no_date() {
+    let mut data = sample();
+    for help in [json!(""), json!("    "), Value::Null] {
+        data["rows"][0]["items"][2]["help"] = help;
+        assert_eq!(first(&data)["sent_at_estimated"], true);
     }
 }
