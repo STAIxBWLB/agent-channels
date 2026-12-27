@@ -419,7 +419,12 @@ pub fn scan(
     let mut scan = messages::normalize(&dump.chat, slug, &captured, &rows, state, dates, stored)?;
     // A clipped first minute can renumber a repeat as occurrence one,
     // even with an otherwise exact match for the filed ID and day.
-    scan.gap |= prior && (dump.first_minute_complete != Some(true) || !scan.history_confirmed);
+    // A sender can also be outside a complete minute. Preserve the possible
+    // duplicate under its unknown sender, but never certify that view.
+    scan.gap |= prior
+        && (dump.first_minute_complete != Some(true)
+            || rows.iter().any(|row| row.sender == "(unknown)")
+            || !scan.history_confirmed);
     for event in scan.events.iter_mut().chain(&mut scan.suppressed) {
         let msg = &mut event.envelope["message"];
         if msg["text_truncated"] == true {

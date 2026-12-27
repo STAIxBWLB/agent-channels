@@ -456,6 +456,10 @@ Replay suppression stays unchanged.
 
 A sender label identifies an incoming bubble even if it is wide.
 An unnamed bubble needs a clear side before it can inherit a clock or sender.
+The sender may have scrolled out even when the entire first minute is visible.
+An incoming message without a sender then keeps `(unknown)`. Its ID can
+change, so it may appear again. With prior history the read reports a gap
+instead of silently treating that ID as a new message in a complete view.
 
 The live reader still needs a signed, versioned helper, explicit per-room
 consent to opening a room, a bounded retry for stale reads and a recoverable

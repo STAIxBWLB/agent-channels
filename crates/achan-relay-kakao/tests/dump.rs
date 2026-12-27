@@ -830,6 +830,38 @@ fn dump_an_estimated_tail_cannot_move_yesterdays_filed_view_past_the_watermark()
 }
 
 #[test]
+fn dump_a_complete_minute_can_still_be_missing_its_sender() {
+    let mut view = sample();
+    let mut unnamed = view["rows"][0].clone();
+    unnamed["index"] = json!(11);
+    unnamed["items"][2]["value"] = json!("11:41");
+    let mut other = unnamed.clone();
+    other["index"] = json!(12);
+    other["items"][0]["value"] = json!("fixture-other");
+    unnamed["items"].as_array_mut().unwrap().remove(0);
+    view["rows"][1] = unnamed;
+    view["rows"].as_array_mut().unwrap().push(other);
+    let mut state = RelayState::default();
+    let full = read(&view, &mut state, 1).unwrap();
+    assert_eq!(
+        full.events[1].envelope["message"]["sender"],
+        "fixture-source"
+    );
+    let mut dates = BTreeMap::new();
+    for event in &full.events {
+        messages::record(&mut state, ROOM, event, true).unwrap();
+        dates.insert(event.hash.clone(), event.day.clone());
+    }
+    let repeated = read_dated(&view, &mut state, 1, Some(&dates)).unwrap();
+    assert!(repeated.events.is_empty() && !repeated.gap);
+    view["rows"].as_array_mut().unwrap().remove(0);
+    let clipped = read_dated(&view, &mut state, 1, Some(&dates)).unwrap();
+    assert_eq!(clipped.events.len(), 1);
+    assert_eq!(clipped.events[0].envelope["message"]["sender"], "(unknown)");
+    assert!(clipped.gap);
+}
+
+#[test]
 fn dump_clipping_the_first_of_two_identical_bubbles_cannot_confirm_overlap() {
     let mut state = RelayState::default();
     let initial = read(&sample(), &mut state, 1).unwrap();
