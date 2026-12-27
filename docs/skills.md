@@ -162,13 +162,13 @@ program execution. It measures the cost of loading instructions only.
 | --- | ---: | ---: | ---: | ---: |
 | Search Gmail | 1,417 | 6,290 | 1 | 2 |
 | Import one Teams chat | 22,351 | 10,383 | 6 | 3 |
-| Read recent Telegram messages | 1,766 | 4,294 | 1 | 2 |
+| Read recent Telegram messages | 1,766 | 4,423 | 1 | 2 |
 | Inspect the Kakao bus | 6,820 | 4,969 | 2 | 2 |
 | Send approved Outlook mail | 12,579 | 12,175 | 2 | 3 |
 | Prepare desktop review | 26,722 | 7,279 | 5 | 3 |
 | Extract task candidates | 22,794 | 3,608 | 3 | 2 |
 | File one approved item | 24,678 | 2,924 | 4 | 1 |
-| Total | 119,127 | 51,922 | 24 | 18 |
+| Total | 119,127 | 52,051 | 24 | 18 |
 
 Gmail and Telegram load more text because the new references include
 operation-specific access checks, limits and failure guidance. The largest
@@ -191,8 +191,15 @@ The release builder and compiler read the same sorted [allowlist](../skills/bund
 The listing digest covers each skill-relative path, NUL, its file bytes and
 NUL in that order. The native smoke step compares a fresh export to the
 verified archive. Python, Bash and Telethon remain external dependencies.
-The Telegram login, scan, interpreter launcher and legacy Kakao queue helper
-are carried over from the catalog without modifying their bytes.
+The interpreter launcher and legacy Kakao queue helper are carried over from
+the catalog without modifying their bytes. The Telegram login and scan
+helpers were too, until #126 changed them. They now refuse a total limit
+below 1 before any access and report a failure as an error class, a cause and
+a next step, without names, chat IDs, paths or provider text. The output of a
+successful scan gains `peerId`, which tells a user, a group and a channel with
+the same number apart. Deduplicate by it and the message. `--chat` takes only
+a `peerId` or an `@username`, no longer a title, phone number or link. The
+login no longer names the account itself.
 
 Agent Suite source at `340fa2e` accepts package-relative skill paths in
 `suite-catalog/src/manifest.rs`, extracts regular archive entries in
