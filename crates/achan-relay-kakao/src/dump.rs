@@ -150,10 +150,15 @@ impl Line {
         let mut day = None;
         let file = self.items.iter().any(|item| {
             item.role == "AXButton"
-                && matches!(
-                    item.text().trim(),
-                    "Save" | "Save As" | "저장" | "다른 이름으로 저장"
-                )
+                && [&item.title, &item.description, &item.value]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| {
+                        matches!(
+                            text.trim(),
+                            "Save" | "Save As" | "저장" | "다른 이름으로 저장"
+                        )
+                    })
         });
         for item in &self.items {
             if item.frame.is_some_and(|f| !f.valid()) {

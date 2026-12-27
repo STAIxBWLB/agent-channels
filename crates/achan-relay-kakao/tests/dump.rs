@@ -237,6 +237,27 @@ fn dump_keeps_a_shared_clock_with_its_sender_and_resets_on_an_own_row() {
 }
 
 #[test]
+fn dump_does_not_share_a_clock_across_a_side_or_sender_change() {
+    for own in [true, false] {
+        let mut data = sample();
+        let mut next = data["rows"][0].clone();
+        next["index"] = json!(11);
+        if own {
+            next["items"][1]["frame"]["x"] = json!(220);
+            next["items"].as_array_mut().unwrap().remove(0);
+        } else {
+            next["items"][0]["value"] = json!("fixture-other");
+        }
+        data["rows"][0]["items"].as_array_mut().unwrap().pop();
+        data["rows"][1] = next;
+        assert_eq!(
+            read(&data, &mut RelayState::default(), 1).err(),
+            Some(Error::StaleDump)
+        );
+    }
+}
+
+#[test]
 fn dump_never_converts_a_stale_or_wrong_read_into_an_empty_success() {
     let mut state = RelayState::default();
     assert_eq!(read(&sample(), &mut state, 2).err(), Some(Error::Driver));
@@ -547,6 +568,15 @@ fn dump_requires_one_explicit_filename_value_on_a_file_row() {
         first(&input)["attachments"],
         json!([{"type":"file","name":"README","path":null}])
     );
+    for button in [
+        json!({"role":"AXButton","value":"0","title":"Save"}),
+        json!({"role":"AXButton","value":"1","description":"저장"}),
+        json!({"role":"AXButton","value":"Save As"}),
+    ] {
+        let mut labeled = input.clone();
+        labeled["rows"][0]["items"][2] = button;
+        assert_eq!(first(&labeled)["attachments"][0]["name"], "README");
+    }
     for (index, field, value) in [
         (0, "file_field", json!("filename")),
         (1, "file_field", json!("sender")),
