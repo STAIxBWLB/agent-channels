@@ -439,6 +439,14 @@ For a takeover, `--rooms` and `--out` are the two files in the takeover director
 
 The output has only counts and blocker names. A blocked export writes nothing.
 
+The last scheduled cycle and the history entry with its KST start date and finish
+time must agree on the outcome. The history counts include earlier attempts.
+A cycle with new messages or files must also appear in full as the last cycle
+with news. A quiet cycle can keep an earlier entry with news. Disagreement gives
+`cycle_unreadable`. A linked pause marker gives `isolation`. Settings with YAML
+references must fit an 8 MiB expansion budget for values and text, or the export
+reports `settings_unreadable`.
+
 | Blocker | What to do |
 | --- | --- |
 | `file_pending`, `resume_pending`, `send_in_flight`, `cycle_unfinished` | Let the old relay finish its work, then copy again. Do not edit the copy |
