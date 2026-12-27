@@ -424,9 +424,10 @@ What the export leaves out, or cannot know:
   this order:
   1. After a cycle completed, pause the old relay. Leave it running and start no cycle by
      hand. While it is paused it starts no scheduled cycle, but still writes the status.
-  2. Wait until `heartbeat_at` in `bus/status/relay.json` is later than the end of that
-     cycle. If that takes more than three minutes, the status is not saved: do not copy,
-     and settle the cause first.
+  2. Wait until `bus/status/relay.json` has the `state` `paused` and a `heartbeat_at` more
+     than one minute later than the time in `state/paused`. An earlier status can miss an
+     attempt that began just before the pause and could not start. If it takes more than
+     three minutes, the status is not saved: do not copy, and settle the cause first.
   3. Copy, or stop the old relay and then copy. Do not start it again before the copy.
   4. Resume the old relay if it stays in service.
   If the pause cut a cycle short, the export says `cycle_paused` or `cycle_stale`. Resume,

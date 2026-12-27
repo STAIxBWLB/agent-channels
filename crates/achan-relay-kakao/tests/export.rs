@@ -427,7 +427,10 @@ fn export_names_a_file_without_the_right_to_read_it() {
         };
         let mode = |bits| fs::set_permissions(&path, fs::Permissions::from_mode(bits)).unwrap();
         mode(0o000);
-        refused();
+        // The superuser can read it.
+        if fs::read(&path).is_err() {
+            refused();
+        }
         mode(0o600);
         // Over the size limit.
         let long = fs::OpenOptions::new().write(true).open(&path).unwrap();
