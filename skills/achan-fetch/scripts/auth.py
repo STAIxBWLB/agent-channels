@@ -10,15 +10,12 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True  # an exported skill folder stays as it was exported
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # absent with PYTHONSAFEPATH
-from telegram_monitor import Parser, add_session_options, open_client, run  # noqa: E402
+from telegram_monitor import Parser, add_session_options, run, session  # noqa: E402
 
 
 async def login(args: argparse.Namespace) -> None:
-    client = open_client(args)
-    try:
+    async with session(args) as client:
         await client.start()
-    finally:
-        await client.disconnect()
     print("Telegram session ready")
 
 

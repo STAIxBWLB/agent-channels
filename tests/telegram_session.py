@@ -15,7 +15,11 @@ SCRIPTS = Path(os.environ.get("ACHAN_SKILLS_DIR", SKILLS)).resolve() / "achan-fe
 # Always comes first on the path, so that an installed Telethon is never reached.
 # Leaves a mark when a client is made. `FAIL` names the step that raises, and what.
 FAKE = '''
-import asyncio, builtins, datetime, logging, os, pathlib, sqlite3, types
+import asyncio, builtins, datetime, logging, os, pathlib, types
+try:
+    import sqlite3
+except ImportError:  # the real one goes on too, with a session in memory
+    sqlite3 = None
 
 if os.environ.get("FAIL") == "import":
     raise ImportError("PRIVATE_ERROR")
@@ -30,6 +34,7 @@ class UnauthorizedError(RPCError): pass
 class AuthKeyUnregisteredError(UnauthorizedError): pass
 class ForbiddenError(RPCError): pass
 class BadRequestError(RPCError): pass
+class ChannelPrivateError(BadRequestError): pass
 
 def step(name):
     where, _, kind = os.environ.get("FAIL", "").partition(":")
@@ -42,9 +47,19 @@ def step(name):
         raise asyncio.CancelledError("PRIVATE_ERROR")
     raise (globals().get(kind) or getattr(sqlite3, kind, None) or getattr(builtins, kind))("PRIVATE_ERROR")
 
-# The marked ID of the chat that each name or number finds. The others find a user.
-FOUND = {"group": -9, -1000000000009: -1000000000009, 7: -7}
-utils = types.SimpleNamespace(get_peer_id=lambda chat: chat.marked)
+def chat(marked, title, username=None):
+    raw = abs(marked) % 1000000000000
+    return types.SimpleNamespace(id=raw, title=title, username=username, marked=marked)
+
+# A user, a group and a channel share the number 9.
+CHATS = [chat(9, "Fixture chat", "Fixture_User"), chat(-9, "group"), chat(-1000000000009, "channel"),
+         chat(-20, "twin"), chat(-21, "twin"), chat(30, ""), chat(31, "8")]
+utils = types.SimpleNamespace(
+    get_peer_id=lambda chat: chat.marked,
+    parse_username=lambda name: (name[1:].lower() if name[1:].isidentifier() else None, False))
+
+def dialog(entity):
+    return types.SimpleNamespace(id=entity.marked, name=entity.title, entity=entity)
 
 class Message:
     def __init__(self, id):
@@ -60,22 +75,27 @@ class TelegramClient:
         self.keep_error = raise_last_call_error
         step("open")
     async def connect(self): step("connect")
-    async def disconnect(self): step("disconnect")
+    async def disconnect(self):
+        step("disconnect")
+        if os.environ.get("CLOSE") == "fails":
+            raise OSError("PRIVATE_ERROR")
     async def is_user_authorized(self): return os.environ.get("FAIL") != "authorized"
     async def start(self): step("start")
     async def get_me(self): return types.SimpleNamespace(username="PRIVATE_NAME")
-    async def get_entity(self, chat):
+    async def get_entity(self, name):
         try:
             step("entity")
         except (FloodError, ServerError, TimedOutError):
             if self.keep_error:
                 raise
             raise ValueError("PRIVATE_ERROR")
-        assert not (isinstance(chat, str) and chat.strip(" -").isdigit()), "a phone number"
-        return types.SimpleNamespace(id=9, title="Fixture chat", marked=FOUND.get(chat, 9))
-    async def get_dialogs(self, limit):
-        return [types.SimpleNamespace(entity=types.SimpleNamespace(id=i, title=f"Chat {i}"))
-                for i in range(min(limit, 30))]
+        assert name.startswith("@"), "Telethon guesses"
+        return {"@fixture_user": CHATS[0]}.get(name) or chat(77, "Stranger", name[1:])
+    async def get_dialogs(self, limit, ignore_migrated=False):
+        if limit is None:
+            step("dialogs")
+            return [dialog(entity) for entity in CHATS]
+        return [dialog(chat(i, f"Chat {i}")) for i in range(min(limit, 30))]
     async def iter_messages(self, chat, limit):
         step("messages")
         for i in range(min(limit, 30)):
@@ -125,25 +145,33 @@ class Session(unittest.TestCase):
                                  "--config-file", "PRIVATE_CONFIG", code=2, client=False, **keys)
 
     def test_total_and_per_chat_limits_and_the_output(self):
-        self.assertEqual(self.scan("--chat", "a", "--limit", "1"), [{
-            "id": "9:0", "chatId": "9", "chatTitle": "Fixture chat", "sender": "Fixture Sender",
+        self.assertEqual(self.scan("--chat", "Fixture chat", "--limit", "1"), [{
+            "id": "9:0", "chatId": "9", "peerId": "9", "chatTitle": "Fixture chat", "sender": "Fixture Sender",
             "text": "text 0", "date": "2026-01-02T00:00:00", "permalink": None}])
-        for args, count in [(["--chat", "a"], 20), (["--chat", "a", "--chat", "group"], 40),
-                            (["--chat", "a", "--chat", "group", "--limit", "25"], 25), ([], 50),
+        for args, count in [(["--chat", "9"], 20), (["--chat", "9", "--chat", "group"], 40),
+                            (["--chat", "9", "--chat", "group", "--limit", "25"], 25), ([], 50),
                             (["--limit", "3"], 3), (["--limit", "1000"], 400)]:
             self.assertEqual(len(self.scan(*args)), count, args)
         quiet = self.run_script("telegram_monitor.py", "--once")
         self.assertEqual((quiet.returncode, quiet.stdout, quiet.stderr), (0, "", ""))
 
-    def test_a_chat_is_read_once_and_a_number_is_only_an_id(self):
+    def test_a_chat_is_one_exact_dialog_and_is_read_once(self):
         channel = "-1000000000009"
-        for chats, count in [(["a", "a"], 20), (["a", "alias", "9"], 20), ([channel, f" {channel} "], 20),
-                             (["a", "group", channel, "alias"], 60)]:
-            args = [part for chat in chats for part in ("--chat", chat)]
-            self.assertEqual(len(self.scan(*args, "--limit", "100")), count, chats)
-        # 7 finds a group and 8 finds another user.
-        for chat in ("7", "8"):
-            self.refused("chat_unavailable", "telegram_monitor.py", "--chat", "a", "--chat", chat, code=2)
+        for chats, titles in [
+            (["9", "Fixture chat", "fixture_user", "@fixture_user", " 9 "], ["Fixture chat"]),
+            ([channel, "-9", "9", "channel"], ["channel", "group", "Fixture chat"]),
+            (["@group"], ["Stranger"]),
+            (["-21"], ["twin"]),
+            (["31"], ["8"]),
+        ]:
+            found = self.scan(*[part for chat in chats for part in ("--chat", chat)], "--limit", "100")
+            self.assertEqual([message["chatTitle"] for message in found], [t for t in titles for _ in range(20)])
+        for chat in ("8", "+9", "(9)", "9" * 19, "1000000000009", "Group", "", "@", "@-9", "https://t.me/fixture_user"):
+            self.refused("chat_unavailable", "telegram_monitor.py", "--chat", "9", "--chat", chat, code=2)
+        found = self.scan("--chat", "9", "--chat", "-9", "--chat", channel, "--limit", "60")
+        self.assertEqual({(message["chatId"], message["peerId"]) for message in found},
+                         {("9", "9"), ("9", "-9"), ("9", channel)})
+        self.refused("chat_ambiguous", "telegram_monitor.py", "--chat", "twin", code=2)
 
     def test_a_provider_failure_shows_its_class_and_no_content(self):
         for fail, kind in [
@@ -160,14 +188,21 @@ class Session(unittest.TestCase):
             ("messages:FloodWaitError", "rate_limited"),
             ("messages:AuthKeyUnregisteredError", "auth_required"),
             ("messages:ForbiddenError", "access_denied"),
+            ("messages:ChannelPrivateError", "access_denied"),
             ("sender:RPCError", "telegram_failed"),
             ("sender:RuntimeError", "telegram_failed"),
         ]:
-            text = self.refused(kind, "telegram_monitor.py", "--chat", "PRIVATE_CHAT", FAIL=fail)
+            text = self.refused(kind, "telegram_monitor.py", "--chat", "@PRIVATE_CHAT", FAIL=fail)
             self.assertEqual("77 seconds" in text, kind == "rate_limited")
         for fail, kind in [("entity:ValueError", "chat_unavailable"), ("authorized", "auth_required")]:
-            self.refused(kind, "telegram_monitor.py", "--chat", "PRIVATE_CHAT", code=2, FAIL=fail)
-        self.refused("interrupted", "telegram_monitor.py", code=130, FAIL="messages:interrupt")
+            self.refused(kind, "telegram_monitor.py", "--chat", "@PRIVATE_CHAT", code=2, FAIL=fail)
+        self.refused("connection_failed", "telegram_monitor.py", "--chat", "9", FAIL="dialogs:ConnectionError")
+        self.refused("chat_unavailable", "telegram_monitor.py", "--chat", "PRIVATE_CHAT", code=2)
+        for name, where in (("telegram_monitor.py", "messages"), ("auth.py", "start")):
+            # A failure to close the session does not hide the first cause.
+            for close in ("", "fails"):
+                self.refused("interrupted", name, code=130, FAIL=f"{where}:interrupt", CLOSE=close)
+                self.refused("rate_limited", name, FAIL=f"{where}:FloodWaitError", CLOSE=close)
 
     def test_settings_are_checked_before_a_client_is_made(self):
         config = self.root / "PRIVATE.yaml"
@@ -185,6 +220,11 @@ class Session(unittest.TestCase):
             config.write_bytes(b"telegram: PRIVATE \xff\n")
             check("config_unreadable", *flags)
             check("runtime_missing", FAIL="import")
+        broken = self.root / "lib/sqlite3.py"
+        broken.write_text("raise ImportError('PRIVATE_ERROR')")
+        for name in ("telegram_monitor.py", "auth.py"):
+            self.refused("runtime_missing", name, code=2, client=False)
+        broken.unlink()
         self.refused("arguments_invalid", "telegram_monitor.py", "--limit", "PRIVATE", code=2, client=False)
         self.session.parent.write_text("")
         for name in ("telegram_monitor.py", "auth.py"):
@@ -205,7 +245,6 @@ class Session(unittest.TestCase):
                            ("disconnect:OSError", "telegram_auth_failed"), ("start:FloodWaitError", "rate_limited"),
                            ("start:BadRequestError", "request_rejected")]:
             self.refused(kind, "auth.py", FAIL=fail)
-        self.refused("interrupted", "auth.py", code=130, FAIL="start:interrupt")
 
 
 if __name__ == "__main__":

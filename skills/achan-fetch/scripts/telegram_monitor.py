@@ -11,14 +11,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import re
-import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 
 # By class name, so that Telethon is not needed to report a failure. The first
 # match wins. A subclass such as `AuthKeyUnregisteredError` counts as its base.
@@ -28,12 +28,14 @@ FAILURES = [
     ("UnauthorizedError", "auth_required: Telegram does not accept the session. Have its owner sign in again"),
     ("AuthKeyError", "auth_required: Telegram does not accept the session. Have its owner sign in again"),
     ("ForbiddenError", "access_denied: Telegram denied access. Ask the chat's owner to check the membership"),
+    ("ChannelPrivateError", "access_denied: Telegram denied access. Ask the chat's owner to check the membership"),
     ("BadRequestError", "request_rejected: Telegram rejected the request. Check the chat or the sign-in details"),
     ("ConnectionError", "connection_failed: Telegram is not reachable. Check the network, then try again"),
     ("TimeoutError", "connection_failed: Telegram did not answer in time. Check the network, then try again"),
     ("CancelledError", "connection_failed: The request ended without an answer. Check the network, then try again"),
     ("ServerError", "provider_unavailable: Telegram has an internal fault. Wait, then try again"),
     ("TimedOutError", "provider_unavailable: Telegram has an internal fault. Wait, then try again"),
+    ("DatabaseError", "session_unavailable: The session file cannot be used. Close other programs that use it"),
 ]
 
 
@@ -53,8 +55,6 @@ def failure(exc: BaseException, fallback: str) -> str:
         if name in names:
             seconds = getattr(exc, "seconds", None)
             return f"{text} ({seconds} seconds)" if isinstance(seconds, int) else text
-    if isinstance(exc, sqlite3.Error):
-        return "session_unavailable: The session file cannot be used. Close other programs that use it and check it"
     return f"{fallback}: Unexpected {'provider ' if 'RPCError' in names else ''}error. Stop and report this step"
 
 
@@ -80,7 +80,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--once", action="store_true", help="Run one scan and exit")
     parser.add_argument("--output-json", action="store_true", help="Write normalized JSON to stdout")
     add_session_options(parser)
-    parser.add_argument("--chat", action="append", default=[], help="Username, title or marked ID (-ID for a group, -100ID for a channel)")
+    parser.add_argument("--chat", action="append", default=[],
+                        help="@username, or the exact title, username or marked ID of a dialog"
+                             " (-ID for a group, -100ID for a channel; `peerId` in the output)")
     parser.add_argument("--limit", type=int, default=50, help="Most messages in total, at least 1")
     return parser.parse_args()
 
@@ -108,10 +110,12 @@ def open_client(args: argparse.Namespace) -> Any:
     except ValueError:
         raise Refusal("credentials_invalid: The api_id is not a number. Check TELEGRAM_API_ID") from None
     try:
+        import sqlite3  # noqa: F401 - without it Telethon only warns, and keeps no session
+
         from telethon import TelegramClient
     except ImportError:
         raise Refusal(
-            "runtime_missing: Telethon is not installed for this Python. "
+            "runtime_missing: Telethon or SQLite is not installed for this Python. "
             "Run `askill env sync --apply` to build the shared environment"
         ) from None
     try:
@@ -165,6 +169,8 @@ def _string_value(value: Any) -> str | None:
 
 
 def message_to_dict(message: Any, chat: Any, sender: Any) -> dict[str, Any]:
+    from telethon import utils
+
     sender_name = ""
     if sender is not None:
         first = getattr(sender, "first_name", "") or ""
@@ -180,7 +186,8 @@ def message_to_dict(message: Any, chat: Any, sender: Any) -> dict[str, Any]:
     )
     return {
         "id": f"{chat_id}:{message.id}",
-        "chatId": chat_id,
+        "chatId": chat_id,  # a user, a group and a channel can share it
+        "peerId": str(utils.get_peer_id(chat)),
         "chatTitle": str(chat_title or ""),
         "sender": sender_name,
         "text": message.message or "",
@@ -189,32 +196,62 @@ def message_to_dict(message: Any, chat: Any, sender: Any) -> dict[str, Any]:
     }
 
 
+@contextlib.asynccontextmanager
+async def session(args: argparse.Namespace) -> AsyncIterator[Any]:
+    """Close the client at the end. A failure to close does not hide an earlier one."""
+    client = open_client(args)
+    try:
+        yield client
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await client.disconnect()
+        raise
+    await client.disconnect()
+
+
 async def find_chats(client: Any, names: list[str]) -> list[Any]:
-    """Return each chat once, in the order given."""
+    """Return each chat once, in the order given.
+
+    Telethon guesses what a string is: a phone number, a public username or a
+    title. So only an explicit `@username` goes there. Anything else has to match
+    one dialog of this session.
+    """
     from telethon import utils
 
     chats: dict[int, Any] = {}  # by marked ID, which holds the type too
-    for name in names:
-        # Telethon takes a string of digits for a phone number.
-        number = int(name) if re.fullmatch(r"-?\d{1,18}", name.strip()) else None
-        try:
-            chat = await client.get_entity(name if number is None else number)
-        except ValueError:
-            chat = None
-        # Telethon can answer a number with a chat of another type.
-        if chat is None or number not in (None, utils.get_peer_id(chat)):
+    dialogs = None
+    for name in map(str.strip, names):
+        if name.startswith("@") and utils.parse_username(name)[0]:
+            try:
+                found = [await client.get_entity(name)]
+            except ValueError:
+                found = []
+        else:
+            if dialogs is None:
+                dialogs = await client.get_dialogs(limit=None, ignore_migrated=True)
+            if re.fullmatch(r"-?\d+", name):  # never a title: anyone can choose one
+                found = [dialog.entity for dialog in dialogs if name == str(dialog.id)]
+            else:  # an empty name would match a deleted account
+                found = [
+                    dialog.entity
+                    for dialog in dialogs
+                    if name and (name == dialog.name
+                                 or name.lower() == (getattr(dialog.entity, "username", None) or "").lower())
+                ]
+        if not found:
             raise Refusal(
                 "chat_unavailable: A chat was not found for this session. "
-                "Pass its username, title or marked ID as --chat"
+                "Pass its marked ID, its exact title or its @username as --chat"
             )
-        chats.setdefault(utils.get_peer_id(chat), chat)
+        if len(found) > 1:
+            raise Refusal("chat_ambiguous: Several chats match one --chat. Pass the marked ID or the @username")
+        chats.setdefault(utils.get_peer_id(found[0]), found[0])
     return list(chats.values())
 
 
 async def scan(args: argparse.Namespace) -> list[dict[str, Any]]:
-    client = open_client(args)
-    await client.connect()
-    try:
+    async with session(args) as client:
+        await client.connect()
         if not await client.is_user_authorized():
             raise Refusal("auth_required: Telegram session is not authorized. Have its owner sign in with auth.py")
         messages: list[dict[str, Any]] = []
@@ -233,8 +270,6 @@ async def scan(args: argparse.Namespace) -> list[dict[str, Any]]:
                 if len(messages) >= args.limit:
                     return messages
         return messages
-    finally:
-        await client.disconnect()
 
 
 def main() -> int:
