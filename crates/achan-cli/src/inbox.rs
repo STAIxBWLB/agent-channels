@@ -110,7 +110,9 @@ pub(super) fn scan(result: Result<Value>) -> Value {
             report["ok"] = json!(false);
             report["reason"] = json!("scan_incomplete");
             report["message"] = json!("Some drop counts are unavailable.");
-            report["next"] = json!("Check drop paths, file access and all item manifests.");
+            report["next"] = json!(
+                "Check for overlapping drop paths, unreadable files and invalid item manifests."
+            );
             report
         }
         Ok(report) => success(
@@ -141,7 +143,9 @@ pub(super) fn run(root: &Path, action: &Item) -> Value {
             Item::Plan { id } => ws.item_plan(id),
             Item::Apply { id, fingerprint } => ws.item_apply(id, fingerprint),
             Item::Cleanup { fingerprint } => ws.cleanup(fingerprint.as_deref()).map(|v| {
-                if fingerprint.is_some() {
+                if v["ok"] == false {
+                    v
+                } else if fingerprint.is_some() {
                     success(
                         v,
                         "Moved confirmed copies to synthetic trash.",

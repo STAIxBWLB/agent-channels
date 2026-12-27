@@ -143,7 +143,16 @@ impl Workspace {
         let mut files = BTreeMap::new();
         for drop in &channel.drop_paths {
             let root = self.root.join(drop);
+            // Every drop has exactly one owner. A message record at an
+            // inner root would look like a residual file to its ancestor.
             if !relative(drop)
+                || self
+                    .channels
+                    .values()
+                    .flat_map(|c| &c.drop_paths)
+                    .filter(|other| overlaps(drop, other))
+                    .nth(1)
+                    .is_some()
                 || [
                     &self.pending,
                     &self.state,
@@ -245,6 +254,14 @@ impl Workspace {
     /// A preview never acquires a writer lock or creates a directory. Applying
     /// reconstructs the same batch under the intake lock, with a domain-specific digest.
     pub fn cleanup(&self, fingerprint: Option<&str>) -> Result<Value> {
+        self.cleanup_with(fingerprint, publish)
+    }
+
+    fn cleanup_with(
+        &self,
+        fingerprint: Option<&str>,
+        move_file: impl Fn(&Path, &Path) -> Result<()>,
+    ) -> Result<Value> {
         let _lock = if fingerprint.is_some() {
             self.require_synthetic()?;
             let lock = self.lock()?;
@@ -257,15 +274,7 @@ impl Workspace {
         let mut candidates = BTreeMap::new();
         let mut held = 0;
         let mut skipped = 0;
-        // Two overlapping roots can disagree about who owns message records.
-        let mut roots: Vec<&Path> = Vec::new();
         for channel in self.channels.values() {
-            for root in &channel.drop_paths {
-                if roots.iter().any(|prior| overlaps(prior, root)) {
-                    return Err(Error::Config);
-                }
-                roots.push(root);
-            }
             candidates.extend(self.drop_files(channel)?);
         }
         let mut copies = BTreeMap::new();
@@ -306,7 +315,7 @@ impl Workspace {
                     .map_err(|_| Error::Input)?
                     .to_owned(),
             );
-            for (relative, hash) in &batch {
+            let move_one = |relative: &Path, hash: &str| -> Result<()> {
                 let source = self.base.join(relative);
                 let target = trash.join(relative);
                 let parent = target.parent().ok_or(Error::Input)?;
@@ -319,7 +328,21 @@ impl Workspace {
                 }
                 self.require_synthetic()?;
                 create_dir(parent)?;
-                publish(&source, &target)?;
+                move_file(&source, &target)
+            };
+            for (confirmed, (relative, hash)) in batch.iter().enumerate() {
+                if let Err(error) = move_one(relative, hash) {
+                    // A rename can succeed before a directory sync fails.
+                    // Never imply that the failing copy is still at source.
+                    return Ok(json!({
+                        "ok": false, "reason": "cleanup_incomplete",
+                        "message": "Cleanup stopped. Some files may have moved.",
+                        "next": "Inspect the trash and source paths before previewing and approving the remaining copies again.",
+                        "applied": false, "trash": moved_to, "fingerprint": token,
+                        "confirmed_moved": confirmed, "count": batch.len(),
+                        "interrupted_at": relative, "source_changed": error == Error::SourceChanged
+                    }));
+                }
             }
         }
         let names: Vec<_> = batch.iter().map(|(name, _)| name).collect();
@@ -512,6 +535,68 @@ mod tests {
         assert_eq!(report["channels"][0]["available"], false);
         assert!(report["channels"][0]["count"].is_null());
         assert!(ws.cleanup(None).is_err());
+    }
+
+    #[test]
+    fn nested_drop_roots_cannot_claim_the_same_message() {
+        let (_root, mut ws, dir) = fixture();
+        fs::write(dir.join("files/record.json"), r#"{"message_id":"fixture"}"#).unwrap();
+        let scan =
+            |ws: &Workspace| ws.scan_drops(Some("stream")).unwrap()["channels"][0]["count"].clone();
+        assert_eq!(scan(&ws), 1);
+        for paths in [
+            ["drop/stream", "drop/stream/files"],
+            ["drop/stream/files", "drop/stream"],
+        ] {
+            ws.channels.get_mut("stream").unwrap().drop_paths = paths.map(PathBuf::from).to_vec();
+            assert!(scan(&ws).is_null());
+            assert_eq!(ws.cleanup(None), Err(Error::Config));
+        }
+        ws.channels.get_mut("stream").unwrap().drop_paths = vec!["drop/stream/files".into()];
+        assert_eq!(scan(&ws), 0);
+    }
+
+    #[test]
+    fn interrupted_cleanup_reports_the_recovery_directory_and_requires_new_approval() {
+        let (root, ws, dir) = fixture();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        fs::write(&a, "kept").unwrap();
+        fs::write(&b, "kept").unwrap();
+        ws.import(request(&a)).unwrap();
+        let id = ws.pending_ids().unwrap().remove(0);
+        fs::create_dir_all(&ws.terminal[0]).unwrap();
+        fs::rename(ws.pending.join(&id), ws.terminal[0].join(&id)).unwrap();
+        fs::write(root.path().join(".achan-filing"), "synthetic-v1\n").unwrap();
+        let preview = ws.cleanup(None).unwrap();
+        let approval = preview["fingerprint"].as_str();
+        let partial = ws
+            .cleanup_with(approval, |from, to| {
+                if from == b {
+                    Err(Error::Io)
+                } else {
+                    publish(from, to)
+                }
+            })
+            .unwrap();
+        assert_eq!(partial["ok"], false);
+        assert_eq!(partial["reason"], "cleanup_incomplete");
+        assert_eq!(partial["confirmed_moved"], 1);
+        assert_eq!(partial["interrupted_at"], preview["copies"][1]);
+        let trash = root.path().join(partial["trash"].as_str().unwrap());
+        assert_eq!(
+            fs::read_to_string(trash.join(a.strip_prefix(root.path()).unwrap())).unwrap(),
+            "kept"
+        );
+        assert!(!a.exists());
+        assert_eq!(ws.cleanup(approval), Err(Error::Conflict));
+        assert!(b.exists());
+        let next = ws.cleanup(None).unwrap();
+        assert_eq!(next["count"], 1);
+        assert_eq!(
+            ws.cleanup(next["fingerprint"].as_str()).unwrap()["moved"],
+            1
+        );
     }
 
     #[test]

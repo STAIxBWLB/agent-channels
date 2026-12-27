@@ -27,9 +27,9 @@ fn list_and_export_match_the_manifest_and_allowlisted_sources() {
     .unwrap();
     assert!(snapshot(root).is_empty());
 
-    let export = || invoke(root, &["skills", "export", "nested/export"], 0);
+    let export = || invoke(root, &["skills", "export", "./channel-bundle"], 0);
     assert_eq!(list["skills"], export()["skills"]);
-    let out = root.join("nested/export");
+    let out = root.join("channel-bundle");
     let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
     let mut expected = BTreeMap::new();
     for row in include_str!("../../skills/bundle.txt").lines() {

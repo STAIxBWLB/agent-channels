@@ -226,6 +226,11 @@ on hold. Desktop review and unattended runs must never apply a plan.
 decision, `achan item cleanup --fingerprint "$cleanup_fingerprint" --json`
 moves matching drop copies to a recoverable directory in the synthetic
 state tree. No system trash or permanent deletion is involved.
+Overlapping drop roots leave affected scan counts unavailable and block
+cleanup. If a move fails, `cleanup_incomplete` reports the recovery
+directory in `trash`, the number of confirmed moves and the path being
+processed. A failed sync may follow a successful move. Check both locations,
+then get a fresh preview and approval for the remaining copies.
 Keep the workspace stable and use only one writer. See
 [offline checks](tests/README.md#channel-skills-and-filing) for the fixture
 marker, tests and comparison limits.
