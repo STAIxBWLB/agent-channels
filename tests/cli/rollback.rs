@@ -498,7 +498,7 @@ esac
             ("state/dedupe.json", json!({"rings":{},"origins":{}})),
             (
                 "bus/status/last-cycle.json",
-                json!({"schema":"kakao-cycle/v1","last_ended":ended}),
+                json!({"schema":"kakao-cycle/v1","last_ended":ended,"last_with_news":null}),
             ),
             (
                 "bus/rooms/rooms.json",

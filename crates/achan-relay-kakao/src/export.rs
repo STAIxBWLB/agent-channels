@@ -5,8 +5,8 @@
 use super::*;
 use crate::storage::{absent, create, entries};
 use serde::de::{
-    DeserializeOwned, Deserializer, IgnoredAny, IntoDeserializer, MapAccess, Visitor,
-    value::MapAccessDeserializer,
+    DeserializeOwned, Deserializer, Error as _, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess,
+    Visitor, value::MapAccessDeserializer,
 };
 use std::{marker::PhantomData, os::unix::fs::PermissionsExt};
 
@@ -84,8 +84,10 @@ struct Chat {
     extra: Map<String, Value>,
 }
 
-fn present<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<Daily>, D::Error> {
-    Daily::deserialize(value).map(Some)
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    value: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(value).map(Some)
 }
 
 fn interval() -> u64 {
@@ -187,6 +189,9 @@ struct Files {
 struct Cycles {
     schema: String,
     last_ended: Option<Object<Ended>>,
+    /// The incumbent always writes this one, also when there is none.
+    #[serde(deserialize_with = "Option::deserialize")]
+    last_with_news: Option<Object<Ended>>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -206,24 +211,27 @@ enum End {
 }
 
 /// The status that the incumbent writes every minute, also when it is idle.
-/// The rest of it is ignored.
+/// It names the last cycle of any kind and outcome since the incumbent
+/// started, whether or not its record could be written. One that could not
+/// start counts too. The rest of it is ignored.
 #[derive(Deserialize)]
 struct Heartbeat {
-    /// The end of the last cycle of any kind and outcome since the incumbent
-    /// started, whether or not its record could be written. One that could not
-    /// start counts too.
+    /// A new start clears the end, so a retry hides the end of a cycle before
+    /// it but not that there was a later one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    last_cycle_started: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     last_cycle_finished: Option<String>,
 }
 
 /// One night of scheduled cycles. The incumbent saves it before the record of
 /// the last cycle, and goes on when that record cannot be written. It always
-/// writes every field, here and in that record.
+/// writes every field, here and in that record, except where noted.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Night {
     finished_at: String,
-    #[serde(rename = "date")]
+    #[serde(rename = "date", deserialize_with = "day")]
     _date: String,
     #[serde(rename = "outcome", deserialize_with = "word")]
     _outcome: End,
@@ -237,6 +245,9 @@ struct Night {
     _files: u32,
     #[serde(rename = "duration_seconds")]
     _duration: i64,
+    /// Only the replacement writes this, and only when a room was read.
+    #[serde(default, rename = "peak_rooms_truncated", deserialize_with = "present")]
+    _truncated: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -249,7 +260,7 @@ struct Ended {
     kind: Kind,
     #[serde(deserialize_with = "word")]
     outcome: End,
-    #[serde(rename = "started_at")]
+    #[serde(rename = "started_at", deserialize_with = "moment")]
     _started: String,
     #[serde(rename = "rooms_read")]
     _read: u64,
@@ -309,6 +320,74 @@ fn word<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     T::deserialize(String::deserialize(from)?.into_deserializer())
 }
 
+fn moment<'de, D: Deserializer<'de>>(from: D) -> std::result::Result<String, D::Error> {
+    let text = String::deserialize(from)?;
+    crate::bus::timestamp(&text).map_err(|_| D::Error::custom("not a time"))?;
+    Ok(text)
+}
+
+fn day<'de, D: Deserializer<'de>>(from: D) -> std::result::Result<String, D::Error> {
+    let text = String::deserialize(from)?;
+    date(&text).ok_or_else(|| D::Error::custom("not a date"))?;
+    Ok(text)
+}
+
+/// Reads a whole file and keeps nothing. A parser skips over the parts that
+/// nobody asks for, without a look at their text, and a map keeps the last of
+/// two values with one key. Both would hide damage.
+struct Whole;
+
+impl<'de> Deserialize<'de> for Whole {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
+        from.deserialize_any(Whole)
+    }
+}
+
+impl<'de> Visitor<'de> for Whole {
+    type Value = Self;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a value")
+    }
+    fn visit_unit<E>(self) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_i128<E>(self, _: i128) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_u128<E>(self, _: u128) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> std::result::Result<Self, A::Error> {
+        while list.next_element::<Whole>()?.is_some() {}
+        Ok(self)
+    }
+    /// A JSON number comes as a map too, with one key and its digits.
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self, A::Error> {
+        let mut keys = BTreeSet::new();
+        while let Some((key, Whole)) = map.next_entry::<String, Whole>()? {
+            if !keys.insert(key) {
+                return Err(A::Error::custom("a key that is there twice"));
+            }
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Default)]
 struct Blockers(BTreeSet<&'static str>);
 
@@ -330,22 +409,38 @@ impl Blockers {
         Ok(value.map(|Object(value)| value))
     }
 
-    /// A file that is there but cannot be read is never treated as absent.
+    /// A file that is there but damaged anywhere is never treated as absent.
     fn any<T: DeserializeOwned>(
         &mut self,
         dir: &File,
         name: &str,
         unreadable: &'static str,
     ) -> Result<Option<T>> {
-        let parsed = match fetch(dir, name.as_ref()) {
-            Ok(None) => return Ok(None),
-            Ok(Some(bytes)) => serde_json::from_slice(&bytes).ok(),
-            // Such as a file without the right to read it.
-            Err(Error::Storage) => None,
-            Err(error) => return Err(error),
+        let Some(bytes) = self.bytes(dir, name, unreadable)? else {
+            return Ok(None);
         };
+        let whole = serde_json::from_slice::<Whole>(&bytes);
+        let parsed = whole.and_then(|_| serde_json::from_slice(&bytes)).ok();
         self.when(parsed.is_none(), unreadable);
         Ok(parsed)
+    }
+
+    /// A file that cannot be read is a blocker next to the others. It does not
+    /// hide them behind an error.
+    fn bytes(
+        &mut self,
+        dir: &File,
+        name: &str,
+        unreadable: &'static str,
+    ) -> Result<Option<Vec<u8>>> {
+        match fetch(dir, name.as_ref()) {
+            // Without the right to read it, or over the size limit.
+            Err(Error::Storage | Error::Invalid) => {
+                self.when(true, unreadable);
+                Ok(None)
+            }
+            other => other,
+        }
     }
 }
 
@@ -405,8 +500,12 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
     };
 
     // Settings. Without them nothing below can be compared.
-    let settings = fetch(source, "config.yaml".as_ref())?
-        .and_then(|bytes| serde_norway::from_slice::<Settings>(&bytes).ok());
+    let settings = blockers
+        .bytes(source, "config.yaml", "settings_unreadable")?
+        .and_then(|bytes| {
+            serde_norway::from_slice::<Whole>(&bytes).ok()?;
+            serde_norway::from_slice::<Settings>(&bytes).ok()
+        });
     blockers.when(settings.is_none(), "settings_unreadable");
     let slot = match &config.schedule {
         Schedule::Daily { at } => Some(at),
@@ -455,7 +554,8 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
         blockers.when(c.schema != "kakao-cycle/v1", "cycle_unreadable");
         c.schema == "kakao-cycle/v1"
     });
-    let ended = cycles.and_then(|c| c.last_ended).map(|Object(ended)| ended);
+    let (ended, news) = cycles.map_or((None, None), |c| (c.last_ended, c.last_with_news));
+    let ended = ended.map(|Object(ended)| ended);
     // The incumbent keeps its interval's start in memory only, and a manual
     // cycle does not move it. So no file tells when the next cycle is due.
     let manual = ended.as_ref().is_some_and(|c| c.kind == Kind::Manual);
@@ -475,7 +575,10 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
         blockers.any(&state, "cycle-history.json", "cycle_unreadable")?;
     let nights = nights.into_iter().flatten();
     let nights = nights.map(|Object(night)| night.finished_at);
-    for other in nights.chain(heartbeat.and_then(|h| h.last_cycle_finished)) {
+    let news = news.map(|Object(news)| news.finished_at);
+    let status = heartbeat.map(|h| [h.last_cycle_started, h.last_cycle_finished]);
+    let status = status.into_iter().flatten().flatten();
+    for other in nights.chain(news).chain(status) {
         let other = crate::bus::timestamp(&other).ok();
         blockers.when(other.is_none(), "cycle_unreadable");
         blockers.when(at.is_some() && other > at, "cycle_stale");
@@ -660,7 +763,8 @@ fn claimed(state: &File, blockers: &mut Blockers) -> Result<Option<chrono::Naive
     let mut newest = None;
     for name in entries(state)? {
         let day = if name == CLAIMED_LAST {
-            let text = fetch(state, name.as_ref())?.unwrap_or_default();
+            let text = blockers.bytes(state, &name, "claim_unreadable")?;
+            let text = text.unwrap_or_default();
             let day = str::from_utf8(&text).ok().and_then(|s| date(s.trim()));
             blockers.when(day.is_none(), "claim_unreadable");
             day
@@ -668,7 +772,7 @@ fn claimed(state: &File, blockers: &mut Blockers) -> Result<Option<chrono::Naive
             let day = name.strip_prefix(CLAIMED_DAY).and_then(date);
             if day.is_some() {
                 // The name is the claim. Only a plain file counts as one.
-                fetch(state, name.as_ref())?;
+                blockers.bytes(state, &name, "claim_unreadable")?;
             }
             day
         };
