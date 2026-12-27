@@ -24,7 +24,7 @@ fn id(time: &str, text: &str) -> String {
 fn cycle(finished: &str) -> Value {
     json!({"schema":"kakao-cycle/v1","last_ended":{"cycle_id":"c","kind":"scheduled",
         "outcome":"completed","started_at":finished,"finished_at":finished,"rooms_read":1,
-        "rooms_failed":0,"new_messages":1,"files_captured":0},"last_with_news":null})
+        "rooms_failed":0,"new_messages":0,"files_captured":0},"last_with_news":null})
 }
 
 struct Source {
@@ -32,7 +32,7 @@ struct Source {
 }
 
 impl Source {
-    /// The incumbent has finished its daily cycle and filed one message.
+    /// The incumbent has finished a quiet cycle with one message on file.
     fn new() -> Self {
         let r = Rehearsal::new();
         let mut runtime = get(&r.path(SETTINGS));
@@ -349,6 +349,41 @@ fn export_refuses_a_cycle_record_older_than_the_history() {
     }
 }
 
+#[test]
+fn export_matches_the_last_scheduled_attempt_to_its_start_date_and_end() {
+    for interval in [false, true] {
+        let s = Source::new();
+        if interval {
+            s.interval();
+        }
+        // The cycle crossed midnight. The night's counts include earlier attempts.
+        let end = "2026-01-11T00:00:01+09:00";
+        let mut record = cycle(end);
+        record["last_ended"]["started_at"] = json!("2026-01-10T23:59:59+09:00");
+        set(&s.r.path(CYCLE), &record);
+        let mut night = json!({"date":"2026-01-10","outcome":"completed","finished_at":end,
+            "rooms_read":1,"rooms_failed":0,"new_messages":3,"files_captured":2,
+            "duration_seconds":15});
+        set(&s.r.path(NIGHTS), &json!([night]));
+        assert!(s.export("agreed.json").unwrap().written);
+        for outcome in ["blocked", "paused"] {
+            night["outcome"] = json!(outcome);
+            set(&s.r.path(NIGHTS), &json!([night]));
+            s.blocked(&["cycle_unreadable"]);
+        }
+
+        s.r.edit(NIGHTS, "/0/date", json!("2026-01-09"));
+        assert!(s.export("different-night.json").unwrap().written);
+        set(&s.r.path(NIGHTS), &json!([night]));
+        s.r.edit(CYCLE, "/last_ended/kind", json!("manual"));
+        if interval {
+            s.blocked(&["cycle_manual"]);
+        } else {
+            assert!(s.export("manual.json").unwrap().written);
+        }
+    }
+}
+
 /// A manual cycle is not in the history. Only the heartbeat tells of one whose
 /// record was not saved.
 #[test]
@@ -539,6 +574,48 @@ fn export_compares_the_keys_of_the_settings_as_yaml() {
     assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
 }
 
+#[test]
+fn export_bounds_expanded_yaml_before_building_the_settings_tree() {
+    let s = Source::new();
+    let with = |value: &str| {
+        fs::write(
+            s.r.path(CONFIG),
+            format!("{SETTINGS_YAML}ignored: {value}\n"),
+        )
+        .unwrap();
+    };
+    with("[&body sample, *body, '* &', null, true, 5, -1, 0.5]");
+    assert!(s.export("small.json").unwrap().written);
+    // The input is under 70 KiB, but its references expand past 8 MiB.
+    with(&format!(
+        "[&body {}{}]",
+        "x".repeat(65536),
+        ", *body".repeat(128)
+    ));
+    s.blocked(&["settings_unreadable"]);
+}
+
+#[test]
+fn export_needs_an_exact_copy_of_the_last_cycle_when_it_had_news() {
+    let s = Source::new();
+    for field in ["new_messages", "files_captured"] {
+        let mut record = cycle("2026-01-10T11:45:01+09:00");
+        record["last_ended"][field] = json!(1);
+        set(&s.r.path(CYCLE), &record);
+        s.blocked(&["cycle_unreadable"]);
+
+        record["last_with_news"] = record["last_ended"].clone();
+        set(&s.r.path(CYCLE), &record);
+        assert!(s.export(field).unwrap().written);
+        for (key, different) in [("cycle_id", json!("other")), ("outcome", json!("blocked"))] {
+            let mut mismatch = record.clone();
+            mismatch["last_with_news"][key] = different;
+            set(&s.r.path(CYCLE), &mismatch);
+            s.blocked(&["cycle_unreadable"]);
+        }
+    }
+}
+
 /// The record names the last cycle with news beside the last one.
 #[test]
 fn export_checks_the_last_cycle_with_news() {
@@ -550,20 +627,24 @@ fn export_checks_the_last_cycle_with_news() {
         record["last_with_news"] = entry;
         set(&s.r.path(CYCLE), &record);
     };
-    news(whole["last_ended"].clone());
-    assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
-    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
     let mut later = cycle("2026-01-10T11:45:02+09:00")["last_ended"].clone();
     later["cycle_id"] = json!("later");
+    later["new_messages"] = json!(1);
     news(later);
     s.blocked(&["cycle_stale"]);
     // Two entries of one cycle say the same. An older cycle may differ.
     let mut other = whole["last_ended"].clone();
-    other["outcome"] = json!("blocked");
-    news(other.clone());
-    s.blocked(&["cycle_unreadable"]);
-    other["cycle_id"] = json!("older");
+    other["new_messages"] = json!(1);
     news(other);
+    s.blocked(&["cycle_unreadable"]);
+
+    let mut older = cycle("2026-01-09T11:45:01+09:00")["last_ended"].clone();
+    older["cycle_id"] = json!("older");
+    older["outcome"] = json!("blocked");
+    news(older.clone());
+    s.blocked(&["cycle_unreadable"]);
+    older["files_captured"] = json!(1);
+    news(older);
     assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
     fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
     for field in whole["last_ended"].as_object().unwrap().keys() {
@@ -635,9 +716,17 @@ fn export_takes_the_history_of_both_relays() {
         set(&s.r.path(NIGHTS), &json!([night(Some(extra))]));
         s.blocked(&["cycle_unreadable"]);
     }
+    for duration in [0, i64::MAX] {
+        let mut night = night(None);
+        night["duration_seconds"] = json!(duration);
+        set(&s.r.path(NIGHTS), &json!([night]));
+        assert!(s.export(CHECKPOINT).unwrap().written);
+        fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    }
     for (field, damaged) in [
         ("date", json!("yesterday")),
         ("duration_seconds", json!(-1)),
+        ("duration_seconds", json!(i64::MAX as u64 + 1)),
     ] {
         let mut night = night(None);
         night[field] = damaged;
@@ -1004,6 +1093,14 @@ fn export_refuses_an_open_linked_or_reused_place() {
     mode(0o750).unwrap();
     assert_eq!(s.export("out.json").err(), Some(Error::Isolation));
     mode(0o700).unwrap();
+
+    let marker = r.path("copy/state/paused");
+    for target in ["nowhere", HISTORY_FILE] {
+        symlink(r.path(target), &marker).unwrap();
+        assert_eq!(s.export("out.json").err(), Some(Error::Isolation));
+        assert!(!r.path("out.json").exists());
+        fs::remove_file(&marker).unwrap();
+    }
 
     // The real file may be anywhere. A copy never points out of itself.
     fs::rename(r.path(HISTORY_FILE), r.path("real.json")).unwrap();

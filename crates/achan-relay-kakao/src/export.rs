@@ -3,10 +3,10 @@
 //! never from file times. State without an equal in a checkpoint is a blocker,
 //! and a blocked export writes nothing.
 use super::*;
-use crate::storage::{absent, create, entries};
+use crate::storage::{absent, create, entries, regular};
 use serde::de::{
-    DeserializeOwned, Deserializer, Error as _, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess,
-    Visitor, value::MapAccessDeserializer,
+    DeserializeOwned, DeserializeSeed, Deserializer, Error as _, IgnoredAny, IntoDeserializer,
+    MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer,
 };
 use std::{marker::PhantomData, os::unix::fs::PermissionsExt};
 
@@ -231,10 +231,10 @@ struct Heartbeat {
 #[serde(deny_unknown_fields)]
 struct Night {
     finished_at: String,
-    #[serde(rename = "date", deserialize_with = "day")]
-    _date: String,
-    #[serde(rename = "outcome", deserialize_with = "word")]
-    _outcome: End,
+    #[serde(deserialize_with = "day")]
+    date: String,
+    #[serde(deserialize_with = "word")]
+    outcome: End,
     #[serde(rename = "rooms_read")]
     _read: u64,
     #[serde(rename = "rooms_failed")]
@@ -243,8 +243,7 @@ struct Night {
     _new: u64,
     #[serde(rename = "files_captured")]
     _files: u32,
-    #[serde(rename = "duration_seconds")]
-    _duration: u32,
+    duration_seconds: i64,
     /// Only the replacement writes this, and only when a room was read.
     #[serde(default, rename = "peak_rooms_truncated", deserialize_with = "present")]
     _truncated: Option<u64>,
@@ -259,16 +258,20 @@ struct Ended {
     kind: Kind,
     #[serde(deserialize_with = "word")]
     outcome: End,
-    #[serde(rename = "started_at", deserialize_with = "moment")]
-    _started: String,
+    #[serde(deserialize_with = "moment")]
+    started_at: String,
     #[serde(rename = "rooms_read")]
     _read: u64,
     #[serde(rename = "rooms_failed")]
     _failed: u64,
-    #[serde(rename = "new_messages")]
-    _messages: u64,
-    #[serde(rename = "files_captured")]
-    _files: u32,
+    new_messages: u64,
+    files_captured: u32,
+}
+
+impl Ended {
+    fn has_news(&self) -> bool {
+        self.new_messages > 0 || self.files_captured > 0
+    }
 }
 
 /// One finished request. Its text is never read into anything.
@@ -378,6 +381,64 @@ impl<'de> Visitor<'de> for Whole {
             }
         }
         Ok(self)
+    }
+}
+
+/// Before materializing a YAML tree with aliases, count each expanded
+/// value, including keys. Charge for containers and empty scalars too, so
+/// a nested sequence of references cannot expand for free.
+struct YamlBudget(usize);
+
+impl YamlBudget {
+    fn charge<E: serde::de::Error>(&mut self, bytes: usize) -> std::result::Result<(), E> {
+        self.0 = self
+            .0
+            .checked_sub(bytes)
+            .ok_or_else(|| E::custom("settings too large"))?;
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for &mut YamlBudget {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> std::result::Result<(), D::Error> {
+        self.charge(size_of::<serde_norway::Value>())?;
+        from.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &mut YamlBudget {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("settings within the expansion limit")
+    }
+    fn visit_unit<E>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> std::result::Result<(), E> {
+        self.charge(text.len())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> std::result::Result<(), A::Error> {
+        while list.next_element_seed(&mut *self)?.is_some() {}
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        while map.next_key_seed(&mut *self)?.is_some() {
+            map.next_value_seed(&mut *self)?;
+        }
+        Ok(())
     }
 }
 
@@ -496,6 +557,11 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
     let settings = blockers
         .bytes(source, "config.yaml", "settings_unreadable")?
         .and_then(|bytes| {
+            if bytes.contains(&b'&') && bytes.contains(&b'*') {
+                YamlBudget(crate::storage::LIMIT as usize)
+                    .deserialize(serde_norway::Deserializer::from_slice(&bytes))
+                    .ok()?;
+            }
             // As a YAML value, because `null` and `~` are one key.
             serde_norway::from_slice::<serde_norway::Value>(&bytes).ok()?;
             serde_norway::from_slice::<Settings>(&bytes).ok()
@@ -548,14 +614,20 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
         blockers.when(c.schema != "kakao-cycle/v1", "cycle_unreadable");
         c.schema == "kakao-cycle/v1"
     });
-    let (ended, news) = cycles.map_or((None, None), |c| (Some(c.last_ended), c.last_with_news));
-    let ended = ended.map(|Object(ended)| ended);
-    // Both entries of one cycle are the same copy.
-    let differ = |Object(news): &Object<Ended>| {
-        let same = ended.as_ref().filter(|c| c.cycle_id == news.cycle_id);
-        same.is_some_and(|c| c != news)
-    };
-    blockers.when(news.as_ref().is_some_and(differ), "cycle_unreadable");
+    let (ended, news) = cycles.map_or((None, None), |c| {
+        let ended = c.last_ended.0;
+        let news = c.last_with_news.map(|Object(news)| news);
+        // The incumbent copies an entry with news in full. A quiet cycle
+        // keeps the previous one, if any.
+        let agrees = if ended.has_news() {
+            news.as_ref() == Some(&ended)
+        } else {
+            news.as_ref()
+                .is_none_or(|n| n.has_news() && n.cycle_id != ended.cycle_id)
+        };
+        blockers.when(!agrees, "cycle_unreadable");
+        (Some(ended), news.map(|n| n.finished_at))
+    });
     // The incumbent keeps its interval's start in memory only, and a manual
     // cycle does not move it. So no file tells when the next cycle is due.
     let manual = ended.as_ref().is_some_and(|c| c.kind == Kind::Manual);
@@ -564,6 +636,20 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
     let end = |end| ended.as_ref().is_some_and(|c| c.outcome == end);
     blockers.when(end(End::Blocked), "cycle_blocked");
     blockers.when(end(End::Paused), "cycle_paused");
+    let nights: Option<Vec<Object<Night>>> =
+        blockers.any(&state, "cycle-history.json", "cycle_unreadable")?;
+    for Object(night) in nights.iter().flatten() {
+        // The night belongs to the KST start date even across midnight.
+        // Counts and duration include earlier attempts, only the outcome
+        // and end time come from the final scheduled attempt.
+        let disagrees = ended.as_ref().is_some_and(|c| {
+            c.kind == Kind::Scheduled
+                && c.started_at.get(..10) == Some(night.date.as_str())
+                && c.finished_at == night.finished_at
+                && c.outcome != night.outcome
+        });
+        blockers.when(night.duration_seconds < 0 || disagrees, "cycle_unreadable");
+    }
     let finished = ended.map(|c| c.finished_at);
     let at = finished
         .as_deref()
@@ -571,11 +657,10 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
         .filter(|at| at.timestamp() > 0);
     blockers.when(finished.is_some() && at.is_none(), "cycle_unreadable");
     blockers.when(finished.is_none(), "cycle_missing");
-    let nights: Option<Vec<Object<Night>>> =
-        blockers.any(&state, "cycle-history.json", "cycle_unreadable")?;
-    let nights = nights.into_iter().flatten();
-    let nights = nights.map(|Object(night)| night.finished_at);
-    let news = news.map(|Object(news)| news.finished_at);
+    let nights = nights
+        .into_iter()
+        .flatten()
+        .map(|Object(night)| night.finished_at);
     let status = heartbeat.map(|h| [h.last_cycle_started, h.last_cycle_finished]);
     let status = status.into_iter().flatten().flatten();
     for other in nights.chain(news).chain(status) {
@@ -686,7 +771,7 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
     keep(&mut unknown, "rooms-failing.json", failing.extra);
 
     let sends = sends(&bus, &mut blockers, &mut found)?;
-    let paused = !absent(&state, "paused");
+    let paused = regular(&state, "paused".as_ref())?;
     found.unknown_fields += unknown
         .values()
         .map(|fields| fields.as_object().map_or(0, Map::len))
