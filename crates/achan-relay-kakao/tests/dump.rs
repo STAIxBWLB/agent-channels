@@ -45,6 +45,19 @@ fn read_at(
     filed_days: &BTreeMap<String, BTreeMap<String, String>>,
     now_ms: u64,
 ) -> Result<Scan> {
+    let (target, obs) = observation(matches, now_ms)?;
+    scan(
+        &target,
+        &obs,
+        "alpha",
+        &serde_json::to_vec(input).unwrap(),
+        state,
+        filed_days,
+        &|_| Ok(Vec::new()),
+    )
+}
+
+fn observation(matches: usize, now_ms: u64) -> Result<(Target, Observation)> {
     let runtime: Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/relay/runtime.json")).unwrap();
     let mut frame = runtime["ticks"][0]["scans"][0]["observation"].clone();
@@ -59,15 +72,7 @@ fn read_at(
     };
     let mut driver = FakeDriver::from_json(&serde_json::to_vec(&frame).unwrap())?;
     let obs = driver.observe(&target)?;
-    scan(
-        &target,
-        &obs,
-        "alpha",
-        &serde_json::to_vec(input).unwrap(),
-        state,
-        filed_days,
-        &|_| Ok(Vec::new()),
-    )
+    Ok((target, obs))
 }
 
 fn first(input: &Value) -> Value {
@@ -130,6 +135,53 @@ fn dump_marks_only_a_preview_with_its_button_and_keeps_the_visible_text() {
     assert_eq!(message["text_truncated"], true);
     assert_eq!(message["expanded"], false);
     assert_eq!(message["text"], "visible…");
+    for i in [1, 3] {
+        let mut partial = input.clone();
+        partial["rows"][0]["items"][i]["frame"] = Value::Null;
+        assert_eq!(
+            read(&partial, &mut RelayState::default(), 1).err(),
+            Some(Error::StaleDump)
+        );
+    }
+    let duplicate = input["rows"][0]["items"][3].clone();
+    input["rows"][0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+    assert_eq!(
+        read(&input, &mut RelayState::default(), 1).err(),
+        Some(Error::StaleDump)
+    );
+}
+
+#[test]
+fn dump_rechecks_the_observation_even_when_the_dump_matches_the_target() {
+    let (mut target, obs) = observation(1, 1_768_013_101_000).unwrap();
+    let check = |target: &Target| {
+        let mut data = sample();
+        data["window_id"] = json!(target.window_id);
+        data["scan_id"] = json!(target.scan_id);
+        scan(
+            target,
+            &obs,
+            "alpha",
+            &serde_json::to_vec(&data).unwrap(),
+            &mut RelayState::default(),
+            &BTreeMap::new(),
+            &|_| Ok(Vec::new()),
+        )
+        .err()
+    };
+    assert_eq!(check(&target), None);
+    target.window_id += 1;
+    assert_eq!(check(&target), Some(Error::Selection));
+    target.window_id -= 1;
+    target.scan_id += 1;
+    assert_eq!(check(&target), Some(Error::Selection));
+    target.scan_id -= 1;
+    // The observation predates the dump by 100 ms. Only it has expired.
+    target.now_ms += MAX_AGE_MS;
+    assert_eq!(check(&target), Some(Error::Expired));
 }
 
 #[test]
@@ -165,7 +217,7 @@ fn dump_keeps_a_shared_clock_with_its_sender_and_resets_on_an_own_row() {
 #[test]
 fn dump_never_converts_a_stale_or_wrong_read_into_an_empty_success() {
     let mut state = RelayState::default();
-    assert!(read(&sample(), &mut state, 2).is_err());
+    assert_eq!(read(&sample(), &mut state, 2).err(), Some(Error::Driver));
     for (pointer, value, reason) in [
         ("/ready", json!(false), Error::StaleDump),
         ("/rows", json!([]), Error::StaleDump),

@@ -403,7 +403,9 @@ the helper wire protocol or verify a device.
 
 The tests in `crates/achan-relay-kakao/tests/dump.rs` use text bubbles and
 named file rows with a Save control. A long preview keeps its visible text,
-`text_truncated: true` and `expanded: false`. A file keeps its name and a null
+`text_truncated: true` and `expanded: false`. A trailing ellipsis alone is
+literal. With an unlabeled button the read requires one identifiable expansion
+control below the text. A file keeps its name and a null
 path. Nothing is pressed or saved. Missing dates are estimated backwards in KST.
 A tooltip uses a four-digit year first or a US month/day/year with a two- or
 four-digit year. Two digits are in the 2000s. Dates before 2000 are refused.

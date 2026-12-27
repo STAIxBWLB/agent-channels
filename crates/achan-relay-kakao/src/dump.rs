@@ -68,14 +68,12 @@ impl Item {
     }
 
     fn below(&self, area: Frame) -> bool {
-        self.role == "AXButton"
-            && self.text().is_empty()
-            && self.frame.is_some_and(|b| {
-                (30.0..=40.0).contains(&b.h)
-                    && (b.y - area.y - area.h).abs() <= 2.
-                    && b.x <= area.x
-                    && b.x + b.w >= area.x + area.w
-            })
+        self.frame.is_some_and(|b| {
+            (30.0..=40.0).contains(&b.h)
+                && (b.y - area.y - area.h).abs() <= 2.
+                && b.x <= area.x
+                && b.x + b.w >= area.x + area.w
+        })
     }
 }
 
@@ -239,15 +237,21 @@ impl Line {
         // A sender label identifies an incoming bubble even when its width
         // makes the center inconclusive. Explicit contradictions failed above.
         let own = own.or(author.map(|_| false));
-        let preview = !file
-            && item.text().ends_with('…')
-            && item.frame.is_some_and(|area| {
-                self.items
-                    .iter()
-                    .filter(|button| button.below(area))
-                    .count()
-                    == 1
-            });
+        // An ellipsis alone can be literal. With an unlabeled control it
+        // is safe to classify only a single, fully drawn expansion button.
+        let mut preview = false;
+        if !file && item.text().ends_with('…') {
+            for button in self
+                .items
+                .iter()
+                .filter(|b| b.role == "AXButton" && b.text().is_empty())
+            {
+                if preview || !item.frame.is_some_and(|area| button.below(area)) {
+                    return Err(Error::StaleDump);
+                }
+                preview = true;
+            }
+        }
         Ok(Bubble {
             author,
             own,
