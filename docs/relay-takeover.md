@@ -405,8 +405,10 @@ The tests in `crates/achan-relay-kakao/tests/dump.rs` use text bubbles and
 named file rows with a Save control. A long preview keeps its visible text,
 `text_truncated: true` and `expanded: false`. A file keeps its name and a null
 path. Nothing is pressed or saved. Missing dates are estimated backwards in KST.
-Unsupported rows, including photo-only rows, incomplete file labels and groups
-without a readable clock, refuse the entire read. An empty or partially drawn
+A tooltip uses a four-digit year first or a US month/day/year with a two- or
+four-digit year. Two digits are in the 2000s. Dates before 2000 are refused.
+Row indices must be consecutive. Photo-only rows, ambiguous sender or file
+labels and groups without a readable clock refuse the entire read. An empty or partially drawn
 table is never a successful empty result. The converter accepts at most 100
 messages and 1 MiB of JSON. With prior history, even a short transcript without
 a matching message ID reports a gap.

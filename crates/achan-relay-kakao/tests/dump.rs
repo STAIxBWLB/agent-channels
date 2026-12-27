@@ -231,3 +231,61 @@ fn dump_dates_a_run_backwards_across_midnight_without_changing_the_clock_label()
         Some(Error::StaleDump)
     );
 }
+
+#[test]
+fn dump_selects_the_tooltip_format_before_comparing_to_the_watermark() {
+    for tooltip in [
+        "1/10/26",
+        "01/10/26",
+        "1/10/2026",
+        "2026/1/10",
+        "2026. 1. 10.",
+        "2026-01-10",
+    ] {
+        let mut input = sample();
+        input["rows"][0]["items"][2]["help"] = json!(tooltip);
+        let mut state = RelayState::default();
+        state
+            .high_water
+            .insert(ROOM.into(), "2026-01-10T11:39:00+09:00".into());
+        let scan = read(&input, &mut state, 1).unwrap();
+        assert!(scan.suppressed.is_empty(), "{tooltip}");
+        assert_eq!(
+            scan.events[0].sent_at, "2026-01-10T11:40:00+09:00",
+            "{tooltip}"
+        );
+        assert_eq!(
+            scan.events[0].envelope["message"]["sent_at_estimated"],
+            false
+        );
+    }
+    for bad in ["1-10-26", "1/10/6", "0001/10/26", "2026/02/29", "1/10/026"] {
+        assert_eq!(date(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn dump_refuses_ambiguous_author_labels_before_chaining_a_sender() {
+    for ambiguous in ["123", "Edited", "수정됨", "(me)", " (unknown) "] {
+        let mut input = sample();
+        let mut line = input["rows"][0].clone();
+        line["index"] = json!(11);
+        line["items"][0]["value"] = json!(ambiguous);
+        input["rows"][1] = line;
+        assert_eq!(
+            read(&input, &mut RelayState::default(), 1).err(),
+            Some(Error::StaleDump),
+            "{ambiguous}"
+        );
+    }
+}
+
+#[test]
+fn dump_rejects_a_hole_even_when_the_visible_rows_overlap() {
+    let mut state = RelayState::default();
+    let initial = read(&sample(), &mut state, 1).unwrap();
+    messages::record(&mut state, ROOM, &initial.events[0], true).unwrap();
+    let mut input = sample();
+    input["rows"][1]["index"] = json!(12);
+    assert_eq!(read(&input, &mut state, 1).err(), Some(Error::StaleDump));
+}

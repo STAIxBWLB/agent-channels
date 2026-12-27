@@ -189,7 +189,7 @@ impl Error {
             ),
             StaleDump => (
                 "stale_dump",
-                "Incomplete accessibility dump. Discard the entire read and check for a fresh, fully drawn transcript.",
+                "Incomplete, ambiguous or unsupported transcript. Discard this read. For an incomplete table, check one fresh scan. Otherwise check the row format, labels and 100-message limit.",
             ),
             Marker => (
                 "marker",

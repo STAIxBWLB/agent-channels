@@ -42,7 +42,7 @@ pub struct Event {
 )]
 const ID_EXCLUSIONS: [char; 4] = ['​', '‌', '‍', '﻿'];
 
-fn canonical(s: &str) -> String {
+pub(crate) fn canonical(s: &str) -> String {
     s.replace(ID_EXCLUSIONS, "")
         .split_whitespace()
         .collect::<Vec<_>>()

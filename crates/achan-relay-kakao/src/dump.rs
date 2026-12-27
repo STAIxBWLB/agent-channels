@@ -6,7 +6,7 @@ use crate::{
     driver::MAX_AGE_MS,
     messages::{self, Row, parse_clock},
 };
-use chrono::{DateTime, NaiveDate, NaiveTime};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -101,9 +101,35 @@ fn label(text: &str) -> &str {
 }
 
 fn date(text: &str) -> Option<NaiveDate> {
-    ["%Y-%m-%d", "%Y. %m. %d.", "%Y/%m/%d", "%m/%d/%y"]
-        .iter()
-        .find_map(|fmt| NaiveDate::parse_from_str(text.trim(), fmt).ok())
+    // Chrono accepts a one-digit %Y. Select the layout first so 1/10/26
+    // cannot mean October 26 of year 1 and hide messages below the watermark.
+    let text = text.trim();
+    if text.split(['-', '.', '/']).next()?.len() == 4 {
+        return ["%Y-%m-%d", "%Y. %m. %d.", "%Y/%m/%d"]
+            .iter()
+            .find_map(|fmt| NaiveDate::parse_from_str(text, fmt).ok())
+            .filter(|d| d.year() >= 2000);
+    }
+    let mut parts = text.split('/');
+    let month = parts.next()?;
+    let day = parts.next()?;
+    let year = parts.next()?;
+    if parts.next().is_some()
+        || month.len() > 2
+        || day.len() > 2
+        || ![month, day, year]
+            .iter()
+            .all(|s| s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let value = year.parse::<i32>().ok()?;
+    let year = match year.len() {
+        2 => 2000 + value,
+        4 if value >= 2000 => value,
+        _ => return None,
+    };
+    NaiveDate::from_ymd_opt(year, month.parse().ok()?, day.parse().ok()?)
 }
 
 impl Line {
@@ -113,7 +139,13 @@ impl Line {
         let mut clock = None;
         let mut stamp = None;
         let mut day = None;
-        let mut file = false;
+        let file = self.items.iter().any(|item| {
+            item.role == "AXButton"
+                && matches!(
+                    item.text().trim(),
+                    "Save" | "Save As" | "저장" | "다른 이름으로 저장"
+                )
+        });
         for item in &self.items {
             if item.frame.is_some_and(|f| !f.valid()) {
                 return Err(Error::StaleDump);
@@ -132,19 +164,20 @@ impl Line {
                             .as_deref()
                             .map(|s| date(s).ok_or(Error::StaleDump))
                             .transpose()?;
-                    } else if text.parse::<u32>().is_err()
-                        && !matches!(text, "Edited" | "수정됨")
-                        && !["Size:", "Expiry :", "크기:", "유효기간:"]
+                    } else if text.parse::<u32>().is_ok() || matches!(text, "Edited" | "수정됨")
+                    {
+                        // A standalone count or edit label could be a display name.
+                        // Never let it disappear into a different sender's run.
+                        return Err(Error::StaleDump);
+                    } else if !file
+                        || !["Size:", "Expiry :", "크기:", "유효기간:"]
                             .iter()
                             .any(|p| text.starts_with(p))
                     {
                         labels.push(item);
                     }
                 }
-                "AXButton" => {
-                    file |= matches!(text, "Save" | "Save As" | "저장" | "다른 이름으로 저장")
-                }
-                "AXImage" | "AXLink" => {}
+                "AXButton" | "AXImage" | "AXLink" => {}
                 _ => return Err(Error::StaleDump),
             }
         }
@@ -169,6 +202,11 @@ impl Line {
             return Err(Error::StaleDump);
         }
         let author = labels.first().map(|v| v.text().trim());
+        if author
+            .is_some_and(|name| matches!(messages::canonical(name).as_str(), "(me)" | "(unknown)"))
+        {
+            return Err(Error::StaleDump);
+        }
         let own = item.frame.and_then(|area| {
             if let Some(t) = stamp {
                 if t.x + t.w <= area.x {
@@ -219,7 +257,7 @@ impl Dump {
         for (i, line) in self.rows.iter().enumerate() {
             if line.frame.is_some() != framed
                 || line.frame.is_some_and(|f| !f.valid())
-                || i > 0 && self.rows[i - 1].index >= line.index
+                || i > 0 && self.rows[i - 1].index.checked_add(1) != Some(line.index)
                 || line.items.len() > 64
             {
                 return Err(Error::StaleDump);
