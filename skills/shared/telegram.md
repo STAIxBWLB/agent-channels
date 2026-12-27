@@ -3,7 +3,8 @@
 Select the authorized session or bot from the provider settings. Check the
 configured runtime before use. Use the session launcher in achan-fetch.
 The default limit is 50 text messages total, up to 20 per chat. Omitting chat
-can include 20 dialogs. Always report partial coverage. Never advance a cursor
+can include 20 dialogs. It skips those closed to the account and counts them in
+`skippedDialogs`. Always report partial coverage. Never advance a cursor
 from this scan. Use the configured adapter only if explicitly available for
 the named operation. `--chat` takes the `@username` or `peerId` of an
 approved chat, never a title. A scan without it needs its own
