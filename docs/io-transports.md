@@ -1,6 +1,6 @@
 # Opt-in transports
 
-The source build adds [external submission](#external-submission) through
+v0.1.5 adds [external submission](#external-submission) through
 a third, separately gated runtime kind, `provider-send`. Release
 v0.1.3 supports only `fixture`. A `provider-command` needs v0.1.4 or later and is
 `unsupported_runtime` before that. No live

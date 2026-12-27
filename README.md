@@ -6,7 +6,7 @@
 
 ### Standalone from a release
 
-This example uses GitHub CLI to download [achan v0.1.4](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.4),
+This example uses GitHub CLI to download [achan v0.1.5](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.5),
 verify the checksum and build provenance, and install `achan` in
 `$HOME/.local/bin`. Use macOS 13 or later or Linux with glibc 2.17 or later.
 Alternatively, [build from source](#standalone-from-source).
@@ -18,7 +18,7 @@ For the [Channels panel](#channel-status), uncomment the line that extracts
 (
   set -eu
   repo=STAIxBWLB/agent-channels
-  tag=v0.1.4
+  tag=v0.1.5
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target=aarch64-apple-darwin ;;
     Darwin-x86_64) target=x86_64-apple-darwin ;;
@@ -77,11 +77,11 @@ steps in [Channel status](#channel-status).
 From v0.1.1, `achan manifest --json` prints the tool name, package version,
 read-only MCP tools and console plugin declaration without a workspace.
 
-## Channel skills and inbox commands (source build)
+## Channel skills and inbox commands
 
 Choose a skill by the effect of the request. The [migration guide](docs/skills.md)
 maps the existing provider and inbox rules to commands and documents the
-limits of this rehearsal. These additions are not in the v0.1.4 download.
+limits of this rehearsal. Use v0.1.5 or later for these additions.
 
 | Goal | Skill | Boundary |
 | --- | --- | --- |
@@ -199,7 +199,7 @@ coverage. Future registry results do not establish command compatibility.
 
 ### Prepare an outbound message
 
-The source build routes Gmail and Outlook drafts and sends, Teams chat
+From v0.1.5, `achan` routes Gmail and Outlook drafts and sends, Teams chat
 messages and Telegram messages and owner notifications through achan.
 No operator adapter is installed or enabled automatically. The
 [reference adapter](adapters/README.md) is a separate archive resource.
