@@ -244,18 +244,17 @@ struct Night {
     #[serde(rename = "files_captured")]
     _files: u32,
     #[serde(rename = "duration_seconds")]
-    _duration: i64,
+    _duration: u32,
     /// Only the replacement writes this, and only when a room was read.
     #[serde(default, rename = "peak_rooms_truncated", deserialize_with = "present")]
     _truncated: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Ended {
     finished_at: String,
-    #[serde(rename = "cycle_id")]
-    _id: String,
+    cycle_id: String,
     #[serde(deserialize_with = "word")]
     kind: Kind,
     #[serde(deserialize_with = "word")]
@@ -551,6 +550,12 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
     });
     let (ended, news) = cycles.map_or((None, None), |c| (Some(c.last_ended), c.last_with_news));
     let ended = ended.map(|Object(ended)| ended);
+    // Both entries of one cycle are the same copy.
+    let differ = |Object(news): &Object<Ended>| {
+        let same = ended.as_ref().filter(|c| c.cycle_id == news.cycle_id);
+        same.is_some_and(|c| c != news)
+    };
+    blockers.when(news.as_ref().is_some_and(differ), "cycle_unreadable");
     // The incumbent keeps its interval's start in memory only, and a manual
     // cycle does not move it. So no file tells when the next cycle is due.
     let manual = ended.as_ref().is_some_and(|c| c.kind == Kind::Manual);

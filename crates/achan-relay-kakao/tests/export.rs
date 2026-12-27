@@ -538,8 +538,19 @@ fn export_checks_the_last_cycle_with_news() {
     news(whole["last_ended"].clone());
     assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
     fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
-    news(cycle("2026-01-10T11:45:02+09:00")["last_ended"].clone());
+    let mut later = cycle("2026-01-10T11:45:02+09:00")["last_ended"].clone();
+    later["cycle_id"] = json!("later");
+    news(later);
     s.blocked(&["cycle_stale"]);
+    // Two entries of one cycle say the same. An older cycle may differ.
+    let mut other = whole["last_ended"].clone();
+    other["outcome"] = json!("blocked");
+    news(other.clone());
+    s.blocked(&["cycle_unreadable"]);
+    other["cycle_id"] = json!("older");
+    news(other);
+    assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
     for field in whole["last_ended"].as_object().unwrap().keys() {
         let mut entry = whole["last_ended"].clone();
         entry[field] = json!(-1.5);
@@ -609,10 +620,15 @@ fn export_takes_the_history_of_both_relays() {
         set(&s.r.path(NIGHTS), &json!([night(Some(extra))]));
         s.blocked(&["cycle_unreadable"]);
     }
-    let mut night = night(None);
-    night["date"] = json!("yesterday");
-    set(&s.r.path(NIGHTS), &json!([night]));
-    s.blocked(&["cycle_unreadable"]);
+    for (field, damaged) in [
+        ("date", json!("yesterday")),
+        ("duration_seconds", json!(-1)),
+    ] {
+        let mut night = night(None);
+        night[field] = damaged;
+        set(&s.r.path(NIGHTS), &json!([night]));
+        s.blocked(&["cycle_unreadable"]);
+    }
 }
 
 /// The record of the last cycle has every field too.
