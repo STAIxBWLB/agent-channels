@@ -66,7 +66,10 @@ With Agent Suite 0.1.29 or later, run `asuite install achan` to install
 To use a specific workspace, set `workspace` under `[tools.achan]` in the
 Suite configuration. Preview registration of the read-only MCP server with
 `asuite sync --tools achan`, then run `asuite sync --tools achan --apply`
-to register it. For workspace and sync details, see the README for your
+to register it. From v0.1.5, sync also links the four
+[channel skills](#channel-skills-and-inbox-commands) into the selected hosts,
+even without `--tools achan`. Review the skill rows in the preview before
+`--apply`. For workspace and sync details, see the README for your
 installed Suite version, for example
 [Install achan on request in Suite 0.1.29](https://github.com/STAIxBWLB/agent-suite/blob/v0.1.29/README.md#install-achan-on-request).
 
