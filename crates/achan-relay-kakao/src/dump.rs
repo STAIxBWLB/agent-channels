@@ -187,7 +187,9 @@ impl Line {
                 "AXTextArea" if !file && !text.is_empty() && body.is_none() => body = Some(item),
                 "AXStaticText" if !text.is_empty() => {
                     if let Some(t) = parse_clock(text) {
-                        if clock.replace((text, t)).is_some() {
+                        // In the synthetic text layout the sender precedes the
+                        // body and the clock follows it. A name can read "10:10".
+                        if (!file && body.is_none()) || clock.replace((text, t)).is_some() {
                             return Err(Error::StaleDump);
                         }
                         stamp = item.frame;
@@ -198,6 +200,7 @@ impl Line {
                             .map(|s| date(s).ok_or(Error::StaleDump))
                             .transpose()?;
                     } else if file
+                        || body.is_some()
                         || author.is_some()
                         || text.parse::<u32>().is_ok()
                         || matches!(text, "Edited" | "수정됨")
@@ -256,17 +259,16 @@ impl Line {
         if !file {
             // AXButton values can describe state. The title and description
             // identify a labeled control independently of that value.
-            for button in self.items.iter().filter(|b| {
-                b.role == "AXButton"
-                    && [&b.title, &b.description]
-                        .into_iter()
-                        .flatten()
-                        .all(|s| s.trim().is_empty())
-            }) {
-                if preview
-                    || !item.text().trim_end().ends_with('…')
-                    || !item.frame.is_some_and(|area| button.below(area))
-                {
+            for button in self.items.iter().filter(|b| b.role == "AXButton") {
+                let below = item.frame.is_some_and(|area| button.below(area));
+                let labeled = [&button.title, &button.description]
+                    .into_iter()
+                    .flatten()
+                    .any(|s| !s.trim().is_empty());
+                if labeled && !below {
+                    continue;
+                }
+                if labeled || !below || preview || !item.text().trim_end().ends_with('…') {
                     return Err(Error::StaleDump);
                 }
                 preview = true;

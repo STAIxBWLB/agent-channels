@@ -406,7 +406,10 @@ named file rows with a Save control. A long preview keeps its visible text,
 `text_truncated: true` and `expanded: false`. A trailing ellipsis alone is
 literal. With an unlabeled button the read requires one identifiable expansion
 control below the text and a final ellipsis before any trailing whitespace.
-That whitespace stays in the message. Nothing is pressed or saved.
+That whitespace stays in the message. A labeled button in the expansion
+position is ambiguous and refuses the read. In the synthetic text layout
+the sender precedes the body and the clock follows it. A clock-shaped
+label in the sender position refuses the read. Nothing is pressed or saved.
 
 In a synthetic file row the fixture marks each non-clock `AXStaticText`
 with `file_field` set to `filename`, `sender` or `metadata`. Exactly one
@@ -430,7 +433,7 @@ an outgoing bubble contradicts its side. An undated last clock just one minute
 ahead of capture may have appeared during the read. Both refuse the read.
 An empty or partially drawn table is never a successful empty result.
 
-The converter accepts at most 100 messages and 1 MiB of JSON. With prior
+The converter accepts at most 100 messages, 64 items per row and 1 MiB of JSON. With prior
 history, even a short transcript reports a gap unless a remembered message
 has a committed filing record for the same room, ID and day. This applies to
 both exact and estimated dates. The replay ring also remembers skipped rows.

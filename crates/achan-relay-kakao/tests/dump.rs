@@ -135,6 +135,14 @@ fn dump_marks_only_a_preview_with_its_button_and_keeps_the_visible_text() {
     assert_eq!(message["text_truncated"], true);
     assert_eq!(message["expanded"], false);
     assert_eq!(message["text"], "visible…");
+    for field in ["title", "description"] {
+        let mut labeled = input.clone();
+        labeled["rows"][0]["items"][3][field] = json!("View all");
+        assert_eq!(
+            read(&labeled, &mut RelayState::default(), 1).err(),
+            Some(Error::StaleDump)
+        );
+    }
     for text in ["visible… ", "visible…\n"] {
         let mut with_space = input.clone();
         with_space["rows"][0]["items"][1]["value"] = json!(text);
@@ -300,6 +308,81 @@ fn dump_never_converts_a_stale_or_wrong_read_into_an_empty_success() {
     data["send"] = json!(true);
     assert_eq!(read(&data, &mut state, 1).err(), Some(Error::Invalid));
     assert!(state.rings.is_empty() && state.high_water.is_empty());
+}
+
+#[test]
+fn dump_never_drops_a_clock_shaped_sender_from_a_run() {
+    let mut data = sample();
+    let mut next = data["rows"][0].clone();
+    next["index"] = json!(11);
+    next["items"].as_array_mut().unwrap().remove(0);
+    data["rows"][0]["items"].as_array_mut().unwrap().pop();
+    data["rows"][0]["items"][0]["value"] = json!("10:10");
+    data["rows"][1] = next;
+    assert_eq!(
+        read(&data, &mut RelayState::default(), 1).err(),
+        Some(Error::StaleDump)
+    );
+}
+
+#[test]
+fn dump_limits_cover_bytes_slug_items_and_messages() {
+    let (target, obs) = observation(1, 1_768_013_101_000).unwrap();
+    let check = |slug: &str, bytes: &[u8]| {
+        scan(
+            &target,
+            &obs,
+            slug,
+            bytes,
+            &mut RelayState::default(),
+            &BTreeMap::new(),
+            &|_| Ok(Vec::new()),
+        )
+        .err()
+    };
+    let mut bytes = serde_json::to_vec(&sample()).unwrap();
+    bytes.resize(1024 * 1024, b' ');
+    assert_eq!(check("alpha", &bytes), None);
+    assert_eq!(check("../alpha", &bytes), Some(Error::Registry));
+    bytes.push(b' ');
+    assert_eq!(check("alpha", &bytes), Some(Error::Invalid));
+
+    let mut data = sample();
+    let image = json!({"role":"AXImage"});
+    data["rows"][0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .resize(64, image.clone());
+    assert_eq!(first(&data)["text"], "SYNTHETIC_BODY");
+    data["rows"][0]["items"].as_array_mut().unwrap().push(image);
+    assert_eq!(
+        read(&data, &mut RelayState::default(), 1).err(),
+        Some(Error::StaleDump)
+    );
+
+    let mut data = sample();
+    let mut row = data["rows"][0].clone();
+    data["rows"] = Value::Array(
+        (0..100)
+            .map(|i| {
+                row["index"] = json!(i);
+                row.clone()
+            })
+            .collect(),
+    );
+    assert_eq!(
+        read(&data, &mut RelayState::default(), 1)
+            .unwrap()
+            .events
+            .len(),
+        100
+    );
+    row["index"] = json!(100);
+    data["rows"].as_array_mut().unwrap().push(row);
+    assert_eq!(
+        read(&data, &mut RelayState::default(), 1).err(),
+        Some(Error::StaleDump)
+    );
 }
 
 #[test]
