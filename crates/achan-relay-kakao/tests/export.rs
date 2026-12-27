@@ -7,6 +7,7 @@ const DAY: u64 = 86_400_000;
 const HISTORY_FILE: &str = "copy/state/dedupe.json";
 const CYCLE: &str = "copy/bus/status/last-cycle.json";
 const NIGHTS: &str = "copy/state/cycle-history.json";
+const HEARTBEAT: &str = "copy/bus/status/relay.json";
 const ROOMS: &str = "copy/bus/rooms/rooms.json";
 const FAILING: &str = "copy/state/rooms-failing.json";
 const SETTINGS_YAML: &str = "schedule:\n  time: \"11:45\"\nui:\n  token: PRIVATE_TOKEN\n\
@@ -304,8 +305,115 @@ fn export_refuses_a_cycle_record_older_than_the_history() {
             set(&s.r.path(NIGHTS), &nights);
             s.blocked(&["cycle_unreadable"]);
         }
+        // The incumbent writes every field, each in one form.
+        for field in same.as_object().unwrap().keys() {
+            let mut night = same.clone();
+            night[field] = json!(-1.5);
+            set(&s.r.path(NIGHTS), &json!([night]));
+            s.blocked(&["cycle_unreadable"]);
+            night.as_object_mut().unwrap().remove(field);
+            set(&s.r.path(NIGHTS), &json!([night]));
+            s.blocked(&["cycle_unreadable"]);
+        }
+        for field in [
+            "rooms_read",
+            "rooms_failed",
+            "new_messages",
+            "files_captured",
+        ] {
+            let mut night = same.clone();
+            night[field] = json!(-1);
+            set(&s.r.path(NIGHTS), &json!([night]));
+            s.blocked(&["cycle_unreadable"]);
+        }
         fs::remove_file(s.r.path(NIGHTS)).unwrap();
         passes();
+    }
+}
+
+/// A manual cycle is not in the history. Only the heartbeat tells of one whose
+/// record was not saved.
+#[test]
+fn export_refuses_a_cycle_record_older_than_the_heartbeat() {
+    let s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    let heartbeat = |finished: Value| {
+        let status = json!({"state":"running","last_cycle_finished":finished,
+            "last_cycle_summary":null,"last_error":"PRIVATE_ERROR"});
+        set(&s.r.path(HEARTBEAT), &status);
+    };
+    let passes = || {
+        assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
+        fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    };
+    for interval in [false, true] {
+        if interval {
+            s.interval();
+        }
+        set(&s.r.path(CYCLE), &cycle("2026-01-10T11:45:01+09:00"));
+        heartbeat(json!("2026-01-10T11:50:01+09:00"));
+        s.blocked(&["cycle_stale"]);
+        // The next cycle completed and its record was saved. The heartbeat
+        // is up to a minute behind.
+        set(&s.r.path(CYCLE), &cycle("2026-01-10T11:55:01+09:00"));
+        passes();
+        for finished in [json!("2026-01-10T11:55:01+09:00"), Value::Null] {
+            heartbeat(finished);
+            passes();
+        }
+        for finished in [json!("yesterday!"), json!(1)] {
+            heartbeat(finished);
+            s.blocked(&["cycle_unreadable"]);
+        }
+        for damaged in [json!({}), json!([])] {
+            set(&s.r.path(HEARTBEAT), &damaged);
+            s.blocked(&["cycle_unreadable"]);
+        }
+        fs::remove_file(s.r.path(HEARTBEAT)).unwrap();
+        passes();
+    }
+}
+
+/// A file that cannot be read is a blocker like the others. It does not hide
+/// them, and it is not an error of the command.
+#[test]
+fn export_names_a_file_without_the_right_to_read_it() {
+    let s = Source::new();
+    let mut record = cycle("2026-01-10T11:45:01+09:00");
+    record["last_ended"]["outcome"] = json!("blocked");
+    set(&s.r.path(CYCLE), &record);
+    set(&s.r.path(NIGHTS), &json!([]));
+    set(&s.r.path(HEARTBEAT), &json!({"last_cycle_finished":null}));
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    for file in [NIGHTS, HEARTBEAT] {
+        let mode = |bits| {
+            fs::set_permissions(s.r.path(file), fs::Permissions::from_mode(bits)).unwrap();
+        };
+        mode(0o000);
+        let found = s.export("blocked.json").unwrap();
+        assert_eq!(found.blockers, ["cycle_blocked", "cycle_unreadable"]);
+        assert!(!found.written && !s.r.path("blocked.json").exists());
+        mode(0o600);
+        s.blocked(&["cycle_blocked"]);
+    }
+}
+
+/// The record of the last cycle has every field too.
+#[test]
+fn export_needs_a_whole_cycle_record() {
+    let s = Source::new();
+    let whole = cycle("2026-01-10T11:45:01+09:00");
+    for field in whole["last_ended"].as_object().unwrap().keys() {
+        let mut record = whole.clone();
+        record["last_ended"][field] = json!(-1.5);
+        set(&s.r.path(CYCLE), &record);
+        let found = s.export("blocked.json").unwrap();
+        assert!(found.blockers.contains(&"cycle_unreadable"), "{field}");
+        let ended = record["last_ended"].as_object_mut().unwrap();
+        ended.remove(field);
+        set(&s.r.path(CYCLE), &record);
+        let found = s.export("blocked.json").unwrap();
+        assert!(found.blockers.contains(&"cycle_unreadable"), "{field}");
     }
 }
 

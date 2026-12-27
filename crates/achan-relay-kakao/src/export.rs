@@ -205,26 +205,38 @@ enum End {
     Paused,
 }
 
+/// The status that the incumbent writes every minute, also when it is idle.
+/// The rest of it is ignored.
+#[derive(Deserialize)]
+struct Heartbeat {
+    /// The end of the last cycle of any kind and outcome since the incumbent
+    /// started, whether or not its record could be written. One that could not
+    /// start counts too.
+    #[serde(deserialize_with = "Option::deserialize")]
+    last_cycle_finished: Option<String>,
+}
+
 /// One night of scheduled cycles. The incumbent saves it before the record of
-/// the last cycle, and goes on when that record cannot be written.
+/// the last cycle, and goes on when that record cannot be written. It always
+/// writes every field, here and in that record.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Night {
     finished_at: String,
     #[serde(rename = "date")]
-    _date: IgnoredAny,
+    _date: String,
     #[serde(rename = "outcome", deserialize_with = "word")]
     _outcome: End,
     #[serde(rename = "rooms_read")]
-    _read: Option<IgnoredAny>,
+    _read: u64,
     #[serde(rename = "rooms_failed")]
-    _failed: Option<IgnoredAny>,
+    _failed: u64,
     #[serde(rename = "new_messages")]
-    _new: Option<IgnoredAny>,
+    _new: u64,
     #[serde(rename = "files_captured")]
-    _files: Option<IgnoredAny>,
+    _files: u32,
     #[serde(rename = "duration_seconds")]
-    _duration: Option<IgnoredAny>,
+    _duration: i64,
 }
 
 #[derive(Deserialize)]
@@ -232,21 +244,21 @@ struct Night {
 struct Ended {
     finished_at: String,
     #[serde(rename = "cycle_id")]
-    _id: IgnoredAny,
+    _id: String,
     #[serde(deserialize_with = "word")]
     kind: Kind,
     #[serde(deserialize_with = "word")]
     outcome: End,
     #[serde(rename = "started_at")]
-    _started: IgnoredAny,
+    _started: String,
     #[serde(rename = "rooms_read")]
-    _read: Option<IgnoredAny>,
+    _read: u64,
     #[serde(rename = "rooms_failed")]
-    _failed: Option<IgnoredAny>,
+    _failed: u64,
     #[serde(rename = "new_messages")]
-    _messages: Option<IgnoredAny>,
+    _messages: u64,
     #[serde(rename = "files_captured")]
-    _files: Option<IgnoredAny>,
+    _files: u32,
 }
 
 /// One finished request. Its text is never read into anything.
@@ -325,9 +337,15 @@ impl Blockers {
         name: &str,
         unreadable: &'static str,
     ) -> Result<Option<T>> {
-        let parsed = fetch(dir, name.as_ref())?.map(|bytes| serde_json::from_slice(&bytes));
-        self.when(matches!(parsed, Some(Err(_))), unreadable);
-        Ok(parsed.and_then(|value| value.ok()))
+        let parsed = match fetch(dir, name.as_ref()) {
+            Ok(None) => return Ok(None),
+            Ok(Some(bytes)) => serde_json::from_slice(&bytes).ok(),
+            // Such as a file without the right to read it.
+            Err(Error::Storage) => None,
+            Err(error) => return Err(error),
+        };
+        self.when(parsed.is_none(), unreadable);
+        Ok(parsed)
     }
 }
 
@@ -426,9 +444,12 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
     }
 
     // The last finished cycle is the only clock.
-    let cycles: Option<Cycles> = match below(&bus, "status")? {
-        Some(status) => blockers.json(&status, "last-cycle.json", "cycle_unreadable")?,
-        None => None,
+    let (cycles, heartbeat): (Option<Cycles>, Option<Heartbeat>) = match below(&bus, "status")? {
+        Some(status) => (
+            blockers.json(&status, "last-cycle.json", "cycle_unreadable")?,
+            blockers.json(&status, "relay.json", "cycle_unreadable")?,
+        ),
+        None => (None, None),
     };
     let cycles = cycles.filter(|c| {
         blockers.when(c.schema != "kakao-cycle/v1", "cycle_unreadable");
@@ -452,10 +473,12 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
     blockers.when(finished.is_none(), "cycle_missing");
     let nights: Option<Vec<Object<Night>>> =
         blockers.any(&state, "cycle-history.json", "cycle_unreadable")?;
-    for Object(night) in nights.into_iter().flatten() {
-        let night = crate::bus::timestamp(&night.finished_at).ok();
-        blockers.when(night.is_none(), "cycle_unreadable");
-        blockers.when(at.is_some() && night > at, "cycle_stale");
+    let nights = nights.into_iter().flatten();
+    let nights = nights.map(|Object(night)| night.finished_at);
+    for other in nights.chain(heartbeat.and_then(|h| h.last_cycle_finished)) {
+        let other = crate::bus::timestamp(&other).ok();
+        blockers.when(other.is_none(), "cycle_unreadable");
+        blockers.when(at.is_some() && other > at, "cycle_stale");
     }
     let day = at.map(|at| at.date_naive());
 
