@@ -10,7 +10,8 @@ first. Give the person the failed step, stable reason and next action. Treat
 | Missing scope | Compare the actual local grants with required scopes and alternatives. Report the missing scope and settings key to the operator. Flag inferred scopes. |
 | Access denied with the necessary scopes | Ask the resource owner to verify membership or ACLs. Never log in again or retry on access denial. |
 | Independently confirmed expired session | Have the person renew it through the usual login flow. |
-| Rate limit | Report the provider's retry window. Hold further calls. |
+| Rate limit | Report the provider's retry window, however short. Hold further calls. |
+| Restricted or frozen account | Ask the account's owner to check it in the provider's own app. Never retry or switch accounts. |
 | Partial page, truncated list, missing file or unreadable input | Report affected coverage and the last verified position. Leave the cursor unchanged. Unavailable counts stay unknown. |
 | Missing command, interpreter or package | Run `achan tools check --provider <provider> --json`. Name the gap and any unchecked packages. Leave provisioning to the operator. |
 | Stale plan, changed inputs or conflict | Obtain a fresh preview, then a new human decision. Never overwrite a destination. |

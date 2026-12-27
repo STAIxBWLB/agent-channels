@@ -32,6 +32,8 @@ FAILURES = [
     ("AuthKeyError", "auth_required: Telegram does not accept the session. Have its owner sign in again"),
     ("ForbiddenError", "access_denied: Telegram denied access. Ask the chat's owner to check the membership"),
     ("ChannelPrivateError", "access_denied: Telegram denied access. Ask the chat's owner to check the membership"),
+    ("FrozenParticipantMissingError", "account_restricted: Telegram froze this account. Ask its owner to check the account in Telegram"),
+    ("FrozenMethodInvalidError", "account_restricted: Telegram froze this account. Ask its owner to check the account in Telegram"),
     ("BadRequestError", "request_rejected: Telegram rejected the request. Check the chat or the sign-in details"),
     ("ServerError", "provider_unavailable: Telegram has an internal fault. Wait, then try again"),
     ("TimedOutError", "provider_unavailable: Telegram has an internal fault. Wait, then try again"),
@@ -122,18 +124,46 @@ def open_client(args: argparse.Namespace) -> Any:
     try:
         import sqlite3  # noqa: F401 - without it Telethon only warns, and keeps no session
 
-        from telethon import TelegramClient
+        from telethon import TelegramClient, sessions
     except ImportError:
         raise Refusal(
             "runtime_missing: Telethon or SQLite is not installed for this Python. "
             "Run `askill env sync --apply` to build the shared environment"
         ) from None
+    # ponytail: Client below replaces this private method of 1.46.0. Under a new name Telethon's own would run
+    # again. Drop both when Telethon has an option for it.
+    if not hasattr(TelegramClient, "_on_login"):
+        raise Refusal("runtime_unsupported: This Telethon is not a tested version. Ask the operator to install 1.46.0")
+    # Telethon adds the suffix to a name without it. The check has to see the final name.
+    session_file = Path(str(session_file).removesuffix(".session") + ".session")
     try:
+        # ponytail: a link made after this check is still followed. Open by descriptor if others can write here.
+        if any(part.is_symlink() for part in (session_file, *session_file.parents)):
+            raise Refusal("session_path_invalid: The session path goes through a link. Pass the real path")
         session_file.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
-        raise Refusal("session_unavailable: The session folder cannot be created. Check --session-file") from None
-    # Without the option, a failure of the provider ends as a ValueError, like an unknown chat.
-    return TelegramClient(str(session_file), number, api_hash, raise_last_call_error=True)
+        raise Refusal("session_unavailable: The session folder cannot be used. Check --session-file") from None
+
+    class Session(sessions.SQLiteSession):
+        def get_entity_rows_by_id(self, id: int, exact: bool = True) -> Any:
+            # Not exact, a user's ID also finds the group or channel with the same number.
+            # Telethon restores the account's owner that way.
+            return super().get_entity_rows_by_id(id)
+
+    class Client(TelegramClient):
+        async def _on_login(self, user: Any) -> Any:
+            # Runs at each connect and login. Telethon's own asks for what is new in the whole account.
+            return user
+
+        async def is_user_authorized(self) -> bool:  # Telethon's own asks for the state of the updates
+            return await self.get_me() is not None
+
+    return Client(
+        Session(str(session_file)), number, api_hash,
+        receive_updates=False,
+        flood_sleep_threshold=0,  # report each wait, also a short one
+        raise_last_call_error=True,  # otherwise a failure of the provider is a ValueError, like an unknown chat
+    )
 
 
 def read_config_credentials(path: Path) -> tuple[str | None, str | None]:
@@ -225,15 +255,21 @@ def selects_a_chat(name: str) -> bool:
     return name.startswith("@") or any(low <= int(name) <= high for low, high in PEER_IDS)
 
 
+def is_open(chat: Any) -> bool:
+    """Telegram answers for a chat that is closed to the account with a placeholder of another type and the same ID."""
+    from telethon import types
+
+    return isinstance(chat, (types.User, types.Chat, types.Channel, types.Community))
+
+
 async def find_chats(client: Any, names: list[str]) -> list[Any]:
     """Return each chat once, in the order given.
 
     Telethon guesses what a string is: a phone number, a username or a title. So
     an ID is resolved here, with its type, from what the session file knows, and
-    the chat found for a username has to carry it. Telegram answers for a chat that
-    is closed to the account with a placeholder of another type and the same ID.
+    the chat found for a username has to carry it.
     """
-    from telethon import types, utils
+    from telethon import utils
 
     chats: dict[int, Any] = {}  # by marked ID, which holds the type too
     for name in names:
@@ -249,7 +285,7 @@ async def find_chats(client: Any, names: list[str]) -> list[Any]:
                 known = utils.get_peer_id(chat) == int(name)
         except (ValueError, KeyError):  # not in the session, or not in the answer
             known = False
-        if not known or not isinstance(chat, (types.User, types.Chat, types.Channel)):
+        if not known or not is_open(chat):
             raise Refusal(
                 "chat_unavailable: A chat is unknown or closed to this session. "
                 "Ask the session's owner to check its @username or peerId"
@@ -258,17 +294,20 @@ async def find_chats(client: Any, names: list[str]) -> list[Any]:
     return list(chats.values())
 
 
-async def scan(args: argparse.Namespace) -> list[dict[str, Any]]:
+async def scan(args: argparse.Namespace) -> dict[str, Any]:
     async with session(args) as client:
         await client.connect()
         if not await client.is_user_authorized():
             raise Refusal("auth_required: Telegram session is not authorized. Have its owner sign in with auth.py")
         messages: list[dict[str, Any]] = []
+        skipped = 0
         if args.chat:
             chats = await find_chats(client, args.chat)
         else:
             dialogs = await client.get_dialogs(limit=min(args.limit, 20))
-            chats = [dialog.entity for dialog in dialogs]
+            chats = [dialog.entity for dialog in dialogs if is_open(dialog.entity)]
+            skipped = len(dialogs) - len(chats)
+        result = {"messages": messages, "skippedDialogs": skipped}
         per_chat = max(1, min(args.limit, 20))
         for chat in chats:
             async for message in client.iter_messages(chat, limit=per_chat):
@@ -277,8 +316,8 @@ async def scan(args: argparse.Namespace) -> list[dict[str, Any]]:
                 sender = await message.get_sender()
                 messages.append(message_to_dict(message, chat, sender))
                 if len(messages) >= args.limit:
-                    return messages
-        return messages
+                    return result
+        return result
 
 
 def main() -> int:
@@ -289,9 +328,9 @@ def main() -> int:
             raise Refusal("limit_invalid: The total limit is below 1. Pass a --limit of at least 1")
         if not all(selects_a_chat(name) for name in args.chat):
             raise Refusal("chat_invalid: A --chat is neither a peerId nor an @username. Ask the session's owner for one of them")
-        messages = asyncio.run(scan(args))
+        result = asyncio.run(scan(args))
         if args.output_json:
-            print(json.dumps({"messages": messages}, ensure_ascii=False))
+            print(json.dumps(result, ensure_ascii=False))
 
     return run(job, "telegram_failed")
 

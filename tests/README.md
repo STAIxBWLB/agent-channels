@@ -904,13 +904,25 @@ external message or change to a shared runtime was tested.
 
 ```sh
 python3 -IB tests/telegram_session.py
+python3 -m venv <new folder>
+<new folder>/bin/pip install --require-hashes -r tests/telethon.txt
+<new folder>/bin/python -IB tests/telegram_library.py
 ```
 
-A fake `telethon` module comes first on the path, so no test reaches the
-network, an account or a session. Every simulated secret, path, chat and
-provider error holds a sentinel that must not appear in a diagnostic. To test
-an exported copy, set `ACHAN_SKILLS_DIR` to the folder given to
-`achan skills export`. Against the helpers before #126, all seven tests fail.
+In the first file, a fake `telethon` module comes first on the path, so no
+test reaches the network, an account or a session. Every simulated secret,
+path, chat and provider error holds a sentinel that must not appear in a
+diagnostic. To test an exported copy, set `ACHAN_SKILLS_DIR` to the folder
+given to `achan skills export`.
+
+The second file runs the helpers with the pinned Telethon and its real session
+file. Only the sender is replaced. It records each request and answers from
+synthetic data, and a socket that connects fails the test. It shows what the
+fake cannot: no request for updates at a connect, a scan or a login, the
+account's owner restored next to a chat with the same number, and a short wait
+that is reported. The helpers replace `_on_login`, a private method, so run it
+before another version of Telethon is used.
+
 The prompts, the retry notices and the greeting that Telethon prints during an
 interactive login are its own and are not covered.
 

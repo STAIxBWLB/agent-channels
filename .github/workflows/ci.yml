@@ -20,6 +20,9 @@ jobs:
           python3 -IB tests/provider_send.py
           python3 -IB tests/provider_tools.py
           python3 -IB tests/telegram_session.py
+          python3 -m venv "$RUNNER_TEMP/telethon"
+          "$RUNNER_TEMP/telethon/bin/pip" install --require-hashes -r tests/telethon.txt
+          "$RUNNER_TEMP/telethon/bin/python" -IB tests/telegram_library.py
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
