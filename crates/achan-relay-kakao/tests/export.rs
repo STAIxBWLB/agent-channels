@@ -584,7 +584,9 @@ fn export_bounds_expanded_yaml_before_building_the_settings_tree() {
         )
         .unwrap();
     };
-    with("[&body sample, *body, '* &', null, true, 5, -1, 0.5]");
+    with(
+        "[&body sample, *body, '* &', !note sample, !list [1, 2], !map {a: *body}, null, true, 5, -1, 0.5]",
+    );
     assert!(s.export("small.json").unwrap().written);
     // The input is under 70 KiB, but its references expand past 8 MiB.
     with(&format!(

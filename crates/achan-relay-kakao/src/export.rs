@@ -430,6 +430,15 @@ impl<'de> Visitor<'de> for &mut YamlBudget {
     fn visit_str<E: serde::de::Error>(self, text: &str) -> std::result::Result<(), E> {
         self.charge(text.len())
     }
+    fn visit_enum<A: serde::de::EnumAccess<'de>>(
+        self,
+        data: A,
+    ) -> std::result::Result<(), A::Error> {
+        use serde::de::VariantAccess;
+        // A local YAML tag and its value both contribute to the tree.
+        let ((), contents) = data.variant_seed(&mut *self)?;
+        contents.newtype_variant_seed(self)
+    }
     fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> std::result::Result<(), A::Error> {
         while list.next_element_seed(&mut *self)?.is_some() {}
         Ok(())
