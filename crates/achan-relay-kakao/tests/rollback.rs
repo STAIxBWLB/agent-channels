@@ -191,6 +191,20 @@ impl Rehearsal {
         self.root.join(name)
     }
 
+    /// The relay directory names a live root, and its settings the live form.
+    pub(super) fn live(&self) {
+        fs::write(self.path("relay/.achan-relay"), b"achan-relay-live/v1\n").unwrap();
+        self.live_settings();
+    }
+
+    fn live_settings(&self) {
+        let mut settings = get(&self.path(SETTINGS));
+        settings["schema"] = json!("achan-relay-runtime/v2");
+        settings.as_object_mut().unwrap().remove("ticks").unwrap();
+        settings["live"] = json!({});
+        set(&self.path(SETTINGS), &settings);
+    }
+
     pub(super) fn edit(&self, name: &str, pointer: &str, value: Value) {
         let path = self.path(name);
         let mut doc = get(&path);
@@ -880,6 +894,94 @@ fn rollback_before_the_import_creates_no_binding() {
     let found = rollback(&r.root, &mut r.manager).unwrap();
     assert_eq!(found.phase, Phase::RolledBack);
     assert!(!r.path("relay/local/binding.json").exists());
+}
+
+#[test]
+fn rollback_accepts_a_live_root_and_never_replays_into_it() {
+    // An old relay without a finished cycle leaves no time to report.
+    for first in [FIRST, 0] {
+        let mut r = Rehearsal::new();
+        if first == 0 {
+            r.edit(CHECKPOINT, "/last_tick_ms", json!(0));
+            r.edit(CHECKPOINT, "/last_cycle_finished", Value::Null);
+            r.edit(CHECKPOINT, "/claims/last_ms", json!(0));
+            r.edit(CHECKPOINT, "/claims/interval_ms", Value::Null);
+        }
+        r.live();
+        let original = get(&r.path(CHECKPOINT));
+        assert!(r.preview().compatible, "{:?}", r.preview());
+        assert_eq!(
+            takeover(&r.root, &mut r.manager).unwrap().phase,
+            Phase::Active
+        );
+        r.one_writer();
+        r.sending_off();
+
+        // There is nothing to collect from. The refusal stops no service and
+        // changes no relay state.
+        let found = preview_collection(&r.root, &r.manager).unwrap();
+        assert_eq!(found.blockers, ["relay_config"]);
+        let before = tree(&r.root);
+        assert_eq!(
+            collect(&r.root, &mut r.manager).err(),
+            Some(Error::Recording)
+        );
+        assert!(tree(&r.root) == before);
+        assert!(r.manager.status(Role::Achan).unwrap().running);
+
+        // The operator resumed it. The gate pauses it again without a time.
+        let relay = r.path("relay");
+        let session = Session::acquire(&relay).unwrap();
+        let (config, mut state) = loaded(&relay);
+        state.set_pause(&config, &session, false, false).unwrap();
+        drop(session);
+        let found = rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(found.phase, Phase::RolledBack);
+        let status = get(&r.path("relay/bus/status/relay.json"));
+        assert_eq!(
+            (&status["state"], &status["send_enabled"]),
+            (&json!("paused"), &json!(false))
+        );
+        assert!(loaded(&relay).1.health.paused);
+        let rolled = get(&r.path(CHECKPOINT));
+        assert_eq!(rolled["claims"]["paused"], false);
+        for key in ["counts", "dedupe", "last_tick_ms", "rooms"] {
+            assert_eq!(rolled[key], original[key], "{key}");
+        }
+        assert_eq!(r.manager.sends(), 0);
+    }
+}
+
+#[test]
+fn rollback_refuses_a_marker_of_the_other_kind() {
+    for live_marker in [true, false] {
+        let mismatch = |r: &Rehearsal| {
+            if live_marker {
+                fs::write(r.path("relay/.achan-relay"), b"achan-relay-live/v1\n").unwrap();
+            } else {
+                r.live_settings();
+            }
+        };
+        let mut r = Rehearsal::new();
+        mismatch(&r);
+        r.blocked("relay_marker");
+        let before = tree(&r.root);
+        assert_eq!(
+            takeover(&r.root, &mut r.manager).err(),
+            Some(Error::Blocked)
+        );
+        assert!(tree(&r.root) == before);
+
+        // Under a running owner it is a hold, as for any wrong marker.
+        let mut r = Rehearsal::new();
+        takeover(&r.root, &mut r.manager).unwrap();
+        mismatch(&r);
+        assert!(collect(&r.root, &mut r.manager).is_err());
+        let found = r.preview();
+        assert_eq!(found.phase, Phase::Held);
+        assert!(found.blockers.contains(&"relay_marker"), "{found:?}");
+        assert!(!r.manager.status(Role::Achan).unwrap().running);
+    }
 }
 
 #[test]

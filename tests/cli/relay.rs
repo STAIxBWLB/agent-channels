@@ -41,6 +41,19 @@ fn invoke(root: &Path, args: &[&str], code: i32) -> String {
 }
 
 #[test]
+fn no_build_of_the_command_turns_on_the_live_reader() {
+    let cli = include_str!("../../crates/achan-cli/Cargo.toml");
+    let line = cli
+        .lines()
+        .find(|line| line.starts_with("achan-relay-kakao = "))
+        .unwrap();
+    assert!(line.contains("features = [\"fixture\"]"), "{line}");
+    assert!(!cli.contains("achan-relay-kakao/"));
+    let relay = include_str!("../../crates/achan-relay-kakao/Cargo.toml");
+    assert!(relay.contains("\ndefault = []\nfixture = []\n"));
+}
+
+#[test]
 fn ordinary_commands_do_not_activate_the_relay() {
     let (_tmp, root) = isolated();
     let before = snapshot(&root);
@@ -127,6 +140,25 @@ mod macos {
         let text = invoke(&root, &["relay", "kakao", "status"], 0);
         assert!(text.contains("Messages") && text.contains("Send enabled"));
         assert!(text.contains("Content differences"));
+    }
+
+    #[test]
+    fn a_live_root_starts_no_command_of_this_build() {
+        let (_tmp, root) = isolated();
+        let file = root.join("local/runtime.json");
+        let mut data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        data["schema"] = Value::from("achan-relay-runtime/v2");
+        data.as_object_mut().unwrap().remove("ticks").unwrap();
+        data["live"] = Value::Object(Default::default());
+        fs::write(file, data.to_string()).unwrap();
+        fs::write(root.join(".achan-relay"), b"achan-relay-live/v1\n").unwrap();
+        let before = snapshot(&root);
+        for name in ["doctor", "status", "once", "run", "pause", "resume"] {
+            assert_eq!(action(&root, name, 1)["error"], "marker");
+        }
+        let text = invoke(&root, &["relay", "kakao", "panel", "8765", "--json"], 1);
+        assert!(text.contains("\"marker\""));
+        assert_eq!(snapshot(&root), before);
     }
 
     #[test]

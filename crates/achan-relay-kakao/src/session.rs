@@ -15,6 +15,7 @@ use std::{
 };
 
 const MARKER: &[u8] = b"achan-relay-fixture/v1\n";
+const LIVE: &[u8] = b"achan-relay-live/v1\n";
 const LEGACY: &str = "achan-relay-binding/v1";
 const CURRENT: &str = "achan-relay-binding/v2";
 type Identity = (u64, u64);
@@ -129,9 +130,11 @@ impl Opened {
         Ok(())
     }
 
-    fn marked(&self) -> Result<()> {
+    /// Whether the marker names a live root.
+    pub(crate) fn marked(&self) -> Result<bool> {
         match fetch(&self.root, ".achan-relay".as_ref()) {
-            Ok(Some(bytes)) if bytes == MARKER => Ok(()),
+            Ok(Some(bytes)) if bytes == MARKER => Ok(false),
+            Ok(Some(bytes)) if bytes == LIVE => Ok(true),
             Err(error @ (Error::Storage | Error::Isolation)) => Err(error),
             _ => Err(Error::Marker),
         }
@@ -286,22 +289,27 @@ pub struct Session {
 
 impl Session {
     /// Check an uninitialized copy or verify its existing evidence without
-    /// taking ownership, creating a binding, or upgrading a v1 binding.
+    /// taking ownership, creating a binding, or upgrading a v1 binding. Every
+    /// command that starts here replays a recording, so it refuses a live root.
     pub(crate) fn inspect_only(root: &Path) -> Result<()> {
         let root = absolute(root)?;
         let (dirs, ids) = inspect(&root)?;
+        if dirs.marked()? {
+            return Err(Error::Marker);
+        }
         existing(&dirs, &ids)?;
         Ok(())
     }
 
     /// Read-only prerequisites of an import. The old relay may still run. The
     /// path only has to lead to the directories the caller already opened.
-    pub(crate) fn inspect_import(root: &Path, dirs: &Opened) -> Result<()> {
+    /// Returns whether the marker names a live root.
+    pub(crate) fn inspect_import(root: &Path, dirs: &Opened) -> Result<bool> {
         let ids = locate(&absolute(root)?)?;
         dirs.is(&ids)?;
-        dirs.marked()?;
+        let live = dirs.marked()?;
         existing_or(dirs, &ids, true)?;
-        Ok(())
+        Ok(live)
     }
 
     pub fn acquire(root: &Path) -> Result<Self> {

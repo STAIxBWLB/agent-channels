@@ -106,8 +106,14 @@ exactly this:
 | `.achan-rehearsal` | One line, `achan-rehearsal/v1`, with its line break |
 | `legacy/config.json` | `{"send_enabled":true}` or `{"send_enabled":false}`, as the old relay is set now. A takeover turns it off |
 | `legacy/held/`, `programs/`, `relay/bus/` | Empty directories |
-| `relay/.achan-relay` | One line, `achan-relay-fixture/v1`, with its line break |
-| `relay/local/runtime.json` | The new relay's whole `achan-relay-runtime/v1` file: `rooms`, `schedule` and `ticks`, 1 to 512 recorded ticks. Without `ticks` the export ends with `recording` |
+| `relay/.achan-relay` | One line, `achan-relay-fixture/v1`, with its line break. A live root has `achan-relay-live/v1` instead |
+| `relay/local/runtime.json` | The new relay's whole `achan-relay-runtime/v1` file: `rooms`, `schedule` and `ticks`, 1 to 512 recorded ticks. `achan-relay-runtime/v2` has either `ticks` or an empty `live` object. With both or neither the export ends with `recording` |
+
+The marker and the settings name the same kind of root: a fixture has `ticks`, a live root
+has `live`. Otherwise the takeover is refused with `relay_marker`. The export, the takeover
+and the rollback accept a live root. No command of this build reads into one: `doctor`,
+`status`, `once`, `run`, `pause`, `resume` and `panel` end with `marker`. `collect` shows
+`relay_config` in its preview, and ends with `recording` when it is applied.
 
 `legacy/checkpoint.json` is not there yet. The takeover reads the checkpoint from that path
 only, and the rooms from `relay/local/runtime.json` only, so the export must name exactly

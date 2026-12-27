@@ -10,6 +10,8 @@ autotests = false
 [features]
 default = []
 fixture = []
+# Reading the real app. Off by default, and nothing that is released turns it on.
+live = []
 
 [target.'cfg(unix)'.dependencies]
 achan-core = { path = "../achan-core" }

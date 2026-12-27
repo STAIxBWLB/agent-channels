@@ -41,7 +41,7 @@ enum Action {
 
 fn scan(config: &Runtime, state: &Progress) -> Result<Vec<String>> {
     let tick = config
-        .ticks
+        .ticks()?
         .iter()
         .find(|t| t.at_ms > state.last_tick_ms)
         .ok_or(Error::Exhausted)?;

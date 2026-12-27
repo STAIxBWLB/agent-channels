@@ -143,6 +143,21 @@ fn export_passes_the_takeover_and_survives_the_rollback() {
 }
 
 #[test]
+fn export_writes_the_same_checkpoint_for_a_live_root() {
+    let mut s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    assert!(s.export("recorded.json").unwrap().written);
+    s.r.live();
+    assert!(s.export(CHECKPOINT).unwrap().written);
+    let read = |name: &str| fs::read(s.r.path(name)).unwrap();
+    assert!(read("recorded.json") == read(CHECKPOINT));
+    let r = &mut s.r;
+    takeover(&r.root, &mut r.manager).unwrap();
+    rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(r.manager.sends(), 0);
+}
+
+#[test]
 fn export_carries_a_matching_interval() {
     let mut s = Source::new();
     fs::remove_file(s.r.path(CHECKPOINT)).unwrap();

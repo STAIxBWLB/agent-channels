@@ -1894,8 +1894,9 @@ impl Gate {
         if sending {
             found.insert(0, "sending_on");
         }
-        match Session::inspect_import(&self.root.relay_path(), &self.root.relay) {
-            Ok(()) => {}
+        let live = Session::inspect_import(&self.root.relay_path(), &self.root.relay);
+        match live {
+            Ok(_) => {}
             Err(Error::Marker) => found.push("relay_marker"),
             Err(error) => add(&mut found, "relay_binding", Err(error))?,
         }
@@ -1905,6 +1906,10 @@ impl Gate {
         match seen.config() {
             Err(Stop::Hold(reason)) => found.push(reason),
             Err(fail) => return Err(fail),
+            // The marker and the settings must name the same kind of root.
+            Ok(config) if live.is_ok_and(|live| live != config.is_live()) => {
+                found.push("relay_marker");
+            }
             Ok(_) => {}
         }
         if seen.checkpoint.is_none() {
@@ -2051,7 +2056,12 @@ pub fn preview_collection(root: &Path, manager: &impl ServiceManager) -> Result<
     if gate.journal.phase != Phase::Active {
         return gate.look(manager, &seen);
     }
-    gate.report(manager, &seen, gate.relay_ready(&seen).map(drop))
+    // Only a recording can be collected. A live root has no reader yet.
+    let ready = gate.relay_ready(&seen).and_then(|relay| {
+        let ticks = relay.config.ticks().map(drop);
+        ticks.map_err(because("relay_config"))
+    });
+    gate.report(manager, &seen, ready)
 }
 
 /// Move ownership to a paused achan relay. Never starts a collection.
