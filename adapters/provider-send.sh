@@ -110,6 +110,7 @@ def read_request(stream):
             require(not q["attachments"] and re.fullmatch(r"[A-Za-z0-9_:@.-]+", targets[0])
                     and targets[0] not in (".", ".."))
     else:
+        require(re.fullmatch(r"[1-9][0-9]*", q["account"]))
         require(re.fullmatch(r"-?[1-9][0-9]*", targets[0]) and len(q["attachments"]) <= 1)
         require(len(q["body"]) <= (1024 if q["attachments"] else 4096))
         require(not q["attachments"] or not opts["disable_link_preview"])

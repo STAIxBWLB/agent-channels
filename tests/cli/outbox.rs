@@ -75,7 +75,13 @@ fn unsafe_names_unclean_payloads_and_edited_receipts_never_replace_files() {
     assert_eq!(stage(root, SOURCE, None, 1)["reason"], "unclean_attachment");
     assert_eq!(fs::read(&file).unwrap(), DIRTY);
     fs::write(&file, CLEAN).unwrap();
-    for name in ["../escaped.pdf", "other.png", ".hidden.pdf", "a/b.pdf"] {
+    for name in [
+        "../escaped.pdf",
+        "quoted\"name.pdf",
+        "other.png",
+        ".hidden.pdf",
+        "a/b.pdf",
+    ] {
         stage(root, SOURCE, Some(name), 1);
     }
     stage(root, file.to_str().unwrap(), None, 1);

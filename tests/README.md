@@ -895,9 +895,12 @@ cargo test --locked --offline -p achan-cli --test cli -- delivery::external:: ou
 python3 -IB tests/provider_send.py
 ```
 
-The Rust tests run private scripts against disposable signers. The Python
-tests replace the HTTPS client and block DNS. No profile or service is
-needed. Check the [outbound contract](../docs/io-transports.md#external-submission)
+The Rust tests run private scripts against disposable signers. The seven
+captured frames go through the adapter's input parser with system Python.
+Malformed targets are also checked at composition and preparation with
+matching synthetic grants. No parser test calls the submission function.
+The Python tests replace the HTTPS client and block DNS. No profile or
+service is needed. Check the [outbound contract](../docs/io-transports.md#external-submission)
 for v2 requests. The examples below describe v1 requests and simulations.
 
 ## Signed approval and simulated delivery

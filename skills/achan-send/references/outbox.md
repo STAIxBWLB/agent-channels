@@ -45,11 +45,14 @@ mandatory CC list. Omit no recipients and never infer additional ones.
 }
 ```
 
-- Mail uses a subject, bare addresses and at most 16 files totaling 64 MiB.
+- Mail requires a plain subject and bare ASCII mailbox addresses for the
+  account, To, CC and BCC. Attach at most 16 files totaling 64 MiB.
   Provider limits may be lower. A threaded reply needs an explicit supported
   route. Never silently turn it into new mail.
 - For chats use one exact target, null subject and empty CC and BCC. Teams
-  takes plain text only. Telegram uses a bot and a numeric chat ID. Up to
+  takes plain text and an exact chat ID only. For Telegram set `account`
+  to the positive numeric bot ID and the target to the nonzero numeric
+  chat ID. Keep a negative sign, never add leading zeros. Up to
   4,096 characters for text or one document with a caption up to 1,024.
   Silent mode works for both. Disable link previews only for text.
 - For a Telegram result to the owner use `bot.notify` with the exact configured

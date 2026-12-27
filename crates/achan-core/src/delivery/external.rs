@@ -20,6 +20,41 @@ pub(super) struct External {
     pub binding: String,
 }
 
+// Validate the reference adapter's envelope before the first durable
+// attempt. Reject unprintable labels without restricting body text.
+fn label(value: &str) -> bool {
+    valid(value)
+        && value.chars().all(|c| {
+            c.is_ascii()
+                || c.escape_debug().next() == Some(c)
+                || unicode_normalization::char::is_combining_mark(c)
+        })
+}
+
+pub(super) fn filename(name: &str) -> bool {
+    single(name) && label(name) && !name.starts_with('.') && !name.contains('"')
+}
+
+fn mailbox(address: &str) -> bool {
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    domain.contains('.')
+        && local.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
+        })
+        && domain.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn positive_id(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit())
+}
+
 impl Request {
     pub(super) fn validate(&self) -> Result<()> {
         if !valid(&self.operation_id)
@@ -42,13 +77,12 @@ impl Request {
         };
         if self.schema != "achan-delivery/v2"
             || self.body.contains('\0')
+            || !label(&self.operation_id)
+            || !label(&self.account)
             || !distinct(&opts.bcc)
             || !distinct(&self.attachments)
             || self.attachments.len() > 16
-            || self
-                .attachments
-                .iter()
-                .any(|v| !single(v) || v.starts_with('.'))
+            || self.attachments.iter().any(|v| !filename(v))
         {
             return Err(InvalidInput);
         }
@@ -63,15 +97,17 @@ impl Request {
             "gmail.send" | "gmail.draft" | "mail.send" | "mail.draft"
         ) {
             let mut audience = HashSet::new();
-            if !opts.subject.as_deref().is_some_and(valid)
+            if !mailbox(&self.account)
+                || !opts
+                    .subject
+                    .as_deref()
+                    .is_some_and(|s| label(s) && !s.contains("=?"))
                 || self
                     .recipients
                     .iter()
                     .chain(&self.cc)
                     .chain(&opts.bcc)
-                    .any(|name| {
-                        name.contains([',', ';', '<', '>']) || !audience.insert(name.to_lowercase())
-                    })
+                    .any(|name| !mailbox(name) || !audience.insert(name.to_ascii_lowercase()))
             {
                 return Err(InvalidInput);
             }
@@ -82,6 +118,10 @@ impl Request {
         {
             return Err(Unsupported);
         } else if provider == Provider::Telegram {
+            let chat = &self.recipients[0];
+            if !positive_id(&self.account) || !positive_id(chat.strip_prefix('-').unwrap_or(chat)) {
+                return Err(InvalidInput);
+            }
             let caption = !self.attachments.is_empty();
             if self.attachments.len() > 1
                 || (caption && opts.disable_link_preview)
@@ -89,8 +129,18 @@ impl Request {
             {
                 return Err(Unsupported);
             }
-        } else if !self.attachments.is_empty() {
-            return Err(Unsupported);
+        } else {
+            let chat = &self.recipients[0];
+            if matches!(chat.as_str(), "." | "..")
+                || !chat
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_:@.-".contains(&b))
+            {
+                return Err(InvalidInput);
+            }
+            if !self.attachments.is_empty() {
+                return Err(Unsupported);
+            }
         }
         Ok(())
     }

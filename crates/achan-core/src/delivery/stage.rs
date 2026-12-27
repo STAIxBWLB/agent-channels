@@ -37,9 +37,7 @@ pub fn stage_copy(
     let name = name.unwrap_or(original);
     let ext = source.extension().ok_or(InvalidInput)?;
     if !relative(source)
-        || !single(name)
-        || !valid(name)
-        || name.starts_with('.')
+        || !external::filename(name)
         || !Path::new(name)
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case(ext))

@@ -30,6 +30,19 @@ fn setup(provider: &str, action: &str) -> Fixture {
         "silent":provider=="telegram", "disable_link_preview":action=="message.send"
     });
     let rule = &mut f.policy["rules"][0];
+    f.request["account"] = if provider == "telegram" {
+        json!("99")
+    } else {
+        json!("sender@example.invalid")
+    };
+    rule["account"] = f.request["account"].clone();
+    if provider == "telegram" {
+        f.request["recipients"] = json!(["-999"]);
+        rule["targets"] = f.request["recipients"].clone();
+        if action == "bot.notify" {
+            rule["owner_target"] = json!("-999");
+        }
+    }
     rule["scopes"] = json!(op.required_scopes);
     if mail {
         f.request["recipients"] = json!(["one@example.invalid", "two@example.invalid"]);
@@ -87,6 +100,35 @@ fn submission(f: &Fixture, fp: &str, status: &str) {
     assert_eq!(reply["submission"], status);
 }
 
+// Parse the exact frame with the packaged Python code. Never call submit.
+fn reference_accepts(input: &[u8]) -> bool {
+    use std::io::Write;
+    let mut parser = Command::new("/usr/bin/python3")
+        .args([
+            "-IBS",
+            "-c",
+            r#"
+import runpy, sys
+parse = runpy.run_path(sys.argv[1])["read_request"]
+try:
+    parse(sys.stdin.buffer)
+except ValueError:
+    sys.exit(3)
+"#,
+        ])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../adapters/provider-send.sh"))
+        .env_clear()
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    parser.stdin.take().unwrap().write_all(input).unwrap();
+    match parser.wait().unwrap().code() {
+        Some(0) => true,
+        Some(3) => false,
+        other => panic!("unexpected parser exit {other:?}"),
+    }
+}
+
 #[test]
 fn authorized_envelopes_reach_only_the_pinned_adapter_once() {
     for (provider, action) in [
@@ -112,6 +154,7 @@ fn authorized_envelopes_reach_only_the_pinned_adapter_once() {
         assert_eq!(starts(&f), 0);
         assert_eq!(send(&f, fp, 0)["outcome"], "submitted");
         let input = fs::read(f.keys.path().join("input")).unwrap();
+        assert!(reference_accepts(&input), "{action}");
         let mut parts = input.splitn(2, |b| *b == b'\n');
         let header: Value = serde_json::from_slice(parts.next().unwrap()).unwrap();
         assert_eq!(header["schema"], "achan-transport/v1");
@@ -131,6 +174,12 @@ fn authorized_envelopes_reach_only_the_pinned_adapter_once() {
         let files = f.request["attachments"].as_array().unwrap();
         assert_eq!(header["attachments"].as_array().unwrap().len(), files.len());
         let bytes = parts.next().unwrap();
+        let mut invalid = header.clone();
+        invalid["recipients"][0] = json!("../alias");
+        let mut malformed = serde_json::to_vec(&invalid).unwrap();
+        malformed.push(b'\n');
+        malformed.extend_from_slice(bytes);
+        assert!(!reference_accepts(&malformed), "{action}");
         if files.is_empty() {
             assert!(bytes.is_empty());
         } else {
@@ -153,6 +202,53 @@ fn authorized_envelopes_reach_only_the_pinned_adapter_once() {
         assert_eq!(send(&f, fp, 0)["outcome"], "replayed");
         submission(&f, fp, "submitted");
         assert_eq!(starts(&f), 1);
+    }
+}
+
+#[test]
+fn invalid_envelopes_stop_before_composition_and_preparation_even_with_exact_grants() {
+    use achan_core::delivery::{DeliveryError, compose};
+    for (provider, action, field, value) in [
+        ("telegram", "message.send", "/recipients/0", "alias"),
+        ("telegram", "bot.notify", "/recipients/0", "-01"),
+        ("telegram", "message.send", "/account", "bot"),
+        ("mso", "teams.chat.send", "/recipients/0", "../target"),
+        ("mso", "teams.chat.send", "/recipients/0", ".."),
+        (
+            "mso",
+            "mail.send",
+            "/recipients/0",
+            "bad..name@example.invalid",
+        ),
+        ("gws", "gmail.send", "/account", "alias"),
+        ("gws", "gmail.draft", "/cc/0", "bad@host"),
+        ("mso", "mail.draft", "/external/bcc/0", "name@host."),
+        ("gws", "gmail.send", "/external/subject", "=?encoded"),
+        ("gws", "gmail.send", "/attachments/0", "bad\"name.png"),
+    ] {
+        let mut f = setup(provider, action);
+        *f.request.pointer_mut(field).unwrap() = json!(value);
+        let rule = &mut f.policy["rules"][0];
+        rule["targets"] = f.request["recipients"].clone();
+        rule["account"] = f.request["account"].clone();
+        if action == "bot.notify" {
+            rule["owner_target"] = f.request["recipients"][0].clone();
+        }
+        if rule.get("bcc").is_some() {
+            rule["bcc"] = f.request["external"]["bcc"].clone();
+        }
+        f.policy["required_cc"] = f.request["cc"].clone();
+        f.save();
+        bind(&f, ":");
+        let raw = serde_json::to_vec(&f.request).unwrap();
+        assert_eq!(
+            compose(f.work.path(), "invalid.json", &raw),
+            Err(DeliveryError::InvalidInput),
+            "{action} {field}"
+        );
+        assert!(!f.path("requests/invalid.json").exists());
+        f.refuse("prepare", &["invalid_input"]);
+        assert_eq!(starts(&f), 0);
     }
 }
 
@@ -369,8 +465,8 @@ fn compose_keeps_one_private_envelope_and_cannot_grant_or_send() {
 #[test]
 fn only_the_declared_owner_and_the_approved_split_settings_may_be_used() {
     let mut f = setup("telegram", "bot.notify");
-    f.request["recipients"] = json!(["other"]);
-    f.policy["rules"][0]["targets"] = json!(["other"]);
+    f.request["recipients"] = json!(["-123"]);
+    f.policy["rules"][0]["targets"] = json!(["-123"]);
     f.save();
     f.run("prepare", 1);
     assert_eq!(starts(&f), 0);

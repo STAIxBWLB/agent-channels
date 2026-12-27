@@ -168,6 +168,8 @@ class Adapter(unittest.TestCase):
             frame({**q, "attachments": [{**q["attachments"][0], "name": "../x.pdf"}]}, FILE),
             frame({**q, "operation": "other"}, FILE), frame({**q, "endpoint": "other"}, FILE),
             frame({**request("message.send"), "body": "x" * 4097}),
+            frame({**request("message.send"), "recipients": ["alias"]}),
+            frame({**request("bot.notify"), "account": "0"}),
             frame({**request("teams.chat.send"), "recipients": ["../else"]}),
         ]:
             self.assertIsNone(self.invoke(payload))
