@@ -875,19 +875,20 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
     if let Panel(port) = action {
         return operator::serve(root, port);
     }
-    let read_only = matches!(action, Doctor | Status);
-    let session = if read_only {
-        None
-    } else {
-        Some(Session::acquire(root)?)
-    };
-    execute(root, session.as_ref(), action)
+    if matches!(action, Doctor | Status) {
+        return look(root, action);
+    }
+    // Settings that are refused leave no binding behind.
+    let (session, (config, mut state)) = Session::acquire_after(root, |session| {
+        session.recorded()?;
+        session.opened()?.load()
+    })?;
+    apply(&config, &mut state, Some(&session), action)
 }
 
-fn execute(root: &Path, session: Option<&Session>, action: RelayAction) -> Result<Health> {
-    let dirs = session.map_or_else(|| Opened::at(root), Session::opened)?;
-    let (config, mut state) = dirs.load()?;
-    apply(&config, &mut state, session, action)
+fn look(root: &Path, action: RelayAction) -> Result<Health> {
+    let (config, mut state) = Opened::at(root)?.load()?;
+    apply(&config, &mut state, None, action)
 }
 
 impl Opened {

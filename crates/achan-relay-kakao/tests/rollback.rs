@@ -2,7 +2,10 @@
 //! `fake.rs` and `service.rs` include it once for each manager, which they
 //! name `Subject`, open with `manage`, and excuse from a case in `CANNOT`.
 use super::*;
-use std::{fs, os::unix::fs::symlink};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, symlink},
+};
 
 #[path = "export.rs"]
 mod export;
@@ -917,21 +920,25 @@ fn rollback_accepts_a_live_root_and_never_replays_into_it() {
         r.one_writer();
         r.sending_off();
 
-        // There is nothing to collect from. The refusal stops no service and
-        // changes no relay state.
+        // There is nothing to collect from. The refusal stops no service,
+        // changes no relay state and writes no journal.
         let found = preview_collection(&r.root, &r.manager).unwrap();
         assert_eq!(found.blockers, ["relay_config"]);
         let before = tree(&r.root);
+        let journal = r.path(JOURNAL);
+        let written = fs::metadata(&journal).unwrap().ino();
         assert_eq!(
             collect(&r.root, &mut r.manager).err(),
             Some(Error::Recording)
         );
         assert!(tree(&r.root) == before);
+        assert_eq!(fs::metadata(&journal).unwrap().ino(), written);
         assert!(r.manager.status(Role::Achan).unwrap().running);
 
         // The operator resumed it. The gate pauses it again without a time.
         let relay = r.path("relay");
-        let session = Session::acquire(&relay).unwrap();
+        assert_eq!(Session::acquire(&relay).err(), Some(Error::Marker));
+        let (session, ()) = Session::acquire_after(&relay, |_| Ok(())).unwrap();
         let (config, mut state) = loaded(&relay);
         state.set_pause(&config, &session, false, false).unwrap();
         drop(session);
@@ -981,6 +988,22 @@ fn rollback_refuses_a_marker_of_the_other_kind() {
         assert_eq!(found.phase, Phase::Held);
         assert!(found.blockers.contains(&"relay_marker"), "{found:?}");
         assert!(!r.manager.status(Role::Achan).unwrap().running);
+
+        // A rollback stops both services. The pause is not written into a
+        // root whose kind is in doubt.
+        let mut r = Rehearsal::new();
+        takeover(&r.root, &mut r.manager).unwrap();
+        collect(&r.root, &mut r.manager).unwrap();
+        mismatch(&r);
+        let before = tree(&r.path("relay"));
+        let found = rollback(&r.root, &mut r.manager).unwrap();
+        assert_eq!(found.phase, Phase::Held);
+        assert!(found.blockers.contains(&"relay_marker"), "{found:?}");
+        assert!(tree(&r.path("relay")) == before);
+        for role in [Role::Legacy, Role::Achan] {
+            assert!(!r.manager.status(role).unwrap().running);
+        }
+        r.sending_off();
     }
 }
 
@@ -2712,7 +2735,8 @@ fn gate_reads_the_operators_pause_under_the_locks() {
         // A writer that finishes only after the rollback met its locks.
         let session = Session::acquire(&r.path("relay")).unwrap();
         assert_eq!(rollback(&r.root, &mut r.manager).err(), Some(Error::Busy));
-        execute(&r.path("relay"), Some(&session), last).unwrap();
+        let (config, mut state) = loaded(&r.path("relay"));
+        apply(&config, &mut state, Some(&session), last).unwrap();
         drop(session);
         // The gate's own pause must not count as the operator's on a retry.
         for step in ["sending_off", "export_written"] {
@@ -3532,11 +3556,13 @@ fn gate_tells_an_unreadable_relay_marker_from_a_missing_one() {
     let marker = r.path("relay/.achan-relay");
     let every = |expected: Error| {
         assert_eq!(Session::inspect_only(&relay), Err(expected));
-        assert_eq!(
-            Session::inspect_import(&relay, &Opened::at(&relay).unwrap()),
-            Err(expected)
-        );
         assert_eq!(Session::acquire(&relay).err(), Some(expected));
+        let found = preview(&r.root, &r.manager);
+        if expected == Error::Marker {
+            assert!(found.unwrap().blockers.contains(&"relay_marker"));
+        } else {
+            assert_eq!(found.err(), Some(expected));
+        }
     };
     let bytes = fs::read(&marker).unwrap();
     fs::set_permissions(&marker, fs::Permissions::from_mode(0o000)).unwrap();

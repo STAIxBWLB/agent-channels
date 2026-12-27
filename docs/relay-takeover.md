@@ -110,10 +110,15 @@ exactly this:
 | `relay/local/runtime.json` | The new relay's whole `achan-relay-runtime/v1` file: `rooms`, `schedule` and `ticks`, 1 to 512 recorded ticks. `achan-relay-runtime/v2` has either `ticks` or an empty `live` object. With both or neither the export ends with `recording` |
 
 The marker and the settings name the same kind of root: a fixture has `ticks`, a live root
-has `live`. Otherwise the takeover is refused with `relay_marker`. The export, the takeover
-and the rollback accept a live root. No command of this build reads into one: `doctor`,
-`status`, `once`, `run`, `pause`, `resume` and `panel` end with `marker`. `collect` shows
-`relay_config` in its preview, and ends with `recording` when it is applied.
+has `live`. Otherwise the takeover is refused with `relay_marker`. If the two differ later,
+a rollback stops both services and holds with that reason. It writes nothing below `relay/`.
+The export takes the rooms file alone, which may lie outside a relay directory, so it checks
+no marker. The takeover does that before it uses the exported checkpoint.
+
+The export, the takeover and the rollback accept a live root. No command of this build reads
+into one: `doctor`, `status`, `once`, `run`, `pause`, `resume` and `panel` end with `marker`
+and create no binding. `collect` shows `relay_config` in its preview, and ends with
+`recording` when it is applied.
 
 `legacy/checkpoint.json` is not there yet. The takeover reads the checkpoint from that path
 only, and the rooms from `relay/local/runtime.json` only, so the export must name exactly
@@ -355,7 +360,7 @@ and roll back.
 | `send_evidence` | A completion does not match its request, or the marker or result of a verified attempt is gone or changed. Check by hand whether it was sent, then restore the right file |
 | `dual_ownership`, `respawn`, `untrusted_program`, `service_definitions` | A service changed around a start. Restore its definition and program |
 | `send_setting` | The setting is missing or unreadable. Restore it with sending off |
-| `relay_marker`, `relay_binding`, `relay_state_present` | The relay directory is not the one that was taken over, or holds unknown state. Restore it |
+| `relay_marker`, `relay_binding`, `relay_state_present` | The relay directory is not the one that was taken over, its marker and settings name different kinds of root, or it holds unknown state. Restore it |
 | `sending_on` | Sending was on right after a start or before a collection. Find the writer of the setting and block it first |
 | `start_failed` | A start, or a check after it, failed. Check both services and the setting. After `start_timeout`, check the conditions under which the definition starts the program |
 

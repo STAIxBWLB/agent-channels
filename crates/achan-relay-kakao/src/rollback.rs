@@ -258,6 +258,7 @@ impl Root {
         let mut seen = Reading {
             checkpoint: lasting(Checkpoint::load(self))?,
             relay: RELAY_FILES.map(|path| (path, self.read(path))).into(),
+            live: lasting(self.relay.marked())?,
             vacant: empty(&self.relay.bus)?,
             ..Reading::default()
         };
@@ -308,6 +309,8 @@ struct Reading {
     /// The relay's files. A failed read stays with its file until a check
     /// needs it, so it does not hide what the other files prove.
     relay: BTreeMap<&'static str, Result<Option<Vec<u8>>>>,
+    /// Whether the marker names a live root, if it names one.
+    live: Option<bool>,
     /// The relay's bus is empty.
     vacant: bool,
     /// Known v1 sends with a completion file that matches.
@@ -334,9 +337,16 @@ impl Reading {
     }
 
     fn config(&self) -> Checked<Runtime> {
-        self.file("relay/local/runtime.json")
+        let config = self
+            .file("relay/local/runtime.json")
             .and_then(Runtime::parse)
-            .map_err(because("relay_config"))
+            .map_err(because("relay_config"))?;
+        // The marker and the settings must name the same kind of root. A
+        // marker that names none is a condition of its own.
+        if self.live.is_some_and(|live| live != config.is_live()) {
+            return Err(Stop::Hold("relay_marker"));
+        }
+        Ok(config)
     }
 
     fn state(&self, config: &mut Runtime) -> Checked<Progress> {
@@ -489,7 +499,7 @@ fn admit(manager: &impl ServiceManager, root: &Root, role: Role) -> Result<Optio
     }
     // Exclusive startup: both directory locks, the exact binding and an
     // imported state that is still paused.
-    let session = Session::acquire(&root.relay_path())?;
+    let (session, ()) = Session::acquire_after(&root.relay_path(), |_| Ok(()))?;
     session.owns(&root.relay)?;
     let (_, state) = session.opened()?.load()?;
     session.verify_binding()?;
@@ -1894,22 +1904,17 @@ impl Gate {
         if sending {
             found.insert(0, "sending_on");
         }
-        let live = Session::inspect_import(&self.root.relay_path(), &self.root.relay);
-        match live {
-            Ok(_) => {}
-            Err(Error::Marker) => found.push("relay_marker"),
-            Err(error) => add(&mut found, "relay_binding", Err(error))?,
+        if seen.live.is_none() {
+            found.push("relay_marker");
         }
+        let bound = Session::inspect_import(&self.root.relay_path(), &self.root.relay);
+        add(&mut found, "relay_binding", bound)?;
         if seen.file("relay/local/snapshot.sha256")?.is_some() {
             found.push("relay_state_present");
         }
         match seen.config() {
             Err(Stop::Hold(reason)) => found.push(reason),
             Err(fail) => return Err(fail),
-            // The marker and the settings must name the same kind of root.
-            Ok(config) if live.is_ok_and(|live| live != config.is_live()) => {
-                found.push("relay_marker");
-            }
             Ok(_) => {}
         }
         if seen.checkpoint.is_none() {
@@ -2189,6 +2194,8 @@ fn collect_checked(
         Err(Stop::Fail(error)) if repeatable(&error) => return Err(error),
         Err(stop) => return gate.guarded(manager, Err(stop)),
     };
+    // Refused before the journal is written again.
+    relay.config.ticks()?;
     gate.save()?;
     step("checked")?;
     let (config, state) = (&relay.config, &mut relay.state);

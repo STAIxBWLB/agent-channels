@@ -1500,12 +1500,12 @@ fn no_command_replays_into_a_live_root_or_reads_live_in_a_fixture() {
         fs::write(root.join("local/incumbent.running"), b"").unwrap();
         assert_eq!(Session::acquire(&root).err(), Some(Error::Incumbent));
     }
-    // A fixture root refuses the live form before it saves or publishes.
+    // So does a fixture root with the live form.
     let (_tmp, root) = setup();
     fs::write(root.join(INPUT), &live).unwrap();
-    for action in [Doctor, Status, Once, Run, Pause, Resume] {
+    let before = files(&root);
+    for action in [Doctor, Status, Once, Run, Pause, Resume, Panel(8765)] {
         assert_eq!(run(&root, action).err(), Some(Error::Marker));
     }
-    assert!(files(&root.join("bus")).is_empty());
-    assert!(!root.join("local/progress.json").exists());
+    assert!(files(&root) == before);
 }

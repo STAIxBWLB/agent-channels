@@ -51,6 +51,34 @@ fn no_build_of_the_command_turns_on_the_live_reader() {
     assert!(!cli.contains("achan-relay-kakao/"));
     let relay = include_str!("../../crates/achan-relay-kakao/Cargo.toml");
     assert!(relay.contains("\ndefault = []\nfixture = []\n"));
+    assert!(relay.contains("\nlive = []\n"));
+    let release = include_str!("../../.github/workflows/release.yml");
+    assert!(!release.contains("features"));
+    // What cargo resolves, since another package could turn a feature on. The
+    // release builds the command alone or with the whole workspace.
+    let resolved = |scope: &[&str], features: &str| {
+        let out = Command::new(env!("CARGO"))
+            .args(["tree", "--locked", "--offline"])
+            .args(scope)
+            .args(["--features", features, "-e", "normal,build"])
+            .args(["--prefix", "none", "-f", "{p} [{f}]"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        let tree = String::from_utf8(out.stdout).unwrap();
+        assert!(tree.lines().any(|line| line.starts_with("achan-cli ")));
+        let relay = tree.lines().find(|l| l.starts_with("achan-relay-kakao "));
+        relay.map(|line| line[line.find('[').unwrap()..].to_owned())
+    };
+    let (command, workspace) = (&["-p", "achan-cli"][..], &["--workspace"][..]);
+    assert_eq!(resolved(command, ""), None);
+    assert_eq!(resolved(workspace, "").as_deref(), Some("[default]"));
+    #[cfg(target_os = "macos")]
+    for scope in [command, workspace] {
+        let relay = resolved(scope, "relay");
+        assert_eq!(relay.as_deref(), Some("[default,fixture]"));
+    }
 }
 
 #[test]
