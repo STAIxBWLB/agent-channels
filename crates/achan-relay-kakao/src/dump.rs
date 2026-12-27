@@ -303,13 +303,17 @@ impl Dump {
         for b in bubbles.iter().rev() {
             let (_, clock) = b.clock.ok_or(Error::StaleDump)?;
             let mut day = b.day.unwrap_or(until.date());
-            if b.day.is_none() && clock > until.time() {
-                // The screen can roll into the next minute while being read.
-                // Never push that newest bubble below today's watermark.
-                if times.is_empty() && clock - until.time() <= chrono::Duration::minutes(1) {
+            if b.day.is_none() {
+                // The screen can roll into the next minute while being read,
+                // including from 23:59 to 00:00. Check forward distance on
+                // the clock before assigning a day to the newest bubble.
+                let ahead = (clock - until.time()).num_seconds().rem_euclid(86_400);
+                if times.is_empty() && (1..=60).contains(&ahead) {
                     return Err(Error::StaleDump);
                 }
-                day = day.pred_opt().ok_or(Error::Clock)?;
+                if clock > until.time() {
+                    day = day.pred_opt().ok_or(Error::Clock)?;
+                }
             }
             if day.and_time(clock) > until {
                 return Err(Error::StaleDump);

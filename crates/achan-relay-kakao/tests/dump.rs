@@ -32,16 +32,27 @@ fn read_dated(
     matches: usize,
     dates: Option<&BTreeMap<String, String>>,
 ) -> Result<Scan> {
+    read_at(input, state, matches, dates, 1_768_013_101_000)
+}
+
+fn read_at(
+    input: &Value,
+    state: &mut RelayState,
+    matches: usize,
+    dates: Option<&BTreeMap<String, String>>,
+    now_ms: u64,
+) -> Result<Scan> {
     let runtime: Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/relay/runtime.json")).unwrap();
     let mut frame = runtime["ticks"][0]["scans"][0]["observation"].clone();
     frame["matches"] = json!(matches);
+    frame["observed_ms"] = json!(now_ms - 100);
     let target = Target {
         title: ROOM.into(),
         id: "fixture-alpha".into(),
         window_id: 7,
         scan_id: 1,
-        now_ms: 1_768_013_101_000,
+        now_ms,
     };
     let mut driver = FakeDriver::from_json(&serde_json::to_vec(&frame).unwrap())?;
     let obs = driver.observe(&target)?;
@@ -399,5 +410,26 @@ fn dump_refuses_unsupported_date_separators_and_notices() {
             read(&data, &mut RelayState::default(), 1).err(),
             Some(Error::StaleDump)
         );
+    }
+}
+
+#[test]
+fn dump_refuses_the_next_minute_across_midnight_before_suppressing_any_rows() {
+    for second in ["00", "59"] {
+        let mut state = RelayState::default();
+        state
+            .high_water
+            .insert(ROOM.into(), "2026-01-10T23:58:00+09:00".into());
+        let before = json!(state);
+        let mut input = sample();
+        let at = format!("2026-01-10T23:59:{second}+09:00");
+        let now_ms = crate::bus::timestamp(&at).unwrap().timestamp_millis() as u64;
+        input["fetched_at"] = json!(at);
+        input["rows"][0]["items"][2] = json!({"role":"AXStaticText","value":"오전 12:00"});
+        assert_eq!(
+            read_at(&input, &mut state, 1, None, now_ms).err(),
+            Some(Error::StaleDump)
+        );
+        assert_eq!(json!(state), before);
     }
 }

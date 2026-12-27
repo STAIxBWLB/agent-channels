@@ -14,6 +14,7 @@ jobs:
       - run: rustup toolchain install 1.93.0 --profile minimal --component rustfmt,clippy
       - run: cargo +1.93.0 fmt --all --check
       - run: cargo +1.93.0 clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo +1.93.0 clippy --locked -p achan-relay-kakao --lib --features live -- -D warnings
       - run: cargo +1.93.0 test --locked --offline --workspace -- --test-threads=2
       - name: Exercise provider requests against offline clients
         run: |
