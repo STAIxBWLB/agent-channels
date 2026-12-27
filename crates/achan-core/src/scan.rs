@@ -557,6 +557,32 @@ mod tests {
     }
 
     #[test]
+    fn normalized_drop_aliases_block_scan_and_cleanup_before_any_move() {
+        let (_root, mut ws, dir) = fixture();
+        let first = PathBuf::from("drop/stream/수신함");
+        let second = PathBuf::from("drop/stream/수신함".nfd().collect::<String>());
+        assert_ne!(first, second);
+        // APFS can resolve both spellings to one directory. Use the same
+        // conservative check on filesystems that preserve both names.
+        for root in [&first, &second] {
+            let folder = ws.root.join(root);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("copy"), "fixture").unwrap();
+        }
+        let scan = |ws: &Workspace| ws.scan_drops(None).unwrap()["channels"][0]["count"].clone();
+        ws.channels.get_mut("stream").unwrap().drop_paths = vec![first.clone(), second.clone()];
+        assert!(scan(&ws).is_null());
+        assert_eq!(ws.cleanup(None), Err(Error::Config));
+        assert!(overlaps(&first, &second.join("nested")));
+        assert!(overlaps(&second, &first.join("nested")));
+        assert!(!overlaps(&second, Path::new("drop/stream/수신함2")));
+        ws.channels.get_mut("stream").unwrap().drop_paths = vec![first];
+        assert_eq!(scan(&ws), 1);
+        assert!(!ws.state.exists());
+        assert!(dir.join("수신함/copy").exists());
+    }
+
+    #[test]
     fn interrupted_cleanup_reports_the_recovery_directory_and_requires_new_approval() {
         let (root, ws, dir) = fixture();
         let a = dir.join("a");

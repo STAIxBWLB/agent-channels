@@ -130,11 +130,22 @@ pub(crate) fn relative(path: &Path) -> bool {
     !path.as_os_str().is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
-// Owner-request drop and queue paths must be ASCII for this comparison.
+// Compare ownership conservatively across normalizing filesystems. Only
+// the comparison uses normalized text. Keep the actual path for file I/O.
 pub(crate) fn overlaps(left: &Path, right: &Path) -> bool {
-    left.components()
-        .zip(right.components())
-        .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+    left.components().zip(right.components()).all(|(a, b)| {
+        let (a, b) = (a.as_os_str(), b.as_os_str());
+        if a.eq_ignore_ascii_case(b) {
+            return true;
+        }
+        match (a.to_str(), b.to_str()) {
+            (Some(a), Some(b)) if !a.is_ascii() || !b.is_ascii() => a
+                .nfc()
+                .flat_map(char::to_lowercase)
+                .eq(b.nfc().flat_map(char::to_lowercase)),
+            _ => false,
+        }
+    })
 }
 
 // The ID is used as a path below pending. A name in another Unicode form is

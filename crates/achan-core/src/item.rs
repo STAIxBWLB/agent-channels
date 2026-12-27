@@ -222,9 +222,7 @@ impl Workspace {
             return Err(hold(&problems));
         }
         let target = self.base.join(&route.destination);
-        let normalized =
-            |p: &Path| PathBuf::from(p.to_string_lossy().nfc().collect::<String>().to_lowercase());
-        if overlaps(&normalized(&self.root), &normalized(&target)) {
+        if overlaps(&self.root, &target) {
             return Err(hold(&["unsafe_destination"]));
         }
         let (stamp, conflicts) =
