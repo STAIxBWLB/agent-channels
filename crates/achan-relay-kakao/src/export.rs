@@ -332,7 +332,7 @@ fn day<'de, D: Deserializer<'de>>(from: D) -> std::result::Result<String, D::Err
     Ok(text)
 }
 
-/// Reads a whole file and keeps nothing. A parser skips over the parts that
+/// Reads a whole JSON file and keeps nothing. A parser skips over the parts that
 /// nobody asks for, without a look at their text, and a map keeps the last of
 /// two values with one key. Both would hide damage.
 struct Whole;
@@ -358,12 +358,6 @@ impl<'de> Visitor<'de> for Whole {
         Ok(self)
     }
     fn visit_u64<E>(self, _: u64) -> std::result::Result<Self, E> {
-        Ok(self)
-    }
-    fn visit_i128<E>(self, _: i128) -> std::result::Result<Self, E> {
-        Ok(self)
-    }
-    fn visit_u128<E>(self, _: u128) -> std::result::Result<Self, E> {
         Ok(self)
     }
     fn visit_f64<E>(self, _: f64) -> std::result::Result<Self, E> {
@@ -503,7 +497,8 @@ fn read(source: &File, config: &Runtime, raw: &Value) -> Result<(Option<Checkpoi
     let settings = blockers
         .bytes(source, "config.yaml", "settings_unreadable")?
         .and_then(|bytes| {
-            serde_norway::from_slice::<Whole>(&bytes).ok()?;
+            // As a YAML value, because `null` and `~` are one key.
+            serde_norway::from_slice::<serde_norway::Value>(&bytes).ok()?;
             serde_norway::from_slice::<Settings>(&bytes).ok()
         });
     blockers.when(settings.is_none(), "settings_unreadable");

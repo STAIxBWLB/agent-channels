@@ -390,8 +390,8 @@ achan relay kakao export --copy <dir> --rooms <file> --out <file>
 All three paths are absolute and free of links. Making the copy needs its own approval.
 
 - `--copy` is a private copy (mode 0700) of the old relay's `state` and `bus`
-  directories and its `config.yaml`. Copy while the relay is stopped or idle between two
-  cycles. The command reads names and contents, never file times, and does not change
+  directories and its `config.yaml`. Copy in the order below, and let nothing else write to
+  the copy. The command reads names and contents, never file times, and does not change
   the copy. It does not follow a bus path from the settings.
 - `--rooms` is the runtime file of the new relay. Its rooms and schedule decide what is
   exported, in that order. A difference in name, slug, chat ID, send permission or
@@ -420,12 +420,17 @@ The output has only counts and blocker names. A blocked export writes nothing.
 What the export leaves out, or cannot know:
 
 - A cycle that was started by hand and whose record was not saved is known only from the
-  status that the old relay writes every minute and starts anew after a restart. After the
-  last cycle ended, leave the old relay running for at least two more minutes. If another
-  cycle starts in that time, wait again after its end. Only then stop it or copy, and copy
-  before it is started again. Then look at `heartbeat_at` in `bus/status/relay.json` of the
-  copy. It must be later than the end of that last cycle. If it is not, the status was not
-  saved: do not use the copy, and keep the old relay in service until the cause is settled.
+  status that the old relay writes every minute and starts anew after a restart. So copy in
+  this order:
+  1. After a cycle completed, pause the old relay. Leave it running and start no cycle by
+     hand. While it is paused it starts no scheduled cycle, but still writes the status.
+  2. Wait until `heartbeat_at` in `bus/status/relay.json` is later than the end of that
+     cycle. If that takes more than three minutes, the status is not saved: do not copy,
+     and settle the cause first.
+  3. Copy, or stop the old relay and then copy. Do not start it again before the copy.
+  4. Resume the old relay if it stays in service.
+  If the pause cut a cycle short, the export says `cycle_paused` or `cycle_stale`. Resume,
+  and begin again after the next completed cycle. The pause needs approval like the copy.
 - The old relay remembers up to 400 IDs per room and the new one 200. The newest 200 are
   kept and `messages_left_out` counts the rest. The old relay writes two IDs per
   message, with and without its date, and the new one only knows the undated one. So the

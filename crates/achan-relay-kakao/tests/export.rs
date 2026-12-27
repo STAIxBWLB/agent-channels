@@ -500,6 +500,27 @@ fn export_refuses_a_room_whose_history_is_there_twice() {
     s.blocked(&["history_unreadable"]);
 }
 
+/// Keys of the settings are the same when YAML reads the same value from them.
+#[test]
+fn export_compares_the_keys_of_the_settings_as_yaml() {
+    let s = Source::new();
+    fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
+    let with = |extra: &str| {
+        let text = format!("{SETTINGS_YAML}\nignored: {extra}\n");
+        fs::write(s.r.path(CONFIG), text).unwrap();
+    };
+    for twice in [
+        "{null: true, ~: false}",
+        "{1: a, 0x1: b}",
+        "{a: 1, \"a\": 2}",
+    ] {
+        with(twice);
+        s.blocked(&["settings_unreadable"]);
+    }
+    with("{null: true, \"null\": false, 1: a, \"1\": b}");
+    assert_eq!(s.export(CHECKPOINT).unwrap().blockers, [""; 0]);
+}
+
 /// The record names the last cycle with news beside the last one.
 #[test]
 fn export_checks_the_last_cycle_with_news() {
