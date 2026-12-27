@@ -1174,7 +1174,10 @@ collector. Two CPython 3.9.6 runs produced the same index and cursor
 `57f790af70802ea576b7b8d1d1bd459c7cd10d70adb63349377388799c892c46`).
 The independent `dedupe.json` records the SHA-256 of the UTF-8 fields
 room name, local HH:MM, sender and text joined by `|`, the original
-sent time and no retries.
+sent time and no retries. A message whose sender or text has a `|` gets
+another form: the SHA-256 of the byte 0xFF and then, for each of the same
+four fields, its length in bytes as an unsigned 64-bit big-endian number and
+its UTF-8 bytes.
 
 ### Replay recorded cycles
 
@@ -1242,6 +1245,15 @@ does not create a second filing. After 200 other hashes evict it, a
 later estimate above the high-water mark can file the same ID again at
 a new destination. This deliberate exception favors a duplicate over
 losing a message.
+
+IDs of messages with a `|` in the sender or the text had the joined form
+before. Two such messages could share one. A remembered old ID is therefore
+compared with the files stored under it, with or without its date. When all
+of them have another message, the ID is ignored and the message is filed
+under its new ID. Without a readable file the old ID holds. A recorded retry
+under an old ID is always tried, and its success puts both IDs in the
+history. A file that already has the message keeps its old ID.
+
 The checkpoint keeps 200 recent hashes per room, their filing dates,
 high-water times and retry exceptions. A completed scan remembers IDs
 suppressed below the mark. The legacy `local/dedupe.json` mirror keeps

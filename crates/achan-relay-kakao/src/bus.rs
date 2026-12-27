@@ -142,8 +142,7 @@ impl Session {
 
         let sent = timestamp(&data.sent_at)?;
         let time = sent.format("%H:%M").to_string();
-        let key = format!("{}|{time}|{}|{}", room.name, data.sender, data.text);
-        let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+        let hash = crate::messages::message_hash(&room.name, &time, &data.sender, &data.text);
         let id = format!("sha256:{hash}");
         let name = format!("{}-{}.json", sent.format("%H%M%S"), &hash[..8]);
         let envelope = json!({

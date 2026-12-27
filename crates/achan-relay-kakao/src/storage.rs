@@ -399,6 +399,60 @@ impl Session {
         Ok(Some(prior))
     }
 
+    /// The `message` of every readable file in the room that has one of these
+    /// IDs, on any day. Anything else in the folders is no evidence.
+    // ponytail: lists every day folder again for each message with a pipe whose
+    // old ID is remembered. Index them once per scan if that gets slow.
+    pub(crate) fn stored_messages(
+        &self,
+        slug: &str,
+        ids: &[String],
+    ) -> Result<Vec<serde_json::Value>> {
+        fn evidence<T>(err: Error) -> Result<Option<T>> {
+            match err {
+                Error::Busy | Error::Storage => Err(err),
+                _ => Ok(None),
+            }
+        }
+        let room = self.bus().join("messages").join(slug).join("day");
+        let Some(room) = self.parent(&room, false)? else {
+            return Ok(Vec::new());
+        };
+        let mut found = Vec::new();
+        for day in entries(&room)? {
+            if day.starts_with('.') {
+                continue;
+            }
+            let Some(dir) = descend(room.try_clone()?, day.as_ref(), false).or_else(evidence)?
+            else {
+                continue;
+            };
+            for name in entries(&dir)? {
+                if !ids
+                    .iter()
+                    .any(|id| name.ends_with(&format!("-{}.json", &id[..8])))
+                {
+                    continue;
+                }
+                let Some(mut file) = fetch(&dir, name.as_ref())
+                    .or_else(evidence)?
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .filter(readable)
+                else {
+                    continue;
+                };
+                let id = file["message"]["id"].as_str();
+                if id
+                    .and_then(|id| id.strip_prefix("sha256:"))
+                    .is_some_and(|id| ids.iter().any(|known| known == id))
+                {
+                    found.push(file["message"].take());
+                }
+            }
+        }
+        Ok(found)
+    }
+
     pub(crate) fn put(
         &self,
         path: &Path,
