@@ -1,10 +1,10 @@
 //! Read-only drop inventory and separately confirmed synthetic cleanup.
 use crate::{
-    Error, RequestError, Result, Workspace,
+    Error, Manifest, RequestError, Result, Workspace,
     import::{create_dir, sync_dir},
     item::{file_hash, publish},
     signature::read_once,
-    workspace::{Channel, check_path, overlaps, relative, single},
+    workspace::{Channel, check_path, item_id_matches, overlaps, relative, single},
 };
 use glob::{MatchOptions, Pattern};
 use serde_json::{Value, json};
@@ -82,9 +82,7 @@ impl Workspace {
                 continue;
             }
             let [done, failed, duplicate, rejected] = &self.terminal;
-            let terminal =
-                &dir != failed && (&dir == done || &dir == duplicate || &dir == rejected);
-            for entry in fs::read_dir(dir)? {
+            for entry in fs::read_dir(&dir)? {
                 let entry = entry?;
                 let kind = entry.file_type()?;
                 if kind.is_symlink() {
@@ -93,22 +91,33 @@ impl Workspace {
                 if !kind.is_dir() {
                     continue;
                 }
-                let manifest = document(&entry.path().join(&self.manifest))?;
-                let data: serde_norway::Value =
-                    serde_norway::from_slice(&manifest).map_err(|_| Error::Manifest)?;
-                for file in data["files"].as_sequence().ok_or(Error::Manifest)? {
+                let item = Manifest::parse(&document(&entry.path().join(&self.manifest))?)?;
+                if !item_id_matches(&entry.path(), item.field("id")) {
+                    return Err(Error::Manifest);
+                }
+                // An interrupted filing can leave a pending item in a terminal
+                // directory. The directory alone cannot authorize cleanup.
+                let terminal = &dir != failed
+                    && dir != self.pending
+                    && match item.field("status") {
+                        "done" => &dir == done,
+                        "duplicate" => &dir == duplicate,
+                        "rejected" => &dir == rejected,
+                        _ => false,
+                    };
+                for file in item.data()["files"].as_sequence().ok_or(Error::Manifest)? {
                     let hash = file["sha256"]
                         .as_str()
                         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                         .ok_or(Error::Manifest)?
                         .to_ascii_lowercase();
-                    index.carried.insert(hash.clone());
-                    if !cleanup {
-                        continue;
-                    }
                     let rel = Path::new(file["path"].as_str().ok_or(Error::Manifest)?);
                     if rel.parent() != Some(Path::new(&self.raw)) || !relative(rel) {
                         return Err(Error::Manifest);
+                    }
+                    index.carried.insert(hash.clone());
+                    if !cleanup {
+                        continue;
                     }
                     let raw = entry.path().join(rel);
                     check_path(&raw)?;
@@ -556,6 +565,59 @@ mod tests {
         assert_eq!(scan(&ws), 0);
     }
 
+    fn mark_done(ws: &Workspace, id: &str) -> PathBuf {
+        let done = ws.terminal[0].join(id);
+        fs::create_dir_all(&ws.terminal[0]).unwrap();
+        fs::rename(ws.pending.join(id), &done).unwrap();
+        let record = done.join(&ws.manifest);
+        let mut data: serde_norway::Value =
+            serde_norway::from_slice(&fs::read(&record).unwrap()).unwrap();
+        data["status"] = "done".into();
+        fs::write(record, serde_norway::to_string(&data).unwrap()).unwrap();
+        done
+    }
+
+    #[test]
+    fn invalid_item_records_never_hide_or_release_a_drop_copy() {
+        let (root, ws, dir) = fixture();
+        let file = dir.join("file.txt");
+        fs::write(&file, "preserve").unwrap();
+        ws.import(request(&file)).unwrap();
+        let id = ws.pending_ids().unwrap().remove(0);
+        let record = mark_done(&ws, &id).join(&ws.manifest);
+        let mut data: serde_norway::Value =
+            serde_norway::from_slice(&fs::read(&record).unwrap()).unwrap();
+        let write = |v: &serde_norway::Value| {
+            fs::write(&record, serde_norway::to_string(v).unwrap()).unwrap()
+        };
+        fs::write(root.path().join(".achan-filing"), "synthetic-v1\n").unwrap();
+        let preview = ws.cleanup(None).unwrap();
+        assert_eq!(preview["count"], 1);
+        let approval = preview["fingerprint"].as_str();
+        for (key, bad) in [("schema", "unknown/v1"), ("provider", ""), ("id", "other")] {
+            let mut broken = data.clone();
+            broken[key] = bad.into();
+            write(&broken);
+            assert!(
+                ws.scan_drops(None).unwrap()["channels"][0]["count"].is_null(),
+                "{key}"
+            );
+            assert_eq!(ws.cleanup(None), Err(Error::Manifest));
+            assert_eq!(ws.cleanup(approval), Err(Error::Manifest));
+            assert_eq!(fs::read_to_string(&file).unwrap(), "preserve");
+        }
+        let mut unsafe_path = data.clone();
+        unsafe_path["files"][0]["path"] = "../file.txt".into();
+        write(&unsafe_path);
+        assert!(ws.scan_drops(None).unwrap()["channels"][0]["count"].is_null());
+        assert_eq!(ws.cleanup(approval), Err(Error::Manifest));
+        data["status"] = "pending".into();
+        write(&data);
+        assert_eq!(ws.cleanup(None).unwrap()["count"], 0);
+        assert!(ws.cleanup(approval).is_err());
+        assert!(file.exists());
+    }
+
     #[test]
     fn normalized_drop_aliases_block_scan_and_cleanup_before_any_move() {
         let (_root, mut ws, dir) = fixture();
@@ -591,8 +653,7 @@ mod tests {
         fs::write(&b, "kept").unwrap();
         ws.import(request(&a)).unwrap();
         let id = ws.pending_ids().unwrap().remove(0);
-        fs::create_dir_all(&ws.terminal[0]).unwrap();
-        fs::rename(ws.pending.join(&id), ws.terminal[0].join(&id)).unwrap();
+        mark_done(&ws, &id);
         fs::write(root.path().join(".achan-filing"), "synthetic-v1\n").unwrap();
         let preview = ws.cleanup(None).unwrap();
         let approval = preview["fingerprint"].as_str();
@@ -632,9 +693,7 @@ mod tests {
         fs::write(&copy, "kept").unwrap();
         ws.import(request(&copy)).unwrap();
         let id = ws.pending_ids().unwrap().remove(0);
-        let done = ws.terminal[0].join(&id);
-        fs::create_dir_all(&ws.terminal[0]).unwrap();
-        fs::rename(ws.pending.join(&id), &done).unwrap();
+        let done = mark_done(&ws, &id);
         let original = done.join("raw/fixture.txt");
         let preview = ws.cleanup(None).unwrap();
         let approval = preview["fingerprint"].as_str();

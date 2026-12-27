@@ -154,6 +154,12 @@ fn names_item(name: &str, id: &str, same_dir: impl FnOnce() -> bool) -> bool {
     name == id || (name.nfc().eq(id.nfc()) && same_dir())
 }
 
+pub(crate) fn item_id_matches(dir: &Path, id: &str) -> bool {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| names_item(name, id, || same_dir(dir, &dir.with_file_name(id))))
+}
+
 // Normalized names that more than one directory carries.
 fn collisions<'a>(names: impl Iterator<Item = &'a str>) -> HashSet<String> {
     let mut seen = HashSet::new();
@@ -602,11 +608,7 @@ impl Workspace {
                 else {
                     return Ok(Err(PendingHold::InvalidManifest));
                 };
-                let id = item.field("id");
-                let named = name.is_some_and(|name| {
-                    names_item(name, id, || same_dir(&entry.path(), &self.pending.join(id)))
-                });
-                Ok(if named {
+                Ok(if item_id_matches(&entry.path(), item.field("id")) {
                     Ok(item)
                 } else {
                     Err(PendingHold::IdMismatch)
