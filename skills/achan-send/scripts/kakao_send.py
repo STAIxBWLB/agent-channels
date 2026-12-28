@@ -2,8 +2,8 @@
 """kakao_send.py — enqueue a KakaoTalk send request onto the relay bus.
 
 Writes a kakao-send/v1 request file into <relay_root>/outbox/pending/ so the
-dedicated-Mac relay (maru-kakao-relay) sends it via kmsg. This script never
-touches kmsg or KakaoTalk; it only writes one file (plus an optional
+dedicated-Mac relay (agent-kakao-relay) sends it. This script never
+touches KakaoTalk; it only writes one file (plus an optional
 attachment copy) into the synced folder.
 
 Usage:
