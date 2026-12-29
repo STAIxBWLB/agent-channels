@@ -6,8 +6,8 @@ dedicated-Mac relay (agent-kakao-relay) sends it. This script never
 touches KakaoTalk; it only writes one file (plus an optional
 attachment copy) into the synced folder.
 
-The relay sends text only. It fails any request made with --attachment and
-does not send that request's text either.
+The relay sends text only. It fails any request that carries an attachment
+and does not send that request's text either.
 
 Usage:
   kakao_send.py --work <workRoot> --chat "<room name>" --text "message" \
