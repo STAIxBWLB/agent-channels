@@ -125,6 +125,8 @@ impl Session {
         clock: &mut impl crate::Clock,
     ) -> Result<()> {
         self.verify_binding()?;
+        self.recorded()?;
+        self.opened()?.replays()?;
         let room = &data.room;
         if room.name != target.title || room.chat_id != target.id {
             return Err(Error::Driver);

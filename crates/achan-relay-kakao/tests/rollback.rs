@@ -978,6 +978,63 @@ fn rollback_accepts_a_live_root_and_never_replays_into_it() {
 }
 
 #[test]
+fn a_live_root_paused_before_its_first_read_reports_never() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["bus", "local"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    fs::write(root.join(".achan-relay"), b"achan-relay-live/v1\n").unwrap();
+    let mut settings: Value = serde_json::from_slice(RUNTIME).unwrap();
+    settings["schema"] = json!("achan-relay-runtime/v2");
+    settings.as_object_mut().unwrap().remove("ticks").unwrap();
+    settings["live"] = json!({});
+    set(&root.join("local/runtime.json"), &settings);
+    fs::write(root.join(".achan-kakao"), b"achan-kakao/v1\n").unwrap();
+    fs::write(
+        root.join("workspace.config.yaml"),
+        include_bytes!("../../../tests/fixtures/io/kakao/workspace.config.yaml"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("kakao.json"),
+        include_bytes!("../../../tests/fixtures/io/kakao/kakao.json"),
+    )
+    .unwrap();
+
+    let (session, ()) = Session::acquire_after(&root, |_| Ok(())).unwrap();
+    let (config, mut state) = loaded(&root);
+    state.set_pause(&config, &session, true, false).unwrap();
+    drop(session);
+    // The checkpoint keeps its own form, and loads again.
+    assert_eq!(loaded(&root).1.health.heartbeat_at, "");
+
+    let path = root.join("bus/status/relay.json");
+    let written = get(&path);
+    let heartbeat = |status: &Value| {
+        set(&path, status);
+        let health = achan_core::io::kakao::health(&root).unwrap();
+        assert_eq!(health.heartbeat_age_seconds, None);
+        health.heartbeat
+    };
+    assert_eq!(written["state"], "paused");
+    assert_eq!(written.get("heartbeat_at"), Some(&Value::Null));
+    assert_eq!(heartbeat(&written), "never");
+
+    // Nothing else without a time passes for a relay that is known to wait.
+    let with = |key: &str, value: Value| {
+        let mut status = written.clone();
+        status[key] = value;
+        status
+    };
+    assert_eq!(heartbeat(&with("state", json!("running"))), "invalid");
+    assert_eq!(heartbeat(&with("heartbeat_at", json!(""))), "invalid");
+    let mut missing = written.clone();
+    missing.as_object_mut().unwrap().remove("heartbeat_at");
+    assert_eq!(heartbeat(&missing), "invalid");
+}
+
+#[test]
 fn a_session_refuses_a_marker_that_changed_after_the_check() {
     let r = Rehearsal::new();
     fs::remove_file(r.path("relay/local/incumbent.running")).unwrap();

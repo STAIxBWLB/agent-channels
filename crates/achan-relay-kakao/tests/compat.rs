@@ -348,6 +348,36 @@ fn expiry_after_the_pin_blocks_staging_and_competing_records_are_never_replaced(
 }
 
 #[test]
+fn a_snapshot_is_refused_beside_live_settings_whatever_the_marker_says() {
+    let recorded = json_bytes(include_bytes!("../../../tests/fixtures/relay/runtime.json"));
+    let mut live = recorded.clone();
+    live["schema"] = json!("achan-relay-runtime/v2");
+    live.as_object_mut().unwrap().remove("ticks").unwrap();
+    live["live"] = json!({});
+    let fixture = &b"achan-relay-fixture/v1\n"[..];
+    let marked = &b"achan-relay-live/v1\n"[..];
+    for (marker, settings, expected) in [
+        (fixture, live.to_string(), Err(Error::Marker)),
+        (marked, live.to_string(), Err(Error::LiveRoot)),
+        (marked, recorded.to_string(), Err(Error::LiveRoot)),
+        // Settings that cannot be read may name a live root too.
+        (fixture, "{}".into(), Err(Error::Recording)),
+        (fixture, recorded.to_string(), Ok(())),
+    ] {
+        let (_tmp, root, session) = setup();
+        drop(session);
+        fs::remove_file(root.join("local/binding.json")).unwrap();
+        fs::write(root.join(".achan-relay"), marker).unwrap();
+        fs::write(root.join("local/runtime.json"), settings).unwrap();
+        let (mut session, ()) = Session::acquire_after(&root, |_| Ok(())).unwrap();
+        assert_eq!(publish(&mut session), expected);
+        let written = fs::read_dir(root.join("bus")).unwrap().next().is_some();
+        assert_eq!(written, expected.is_ok());
+        assert_eq!(root.join("local/dedupe.json").exists(), expected.is_ok());
+    }
+}
+
+#[test]
 fn publication_refuses_a_replaced_parent_and_cleans_up_in_the_original() {
     for relative in ["bus", "bus/status", "local"] {
         let (_tmp, root, session) = setup();

@@ -37,6 +37,12 @@ fn heartbeat(bus: &KakaoBus, health: &mut Health) -> Result<()> {
     health.heartbeat_age_seconds = age("heartbeat_at");
     health.collection_age_seconds = age("last_cycle_finished");
     health.heartbeat = match health.heartbeat_age_seconds {
+        // Paused before its first read. Only an explicit null says so.
+        None if status["state"] == "paused"
+            && status.get("heartbeat_at").is_some_and(Value::is_null) =>
+        {
+            "never"
+        }
         None => "invalid",
         // Three independent one-minute heartbeats, even on a daily schedule.
         Some(age) if age > 180 => "stale",

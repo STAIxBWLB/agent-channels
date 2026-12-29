@@ -595,7 +595,9 @@ impl Progress {
             .iter()
             .map(|(slug, count)| json!({"slug":slug, "count":count}))
             .collect();
-        let status = json!({"state":h.state,"heartbeat_at":h.heartbeat_at,
+        // A live root that was paused before its first read has no time yet.
+        let heartbeat = Some(&h.heartbeat_at).filter(|at| !at.is_empty());
+        let status = json!({"state":h.state,"heartbeat_at":heartbeat,
             "last_cycle_finished":h.last_cycle_finished, "schedule_due":h.schedule_due,
             "kakao":{"ready":h.ready},"send_enabled":false,
             "rooms_failing":failing,
@@ -669,15 +671,27 @@ impl Relay<'_> {
         }
 
         // The recording still supplies the target and clock checks above.
-        // Never derive publications, gaps or dedupe state from it again.
-        let intent = state.pending.as_ref().ok_or(Error::Checkpoint)?;
+        state.publish(self.config, session, &mut guard)
+    }
+}
+
+impl Progress {
+    /// Put the pinned intent on the bus. Never derive publications, gaps or
+    /// dedupe state from a source again.
+    fn publish(
+        &mut self,
+        config: &Runtime,
+        session: &Session,
+        guard: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Health> {
+        let intent = self.pending.as_ref().ok_or(Error::Checkpoint)?;
         let mut next = (*intent.next).clone();
-        let rooms = json!({"updated_at":time(at)?,"rooms":self.config.rooms});
+        let rooms = json!({"updated_at":time(intent.at_ms)?,"rooms":config.rooms});
         session.put(
             &session.bus().join("rooms/rooms.json"),
             &encode(&rooms)?,
             false,
-            &mut guard,
+            guard,
         )?;
         for item in &intent.messages {
             let path = session.bus().join(&item.destination);
@@ -702,44 +716,42 @@ impl Relay<'_> {
                 // The checkpoint holds the observation, not the first capture.
                 return Err(Error::MissingCapture);
             } else {
-                session.put(&path, &encode(&item.envelope)?, true, &mut guard)?;
+                session.put(&path, &encode(&item.envelope)?, true, guard)?;
             }
         }
-        for room in self.config.managed_rooms() {
+        for room in config.managed_rooms() {
             if let Some(files) = intent.files.get(&room.slug) {
                 files::capture(
                     session,
                     &room.slug,
                     &room.name,
-                    at,
-                    &self.config.file_limits.clone().unwrap_or_default(),
+                    intent.at_ms,
+                    &config.file_limits.clone().unwrap_or_default(),
                     files,
-                    &mut guard,
+                    guard,
                 )?;
             }
         }
         if next.file_ledger {
             next.health.pending_files = files::pending(session)?;
         }
-        next.revision = state.revision;
+        next.revision = self.revision;
         session.put(
             &session.local().join("dedupe.json"),
             &encode(&next.dedupe)?,
             false,
-            &mut guard,
+            guard,
         )?;
         // Pause and heartbeat controls may have advanced during recovery.
-        next.claims.paused = state.claims.paused;
-        next.paused_by_gate = state.paused_by_gate;
-        next.last_tick_ms = next.last_tick_ms.max(state.last_tick_ms);
-        next.heartbeat(schedule, next.last_tick_ms)?;
-        next.finish(session, &mut guard)?;
-        *state = next;
-        Ok(state.health.clone())
+        next.claims.paused = self.claims.paused;
+        next.paused_by_gate = self.paused_by_gate;
+        next.last_tick_ms = next.last_tick_ms.max(self.last_tick_ms);
+        next.heartbeat(&config.schedule, next.last_tick_ms)?;
+        next.finish(session, guard)?;
+        *self = next;
+        Ok(self.health.clone())
     }
-}
 
-impl Progress {
     fn plan(
         &mut self,
         config: &Runtime,
@@ -888,6 +900,16 @@ fn look(root: &Path, action: RelayAction) -> Result<Health> {
 }
 
 impl Opened {
+    /// A session for recorded input also refuses settings of the live form.
+    /// A root without settings holds a single snapshot.
+    pub(crate) fn replays(&self) -> Result<()> {
+        let settings = fetch(&self.local, "runtime.json".as_ref())?;
+        if settings.is_some() && Runtime::parse(settings)?.is_live() {
+            return Err(Error::Marker);
+        }
+        Ok(())
+    }
+
     fn load(&self) -> Result<(Runtime, Progress)> {
         let file = |name: &str| fetch(&self.local, name.as_ref());
         let mut config = Runtime::parse(file("runtime.json")?)?;

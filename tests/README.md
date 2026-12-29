@@ -1431,7 +1431,8 @@ Both `io describe kakao` and `doctor --provider kakao` report
 `authorized` and `runnable` remain false.
 The doctor's `relay` field reports heartbeat age, collection age, schedule,
 pause, driver readiness, failed rooms, truncation and registry counts separately.
-A heartbeat older than three one-minute intervals is stale. If only the
+A heartbeat older than three one-minute intervals is stale. A relay that was
+paused before its first read has none, and is reported as `never`. If only the
 relay read fails, the doctor keeps the provider details. Kakao refusals put
 the machine code in `error` and guidance in `advice`.
 
