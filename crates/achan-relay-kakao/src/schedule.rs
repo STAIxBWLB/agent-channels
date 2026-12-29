@@ -53,10 +53,6 @@ pub(crate) struct Claims {
     last_ms: u64,
     daily_ms: Option<u64>,
     interval_ms: Option<u64>,
-    /// When the daily run that was blocked last began. It is still to be made
-    /// up for, even on a later day.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    owed_ms: Option<u64>,
     blocks: usize,
 }
 
@@ -68,7 +64,6 @@ impl Claims {
         if now_ms < self.last_ms
             || self.daily_ms.is_some_and(|t| t > self.last_ms)
             || self.interval_ms.is_some_and(|t| t > self.last_ms)
-            || self.owed_ms.is_some_and(|t| t > self.last_ms)
         {
             return Err(Error::Clock);
         }
@@ -77,19 +72,11 @@ impl Claims {
 
     /// Heartbeat reports the scheduled slot even during a pause or backoff.
     pub fn scheduled(&self, schedule: &Schedule, now_ms: u64) -> Result<bool> {
-        Ok(self.slot(schedule, now_ms)?.is_some())
-    }
-
-    /// The time that a run at `now_ms` counts for, if one is due. The run of
-    /// today also makes up for one that is owed from an earlier day.
-    pub fn slot(&self, schedule: &Schedule, now_ms: u64) -> Result<Option<u64>> {
         let now = self.check(now_ms)?;
         match schedule {
             Schedule::Daily { at } => {
                 let previous = self.daily_ms.map(kst).transpose()?;
-                let today =
-                    now.time() >= time(at)? && previous.is_none_or(|t| t.date() != now.date());
-                Ok(if today { Some(now_ms) } else { self.owed_ms })
+                Ok(now.time() >= time(at)? && previous.is_none_or(|t| t.date() != now.date()))
             }
             Schedule::Interval { seconds } => {
                 let span = interval(*seconds)?;
@@ -97,7 +84,7 @@ impl Claims {
                 if ready {
                     kst(now_ms.checked_add(span).ok_or(Error::Clock)?)?;
                 }
-                Ok(ready.then_some(now_ms))
+                Ok(ready)
             }
         }
     }
@@ -115,10 +102,8 @@ impl Claims {
         Ok(self.scheduled(schedule, now_ms)? && !self.paused && self.available(now_ms))
     }
 
-    /// The run that began at `start_ms` failed, and stays due.
-    pub fn blocked(&mut self, schedule: &Schedule, start_ms: u64, now_ms: u64) -> Result<()> {
+    pub fn blocked(&mut self, now_ms: u64) -> Result<()> {
         self.check(now_ms)?;
-        let slot = self.slot(schedule, start_ms)?;
         if !self.available(now_ms) {
             return Err(Error::Invalid);
         }
@@ -126,9 +111,6 @@ impl Claims {
         kst(now_ms
             .checked_add(RETRY_MINUTES[blocks] * MINUTE)
             .ok_or(Error::Clock)?)?;
-        if matches!(schedule, Schedule::Daily { .. }) {
-            self.owed_ms = slot;
-        }
         self.last_ms = now_ms;
         self.blocks = blocks;
         Ok(())
@@ -144,10 +126,9 @@ impl Claims {
             return Ok(());
         }
         match schedule {
-            Schedule::Daily { .. } => self.daily_ms = self.slot(schedule, now_ms)?,
+            Schedule::Daily { .. } => self.daily_ms = Some(now_ms),
             Schedule::Interval { .. } => self.interval_ms = Some(now_ms),
         }
-        self.owed_ms = None;
         self.last_ms = now_ms;
         self.blocks = 0;
         Ok(())
@@ -188,7 +169,7 @@ mod tests {
         let mut now = 0;
         for wait in [1, 2, 4, 8, 15, 15] {
             assert!(c.due(&s, now, false).unwrap());
-            c.blocked(&s, now, now).unwrap();
+            c.blocked(now).unwrap();
             c = restart(&c);
             assert!(c.scheduled(&s, now).unwrap());
             now += wait * MINUTE;
@@ -207,39 +188,8 @@ mod tests {
         c.claim(&s, now, false).unwrap();
         assert!(!c.scheduled(&s, now).unwrap());
         let tomorrow = now + 24 * 60 * MINUTE;
-        c.blocked(&s, tomorrow, tomorrow).unwrap();
+        c.blocked(tomorrow).unwrap();
         assert!(c.due(&s, tomorrow + MINUTE, false).unwrap());
-    }
-
-    #[test]
-    fn blocked_daily_run_is_made_up_for_after_midnight() {
-        let s = Schedule::Daily { at: "23:59".into() };
-        let day = 24 * 60 * MINUTE;
-        let midnight = 15 * 60 * MINUTE;
-        let start = midnight - 2000;
-        // The cycle ended before midnight or after it.
-        for end in [midnight - 1000, midnight + 1000] {
-            let mut c = Claims::default();
-            c.blocked(&s, start, end).unwrap();
-            let mut c = restart(&c);
-            assert!(!c.due(&s, end + MINUTE - 1, false).unwrap());
-            assert!(c.scheduled(&s, end + MINUTE).unwrap());
-            // A second failure does not turn it into a run of the new day.
-            c.blocked(&s, end + MINUTE, end + MINUTE).unwrap();
-            assert!(c.due(&s, end + 3 * MINUTE, false).unwrap());
-            // Neither does a manual run.
-            c.claim(&s, end + 3 * MINUTE, true).unwrap();
-            let mut late = c.clone();
-            c.claim(&s, end + 3 * MINUTE, false).unwrap();
-            assert_eq!((c.daily_ms, c.owed_ms), (Some(start), None));
-            assert!(!c.due(&s, end + 4 * MINUTE, false).unwrap());
-            assert!(!c.due(&s, midnight + day - MINUTE - 1, false).unwrap());
-            assert!(c.due(&s, midnight + day - MINUTE, false).unwrap());
-            // One run makes up for both once the next one is due as well.
-            late.claim(&s, midnight + day - MINUTE, false).unwrap();
-            assert_eq!(late.daily_ms, Some(midnight + day - MINUTE));
-            assert!(!late.due(&s, midnight + day + MINUTE, false).unwrap());
-        }
     }
 
     #[test]
@@ -259,7 +209,7 @@ mod tests {
         c.claim(&s, 2, true).unwrap();
         assert!(!restart(&c).due(&s, 30_000, false).unwrap());
         assert!(c.due(&s, 30_001, false).unwrap());
-        assert_eq!(c.blocked(&s, 30_001, u64::MAX), Err(Error::Clock));
+        assert_eq!(c.blocked(u64::MAX), Err(Error::Clock));
         assert_eq!(c.due(&s, u64::MAX, false), Err(Error::Clock));
     }
 

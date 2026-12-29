@@ -520,7 +520,7 @@ impl Intent {
         claims.paused = false;
         let claimed = self.manual
             || if next.blocked.is_some() {
-                claims.blocked(&config.schedule, start, self.at_ms).is_ok()
+                claims.blocked(self.at_ms).is_ok()
             } else {
                 // The slot is the one in which the cycle began.
                 claims.claim(&config.schedule, start, false).is_ok()
@@ -551,16 +551,13 @@ impl Intent {
             failure_cycles: outer.failure_cycles.clone(),
             ..Progress::default()
         };
-        let Ok(slot) = outer.slot(&config.schedule, start, self.manual) else {
-            return false;
-        };
         start <= self.at_ms
             && claimed
             && claims == next.claims
             && resumed
             && !left.iter().any(|room| opened(&room.slug))
             && counts
-                .update_failures(config, slot, opened, &failed)
+                .update_failures(config, start, opened, &failed)
                 .is_ok()
             && counts.failures == next.failures
             && counts.failure_cycles == next.failure_cycles
@@ -841,9 +838,8 @@ impl Relay<'_> {
             Ok(s) => s,
             Err((reason, failed)) => {
                 let mut blocked = state.clone();
-                let slot = state.slot(schedule, at, manual)?;
-                blocked.block(schedule, at, at, manual, reason)?;
-                blocked.update_failures(self.config, slot, tick.observed(manual), &failed)?;
+                blocked.block(at, manual, reason)?;
+                blocked.update_failures(self.config, at, tick.observed(manual), &failed)?;
                 blocked.heartbeat(schedule, blocked.last_tick_ms)?;
                 blocked.finish(session, &mut || Ok(()))?;
                 *state = blocked;
@@ -879,26 +875,12 @@ impl Progress {
         Ok(self.health.clone())
     }
 
-    /// The time that the failures of a cycle count for. A daily run that is made
-    /// up for on the next day still counts for its own.
-    fn slot(&self, schedule: &Schedule, start: u64, manual: bool) -> Result<u64> {
-        let slot = self.claims.slot(schedule, start)?;
-        Ok(slot.filter(|_| !manual).unwrap_or(start))
-    }
-
     /// The environment failed. The slot stays due and is tried again later.
-    fn block(
-        &mut self,
-        schedule: &Schedule,
-        start: u64,
-        at: u64,
-        manual: bool,
-        reason: Error,
-    ) -> Result<()> {
+    fn block(&mut self, at: u64, manual: bool, reason: Error) -> Result<()> {
         // A recovery recheck can update health, never the pinned intent,
         // retry deadline or a later paused heartbeat.
         if !manual && self.pending.is_none() {
-            self.claims.blocked(schedule, start, at)?;
+            self.claims.blocked(at)?;
         }
         self.last_tick_ms = self.last_tick_ms.max(at);
         self.blocked = Some(reason);
@@ -1136,8 +1118,7 @@ impl Progress {
         next.claims.claim(&config.schedule, at, manual)?;
         next.health.ready = true;
         next.blocked = None;
-        let slot = self.slot(&config.schedule, at, manual)?;
-        next.update_failures(config, slot, tick.observed(manual), &[])?;
+        next.update_failures(config, at, tick.observed(manual), &[])?;
         next.seal(&config.schedule, at, &gaps)?;
         let intent = Intent {
             at_ms: at,
