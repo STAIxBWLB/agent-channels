@@ -356,11 +356,11 @@ fn live_room_failure_publishes_the_other_rooms() {
             }),
             1,
         ),
-        // Drawn, but refused. Another read would show the same.
+        // The whole view is there, but the converter refuses it.
         (
             "many",
             Box::new(|w| w.dump(1, START, &[("SYNTHETIC_BODY", "11:40"); 101], |_| {})),
-            0,
+            1,
         ),
         (
             "two files",
@@ -371,7 +371,7 @@ fn live_room_failure_publishes_the_other_rooms() {
                     d["rows"][0]["items"] = json!([name, name])
                 });
             }),
-            0,
+            1,
         ),
         (
             "long name",
@@ -380,7 +380,7 @@ fn live_room_failure_publishes_the_other_rooms() {
                     d["rows"][0]["items"][0]["value"] = json!("n".repeat(257))
                 });
             }),
-            0,
+            1,
         ),
         (
             "no clock",
@@ -389,7 +389,7 @@ fn live_room_failure_publishes_the_other_rooms() {
                     d["rows"][0]["items"].as_array_mut().unwrap().truncate(2)
                 });
             }),
-            0,
+            1,
         ),
         // From the future.
         (
@@ -459,6 +459,8 @@ fn live_room_is_read_once_more_while_it_is_drawn() {
         r#"s/\\"frame\\":{[^{}]*180[^{}]*}/\\"frame\\":null/"#,
         // Only the sender and the clock are there.
         r#"s/{[^{}]*{[^{}]*}[^{}]*AXTextArea[^{}]*},//"#,
+        // The clock is not there yet.
+        r#"s/,{[^{}]*{[^{}]*}[^{}]*help[^{}]*}//"#,
     ] {
         let world = World::new();
         world.dump(1, START, &[("SYNTHETIC_BODY", "11:40")], |d| {
@@ -474,6 +476,42 @@ fn live_room_is_read_once_more_while_it_is_drawn() {
         assert_eq!(world.opened(), ["A", "B", "B", "C"]);
         let closed = |call: &&String| call.starts_with("close|");
         assert_eq!(world.fake.calls().iter().filter(closed).count(), 4);
+    }
+}
+
+#[test]
+fn live_file_is_read_once_more_while_its_row_is_drawn() {
+    // Any item of the row can be the last one.
+    for missing in 0..4 {
+        let world = World::new();
+        let row = |d: &mut Value| {
+            let items = d["rows"][0]["items"].as_array_mut().unwrap();
+            items[0]["file_field"] = json!("sender");
+            items[1]["role"] = json!("AXStaticText");
+            items[1]["file_field"] = json!("filename");
+            items.push(json!({"role":"AXButton", "title":"Save",
+                "frame":{"x":5, "y":46, "w":40, "h":12}}));
+        };
+        let rows = [("synthetic.pdf", "11:40")];
+        world.dump(1, START, &rows, |d| {
+            row(d);
+            d["rows"][0]["items"]
+                .as_array_mut()
+                .unwrap()
+                .remove(missing);
+        });
+        let dump = |name: &str| world.fake.root.join(format!("{name}.{}", ROOMS[1].0));
+        fs::rename(dump("dump"), dump("early")).unwrap();
+        world.dump(1, START, &rows, row);
+        let script = once(
+            r#"dump=$(sed "s/70007/$window/;s/70001/$n/" "$dir/early.$room")
+            result="{\"window_id\":$window,\"scan_id\":$n,\"dump\":$dump}""#,
+        );
+        world.script("read", 1, &script);
+        assert_eq!(world.cycle().unwrap().messages, 3, "{missing}");
+        assert_eq!(world.opened(), ["A", "B", "B", "C"], "{missing}");
+        let read = &world.messages()[1];
+        assert_eq!((&*read.0, &*read.1), ("beta", "synthetic.pdf"), "{missing}");
     }
 }
 
@@ -872,8 +910,14 @@ fn live_process_killed_at_any_helper_call_is_made_up_for() {
 
 #[test]
 fn live_cycle_cut_off_at_any_file_step_is_published_once() {
-    let whole = World::new();
-    whole.cycle().unwrap();
+    let later = START + MINUTE / 2;
+    let [whole, late] = [START, later].map(|at| {
+        let world = World::new();
+        world.now.set(at);
+        world.dumps(at, &[("SYNTHETIC_BODY", "11:40")]);
+        world.cycle().unwrap();
+        world
+    });
     let mut seen = BTreeSet::new();
     for last in 1.. {
         let world = World::new();
@@ -896,18 +940,23 @@ fn live_cycle_cut_off_at_any_file_step_is_published_once() {
             break;
         }
         let pinned = world.state()["pending"] != Value::Null;
-        seen.insert((pinned, world.messages().len()));
+        let sent = world.messages().len();
+        seen.insert((pinned, sent));
         world.forget_calls();
-        // The rooms say something else now, and it is later. A pinned cycle
-        // does not look at either.
-        if pinned {
-            world.now.set(START + MINUTE / 2);
-            world.dumps(START, &[]);
+        // It is later now, unless only the end was cut off. A cycle without a
+        // pin reads the rooms again. A pinned one does not see that they say
+        // something else.
+        let again = !pinned && sent == 0;
+        if pinned || again {
+            world.now.set(later);
+            let rows = [("SYNTHETIC_BODY", "11:40")];
+            world.dumps(later, if again { &rows } else { &[] });
         }
         let health = world.cycle().unwrap();
         assert_eq!((health.cycles, health.messages), (1, 3), "read {last}");
         assert!(!pinned || world.fake.calls().is_empty(), "read {last}");
-        assert!(bus(&world) == bus(&whole), "read {last}");
+        let expected = if again { &late } else { &whole };
+        assert!(bus(&world) == bus(expected), "read {last}");
     }
     let expected = [(false, 0), (true, 0), (true, 1), (true, 2), (true, 3)];
     assert!(expected.iter().all(|step| seen.contains(step)), "{seen:?}");
@@ -1180,12 +1229,38 @@ fn live_intent_that_contradicts_itself_is_refused() {
     });
     refused(
         &world,
-        &[("a later start and claim", |p| {
-            let at = json!(START + 12_000);
-            assert_eq!(p["at_ms"], at);
-            p["start_ms"] = at.clone();
-            p["next"]["claims"]["interval_ms"] = at.clone();
-            p["next"]["claims"]["last_ms"] = at;
+        &[
+            ("a later start and claim", |p| {
+                let at = json!(START + 12_000);
+                assert_eq!(p["at_ms"], at);
+                p["start_ms"] = at.clone();
+                p["next"]["claims"]["interval_ms"] = at.clone();
+                p["next"]["claims"]["last_ms"] = at;
+            }),
+            // The second view was too old once the first one had been taken.
+            ("views out of order", |p| {
+                let at = START + 11_001;
+                p["rooms"]["alpha"] = json!({"read":at});
+                p["messages"][0]["envelope"]["message"]["captured_at"] =
+                    json!(crate::cycle::time(at).unwrap());
+            }),
+        ],
+    );
+
+    // The next try of a blocked run waits for its time.
+    let world = World::new();
+    world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
+    world.script("open", 1, &tagged("[UNKNOWN]"));
+    assert_eq!(world.cycle().err(), Some(Error::Helper));
+    world.now.set(START + MINUTE);
+    world.dumps(
+        START + MINUTE,
+        &[("SYNTHETIC_BODY", "11:40"), ("SECOND", "11:41")],
+    );
+    refused(
+        &world,
+        &[("started before its time", |p| {
+            p["start_ms"] = json!(START + MINUTE - 1)
         })],
     );
 

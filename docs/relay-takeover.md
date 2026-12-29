@@ -473,13 +473,14 @@ leaves the others. Any other failure opens no further room.
 
 One live cycle joins these calls to the converter and the bus. No command uses
 it yet. Each room is converted as soon as it is read, and carries the time of
-its own dump. A room whose view is too old or still being drawn is read once
-more after two seconds, and so is one with an item that has no place on the
-screen. Any other refused view fails the room at once. When the
-app loses focus, all checks run again once in a cycle, unless a window may still
-be open. When the new messages no longer fit into the saved state, the cycle ends
-as `batch_full`: the rooms read so far are published, and the next cycle starts
-at the room that did not fit and goes around to the ones before it. The limit
+its own dump. A room whose view is too old, cannot be converted, or has an item
+without a place on the screen is read once more after two seconds, because any
+part of a row can be drawn last. A dump of another room, window or read fails the
+room at once. When the app loses focus while a room is in use, all checks run
+again once in a cycle, unless a window may still be open. When the new messages
+no longer fit into the saved state, the cycle ends as `batch_full`: the rooms
+read so far are published, and the next cycle starts at the room that did not
+fit and goes around to the ones before it. The limit
 holds for one cycle. The portable reader has its own: it refuses a bus whose
 messages within its `window_days` exceed 8 MiB in all rooms together, however
 many cycles wrote them. Check that before a cutover. What was

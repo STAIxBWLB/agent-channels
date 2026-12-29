@@ -428,10 +428,7 @@ impl Intent {
             let agrees = match outcome(&room.slug) {
                 Some(Outcome::Read(at)) => {
                     read += 1;
-                    let fresh = self
-                        .start_ms
-                        .is_none_or(|start| at.saturating_add(MAX_AGE_MS) >= start);
-                    at <= self.at_ms && fresh && gap && !failing
+                    at <= self.at_ms && gap && !failing
                 }
                 Some(Outcome::Failed) => {
                     failed += 1;
@@ -518,11 +515,12 @@ impl Intent {
         let mut claims = outer.claims.clone();
         // A pause that came later does not undo the claim.
         claims.paused = false;
+        // The slot is the one in which the cycle began.
         let claimed = self.manual
             || if next.blocked.is_some() {
-                claims.blocked(self.at_ms).is_ok()
+                claims.due(&config.schedule, start, false) == Ok(true)
+                    && claims.blocked(self.at_ms).is_ok()
             } else {
-                // The slot is the one in which the cycle began.
                 claims.claim(&config.schedule, start, false).is_ok()
             };
         claims.paused = next.claims.paused;
@@ -531,6 +529,16 @@ impl Intent {
         let opened = |slug: &str| self.rooms.get(slug) != Some(&Outcome::NotOpened);
         let tried = order.iter().take_while(|room| opened(&room.slug)).count();
         let (tried, left) = order.split_at(tried);
+        // Each view was still fresh after the start and the views before it.
+        let mut latest = start;
+        let fresh = tried.iter().all(|room| match self.rooms.get(&room.slug) {
+            Some(Outcome::Read(at)) => {
+                let fresh = at.saturating_add(MAX_AGE_MS) >= latest;
+                latest = latest.max(*at);
+                fresh
+            }
+            _ => true,
+        });
         let last = tried
             .last()
             .map(|room| &room.slug)
@@ -554,6 +562,7 @@ impl Intent {
         start <= self.at_ms
             && claimed
             && claims == next.claims
+            && fresh
             && resumed
             && !left.iter().any(|room| opened(&room.slug))
             && counts

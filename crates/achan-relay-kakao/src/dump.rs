@@ -289,8 +289,7 @@ impl Line {
 }
 
 impl Dump {
-    /// Whether the whole table was on screen. A later read can differ only if
-    /// it was not. What the converter refuses in a drawn table stays refused.
+    /// Whether the whole table was on screen.
     fn drawn(&self) -> bool {
         let line = |(i, Object(line)): (usize, &Object<Line>)| {
             line.frame.is_some_and(|Object(f)| f.valid())
@@ -405,22 +404,13 @@ pub fn scan(
     Ok(convert(target, slug, bytes, state, filed_days, stored)?.1)
 }
 
-/// Whether a dump was only partly drawn, so another read can help.
-pub(crate) fn unfinished(bytes: &[u8]) -> bool {
-    // The place of an item can be what tells its side, so a view with an item
-    // that has none may only have been too early.
-    let placed = |dump: &Dump| {
-        dump.rows.iter().all(|Object(line)| {
-            let items = &line.items;
-            // Labels alone say nothing, so the body may still be to come.
-            items.iter().all(|Object(item)| item.frame.is_some())
-                && (items.is_empty()
-                    || items.iter().any(|Object(item)| {
-                        item.role != "AXStaticText" || item.file_field.is_some()
-                    }))
-        })
-    };
-    serde_json::from_slice::<Dump>(bytes).is_ok_and(|dump| !dump.drawn() || !placed(&dump))
+/// Whether an item has no place on the screen. The place can be what tells
+/// whose a row is, so a view that converts without it may be too early.
+pub(crate) fn unplaced(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Dump>(bytes).is_ok_and(|dump| {
+        let mut items = dump.rows.iter().flat_map(|Object(line)| &line.items);
+        items.any(|Object(item)| item.frame.is_none())
+    })
 }
 
 /// Convert a bounded read of a target that the caller already checked. The

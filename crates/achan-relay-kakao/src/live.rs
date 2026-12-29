@@ -284,15 +284,16 @@ where
         if let Err(reason) = window.close() {
             return Ok(Err((reason, false)));
         }
-        let partial = dump::unfinished(&reading.dump);
         match converted {
             // Without the place of each item, a row can name another sender.
-            Ok(_) if partial => Ok(Err((Error::StaleDump, true))),
+            Ok(_) if dump::unplaced(&reading.dump) => Ok(Err((Error::StaleDump, true))),
             Ok((at, scan)) => Ok(Ok(Read { at, dedupe, scan })),
             // The relay could not read its own bus.
             Err(error @ (Error::Busy | Error::Storage)) => Err(error),
             Err(reason) => {
-                let again = reason == Error::Expired || reason == Error::StaleDump && partial;
+                // Any part of a row can be drawn last, so no refused view is
+                // known to be final.
+                let again = matches!(reason, Error::Expired | Error::StaleDump);
                 Ok(Err((reason, again)))
             }
         }
