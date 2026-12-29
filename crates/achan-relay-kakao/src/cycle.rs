@@ -392,7 +392,8 @@ struct Intent {
 impl Intent {
     // A checksum detects damage, not authority. Reconstruct every allowed
     // relative destination from the pinned identity and the bound registry.
-    fn validate(&self, config: &Runtime, key: &str) -> Result<()> {
+    // `outer` is the state that holds this intent.
+    fn validate(&self, config: &Runtime, outer: &Progress) -> Result<()> {
         let finished = time(self.at_ms)?;
         let managed = config.managed_rooms();
         let live = config.is_live();
@@ -422,13 +423,14 @@ impl Intent {
                 Some(Outcome::NotOpened) => !gap && self.next.blocked.is_some(),
                 None => false,
             };
-            if !agrees {
+            // Nothing is learned about a room that was not read.
+            if !agrees || (!gap && !self.next.remembers(outer, &room.name)) {
                 return Err(Error::Checkpoint);
             }
         }
         if self.next.pending.is_some()
             || self.next.paused_by_gate
-            || self.next.config != key
+            || self.next.config != outer.config
             || self.next.health.send_enabled
             || self.next.health.pending
             || self.next.last_tick_ms != self.at_ms
@@ -440,6 +442,7 @@ impl Intent {
             || self.gaps.len() != read
             || (self.next.blocked.is_some() && failed == 0)
             || !self.next.counted(config)
+            || (live && !self.settled(outer))
             || self.next.health.truncated != self.gaps.values().filter(|v| **v).count()
             || self.messages.len() > self.gaps.len() * messages::WINDOW
         {
@@ -481,6 +484,20 @@ impl Intent {
             }
         }
         Ok(())
+    }
+
+    /// Whether the claim, the failures and the health of a live cycle agree.
+    /// A blocked one only moves the time of the next try. A pause can change
+    /// while the batch waits, and publishing takes it from `outer`.
+    fn settled(&self, outer: &Progress) -> bool {
+        let next = &self.next;
+        let mut claims = outer.claims.clone();
+        claims.paused = next.claims.paused;
+        let claimed = next.blocked.is_none()
+            || (self.manual || claims.blocked(self.at_ms).is_ok()) && claims == next.claims;
+        claimed
+            && next.health.ready == next.blocked.is_none()
+            && next.health.failed_rooms == next.failures.len()
     }
 }
 
@@ -581,9 +598,22 @@ impl Progress {
             {
                 return Err(Error::Checkpoint);
             }
-            intent.validate(config, &key)?;
+            intent.validate(config, &state)?;
         }
         Ok(state)
+    }
+
+    /// Whether this state knows the same about a room as the one before it.
+    /// `seal` drops the days of messages that left the ring.
+    fn remembers(&self, before: &Self, room: &str) -> bool {
+        let (new, old) = (&self.dedupe, &before.dedupe);
+        let ring = old.rings.get(room);
+        let days = before.dates.get(room).into_iter().flatten();
+        let kept = days.filter(|(hash, _)| ring.is_some_and(|ring| ring.contains(hash)));
+        new.rings.get(room) == ring
+            && new.retry.get(room) == old.retry.get(room)
+            && new.high_water.get(room) == old.high_water.get(room)
+            && self.dates.get(room).into_iter().flatten().eq(kept)
     }
 
     /// Failures only name managed rooms, and agree with the reported number.
@@ -1030,7 +1060,7 @@ impl Progress {
             rooms: BTreeMap::new(),
             next: Box::new(next),
         };
-        intent.validate(config, &self.config)?;
+        intent.validate(config, self)?;
         Ok(intent)
     }
 }

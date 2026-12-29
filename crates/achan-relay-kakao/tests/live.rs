@@ -50,6 +50,8 @@ struct World {
     /// How far the clock moves after each time that it is asked.
     step: u64,
     waits: Cell<u32>,
+    /// The most bytes of a saved state.
+    limit: usize,
 }
 
 impl World {
@@ -79,6 +81,7 @@ impl World {
             now: Rc::new(Cell::new(START)),
             step: 0,
             waits: Cell::new(0),
+            limit: storage::LIMIT as usize,
         };
         world.settings(|_| {});
         world.dumps(START, &[("SYNTHETIC_BODY", "11:40")]);
@@ -163,8 +166,10 @@ impl World {
             assert_eq!(time, REDRAW);
             self.waits.set(self.waits.get() + 1);
         };
-        let result =
-            Collector::new(clock, start, wait).cycle(&config, &session, &mut state, manual);
+        let mut collector = Collector::new(clock, start, wait);
+        assert_eq!(collector.limit, storage::LIMIT as usize);
+        collector.limit = self.limit;
+        let result = collector.cycle(&config, &session, &mut state, manual);
         // What the caller holds is what the next start will load.
         let saved = session.opened()?.load()?.1;
         assert_eq!(json!(state), json!(saved));
@@ -221,6 +226,12 @@ impl World {
         let calls = self.fake.calls();
         let title = |call: &String| call.strip_prefix("open|--title=Fixture ").map(Into::into);
         calls.iter().filter_map(title).collect()
+    }
+
+    /// How often the helper was started.
+    fn checks(&self) -> usize {
+        let calls = self.fake.calls();
+        calls.iter().filter(|call| *call == "check").count()
     }
 
     fn forget_calls(&self) {
@@ -318,6 +329,63 @@ fn live_room_failure_publishes_the_other_rooms() {
             Box::new(move |w| w.dump(1, START - 5001, &rows, |_| {})),
             1,
         ),
+        (
+            "blank",
+            Box::new(move |w| w.dump(1, START, &[("", "11:40")], |_| {})),
+            1,
+        ),
+        (
+            "hole",
+            Box::new(move |w| {
+                let rows = [rows[0], ("SECOND", "11:41")];
+                w.dump(1, START, &rows, |d| d["rows"][1]["index"] = json!(12));
+            }),
+            1,
+        ),
+        (
+            "flat",
+            Box::new(move |w| {
+                w.dump(1, START, &rows, |d| {
+                    d["rows"][0]["items"][1]["frame"]["h"] = json!(0)
+                })
+            }),
+            1,
+        ),
+        // Drawn, but refused. Another read would show the same.
+        (
+            "many",
+            Box::new(|w| w.dump(1, START, &[("SYNTHETIC_BODY", "11:40"); 101], |_| {})),
+            0,
+        ),
+        (
+            "two files",
+            Box::new(move |w| {
+                let name = json!({"role":"AXStaticText", "file_field":"filename",
+                    "value":"synthetic.pdf"});
+                w.dump(1, START, &rows, |d| {
+                    d["rows"][0]["items"] = json!([name, name])
+                });
+            }),
+            0,
+        ),
+        (
+            "long name",
+            Box::new(move |w| {
+                w.dump(1, START, &rows, |d| {
+                    d["rows"][0]["items"][0]["value"] = json!("n".repeat(257))
+                });
+            }),
+            0,
+        ),
+        (
+            "no clock",
+            Box::new(move |w| {
+                w.dump(1, START, &rows, |d| {
+                    d["rows"][0]["items"].as_array_mut().unwrap().truncate(2)
+                });
+            }),
+            0,
+        ),
         // From the future.
         (
             "early",
@@ -396,7 +464,11 @@ fn live_room_is_read_once_more_while_it_is_drawn() {
 
 #[test]
 fn live_environment_failure_publishes_what_was_read_and_stays_due() {
+    let slow = tagged("[WINDOW_NOT_READY]");
     let cases = [
+        ("open", slow.clone(), Error::Screen),
+        ("read", slow.clone(), Error::Screen),
+        ("close", slow, Error::Screen),
         ("open", tagged("[UNKNOWN]"), Error::Helper),
         // Another window answered, or it may still be open.
         (
@@ -412,6 +484,7 @@ fn live_environment_failure_publishes_what_was_read_and_stays_due() {
         world.script(action, 1, &script);
         assert_eq!(world.cycle().err(), Some(reason), "{action}");
         assert_eq!(world.opened(), ["A", "B"], "{action}");
+        assert_eq!(world.checks(), 1, "{action}");
         assert_eq!(world.rooms(), ["alpha"], "{action}");
         let state = world.state();
         assert_eq!(state["blocked"], json!(reason), "{action}");
@@ -443,15 +516,44 @@ fn live_environment_failure_publishes_what_was_read_and_stays_due() {
 #[test]
 fn live_cycle_checks_everything_again_once_after_lost_foreground() {
     let lost = tagged("[NOT_FRONTMOST]");
-    for action in ["open", "read", "close"] {
+    for action in ["open", "read"] {
         let world = World::new();
         world.script(action, 1, &once(&lost));
         assert_eq!(world.cycle().unwrap().messages, 3, "{action}");
         assert_eq!(world.opened(), ["A", "B", "B", "C"], "{action}");
-        let checks = |call: &&String| ["check", "status"].contains(&call.as_str());
-        assert_eq!(world.fake.calls().iter().filter(checks).count(), 4);
+        assert_eq!(world.checks(), 2, "{action}");
+        let calls = world.fake.calls();
+        assert_eq!(calls.iter().filter(|call| *call == "status").count(), 2);
         assert_eq!(world.waits.get(), 0);
     }
+    // The window may still be open, so nothing is opened after it.
+    let other = r#"result='{"window_id":99,"scan_id":99}'"#;
+    for (read, close, reason) in [
+        (":", lost.as_str(), Error::Screen),
+        (&lost, &lost, Error::Screen),
+        (&lost, &tagged("[UNKNOWN]"), Error::Screen),
+        (&lost, other, Error::Screen),
+    ] {
+        let world = World::new();
+        world.script("read", 1, read);
+        world.script("close", 1, close);
+        assert_eq!(world.cycle().err(), Some(reason), "{read} {close}");
+        assert_eq!(world.opened(), ["A", "B"], "{read} {close}");
+        assert_eq!(world.checks(), 1, "{read} {close}");
+        assert_eq!(world.rooms(), ["alpha"], "{read} {close}");
+    }
+    // The order of the scans goes on, so an old answer stays refused.
+    let world = World::new();
+    world.script("open", 1, &once(&lost));
+    world.script(
+        "read",
+        1,
+        r#"dump=$(sed "s/70007/$window/;s/70001/1/" "$dir/dump.$room")
+        result="{\"window_id\":$window,\"scan_id\":1,\"dump\":$dump}""#,
+    );
+    assert_eq!(world.cycle().err(), Some(Error::Helper));
+    assert_eq!(world.checks(), 2);
+    assert_eq!(world.rooms(), ["alpha"]);
     // Once for a cycle, not for each room.
     let world = World::new();
     world.script("read", 0, &once(&lost));
@@ -675,6 +777,58 @@ fn live_cycle_killed_anywhere_is_published_once() {
 }
 
 #[test]
+fn live_batch_that_would_outgrow_the_saved_state_is_split() {
+    let mut world = World::new();
+    world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
+    let body = "x".repeat(100_000);
+    world.dumps(START, &[(&body, "11:40")]);
+    // Room for one body, but not for two.
+    world.limit = MARGIN + 150_000;
+    world.pinned();
+    let saved = world.root.join("local/progress.json");
+    assert!(fs::metadata(&saved).unwrap().len() <= world.limit as u64);
+    assert_eq!(world.opened(), ["A", "B"]);
+    assert_eq!(world.cycle().err(), Some(Error::BatchFull));
+    assert_eq!(world.rooms(), ["alpha"]);
+    let state = world.state();
+    assert_eq!(state["failures"], json!({"beta":1}));
+    assert_eq!(state["claims"]["daily_ms"], Value::Null);
+    assert!(!state["dedupe"].to_string().contains("Fixture B"));
+
+    // The run of the day goes on until each room was read.
+    let hour = 60 * MINUTE;
+    world.now.set(START + hour);
+    world.dumps(START + hour, &[(&body, "11:40")]);
+    assert_eq!(world.cycle().err(), Some(Error::BatchFull));
+    assert_eq!(world.rooms(), ["alpha", "beta"]);
+    world.now.set(START + 2 * hour);
+    world.dumps(START + 2 * hour, &[(&body, "11:40")]);
+    let health = world.cycle().unwrap();
+    assert!(health.ready && !health.schedule_due);
+    assert_eq!(world.rooms(), ["alpha", "beta", "gamma"]);
+    assert!(fs::metadata(&saved).unwrap().len() <= world.limit as u64);
+}
+
+#[test]
+fn live_pause_while_a_blocked_batch_waits_does_not_refuse_it() {
+    let world = World::new();
+    world.script("open", 1, &tagged("[UNKNOWN]"));
+    world.pinned();
+    let (session, (config, mut state)) =
+        Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+    state.set_pause(&config, &session, true, false).unwrap();
+    drop(session);
+    assert!(world.cycle().unwrap().paused);
+    assert!(world.rooms().is_empty());
+    let (session, (config, mut state)) =
+        Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+    state.set_pause(&config, &session, false, false).unwrap();
+    drop(session);
+    assert_eq!(world.cycle().err(), Some(Error::Helper));
+    assert_eq!(world.rooms(), ["alpha"]);
+}
+
+#[test]
 fn live_pinned_block_stays_blocked_after_a_restart() {
     let world = World::new();
     world.script("open", 1, &tagged("[UNKNOWN]"));
@@ -694,7 +848,27 @@ fn live_pinned_block_stays_blocked_after_a_restart() {
 #[test]
 fn live_intent_that_contradicts_itself_is_refused() {
     type Change = fn(&mut Value);
-    let cases: [(&str, Change); 13] = [
+    let cases: [(&str, Change); 21] = [
+        ("claimed", |p| {
+            p["next"]["claims"]["daily_ms"] = json!(START)
+        }),
+        ("no backoff", |p| p["next"]["claims"]["blocks"] = json!(0)),
+        ("ready", |p| p["next"]["health"]["ready"] = json!(true)),
+        ("a cursor of an unread room", |p| {
+            p["next"]["dedupe"]["high_water"]["Fixture B"] = json!("2026-01-10T11:40:00+09:00")
+        }),
+        ("a ring of an unread room", |p| {
+            p["next"]["dedupe"]["rings"]["Fixture C"] = json!(["0".repeat(64)])
+        }),
+        ("a retry of an unread room", |p| {
+            p["next"]["dedupe"]["retry"]["Fixture C"] = json!(["0".repeat(64)])
+        }),
+        ("a day of an unread room", |p| {
+            p["next"]["dates"]["Fixture B"] = json!({"0".repeat(64):"2026-01-10"})
+        }),
+        ("another count", |p| {
+            p["next"]["health"]["failed_rooms"] = json!(2)
+        }),
         ("no outcomes", |p| p["rooms"] = json!({})),
         ("one missing", |p| {
             p["rooms"].as_object_mut().unwrap().remove("gamma");
@@ -740,7 +914,7 @@ fn live_intent_that_contradicts_itself_is_refused() {
     let check = |pending: &Value| {
         serde_json::from_value::<Intent>(pending.clone())
             .map_err(|_| Error::Checkpoint)?
-            .validate(&config, &state.config)
+            .validate(&config, &state)
     };
     assert_eq!(check(&good), Ok(()));
     for (name, change) in cases {
@@ -748,4 +922,19 @@ fn live_intent_that_contradicts_itself_is_refused() {
         change(&mut pending);
         assert_eq!(check(&pending), Err(Error::Checkpoint), "{name}");
     }
+
+    // A count of failures needs their rooms, also when each room was read.
+    let world = World::new();
+    world.pinned();
+    let (config, state) = Session::acquire_after(&world.root, |s| s.opened()?.load())
+        .unwrap()
+        .1;
+    let mut pending = json!(state.pending);
+    let check = |pending: &Value| {
+        let intent: Intent = serde_json::from_value(pending.clone()).unwrap();
+        intent.validate(&config, &state)
+    };
+    assert_eq!(check(&pending), Ok(()));
+    pending["next"]["health"]["failed_rooms"] = json!(1);
+    assert_eq!(check(&pending), Err(Error::Checkpoint));
 }

@@ -140,12 +140,12 @@ impl Session {
             }
             observation.verify_at(target, now)?;
             previous = now;
-            Ok(())
+            // The driver and the clock run in between, so the settings can be
+            // others by now.
+            self.opened()?.replays()
         };
         recheck()?;
         self.verify_binding()?;
-        // The driver ran in between, so the settings can be others by now.
-        self.opened()?.replays()?;
 
         let sent = timestamp(&data.sent_at)?;
         let time = sent.format("%H:%M").to_string();

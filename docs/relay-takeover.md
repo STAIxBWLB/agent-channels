@@ -473,12 +473,15 @@ leaves the others. Any other failure opens no further room.
 
 One live cycle joins these calls to the converter and the bus. No command uses
 it yet. Each room is converted as soon as it is read, and carries the time of
-its own dump. A room whose view is stale or still being drawn is read once more
-after two seconds. When the app loses focus, all checks run again once in a
-cycle. What was read is saved before anything reaches the bus, so a cycle that
-is cut off is published once by the next start, without opening the app. After
-a failure of the environment the rooms read so far are published, the relay
-stays blocked and the run stays due.
+its own dump. A room whose view is too old or still being drawn is read once
+more after two seconds. Any other refused view fails the room at once. When the
+app loses focus, all checks run again once in a cycle, unless a window may still
+be open. When the new messages no longer fit into the saved state, the cycle ends
+as `batch_full`: the rooms read so far are published, and the next cycle reads
+the others. What was read is saved before anything reaches the bus, so a cycle
+that is cut off is published once by the next start, without opening the app.
+After a failure of the environment the rooms read so far are published, the
+relay stays blocked and the run stays due.
 
 The live reader still needs a signed, versioned helper, explicit per-room
 consent to opening a room, and a command that repeats the cycle. No stage of

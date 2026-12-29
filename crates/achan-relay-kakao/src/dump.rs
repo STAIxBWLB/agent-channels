@@ -70,6 +70,16 @@ impl Item {
             .map_or("", String::as_str)
     }
 
+    /// Empty text and frames without a size are filled in while a row appears.
+    fn drawn(&self) -> bool {
+        let text = match (&self.file_field, self.role.as_str()) {
+            (Some(_), _) => self.value.as_deref().unwrap_or(""),
+            (None, "AXTextArea" | "AXStaticText") => self.text(),
+            _ => "-",
+        };
+        !text.trim().is_empty() && self.frame.is_none_or(|Object(f)| f.valid())
+    }
+
     fn below(&self, area: Frame) -> bool {
         self.frame.is_some_and(|Object(b)| {
             (30.0..=40.0).contains(&b.h)
@@ -153,9 +163,6 @@ impl Line {
                     })
         });
         for Object(item) in &self.items {
-            if item.frame.is_some_and(|Object(f)| !f.valid()) {
-                return Err(Error::StaleDump);
-            }
             // The synthetic fixture supplies field identity, not label order or spelling.
             if let Some(field) = item.file_field.as_deref() {
                 if !file || item.role != "AXStaticText" {
@@ -210,9 +217,11 @@ impl Line {
             }
         }
         let item = body.ok_or(Error::StaleDump)?;
-        if author
-            .is_some_and(|name| matches!(messages::canonical(name).as_str(), "(me)" | "(unknown)"))
-        {
+        // One label can name every bubble below it, so its length is bounded
+        // like the name of a room.
+        if author.is_some_and(|name| {
+            name.len() > 256 || matches!(messages::canonical(name).as_str(), "(me)" | "(unknown)")
+        }) {
             return Err(Error::StaleDump);
         }
         let own = item.frame.and_then(|Object(area)| {
@@ -280,25 +289,33 @@ impl Line {
 }
 
 impl Dump {
+    /// Whether the whole table was on screen. A later read can differ only if
+    /// it was not. What the converter refuses in a drawn table stays refused.
+    fn drawn(&self) -> bool {
+        let line = |(i, Object(line)): (usize, &Object<Line>)| {
+            line.frame.is_some_and(|Object(f)| f.valid())
+                && (i == 0 || self.rows[i - 1].0.index.checked_add(1) == Some(line.index))
+                // Only the viewport-sized aggregate may be childless. An
+                // empty last bubble can hide new work even after a known ID.
+                && (!line.items.is_empty()
+                    || i + 1 == self.rows.len() && line.frame == Some(self.transcript))
+                && line.items.iter().all(|Object(item)| item.drawn())
+        };
+        self.ready
+            && self.transcript.0.valid()
+            && self.rows.len() >= 2
+            && self.rows.iter().enumerate().all(line)
+    }
+
     fn rows(&self, captured: &str) -> Result<Vec<Row>> {
         let at = crate::bus::timestamp(captured)?;
-        if !self.ready || !self.transcript.0.valid() || self.rows.len() < 2 {
+        if !self.drawn() {
             return Err(Error::StaleDump);
         }
         let mut bubbles = Vec::new();
-        for (i, Object(line)) in self.rows.iter().enumerate() {
-            if !line.frame.is_some_and(|Object(f)| f.valid())
-                || i > 0 && self.rows[i - 1].0.index.checked_add(1) != Some(line.index)
-                || line.items.len() > 64
-            {
-                return Err(Error::StaleDump);
-            }
-            // Only the viewport-sized aggregate may be childless. An
-            // empty last bubble can hide new work even after a known ID.
-            if line.items.is_empty() {
-                if i + 1 == self.rows.len() && line.frame == Some(self.transcript) {
-                    break;
-                }
+        // Only the aggregate at the end has no items.
+        for Object(line) in self.rows.iter().filter(|line| !line.0.items.is_empty()) {
+            if line.items.len() > 64 {
                 return Err(Error::StaleDump);
             }
             bubbles.push(line.bubble(self.transcript.0)?);
@@ -386,6 +403,11 @@ pub fn scan(
 ) -> Result<Scan> {
     observation.verify_at(target, target.now_ms)?;
     Ok(convert(target, slug, bytes, state, filed_days, stored)?.1)
+}
+
+/// Whether a refused dump was only partly drawn, so another read can help.
+pub(crate) fn unfinished(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Dump>(bytes).is_ok_and(|dump| !dump.drawn())
 }
 
 /// Convert a bounded read of a target that the caller already checked. The

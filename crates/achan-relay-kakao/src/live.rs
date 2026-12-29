@@ -1,11 +1,14 @@
 //! One cycle over the real app. It reads the rooms one after another through
 //! the pinned helper, then pins and publishes what it read. No command uses it.
 use super::{Error, Health, Intent, Outcome, Pin, Progress, Room, Runtime};
-use crate::{Clock, RelayState, Result, Session, Target, dump, helper, messages};
+use crate::{Clock, RelayState, Result, Session, Target, dump, helper, messages, storage};
 use std::{collections::BTreeMap, time::Duration};
 
 /// How long a partly drawn room may take before its one other read.
 const REDRAW: Duration = Duration::from_secs(2);
+/// Kept free for what is added to a batch after its last room, which is the
+/// time and a few short entries for each room.
+const MARGIN: usize = 64 * 1024;
 
 /// Run one cycle that nothing else drives. `manual` ignores the schedule and
 /// a pause.
@@ -36,6 +39,8 @@ pub(super) struct Collector<C, S, W> {
     start: S,
     wait: W,
     last: u64,
+    /// The most bytes that one saved state may have.
+    limit: usize,
 }
 
 /// One room whose window was confirmed again after its dump.
@@ -71,6 +76,7 @@ where
             start,
             wait,
             last: 0,
+            limit: storage::LIMIT as usize,
         }
     }
 
@@ -137,10 +143,27 @@ where
                 };
                 match self.read(room, &mut helper, &known)? {
                     Ok(read) => {
-                        next.dedupe = read.dedupe;
-                        gaps.insert(slug.clone(), read.scan.gap);
-                        pinned.collect(&mut next, session, room, read.scan, &mut messages)?;
-                        Outcome::Read(read.at)
+                        let (mut base, mut draft) = (pinned.clone(), next.clone());
+                        let (kept, gap) = (messages.len(), read.scan.gap);
+                        draft.dedupe = read.dedupe;
+                        base.collect(&mut draft, session, room, read.scan, &mut messages)?;
+                        let size = serde_json::to_vec(&(&base, &draft, &messages))
+                            .map_err(|_| Error::Storage)?
+                            .len();
+                        if size + MARGIN > self.limit {
+                            // One room always fits: a dump has at most 1 MiB,
+                            // and the state of 32 rooms at most 3 MiB. So this
+                            // one is read again after the messages before it
+                            // are published.
+                            messages.truncate(kept);
+                            helper.cycle = Err(Error::BatchFull);
+                            failed.push(slug.clone());
+                            Outcome::Failed
+                        } else {
+                            (pinned, next) = (base, draft);
+                            gaps.insert(slug.clone(), gap);
+                            Outcome::Read(read.at)
+                        }
                     }
                     Err(reason) => {
                         first.get_or_insert(reason);
@@ -185,7 +208,7 @@ where
             rooms,
             next: Box::new(next),
         };
-        intent.validate(config, &pinned.config)?;
+        intent.validate(config, &pinned)?;
         pinned.pending = Some(intent);
         pinned.health.pending = true;
         pinned.save(session, &mut || Ok(()))?;
@@ -205,36 +228,37 @@ where
             let result = self.attempt(room, cycle, known)?;
             match (cycle.blocked(), result) {
                 // Someone used the machine. Check everything again, once.
-                (Some(Error::Screen), _) if !helper.restarted => {
+                (Some(_), _) if cycle.lost() && !helper.restarted => {
                     helper.restarted = true;
-                    helper.cycle = (self.start)(helper.pin);
+                    helper.cycle = (self.start)(helper.pin).map(|new| new.follow(cycle));
                 }
                 (Some(reason), _) => {
                     helper.cycle = Err(reason);
                     return Ok(Err(reason));
                 }
-                (None, Err(Error::Expired | Error::StaleDump)) if !reread => {
+                (None, Err((_, true))) if !reread => {
                     reread = true;
                     (self.wait)(REDRAW);
                 }
-                (None, result) => return Ok(result),
+                (None, result) => return Ok(result.map_err(|(reason, _)| reason)),
             }
         }
     }
 
+    /// The inner error also tells whether another read can help.
     fn attempt(
         &mut self,
         room: &Room,
         cycle: &mut helper::Cycle,
         known: &Known,
-    ) -> Result<Result<Read>> {
+    ) -> Result<std::result::Result<Read, (Error, bool)>> {
         let mut window = match cycle.open(&room.name) {
             Ok(window) => window,
-            Err(reason) => return Ok(Err(reason)),
+            Err(reason) => return Ok(Err((reason, false))),
         };
         let reading = match window.read() {
             Ok(reading) => reading,
-            Err(reason) => return Ok(Err(reason)),
+            Err(reason) => return Ok(Err((reason, false))),
         };
         let target = Target {
             title: room.name.clone(),
@@ -255,13 +279,17 @@ where
         );
         // Only the close confirms that this was still the same window.
         if let Err(reason) = window.close() {
-            return Ok(Err(reason));
+            return Ok(Err((reason, false)));
         }
         match converted {
             Ok((at, scan)) => Ok(Ok(Read { at, dedupe, scan })),
             // The relay could not read its own bus.
             Err(error @ (Error::Busy | Error::Storage)) => Err(error),
-            Err(reason) => Ok(Err(reason)),
+            Err(reason) => {
+                let again = reason == Error::Expired
+                    || reason == Error::StaleDump && dump::unfinished(&reading.dump);
+                Ok(Err((reason, again)))
+            }
         }
     }
 }

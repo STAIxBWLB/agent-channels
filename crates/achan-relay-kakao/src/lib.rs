@@ -86,6 +86,7 @@ pub enum Error {
     Service,
     ServiceBinding,
     StartTimeout,
+    BatchFull,
 }
 
 impl Error {
@@ -259,6 +260,10 @@ impl Error {
             ServiceBinding => (
                 "service_binding",
                 "Unusable service binding. As the relay's own user and never as root, check its schema, the two service names, and an absolute path and SHA-256 for each of six different files. After a takeover, keep using its service names and paths.",
+            ),
+            BatchFull => (
+                "batch_full",
+                "Too much is new for one batch. The rooms read so far are published. The next cycle reads the other rooms, so let it run.",
             ),
             Checkpoint => (
                 "checkpoint",

@@ -953,13 +953,15 @@ fn a_replayed_intent_with_live_outcomes_is_refused() {
     let data = interrupt_publication(&root, Once);
     recording(&root, &data);
     let at = &data["ticks"][0]["at_ms"];
-    let start = "\"pending\":{";
+    // The field has its own place in the pin. Anywhere else the checksum
+    // refuses the state first.
+    let next = "\"next\":{";
     let saved = fs::read(root.join("local/progress.json")).unwrap();
     progress(&root, |state| {
-        assert_eq!(state.matches(start).count(), 1);
+        assert_eq!(state.matches(next).count(), 1);
         state.replace(
-            start,
-            &format!("{start}\"rooms\":{{\"alpha\":{{\"read\":{at}}}}},"),
+            next,
+            &format!("\"rooms\":{{\"alpha\":{{\"read\":{at}}}}},{next}"),
         )
     });
     assert_eq!(run(&root, Once).unwrap_err(), Error::Checkpoint);
