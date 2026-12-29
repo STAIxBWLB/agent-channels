@@ -6,11 +6,15 @@ dedicated-Mac relay (agent-kakao-relay) sends it. This script never
 touches KakaoTalk; it only writes one file (plus an optional
 attachment copy) into the synced folder.
 
+The relay sends text only. It fails any request made with --attachment and
+does not send that request's text either.
+
 Usage:
   kakao_send.py --work <workRoot> --chat "<room name>" --text "message" \
       [--attachment /path/to/file] [--relay-root <override>]
 
-Exit codes: 0 queued, 1 usage/config error, 2 write failure.
+Exit codes: 0 queued, 1 configuration, missing attachment file or queue
+write error, 2 invalid arguments.
 """
 
 import argparse
@@ -86,7 +90,7 @@ def main() -> int:
     parser.add_argument("--work", required=True, help="workspace root containing workspace.config.yaml")
     parser.add_argument("--chat", required=True, help="exact KakaoTalk room display name")
     parser.add_argument("--text", default="", help="plain text message")
-    parser.add_argument("--attachment", default=None, help="optional file to send with the message")
+    parser.add_argument("--attachment", default=None, help="file to copy to the bus; the relay refuses requests with one")
     parser.add_argument("--relay-root", default=None, help="override relay bus root")
     parser.add_argument("--requested-by", default="io-kakao-skill")
     args = parser.parse_args()
