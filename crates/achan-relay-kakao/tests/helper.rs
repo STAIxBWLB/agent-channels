@@ -81,6 +81,14 @@ fn helper_reads_one_room_at_a_time_and_closes_each() {
             "close --window=6",
         ]
     );
+
+    // Space before the object does not lose a window that was opened.
+    let padded = format!(
+        r#"line=" {{\"protocol\":\"{PROTOCOL}\",\"action\":\"open\",\"result\":$result}}""#
+    );
+    let fake = Fake::new().answer("open", &padded);
+    fake.start().unwrap().open("A").unwrap().close().unwrap();
+    assert_eq!(fake.calls()[2..], ["open --title=A", "close --window=3"]);
 }
 
 #[test]
@@ -227,13 +235,21 @@ fn helper_failure_of_the_environment_opens_no_other_room() {
         assert_eq!(cycle.blocked(), Some(error));
         assert_eq!(fake.calls(), ["check", "status", "open --title=A"]);
     }
+    // A refusal needs an exit code. After a signal the state is unknown.
+    let killed = r#"echo '{"error":"[REFUSED]"}'; kill -9 $$"#;
+    let fake = Fake::new().answer("open", killed);
+    let mut cycle = fake.start().unwrap();
+    assert_eq!(cycle.open("A").err(), Some(Error::Helper));
+    assert_eq!(cycle.open("B").err(), Some(Error::Helper));
+    assert_eq!(fake.calls(), ["check", "status", "open --title=A"]);
+
     let window = r#"result='{"window_id":0}'"#;
     let fake = Fake::new().answer("open", window);
     assert_eq!(fake.start().unwrap().open("A").err(), Some(Error::Helper));
 
     // The room that was opened is still closed, once.
-    let other = r#"result='{"window_id":9,"scan_id":9,"dump":{}}'"#;
-    let old = r#"result='{"window_id":3,"scan_id":0,"dump":{}}'"#;
+    let other = r#"result='{"window_id":9,"scan_id":9,"dump":"{}"}'"#;
+    let old = r#"result='{"window_id":3,"scan_id":0,"dump":"{}"}'"#;
     for script in [
         other,
         old,
@@ -284,6 +300,7 @@ fn helper_calls_end_at_the_limits_of_time_and_output() {
     assert_eq!(shell(fill, long, 299_999), Err(Error::Helper));
     assert_eq!(shell("/bin/cat /dev/zero", long, 10), Err(Error::Helper));
     assert_eq!(shell("exit 3", long, 10), Ok((false, vec![])));
+    assert_eq!(shell("kill -9 $$", long, 10), Err(Error::Helper));
     let bare = "echo \"${HOME-none}:$(pwd):$(/bin/cat)\"";
     assert_eq!(shell(bare, long, 99), Ok((true, b"none:/:\n".to_vec())));
     assert_eq!(
@@ -304,16 +321,27 @@ fn helper_calls_end_at_the_limits_of_time_and_output() {
     ] {
         assert_eq!(shell(&script, short, 99), Err(Error::Helper), "{script}");
     }
+    // It has ended well, and its child does not hold the output.
+    let left = format!("{child} echo done").replace('&', ">/dev/null &");
+    assert_eq!(shell(&left, long, 99), Ok((true, b"done\n".to_vec())));
     assert!(start.elapsed() < Duration::from_secs(30));
     sleep(Duration::from_millis(1500));
     assert!(!late.exists());
+
+    // An exit in time that is only seen afterwards is late.
+    let mut done = Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap();
+    assert!(ended(&done, Instant::now() + long));
+    assert!(!ended(&done, start));
+    assert!(done.wait().unwrap().success());
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn helper_signature_is_checked_by_the_system() {
     let tool = Path::new("/bin/echo");
-    assert_eq!(signed(tool, "anchor apple"), Ok(()));
+    // A sandbox can block the system's trust service, which this needs.
+    let trusted = signed(tool, "anchor apple");
+    assert_eq!(trusted, Ok(()), "can this host verify any Apple program?");
     let other = r#"anchor apple generic and certificate leaf[subject.OU] = "NONE""#;
     for requirement in [other, "not a requirement(", "/bin/echo"] {
         assert_eq!(signed(tool, requirement), Err(Error::Helper));

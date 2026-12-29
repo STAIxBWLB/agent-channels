@@ -2,9 +2,8 @@
 //! The protocol is a draft that only the fake helper in the tests speaks.
 //! There is no call that sends, saves, expands or types anything.
 use crate::{Error, Result, cycle::rollback::hashed, storage::Object};
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::value::RawValue;
 use std::{
     ffi::OsString,
     io::Read,
@@ -21,8 +20,8 @@ const SHORT: Duration = Duration::from_secs(10);
 const OPEN: Duration = Duration::from_secs(90);
 const READ: Duration = Duration::from_secs(60);
 const LINE: usize = 4096;
-/// The converter's limit for a dump, and the envelope around it.
-const DUMP: usize = 1024 * 1024 + LINE;
+/// The converter's limit for a dump, doubled by escapes, and its envelope.
+const DUMP: usize = 2 * 1024 * 1024 + LINE;
 
 /// The one helper that the caller trusts. No part has a default.
 pub struct Pin {
@@ -74,7 +73,8 @@ struct Opened {
 struct Dumped {
     window_id: u64,
     scan_id: u64,
-    dump: Box<RawValue>,
+    /// A document in a string, so that its bytes survive unchanged.
+    dump: String,
 }
 
 #[derive(Deserialize)]
@@ -206,7 +206,7 @@ impl Cycle {
         // One object on one line. A list could pass for a struct.
         let line = bytes
             .strip_suffix(b"\n")
-            .filter(|line| line.starts_with(b"{") && !line.contains(&b'\n'))
+            .filter(|line| line.trim_ascii_start().starts_with(b"{") && !line.contains(&b'\n'))
             .ok_or(Error::Helper)?;
         if !success {
             return Err(refusal(action, line));
@@ -239,7 +239,7 @@ impl Room<'_> {
                 Ok(Reading {
                     window_id: self.window,
                     scan_id,
-                    dump: read.dump.get().into(),
+                    dump: read.dump.into(),
                 })
             });
         self.cycle.settle(read)
@@ -308,8 +308,8 @@ fn signed(_: &Path, _: &str) -> Result<()> {
 }
 
 /// Whether the program succeeded, and all it wrote, within both limits. It
-/// gets no shell, environment or input. Past a limit its whole process group
-/// is ended.
+/// gets no shell, environment or input. Whatever is left of its process group
+/// is ended. A program that a signal ended has no say in what that means.
 fn call(program: &Path, args: &[OsString], limit: Duration, cap: usize) -> Result<(bool, Vec<u8>)> {
     let end = Instant::now() + limit;
     let mut child = Command::new(program)
@@ -326,30 +326,34 @@ fn call(program: &Path, args: &[OsString], limit: Duration, cap: usize) -> Resul
     let (sender, receiver) = mpsc::channel();
     // Read while it runs, or a full pipe would stop it. Not joined, because a
     // process that left the group could hold the pipe for longer.
-    thread::spawn(move || {
+    let reader = thread::Builder::new().spawn(move || {
         let mut bytes = Vec::new();
         let read = output.take(cap as u64 + 1).read_to_end(&mut bytes);
         let _ = sender.send(read.map(|_| bytes));
     });
-    let answer = match receiver.recv_timeout(limit) {
-        Ok(Ok(bytes)) if bytes.len() <= cap => ended(&mut child, end).map(|ok| (ok, bytes)),
+    let left = end.saturating_duration_since(Instant::now());
+    let answer = match reader.map(|_| receiver.recv_timeout(left)) {
+        Ok(Ok(Ok(bytes))) if bytes.len() <= cap && ended(&child, end) => Some(bytes),
         _ => None,
     };
-    answer.ok_or_else(|| {
-        // Not waited for yet, so the number still belongs to this child.
-        let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
-        let _ = child.wait();
-        Error::Helper
-    })
+    // Not waited for yet, so the number still belongs to this child.
+    let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+    let code = child.wait().map_err(|_| Error::Helper)?.code();
+    match (answer, code) {
+        (Some(bytes), Some(code)) => Ok((code == 0, bytes)),
+        _ => Err(Error::Helper),
+    }
 }
 
-/// Whether the child succeeded. `None` if it still runs at `end`.
-fn ended(child: &mut Child, end: Instant) -> Option<bool> {
+/// Whether the child has ended by `end`. It is left to be waited for.
+fn ended(child: &Child, end: Instant) -> bool {
+    let look = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status.success()),
+        match waitid(WaitId::Pid(Pid::from_child(child)), look) {
+            // This look can itself come too late.
+            Ok(Some(_)) => return Instant::now() <= end,
             Ok(None) if Instant::now() < end => sleep(Duration::from_millis(5)),
-            _ => return None,
+            _ => return false,
         }
     }
 }

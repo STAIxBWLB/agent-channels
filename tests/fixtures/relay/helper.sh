@@ -13,7 +13,7 @@ case $1 in
 check) result='{"version":"1.0.0","accessibility":true,"automation":true}' ;;
 status) result='{"running":true,"locked":false,"protected_dialog":false}' ;;
 open) result="{\"window_id\":$n}" ;;
-read) result="{\"window_id\":$window,\"scan_id\":$n,\"dump\":{\"rows\": [1.50]}}" ;;
+read) result="{\"window_id\":$window,\"scan_id\":$n,\"dump\":\"{\\\"rows\\\": [1.50]}\"}" ;;
 close) result="{\"window_id\":$window,\"scan_id\":$n}" ;;
 *) exit 64 ;;
 esac
