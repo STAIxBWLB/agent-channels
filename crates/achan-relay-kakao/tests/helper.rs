@@ -93,7 +93,11 @@ fn helper_is_not_run_before_its_file_and_signature_are_verified() {
         |pin, _| pin.sha256.clear(),
         |pin, _| pin.version = " ".into(),
         |pin, _| pin.requirement.clear(),
-        |pin, _| pin.path = "helper".into(),
+        // It is there, seen from here, but the call would run it from `/`.
+        |pin, _| {
+            pin.path = "Cargo.toml".into();
+            pin.sha256 = format!("{:x}", Sha256::digest(fs::read(&pin.path).unwrap()));
+        },
         |pin, _| pin.path = PathBuf::new(),
         |pin, link| pin.path = link.into(),
         |pin, link| pin.path = link.with_file_name("missing"),
@@ -101,7 +105,7 @@ fn helper_is_not_run_before_its_file_and_signature_are_verified() {
     for (case, change) in change.into_iter().enumerate() {
         let mut pin = fake.pin();
         change(&mut pin, &link);
-        let refused = Cycle::begin(&pin, |_, _| Ok(()));
+        let refused = Cycle::begin(&pin, |_, _| panic!("went on to the signature"));
         assert_eq!(refused.err(), Some(Error::Helper), "{case}");
     }
     let unsigned = Cycle::begin(&fake.pin(), |_, _| Err(Error::Helper));
