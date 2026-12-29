@@ -144,6 +144,8 @@ impl Session {
         };
         recheck()?;
         self.verify_binding()?;
+        // The driver ran in between, so the settings can be others by now.
+        self.opened()?.replays()?;
 
         let sent = timestamp(&data.sent_at)?;
         let time = sent.format("%H:%M").to_string();

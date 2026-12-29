@@ -19,6 +19,8 @@ pub use cycle::queue::{QueueStatus, dispatch, legacy_evidence};
 #[cfg(test)]
 #[path = "../tests/queue.rs"]
 mod queue_tests;
+#[cfg(any(test, feature = "live"))]
+pub use cycle::live::live;
 #[cfg(target_os = "macos")]
 pub use cycle::rollback::Host;
 pub use cycle::rollback::{
@@ -128,7 +130,7 @@ impl Error {
             ),
             Helper => (
                 "helper",
-                "Unverified helper response. Check the recorded protocol, version, digest and signature verdict. A live helper runs only on macOS.",
+                "Unverified helper response. Check the recorded protocol, version, digest and signature verdict. A live cycle needs the helper in the settings of its root, and it runs only on macOS.",
             ),
             Permission => (
                 "permission",
@@ -236,7 +238,7 @@ impl Error {
             ),
             Recording => (
                 "recording",
-                "Missing or invalid runtime recording. Check the local fixture schema and limits. A live root has none, and this build cannot collect there.",
+                "Missing or invalid runtime settings. Check the schema, the limits and the recorded ticks of a fixture root, or the pinned helper of a live root. This build cannot collect in a live root.",
             ),
             Blocked => (
                 "blocked",

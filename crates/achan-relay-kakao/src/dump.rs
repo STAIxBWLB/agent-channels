@@ -385,18 +385,19 @@ pub fn scan(
     stored: &Stored,
 ) -> Result<Scan> {
     observation.verify_at(target, target.now_ms)?;
-    convert(target, slug, bytes, state, filed_days, stored)
+    Ok(convert(target, slug, bytes, state, filed_days, stored)?.1)
 }
 
-/// Convert a bounded read of a target that the caller already checked.
-fn convert(
+/// Convert a bounded read of a target that the caller already checked. The
+/// time is when the helper made the dump.
+pub(crate) fn convert(
     target: &Target,
     slug: &str,
     bytes: &[u8],
     state: &mut RelayState,
     filed_days: &BTreeMap<String, BTreeMap<String, String>>,
     stored: &Stored,
-) -> Result<Scan> {
+) -> Result<(u64, Scan)> {
     if !crate::bus::valid_slug(slug) {
         return Err(Error::Registry);
     }
@@ -410,7 +411,7 @@ fn convert(
     {
         return Err(Error::Selection);
     }
-    let ms = DateTime::parse_from_rfc3339(&dump.fetched_at)
+    let ms: u64 = DateTime::parse_from_rfc3339(&dump.fetched_at)
         .map_err(|_| Error::Clock)?
         .timestamp_millis()
         .try_into()
@@ -443,7 +444,7 @@ fn convert(
             msg["expanded"] = false.into();
         }
     }
-    Ok(scan)
+    Ok((ms, scan))
 }
 
 #[cfg(test)]

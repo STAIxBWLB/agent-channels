@@ -1704,7 +1704,8 @@ impl Gate {
             let dedupe = session.local().join("dedupe.json");
             session.put(&dedupe, &encode(&state.dedupe)?, false, &mut guard)?;
             // The state is last. Without it the relay refuses to start.
-            state.save(&session, &mut guard)
+            // The bus reports the pause even before the first tick.
+            state.finish(&session, &mut guard)
         };
         let written = write();
         self.locks = Some(session.release());

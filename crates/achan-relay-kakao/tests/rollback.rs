@@ -919,6 +919,10 @@ fn rollback_accepts_a_live_root_and_never_replays_into_it() {
         );
         r.one_writer();
         r.sending_off();
+        // The bus reports the pause before anyone can start a cycle.
+        let status = get(&r.path("relay/bus/status/relay.json"));
+        assert_eq!(status["state"], "paused");
+        assert_eq!(status["heartbeat_at"].is_null(), first == 0);
 
         // There is nothing to collect from. The refusal stops no service,
         // changes no relay state and writes no journal.

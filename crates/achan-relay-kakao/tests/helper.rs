@@ -9,13 +9,13 @@ const FAKE: &str = concat!(
     "/../../tests/fixtures/relay/helper.sh"
 );
 
-struct Fake {
+pub(crate) struct Fake {
     _dir: tempfile::TempDir,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
 }
 
 impl Fake {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         // Copied by another process. A child of a parallel test could
@@ -32,12 +32,12 @@ impl Fake {
     }
 
     /// Replace the answer to one action.
-    fn answer(self, action: &str, script: &str) -> Self {
+    pub(crate) fn answer(self, action: &str, script: &str) -> Self {
         fs::write(self.root.join(action), script).unwrap();
         self
     }
 
-    fn pin(&self) -> Pin {
+    pub(crate) fn pin(&self) -> Pin {
         let path = self.root.join("helper");
         Pin {
             sha256: format!("{:x}", Sha256::digest(fs::read(&path).unwrap())),
@@ -47,11 +47,11 @@ impl Fake {
         }
     }
 
-    fn start(&self) -> Result<Cycle> {
+    pub(crate) fn start(&self) -> Result<Cycle> {
         Cycle::begin(&self.pin(), |_, _| Ok(()))
     }
 
-    fn calls(&self) -> Vec<String> {
+    pub(crate) fn calls(&self) -> Vec<String> {
         let log = fs::read_to_string(self.root.join("calls")).unwrap_or_default();
         log.lines().map(Into::into).collect()
     }

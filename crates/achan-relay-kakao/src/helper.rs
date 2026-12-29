@@ -20,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub use crate::cycle::Pin;
+
 const PROTOCOL: &str = "achan-kakao-helper/v0-draft";
 const SHORT: Duration = Duration::from_secs(10);
 const OPEN: Duration = Duration::from_secs(90);
@@ -27,15 +29,6 @@ const READ: Duration = Duration::from_secs(60);
 const LINE: usize = 4096;
 /// The converter's limit for a dump, doubled by escapes, and its envelope.
 const DUMP: usize = 2 * 1024 * 1024 + LINE;
-
-/// The one helper that the caller trusts. No part has a default.
-pub struct Pin {
-    pub path: PathBuf,
-    pub sha256: String,
-    pub version: String,
-    /// The code requirement that the system checks the signature against.
-    pub requirement: String,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,9 +112,7 @@ impl Cycle {
         let real = pin.path.canonicalize().map_err(|_| Error::Helper)?;
         // Paths compare by component, which hides a second spelling of one.
         if real.as_os_str() != pin.path.as_os_str()
-            || [&pin.version, &pin.requirement]
-                .iter()
-                .any(|value| value.trim().is_empty())
+            || !pin.formed()
             || hashed(&pin.path).map_err(|_| Error::Helper)?.as_ref() != Some(&pin.sha256)
         {
             return Err(Error::Helper);
@@ -398,4 +389,4 @@ fn ended(child: &Child, end: Instant) -> bool {
 
 #[cfg(test)]
 #[path = "../tests/helper.rs"]
-mod tests;
+pub(crate) mod tests;
