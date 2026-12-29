@@ -139,6 +139,16 @@ fn exact(path: &Path) -> Result<Option<File>> {
     }
 }
 
+/// The SHA-256 of the file at exactly this path, if there is one.
+pub(crate) fn hashed(path: &Path) -> Result<Option<String>> {
+    let Some(mut file) = exact(path)? else {
+        return Ok(None);
+    };
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash)?;
+    Ok(Some(format!("{:x}", hash.finalize())))
+}
+
 /// Whether the files are still the verified ones, and the definition starts
 /// the bound program. A file that cannot be read is an error.
 fn trusted(bound: &Bound) -> Result<bool> {
@@ -153,12 +163,7 @@ fn trusted(bound: &Bound) -> Result<bool> {
         return Ok(false);
     }
     for (path, digest) in files {
-        let Some(mut file) = exact(path)? else {
-            return Ok(false);
-        };
-        let mut hash = Sha256::new();
-        io::copy(&mut file, &mut hash)?;
-        if format!("{:x}", hash.finalize()) != digest {
+        if hashed(path)?.as_deref() != Some(digest) {
             return Ok(false);
         }
     }

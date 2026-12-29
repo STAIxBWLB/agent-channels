@@ -7,6 +7,8 @@ mod driver;
 #[cfg(any(test, feature = "live"))]
 pub mod dump;
 mod files;
+#[cfg(any(test, feature = "live"))]
+pub mod helper;
 mod messages;
 mod schedule;
 mod session;
@@ -51,6 +53,7 @@ pub enum Error {
     Helper,
     Permission,
     Protected,
+    Screen,
     Selection,
     Isolation,
     Incumbent,
@@ -134,6 +137,10 @@ impl Error {
             Protected => (
                 "protected",
                 "Protected dialog present. Wait for operator review and a fresh clear scan.",
+            ),
+            Screen => (
+                "screen",
+                "The app cannot be read. Unlock the screen, start the app and leave it in front, then wait for the next cycle.",
             ),
             Selection => (
                 "selection",
