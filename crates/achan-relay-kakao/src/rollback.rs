@@ -19,6 +19,8 @@ pub use export::{Export, export};
 
 #[path = "service.rs"]
 mod service;
+#[cfg(any(test, feature = "live"))]
+pub(crate) use service::hashed;
 #[cfg(target_os = "macos")]
 pub use service::host::Host;
 pub use service::{BoundManager, Machine, Process};

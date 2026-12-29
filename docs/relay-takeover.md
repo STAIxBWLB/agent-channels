@@ -397,7 +397,7 @@ dedupe or file evidence is refused, because it could change their meaning.
 ## Offline transcript checks
 
 The optional `live` library feature exposes a converter for synthetic Accessibility
-dumps. It has no command or helper process. The expected room, window, scan and
+dumps. It has no command. The expected room, window, scan and
 time are checked independently of the dump. This fixture format does not settle
 the helper wire protocol or verify a device.
 
@@ -461,9 +461,20 @@ An incoming message without a sender then keeps `(unknown)`. Its ID can
 change, so it may appear again. With prior history the read reports a gap
 instead of silently treating that ID as a new message in a complete view.
 
+The same feature has the calls to a screen helper, in `src/helper.rs`. They run
+only against the fake program `tests/fixtures/relay/helper.sh`, over a draft
+protocol that no real helper speaks. The caller pins the path, SHA-256, version
+and code requirement of the helper. The file and its signature are verified
+before each cycle. Only macOS can check a signature, so other systems refuse.
+The calls are `check`, `status`, `open`, `read` and `close`. One room is open at a
+time and is closed on every path out of it. A room that could not be opened
+leaves the others. Any other failure opens no further room. No command uses
+these calls yet, and their dumps are not converted.
+
 The live reader still needs a signed, versioned helper, explicit per-room
 consent to opening a room, a bounded retry for stale reads and a recoverable
-publication loop. No stage of the takeover is advanced by the converter.
+publication loop. No stage of the takeover is advanced by the converter
+or the helper calls.
 
 ## Exporting the old relay's checkpoint
 
