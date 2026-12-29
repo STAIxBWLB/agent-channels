@@ -272,13 +272,19 @@ where
         };
         // A room that fails later must not change what is known.
         let mut dedupe = known.next.dedupe.clone();
-        let converted = dump::convert(
-            &target,
-            &room.slug,
-            &reading.dump,
-            &mut dedupe,
-            &known.pinned.dates,
-            &|ids| known.session.stored_messages(&room.slug, ids),
+        let foreign = dump::foreign(&target, &reading.dump);
+        let converted = foreign.map_or_else(
+            || {
+                dump::convert(
+                    &target,
+                    &room.slug,
+                    &reading.dump,
+                    &mut dedupe,
+                    &known.pinned.dates,
+                    &|ids| known.session.stored_messages(&room.slug, ids),
+                )
+            },
+            Err,
         );
         // Only the close confirms that this was still the same window.
         if let Err(reason) = window.close() {
@@ -290,13 +296,9 @@ where
             Ok((at, scan)) => Ok(Ok(Read { at, dedupe, scan })),
             // The relay could not read its own bus.
             Err(error @ (Error::Busy | Error::Storage)) => Err(error),
-            Err(reason) => {
-                // Any part of a row can be drawn last, so no refused view is
-                // known to be final. Another room, window or read, or a view
-                // from the future, is not one that is still being drawn.
-                let again = !matches!(reason, Error::Selection | Error::Clock);
-                Ok(Err((reason, again)))
-            }
+            // Any part of a row can be drawn last, so no refused view of this
+            // read is known to be final.
+            Err(reason) => Ok(Err((reason, foreign.is_none()))),
         }
     }
 }

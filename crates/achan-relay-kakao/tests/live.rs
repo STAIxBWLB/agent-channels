@@ -308,6 +308,9 @@ fn live_rooms_are_published_with_the_time_of_their_own_dump() {
 fn live_room_failure_publishes_the_other_rooms() {
     let foreign =
         |key: &'static str, value: Value| move |dump: &mut Value| dump[key] = value.clone();
+    let undrawn = |dump: &mut Value| {
+        dump["rows"][0]["items"][0]["frame"] = json!({"x":5});
+    };
     type Case = (&'static str, Box<dyn Fn(&World)>, u32);
     let rows = [("SYNTHETIC_BODY", "11:40")];
     let cases: Vec<Case> = vec![
@@ -391,6 +394,17 @@ fn live_room_failure_publishes_the_other_rooms() {
             }),
             1,
         ),
+        // Its time cannot be read, or the identity is not there yet.
+        (
+            "no time",
+            Box::new(move |w| w.dump(1, START, &rows, foreign("fetched_at", json!("")))),
+            1,
+        ),
+        (
+            "no chat",
+            Box::new(move |w| w.dump(1, START, &rows, foreign("chat", Value::Null))),
+            1,
+        ),
         // From the future.
         (
             "early",
@@ -411,6 +425,22 @@ fn live_room_failure_publishes_the_other_rooms() {
         (
             "scan",
             Box::new(move |w| w.dump(1, START, &rows, foreign("scan_id", json!(4)))),
+            0,
+        ),
+        // A row that is still being drawn does not hide any of these.
+        (
+            "early row",
+            Box::new(move |w| w.dump(1, START + 1, &rows, undrawn)),
+            0,
+        ),
+        (
+            "chat row",
+            Box::new(move |w| {
+                w.dump(1, START, &rows, |d| {
+                    undrawn(d);
+                    d["chat"] = json!("Fixture A");
+                });
+            }),
             0,
         ),
     ];

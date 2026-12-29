@@ -1330,7 +1330,7 @@ foreign transcripts, and a restart after lost focus. One test runs the cycle
 in a child process that is killed at each helper call. Another cuts the cycle
 off, by unwinding, at each use of the clock, at each start of the helper and at
 each read of a saved file after the first room was opened, including the reads
-that check a write. No cut falls between the rename of a new file and the sync
+that check a write, but not those of the binding. No cut falls between the rename of a new file and the sync
 of its directory. Both tests then run the next cycle
 and compare the bus with an uninterrupted run. The entry that the `live`
 feature exports uses the system clock. Its tests only cover what it refuses

@@ -9,6 +9,7 @@ use crate::{
 };
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime};
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub use crate::messages::{Event, Scan, Stored};
@@ -411,6 +412,25 @@ pub(crate) fn unplaced(bytes: &[u8]) -> bool {
         let mut items = dump.rows.iter().flat_map(|Object(line)| &line.items);
         items.any(|Object(item)| item.frame.is_none())
     })
+}
+
+/// Why no other read can help: this is another room, window or read, or a view
+/// from the future. A row that is still being drawn must not hide that, so
+/// this looks at nothing else, and what it cannot read is not known to differ.
+pub(crate) fn foreign(target: &Target, bytes: &[u8]) -> Option<Error> {
+    let dump: Value = serde_json::from_slice(bytes).ok()?;
+    let id = |key: &str, id: u64| dump[key].as_u64().is_some_and(|found| found != id);
+    if dump["chat"]
+        .as_str()
+        .is_some_and(|chat| chat != target.title)
+        || id("window_id", target.window_id)
+        || id("scan_id", target.scan_id)
+    {
+        return Some(Error::Selection);
+    }
+    let taken = DateTime::parse_from_rfc3339(dump["fetched_at"].as_str()?).ok()?;
+    let now = i64::try_from(target.now_ms).ok()?;
+    (taken.timestamp_millis() > now).then_some(Error::Clock)
 }
 
 /// Convert a bounded read of a target that the caller already checked. The

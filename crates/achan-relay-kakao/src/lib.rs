@@ -195,7 +195,7 @@ impl Error {
             ),
             LiveRoot => (
                 "marker",
-                "This is a live relay root. This build can only replay recordings. Use an isolated fixture root and keep the live marker in place.",
+                "This is a live relay root. A replay needs a recording. Use an isolated fixture root and keep the live marker in place.",
             ),
             StaleDump => (
                 "stale_dump",
@@ -239,7 +239,7 @@ impl Error {
             ),
             Recording => (
                 "recording",
-                "Missing or invalid runtime settings. Check the schema, the limits and the recorded ticks of a fixture root, or the pinned helper of a live root. This build cannot collect in a live root.",
+                "Missing or invalid runtime settings. Check the schema, the limits and the recorded ticks of a fixture root, or the pinned helper of a live root. A live root cannot be replayed.",
             ),
             Blocked => (
                 "blocked",

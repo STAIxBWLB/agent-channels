@@ -626,7 +626,8 @@ struct Progress {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocked: Option<Error>,
     /// The room that did not fit into the last batch. The next cycle begins
-    /// with it.
+    /// with it. This is only an order: the run stays due, so a relay that does
+    /// not know it, as after a rollback, still reads every room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resume: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
