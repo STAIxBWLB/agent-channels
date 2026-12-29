@@ -1,9 +1,10 @@
 #!/bin/sh
 # Fake screen helper for the relay tests. It touches no app and no device.
-# It logs each call beside itself. A file named after the action replaces the
-# answer: it can set `result`, `line` or `code`, or do anything else first.
+# It logs each call beside itself, with `|` between the arguments. A file named
+# after the action replaces the answer: it can set `result`, `line` or `code`,
+# or do anything else first.
 dir=${0%/*}
-printf '%s\n' "$*" >> "$dir/calls"
+(IFS='|'; printf '%s\n' "$*") >> "$dir/calls"
 n=0
 while read -r _; do n=$((n + 1)); done < "$dir/calls"
 window=${2#--window=}

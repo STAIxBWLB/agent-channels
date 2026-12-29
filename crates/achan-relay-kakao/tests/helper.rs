@@ -74,11 +74,11 @@ fn helper_reads_one_room_at_a_time_and_closes_each() {
         [
             "check",
             "status",
-            "open --title=A 'b'; $(c) *",
-            "read --window=3",
-            "close --window=3",
-            "open --title=--title=B",
-            "close --window=6",
+            "open|--title=A 'b'; $(c) *",
+            "read|--window=3",
+            "close|--window=3",
+            "open|--title=--title=B",
+            "close|--window=6",
         ]
     );
 
@@ -88,7 +88,7 @@ fn helper_reads_one_room_at_a_time_and_closes_each() {
     );
     let fake = Fake::new().answer("open", &padded);
     fake.start().unwrap().open("A").unwrap().close().unwrap();
-    assert_eq!(fake.calls()[2..], ["open --title=A", "close --window=3"]);
+    assert_eq!(fake.calls()[2..], ["open|--title=A", "close|--window=3"]);
 }
 
 #[test]
@@ -236,7 +236,7 @@ fn helper_failure_of_the_environment_opens_no_other_room() {
         assert_eq!(cycle.open("A").err(), Some(error), "{tag}");
         assert_eq!(cycle.open("B").err(), Some(error), "{tag}");
         assert_eq!(cycle.blocked(), Some(error));
-        assert_eq!(fake.calls(), ["check", "status", "open --title=A"]);
+        assert_eq!(fake.calls(), ["check", "status", "open|--title=A"]);
     }
     // A refusal needs an exit code. After a signal the state is unknown.
     let killed = r#"echo '{"error":"[REFUSED]"}'; kill -9 $$"#;
@@ -244,7 +244,7 @@ fn helper_failure_of_the_environment_opens_no_other_room() {
     let mut cycle = fake.start().unwrap();
     assert_eq!(cycle.open("A").err(), Some(Error::Helper));
     assert_eq!(cycle.open("B").err(), Some(Error::Helper));
-    assert_eq!(fake.calls(), ["check", "status", "open --title=A"]);
+    assert_eq!(fake.calls(), ["check", "status", "open|--title=A"]);
 
     let window = r#"result='{"window_id":0}'"#;
     let fake = Fake::new().answer("open", window);
@@ -269,7 +269,7 @@ fn helper_failure_of_the_environment_opens_no_other_room() {
         assert_eq!(cycle.open("B").err(), Some(error), "{script}");
         assert_eq!(
             fake.calls()[2..],
-            ["open --title=A", "read --window=3", "close --window=3"]
+            ["open|--title=A", "read|--window=3", "close|--window=3"]
         );
     }
 
@@ -314,19 +314,22 @@ fn helper_calls_end_at_the_limits_of_time_and_output() {
     let short = Duration::from_millis(300);
     let dir = tempfile::tempdir().unwrap();
     let late = dir.path().join("late");
-    let child = format!("(/bin/sleep 1; echo > '{}') &", late.display());
+    let marked = |script: &str, limit| {
+        let args = ["-c".into(), script.into(), late.clone().into()];
+        call(Path::new("/bin/sh"), &args, limit, 99)
+    };
     for script in [
         // It still runs, with the output open or closed.
-        "exec /bin/sleep 60".into(),
-        "exec >&-; exec /bin/sleep 60".into(),
+        "exec /bin/sleep 60",
+        "exec >&-; exec /bin/sleep 60",
         // It has ended, but its child holds the output.
-        format!("{child} echo done"),
+        r#"(/bin/sleep 1; echo > "$0") & echo done"#,
     ] {
-        assert_eq!(shell(&script, short, 99), Err(Error::Helper), "{script}");
+        assert_eq!(marked(script, short), Err(Error::Helper), "{script}");
     }
     // It has ended well, and its child does not hold the output.
-    let left = format!("{child} echo done").replace('&', ">/dev/null &");
-    assert_eq!(shell(&left, long, 99), Ok((true, b"done\n".to_vec())));
+    let left = r#"(/bin/sleep 1; echo > "$0") >/dev/null & echo done"#;
+    assert_eq!(marked(left, long), Ok((true, b"done\n".to_vec())));
     assert!(start.elapsed() < Duration::from_secs(30));
     sleep(Duration::from_millis(1500));
     assert!(!late.exists());
@@ -343,7 +346,7 @@ fn helper_signature_needs_a_verifier_that_succeeds() {
     let check = |fake: &Fake| verify(&fake.root.join("helper"), Path::new("/a b"), "c \"d\" e");
     let fake = Fake::new();
     assert_eq!(check(&fake), Ok(()));
-    assert_eq!(fake.calls(), ["--verify --strict -R=c \"d\" e /a b"]);
+    assert_eq!(fake.calls(), ["--verify|--strict|-R=c \"d\" e|/a b"]);
     for script in ["code=1", "code=3", "kill -9 $$"] {
         let fake = Fake::new().answer("--verify", script);
         assert_eq!(check(&fake), Err(Error::Helper), "{script}");

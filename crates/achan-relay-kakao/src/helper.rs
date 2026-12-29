@@ -346,6 +346,10 @@ fn call(program: &Path, args: &[OsString], limit: Duration, cap: usize) -> Resul
     };
     // Not waited for yet, so the number still belongs to this child.
     let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+    if answer.is_none() && child.kill().is_err() {
+        // It cannot be stopped, so its end is not waited for either.
+        return Err(Error::Helper);
+    }
     let code = child.wait().map_err(|_| Error::Helper)?.code();
     match (answer, code) {
         (Some(bytes), Some(code)) => Ok((code == 0, bytes)),
