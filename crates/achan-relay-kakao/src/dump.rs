@@ -410,8 +410,15 @@ pub(crate) fn unfinished(bytes: &[u8]) -> bool {
     // The place of an item can be what tells its side, so a view with an item
     // that has none may only have been too early.
     let placed = |dump: &Dump| {
-        let mut items = dump.rows.iter().flat_map(|Object(line)| &line.items);
-        items.all(|Object(item)| item.frame.is_some())
+        dump.rows.iter().all(|Object(line)| {
+            let items = &line.items;
+            // Labels alone say nothing, so the body may still be to come.
+            items.iter().all(|Object(item)| item.frame.is_some())
+                && (items.is_empty()
+                    || items.iter().any(|Object(item)| {
+                        item.role != "AXStaticText" || item.file_field.is_some()
+                    }))
+        })
     };
     serde_json::from_slice::<Dump>(bytes).is_ok_and(|dump| !dump.drawn() || !placed(&dump))
 }

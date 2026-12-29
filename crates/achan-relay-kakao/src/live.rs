@@ -180,26 +180,27 @@ where
         let at = self.now()?;
         // The failures count for the slot in which the cycle began, even if
         // midnight passed since.
+        let slot = state.slot(schedule, start, manual)?;
         let observed = |slug: &str| rooms.get(slug) != Some(&Outcome::NotOpened);
         if gaps.is_empty() {
             let reason = blocked.or(first).ok_or(Error::Checkpoint)?;
             let mut ended = state.clone();
-            ended.block(at, manual, reason)?;
-            ended.update_failures(config, start, observed, &failed)?;
+            ended.block(schedule, start, at, manual, reason)?;
+            ended.update_failures(config, slot, observed, &failed)?;
             ended.heartbeat(schedule, at)?;
             ended.finish(session, &mut || Ok(()))?;
             *state = ended;
             return Err(reason);
         }
         if let Some(reason) = blocked {
-            next.block(at, manual, reason)?;
+            next.block(schedule, start, at, manual, reason)?;
         } else {
             next.claims.claim(schedule, start, manual)?;
             next.health.ready = true;
             next.blocked = None;
             next.resume = None;
         }
-        next.update_failures(config, start, observed, &failed)?;
+        next.update_failures(config, slot, observed, &failed)?;
         next.seal(schedule, at, &gaps)?;
         let intent = Intent {
             at_ms: at,

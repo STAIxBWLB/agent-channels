@@ -486,7 +486,8 @@ many cycles wrote them. Check that before a cutover. What was
 read is saved before anything reaches the bus, so a cycle that is cut off is
 published once by the next start, without opening the app. After a failure of
 the environment the rooms read so far are published, the relay stays blocked
-and the run stays due.
+and the run stays due. A blocked daily run is tried again even after midnight,
+and does not take the place of the run of the new day.
 
 The live reader still needs a signed, versioned helper, explicit per-room
 consent to opening a room, and a command that repeats the cycle. No stage of

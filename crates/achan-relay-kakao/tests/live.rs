@@ -457,6 +457,8 @@ fn live_room_is_read_once_more_while_it_is_drawn() {
         r#"s/\\"frame\\":{[^{}]*170[^{}]*}/\\"frame\\":null/"#,
         // The converter would accept the view without the place of the clock.
         r#"s/\\"frame\\":{[^{}]*180[^{}]*}/\\"frame\\":null/"#,
+        // Only the sender and the clock are there.
+        r#"s/{[^{}]*{[^{}]*}[^{}]*AXTextArea[^{}]*},//"#,
     ] {
         let world = World::new();
         world.dump(1, START, &[("SYNTHETIC_BODY", "11:40")], |d| {
@@ -640,7 +642,7 @@ fn live_refusal_before_the_first_room_claims_no_slot() {
             r#"result='{{"version":"1.0.0","accessibility":{accessibility},"automation":true}}'"#
         )
     };
-    let protocol = r#"line='{"protocol":"other","action":"check","result":null}'"#;
+    let protocol = r#"line='{"protocol":"other","action":"check","result":{"version":"1.0.0","accessibility":true,"automation":true}}'"#;
     let cases = [
         // What the settings pin, and then what the helper answers.
         ("sha256", "0".repeat(64), Error::Helper),
@@ -795,6 +797,51 @@ fn live_cycle_over_midnight_counts_for_the_day_it_began() {
             .to_string()
             .contains("2026-01-10")
     );
+}
+
+#[test]
+fn live_daily_run_that_was_blocked_over_midnight_is_tried_again() {
+    let start = 1_768_057_198_000;
+    let mut world = World::new();
+    world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"23:59"}));
+    world.step = 1000;
+    world.now.set(start);
+    world.dump(0, start + 1000, &[("SYNTHETIC_BODY", "11:40")], |_| {});
+    world.script("read", 1, &tagged("[NOT_FOUND]"));
+    world.script("open", 2, &tagged("[UNKNOWN]"));
+    assert_eq!(world.cycle().err(), Some(Error::Helper));
+    let state = world.state();
+    assert_eq!(state["claims"]["owed_ms"], json!(start));
+    assert_eq!(state["claims"]["daily_ms"], Value::Null);
+    let end = state["last_tick_ms"].as_u64().unwrap();
+    assert!(end >= start + 2000);
+    assert_eq!(world.status()["schedule_due"], true);
+
+    world.step = 0;
+    world.unscript();
+    world.forget_calls();
+    world.now.set(end + MINUTE - 1);
+    world.cycle().unwrap();
+    assert!(world.fake.calls().is_empty());
+    let retry = end + MINUTE;
+    world.now.set(retry);
+    world.dumps(retry, &[("SYNTHETIC_BODY", "11:40")]);
+    world.script("open", 1, &tagged("[NOT_FOUND]"));
+    assert_eq!(world.cycle().unwrap().failed_rooms, 1);
+    let state = world.state();
+    assert_eq!(state["claims"]["daily_ms"], json!(start));
+    assert!(state["claims"].get("owed_ms").is_none());
+    // Both failures belong to the same daily run.
+    assert_eq!(state["failures"], json!({"beta":1}));
+
+    // The run of the new day is still to come, and counts for itself.
+    let day = 24 * 60 * MINUTE;
+    for (now, cycles) in [(start - 58_001 + day, 2), (start + day, 3)] {
+        world.now.set(now);
+        world.dumps(now, &[("SYNTHETIC_BODY", "11:40")]);
+        assert_eq!(world.cycle().unwrap().cycles, cycles);
+    }
+    assert_eq!(world.state()["failures"], json!({"beta":2}));
 }
 
 /// The files of the bus.
@@ -1040,7 +1087,7 @@ type Change = fn(&mut Value);
 
 #[test]
 fn live_intent_that_contradicts_itself_is_refused() {
-    let cases: [(&str, Change); 25] = [
+    let cases: [(&str, Change); 26] = [
         ("no start", |p| {
             p.as_object_mut().unwrap().remove("start_ms");
         }),
@@ -1067,6 +1114,9 @@ fn live_intent_that_contradicts_itself_is_refused() {
         }),
         ("a day of an unread room", |p| {
             p["next"]["dates"]["Fixture B"] = json!({"0".repeat(64):"2026-01-10"})
+        }),
+        ("more than one cycle", |p| {
+            p["next"]["health"]["cycles"] = json!(u64::MAX)
         }),
         ("another count", |p| {
             p["next"]["health"]["failed_rooms"] = json!(2)
