@@ -200,7 +200,7 @@ where
             next.resume = None;
         }
         next.update_failures(config, start, observed, &failed)?;
-        next.seal(schedule, at, &gaps)?;
+        next.seal(config, at, &gaps)?;
         let intent = Intent {
             at_ms: at,
             start_ms: Some(start),
@@ -292,8 +292,9 @@ where
             Err(error @ (Error::Busy | Error::Storage)) => Err(error),
             Err(reason) => {
                 // Any part of a row can be drawn last, so no refused view is
-                // known to be final.
-                let again = matches!(reason, Error::Expired | Error::StaleDump);
+                // known to be final. Another room, window or read, or a view
+                // from the future, is not one that is still being drawn.
+                let again = !matches!(reason, Error::Selection | Error::Clock);
                 Ok(Err((reason, again)))
             }
         }

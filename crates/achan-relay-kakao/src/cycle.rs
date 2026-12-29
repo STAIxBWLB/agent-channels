@@ -506,6 +506,19 @@ impl Intent {
         Ok(())
     }
 
+    /// Whether the newest message of a room is its watermark, or an older one
+    /// still is. A watermark without its message would hide that message.
+    fn marked(&self, outer: &Progress, room: &str) -> bool {
+        let time = |text: &str| crate::bus::timestamp(text).ok();
+        let mark = |state: &Progress| state.dedupe.high_water.get(room).and_then(|at| time(at));
+        let sent = self.messages.iter().map(|item| &item.envelope["message"]);
+        let newest = sent
+            .filter(|msg| msg["chat"] == room)
+            .filter_map(|msg| msg["sent_at"].as_str().and_then(time))
+            .max();
+        mark(&self.next) == mark(outer).max(newest)
+    }
+
     /// Whether the claim, the order of the rooms, the failures and the health
     /// of a live cycle agree. A blocked one only moves the time of the next
     /// try. A pause and its heartbeats can change `outer` while the batch
@@ -531,6 +544,12 @@ impl Intent {
         let (tried, left) = order.split_at(tried);
         // Each view was still fresh after the start and the views before it.
         let mut latest = start;
+        // The saved time of the last cycle has whole seconds.
+        let ended = outer.health.last_cycle_finished.as_deref();
+        let after = ended.is_none_or(|ended| {
+            crate::bus::timestamp(ended)
+                .is_ok_and(|ended| ended.timestamp_millis() <= start.cast_signed())
+        });
         let fresh = tried.iter().all(|room| match self.rooms.get(&room.slug) {
             Some(Outcome::Read(at)) => {
                 let fresh = at.saturating_add(MAX_AGE_MS) >= latest;
@@ -546,7 +565,11 @@ impl Intent {
         let resumed = match next.blocked {
             None => next.resume.is_none(),
             Some(Error::BatchFull) => last.is_some() && next.resume.as_ref() == last,
-            Some(_) => last.is_some() && next.resume == outer.resume,
+            // What the helper or the app can end a cycle with.
+            Some(Error::Helper | Error::Permission | Error::Protected | Error::Screen) => {
+                last.is_some() && next.resume == outer.resume
+            }
+            Some(_) => false,
         };
         let failed: Vec<_> = self
             .rooms
@@ -560,7 +583,12 @@ impl Intent {
             ..Progress::default()
         };
         start <= self.at_ms
+            && after
             && claimed
+            && config
+                .managed_rooms()
+                .iter()
+                .all(|room| self.marked(outer, &room.name))
             && claims == next.claims
             && fresh
             && resumed
@@ -682,16 +710,12 @@ impl Progress {
     }
 
     /// Whether this state knows the same about a room as the one before it.
-    /// `seal` drops the days of messages that left the ring.
     fn remembers(&self, before: &Self, room: &str) -> bool {
         let (new, old) = (&self.dedupe, &before.dedupe);
-        let ring = old.rings.get(room);
-        let days = before.dates.get(room).into_iter().flatten();
-        let kept = days.filter(|(hash, _)| ring.is_some_and(|ring| ring.contains(hash)));
-        new.rings.get(room) == ring
+        new.rings.get(room) == old.rings.get(room)
             && new.retry.get(room) == old.retry.get(room)
             && new.high_water.get(room) == old.high_water.get(room)
-            && self.dates.get(room).into_iter().flatten().eq(kept)
+            && self.dates.get(room) == before.dates.get(room)
     }
 
     /// Failures only name managed rooms, and agree with the reported number.
@@ -1076,8 +1100,16 @@ impl Progress {
 
     /// Finish the batch. The caller already set the claim, the failures and
     /// whether the relay is ready.
-    fn seal(&mut self, schedule: &Schedule, at: u64, gaps: &BTreeMap<String, bool>) -> Result<()> {
+    fn seal(&mut self, config: &Runtime, at: u64, gaps: &BTreeMap<String, bool>) -> Result<()> {
+        let managed = config.managed_rooms();
         for (room, dates) in &mut self.dates {
+            // A room that was not read keeps what is known about it.
+            if managed
+                .iter()
+                .any(|r| &r.name == room && !gaps.contains_key(&r.slug))
+            {
+                continue;
+            }
             dates.retain(|hash, _| {
                 self.dedupe
                     .rings
@@ -1089,7 +1121,7 @@ impl Progress {
         self.health.truncated = gaps.values().filter(|v| **v).count();
         self.health.last_cycle_finished = Some(time(at)?);
         self.health.cycles = self.health.cycles.checked_add(1).ok_or(Error::Checkpoint)?;
-        self.heartbeat(schedule, at)
+        self.heartbeat(&config.schedule, at)
     }
 
     fn plan(
@@ -1128,7 +1160,7 @@ impl Progress {
         next.health.ready = true;
         next.blocked = None;
         next.update_failures(config, at, tick.observed(manual), &[])?;
-        next.seal(&config.schedule, at, &gaps)?;
+        next.seal(config, at, &gaps)?;
         let intent = Intent {
             at_ms: at,
             start_ms: None,

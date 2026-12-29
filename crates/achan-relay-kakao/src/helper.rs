@@ -97,8 +97,8 @@ pub struct Cycle {
     path: PathBuf,
     scan: u64,
     blocked: Option<Error>,
-    /// Only the foreground was lost, and no window may still be open. `check`
-    /// and `status` do not need the foreground, so only a room can lose it.
+    /// Only the foreground was lost, and no window may still be open. Only
+    /// a room action reports that.
     lost: bool,
 }
 

@@ -475,8 +475,8 @@ One live cycle joins these calls to the converter and the bus. No command uses
 it yet. Each room is converted as soon as it is read, and carries the time of
 its own dump. A room whose view is too old, cannot be converted, or has an item
 without a place on the screen is read once more after two seconds, because any
-part of a row can be drawn last. A dump of another room, window or read fails the
-room at once. When the app loses focus while a room is in use, all checks run
+part of a row can be drawn last. A dump of another room, window or read, or one
+from the future, fails the room at once. When the app loses focus while a room is in use, all checks run
 again once in a cycle, unless a window may still be open. When the new messages
 no longer fit into the saved state, the cycle ends as `batch_full`: the rooms
 read so far are published, and the next cycle starts at the room that did not

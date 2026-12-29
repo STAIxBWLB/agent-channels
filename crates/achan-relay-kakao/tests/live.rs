@@ -481,8 +481,9 @@ fn live_room_is_read_once_more_while_it_is_drawn() {
 
 #[test]
 fn live_file_is_read_once_more_while_its_row_is_drawn() {
-    // Any item of the row can be the last one.
-    for missing in 0..4 {
+    // Any item of the row can be the last one, and a name can grow. Such a view
+    // is refused for what it says, before the place of its items matters.
+    for early in 0..6 {
         let world = World::new();
         let row = |d: &mut Value| {
             let items = d["rows"][0]["items"].as_array_mut().unwrap();
@@ -495,10 +496,15 @@ fn live_file_is_read_once_more_while_its_row_is_drawn() {
         let rows = [("synthetic.pdf", "11:40")];
         world.dump(1, START, &rows, |d| {
             row(d);
-            d["rows"][0]["items"]
-                .as_array_mut()
-                .unwrap()
-                .remove(missing);
+            let items = d["rows"][0]["items"].as_array_mut().unwrap();
+            if early < 4 {
+                items.remove(early);
+            } else {
+                items[1]["value"] = json!("synthetic.");
+            }
+            if early == 5 {
+                items[2]["frame"] = Value::Null;
+            }
         });
         let dump = |name: &str| world.fake.root.join(format!("{name}.{}", ROOMS[1].0));
         fs::rename(dump("dump"), dump("early")).unwrap();
@@ -508,10 +514,10 @@ fn live_file_is_read_once_more_while_its_row_is_drawn() {
             result="{\"window_id\":$window,\"scan_id\":$n,\"dump\":$dump}""#,
         );
         world.script("read", 1, &script);
-        assert_eq!(world.cycle().unwrap().messages, 3, "{missing}");
-        assert_eq!(world.opened(), ["A", "B", "B", "C"], "{missing}");
+        assert_eq!(world.cycle().unwrap().messages, 3, "{early}");
+        assert_eq!(world.opened(), ["A", "B", "B", "C"], "{early}");
         let read = &world.messages()[1];
-        assert_eq!((&*read.0, &*read.1), ("beta", "synthetic.pdf"), "{missing}");
+        assert_eq!((&*read.0, &*read.1), ("beta", "synthetic.pdf"), "{early}");
     }
 }
 
@@ -1091,7 +1097,7 @@ type Change = fn(&mut Value);
 
 #[test]
 fn live_intent_that_contradicts_itself_is_refused() {
-    let cases: [(&str, Change); 26] = [
+    let cases: [(&str, Change); 29] = [
         ("no start", |p| {
             p.as_object_mut().unwrap().remove("start_ms");
         }),
@@ -1154,6 +1160,16 @@ fn live_intent_that_contradicts_itself_is_refused() {
         ("blocked alone", |p| {
             p["rooms"]["beta"] = json!("not_opened")
         }),
+        ("blocked by a room", |p| {
+            p["next"]["blocked"] = json!("Selection")
+        }),
+        ("a message that is only remembered", |p| {
+            p["messages"] = json!([]);
+            p["next"]["health"]["messages"] = json!(0);
+        }),
+        ("no watermark", |p| {
+            p["next"]["dedupe"]["high_water"] = json!({})
+        }),
         ("files", |p| p["files"] = json!({"alpha":[]})),
         ("another time", |p| {
             p["messages"][0]["envelope"]["message"]["captured_at"] =
@@ -1205,6 +1221,12 @@ fn live_intent_that_contradicts_itself_is_refused() {
             ("claimed before the last cycle", |p| {
                 p["next"]["claims"]["interval_ms"] = json!(START - 10 * MINUTE - 1);
                 p["next"]["claims"]["last_ms"] = json!(START - 10 * MINUTE - 1);
+            }),
+            ("started before the end of the manual cycle", |p| {
+                let at = json!(START - 10 * MINUTE - 1000);
+                p["start_ms"] = at.clone();
+                p["next"]["claims"]["interval_ms"] = at.clone();
+                p["next"]["claims"]["last_ms"] = at;
             }),
             ("another start", |p| p["start_ms"] = json!(START - 1)),
             ("started and claimed after its end", |p| {
@@ -1356,6 +1378,35 @@ fn live_rooms_of_a_blocked_batch_stop_at_the_one_that_failed() {
     let mut pending = json!(state.pending);
     unopened(&mut pending, "gamma");
     assert_eq!(check(&pending, &config, &state), Err(Error::Checkpoint));
+}
+
+#[test]
+fn live_room_that_was_not_read_keeps_its_days() {
+    let world = World::new();
+    world.cycle().unwrap();
+    // A checkpoint can bring the day of a message that left the ring.
+    let old = "0".repeat(64);
+    Session::acquire_after(&world.root, |session| {
+        let (config, mut state) = session.opened()?.load()?;
+        for (name, _) in &ROOMS {
+            let days = state.dates.entry((*name).into()).or_default();
+            days.insert(old.clone(), "2026-01-02".into());
+        }
+        state.save(session, &mut || Ok(()))?;
+        Ok(config)
+    })
+    .unwrap();
+    let days = |name: &str| world.state()["dates"][name].clone();
+    let before = days("Fixture B");
+    assert_eq!(before.as_object().unwrap().len(), 2);
+    world.now.set(START + MINUTE);
+    world.dumps(START + MINUTE, &[("SYNTHETIC_BODY", "11:40")]);
+    world.script("open", 1, &tagged("[NOT_FOUND]"));
+    assert_eq!(world.cycle().unwrap().failed_rooms, 1);
+    assert_eq!(days("Fixture B"), before);
+    // The days of a room that was read go with the ring.
+    assert!(days("Fixture A").get(&old).is_none());
+    assert!(days("Fixture C").get(&old).is_none());
 }
 
 /// Pin the next cycle, and check that each change of its intent is refused.
