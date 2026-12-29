@@ -342,17 +342,20 @@ fn helper_calls_end_at_the_limits_of_time_and_output() {
     sleep(Duration::from_millis(1500));
     assert!(!late.exists());
 
-    // A refused signal is no failure once the group is empty.
-    let mut live = Command::new("/bin/sleep")
-        .arg("60")
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let group = Pid::from_child(&live);
-    assert!(!gone(Err(Errno::PERM), group));
-    live.kill().unwrap();
-    live.wait().unwrap();
-    assert!(gone(Err(Errno::PERM), group));
+    // A refused signal fails the call only while a descendant still runs.
+    let refused = |script: &str| {
+        let mut group = None;
+        let args = ["-c".into(), script.into()];
+        let answer = call_with(Path::new("/bin/sh"), &args, long, 99, |id| {
+            group = Some(id);
+            Err(Errno::PERM)
+        });
+        (answer, group.unwrap())
+    };
+    let (answer, group) = refused("/bin/sleep 60 >/dev/null & echo done");
+    kill_process_group(group, Signal::KILL).unwrap();
+    assert_eq!(answer, Err(Error::Helper));
+    assert_eq!(refused("echo done").0, Ok((true, b"done\n".to_vec())));
 
     // An exit in time that is only seen afterwards is late.
     let mut done = Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap();

@@ -324,6 +324,18 @@ fn signed(_: &Path, _: &str) -> Result<()> {
 /// gets no shell, environment or input. Whatever is left of its process group
 /// is ended. A program that a signal ended has no say in what that means.
 fn call(program: &Path, args: &[OsString], limit: Duration, cap: usize) -> Result<(bool, Vec<u8>)> {
+    let kill = |group| kill_process_group(group, Signal::KILL);
+    call_with(program, args, limit, cap, kill)
+}
+
+/// `kill` ends the group. A test replaces it with a refusal.
+fn call_with(
+    program: &Path,
+    args: &[OsString],
+    limit: Duration,
+    cap: usize,
+    kill: impl FnOnce(Pid) -> rustix::io::Result<()>,
+) -> Result<(bool, Vec<u8>)> {
     let end = Instant::now() + limit;
     let mut child = Command::new(program)
         .args(args)
@@ -351,7 +363,7 @@ fn call(program: &Path, args: &[OsString], limit: Duration, cap: usize) -> Resul
     };
     // Not waited for yet, so the number still belongs to this child.
     let group = Pid::from_child(&child);
-    let killed = kill_process_group(group, Signal::KILL);
+    let killed = kill(group);
     if answer.is_none() && child.kill().is_err() {
         // It cannot be stopped, so its end is not waited for either.
         return Err(Error::Helper);
