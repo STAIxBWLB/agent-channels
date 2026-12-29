@@ -100,11 +100,6 @@ impl Claims {
         Ok(self.scheduled(schedule, now_ms)? && !self.paused && self.available(now_ms))
     }
 
-    /// When the last scheduled run began.
-    pub fn last_ms(&self) -> u64 {
-        self.last_ms
-    }
-
     pub fn blocked(&mut self, now_ms: u64) -> Result<()> {
         self.check(now_ms)?;
         if !self.available(now_ms) {

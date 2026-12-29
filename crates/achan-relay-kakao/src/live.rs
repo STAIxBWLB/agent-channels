@@ -131,14 +131,7 @@ where
         let (mut rooms, mut gaps) = (BTreeMap::new(), BTreeMap::new());
         let (mut messages, mut failed) = (Vec::new(), Vec::new());
         let mut first = None;
-        // A batch that was full goes on where it stopped. Otherwise busy first
-        // rooms could keep the last ones waiting for ever.
-        let mut order = config.managed_rooms();
-        let resume = order
-            .iter()
-            .position(|r| Some(&r.slug) == state.resume.as_ref());
-        order.rotate_left(resume.unwrap_or(0));
-        for room in order {
+        for room in config.rooms_from(state.resume.as_deref()) {
             let slug = &room.slug;
             let outcome = if helper.cycle.is_err() {
                 Outcome::NotOpened
@@ -210,6 +203,7 @@ where
         next.seal(schedule, at, &gaps)?;
         let intent = Intent {
             at_ms: at,
+            start_ms: Some(start),
             manual,
             gaps,
             messages,
@@ -290,13 +284,15 @@ where
         if let Err(reason) = window.close() {
             return Ok(Err((reason, false)));
         }
+        let partial = dump::unfinished(&reading.dump);
         match converted {
+            // Without the place of each item, a row can name another sender.
+            Ok(_) if partial => Ok(Err((Error::StaleDump, true))),
             Ok((at, scan)) => Ok(Ok(Read { at, dedupe, scan })),
             // The relay could not read its own bus.
             Err(error @ (Error::Busy | Error::Storage)) => Err(error),
             Err(reason) => {
-                let again = reason == Error::Expired
-                    || reason == Error::StaleDump && dump::unfinished(&reading.dump);
+                let again = reason == Error::Expired || reason == Error::StaleDump && partial;
                 Ok(Err((reason, again)))
             }
         }

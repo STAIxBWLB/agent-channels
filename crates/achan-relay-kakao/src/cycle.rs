@@ -2,6 +2,7 @@
 //! driver's observation. The session lock covers the complete input stream.
 use crate::{
     Clock, Driver, Error, FakeDriver, Observation, RelayState, Result, Session, Target,
+    driver::MAX_AGE_MS,
     files::{self, Capture, Limits},
     messages::{self, Row},
     schedule::{Claims, Schedule},
@@ -184,6 +185,16 @@ impl Runtime {
             "medium" => 1,
             _ => 2,
         });
+        rooms
+    }
+
+    /// The managed rooms as a live cycle opens them. A batch that was full
+    /// goes on where it stopped. Otherwise busy first rooms could keep the
+    /// last ones waiting for ever.
+    fn rooms_from(&self, resume: Option<&str>) -> Vec<&Room> {
+        let mut rooms = self.managed_rooms();
+        let first = rooms.iter().position(|r| Some(&*r.slug) == resume);
+        rooms.rotate_left(first.unwrap_or(0));
         rooms
     }
 
@@ -377,6 +388,10 @@ enum Outcome {
 #[serde(deny_unknown_fields)]
 struct Intent {
     at_ms: u64,
+    /// When a live cycle began. Its claim counts from here, whatever
+    /// heartbeats follow while the batch waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_ms: Option<u64>,
     manual: bool,
     gaps: BTreeMap<String, bool>,
     messages: Vec<Publication>,
@@ -413,19 +428,16 @@ impl Intent {
             let agrees = match outcome(&room.slug) {
                 Some(Outcome::Read(at)) => {
                     read += 1;
-                    at <= self.at_ms && gap && !failing
+                    let fresh = self
+                        .start_ms
+                        .is_none_or(|start| at.saturating_add(MAX_AGE_MS) >= start);
+                    at <= self.at_ms && fresh && gap && !failing
                 }
                 Some(Outcome::Failed) => {
                     failed += 1;
                     !gap && failing
                 }
-                // Its earlier failures still count, whether there are any.
-                Some(Outcome::NotOpened) => {
-                    let (new, old, slug) = (&self.next, outer, &room.slug);
-                    !gap && new.blocked.is_some()
-                        && new.failures.get(slug) == old.failures.get(slug)
-                        && new.failure_cycles.get(slug) == old.failure_cycles.get(slug)
-                }
+                Some(Outcome::NotOpened) => !gap && self.next.blocked.is_some(),
                 None => false,
             };
             // Nothing is learned about a room that was not read.
@@ -433,8 +445,10 @@ impl Intent {
                 return Err(Error::Checkpoint);
             }
         }
+        let new = self.messages.iter().filter(|item| !item.existing).count();
         if self.next.pending.is_some()
             || self.next.paused_by_gate
+            || outer.health.messages.checked_add(new as u64) != Some(self.next.health.messages)
             || self.next.config != outer.config
             || self.next.health.send_enabled
             || self.next.health.pending
@@ -447,7 +461,10 @@ impl Intent {
             || self.gaps.len() != read
             || (self.next.blocked.is_some() && failed == 0)
             || !self.next.counted(config)
-            || (live && !self.settled(config, outer))
+            || self.start_ms.is_some() != live
+            || self
+                .start_ms
+                .is_some_and(|start| !self.settled(config, outer, start))
             || self.next.health.truncated != self.gaps.values().filter(|v| **v).count()
             || self.messages.len() > self.gaps.len() * messages::WINDOW
         {
@@ -491,10 +508,11 @@ impl Intent {
         Ok(())
     }
 
-    /// Whether the claim, the failures and the health of a live cycle agree.
-    /// A blocked one only moves the time of the next try. A pause can change
-    /// while the batch waits, and publishing takes it from `outer`.
-    fn settled(&self, config: &Runtime, outer: &Progress) -> bool {
+    /// Whether the claim, the order of the rooms, the failures and the health
+    /// of a live cycle agree. A blocked one only moves the time of the next
+    /// try. A pause and its heartbeats can change `outer` while the batch
+    /// waits, and publishing takes the pause from there.
+    fn settled(&self, config: &Runtime, outer: &Progress, start: u64) -> bool {
         let next = &self.next;
         let mut claims = outer.claims.clone();
         // A pause that came later does not undo the claim.
@@ -504,22 +522,44 @@ impl Intent {
                 claims.blocked(self.at_ms).is_ok()
             } else {
                 // The slot is the one in which the cycle began.
-                let start = next.claims.last_ms();
-                (outer.last_tick_ms..=self.at_ms).contains(&start)
-                    && claims.claim(&config.schedule, start, false).is_ok()
+                claims.claim(&config.schedule, start, false).is_ok()
             };
         claims.paused = next.claims.paused;
+        // The room that ended the cycle failed, and none after it was opened.
+        let order = config.rooms_from(outer.resume.as_deref());
+        let opened = |slug: &str| self.rooms.get(slug) != Some(&Outcome::NotOpened);
+        let tried = order.iter().take_while(|room| opened(&room.slug)).count();
+        let (tried, left) = order.split_at(tried);
+        let last = tried
+            .last()
+            .map(|room| &room.slug)
+            .filter(|slug| self.rooms.get(*slug) == Some(&Outcome::Failed));
         let resumed = match next.blocked {
             None => next.resume.is_none(),
-            Some(Error::BatchFull) => next
-                .resume
-                .as_ref()
-                .is_some_and(|slug| self.rooms.get(slug) == Some(&Outcome::Failed)),
-            Some(_) => next.resume == outer.resume,
+            Some(Error::BatchFull) => last.is_some() && next.resume.as_ref() == last,
+            Some(_) => last.is_some() && next.resume == outer.resume,
         };
-        claimed
+        let failed: Vec<_> = self
+            .rooms
+            .iter()
+            .filter(|(_, outcome)| **outcome == Outcome::Failed)
+            .map(|(slug, _)| slug.clone())
+            .collect();
+        let mut counts = Progress {
+            failures: outer.failures.clone(),
+            failure_cycles: outer.failure_cycles.clone(),
+            ..Progress::default()
+        };
+        start <= self.at_ms
+            && claimed
             && claims == next.claims
             && resumed
+            && !left.iter().any(|room| opened(&room.slug))
+            && counts
+                .update_failures(config, start, opened, &failed)
+                .is_ok()
+            && counts.failures == next.failures
+            && counts.failure_cycles == next.failure_cycles
             && next.health.ready == next.blocked.is_none()
             && next.health.failed_rooms == next.failures.len()
     }
@@ -1081,6 +1121,7 @@ impl Progress {
         next.seal(&config.schedule, at, &gaps)?;
         let intent = Intent {
             at_ms: at,
+            start_ms: None,
             manual,
             messages,
             files,

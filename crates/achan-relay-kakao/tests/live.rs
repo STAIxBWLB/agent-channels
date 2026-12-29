@@ -455,6 +455,8 @@ fn live_room_is_read_once_more_while_it_is_drawn() {
         r#"s/\\"index\\":10/\\"index\\":null/"#,
         // The place of the body alone tells whose it is.
         r#"s/\\"frame\\":{[^{}]*170[^{}]*}/\\"frame\\":null/"#,
+        // The converter would accept the view without the place of the clock.
+        r#"s/\\"frame\\":{[^{}]*180[^{}]*}/\\"frame\\":null/"#,
     ] {
         let world = World::new();
         world.dump(1, START, &[("SYNTHETIC_BODY", "11:40")], |d| {
@@ -470,6 +472,23 @@ fn live_room_is_read_once_more_while_it_is_drawn() {
         assert_eq!(world.opened(), ["A", "B", "B", "C"]);
         let closed = |call: &&String| call.starts_with("close|");
         assert_eq!(world.fake.calls().iter().filter(closed).count(), 4);
+    }
+}
+
+#[test]
+fn live_room_with_an_item_that_never_gets_a_place_fails() {
+    // The sender and the clock also have a place that tells whose a row is.
+    for item in 0..3 {
+        let world = World::new();
+        world.dump(1, START, &[("SYNTHETIC_BODY", "11:40")], |d| {
+            d["rows"][0]["items"][item]["frame"] = Value::Null;
+        });
+        let health = world.cycle().unwrap();
+        assert_eq!((health.messages, health.failed_rooms), (2, 1), "{item}");
+        assert_eq!(world.waits.get(), 1, "{item}");
+        assert_eq!(world.opened(), ["A", "B", "B", "C"], "{item}");
+        assert_eq!(world.rooms(), ["alpha", "gamma"], "{item}");
+        assert_eq!(world.state()["failures"], json!({"beta":1}), "{item}");
     }
 }
 
@@ -972,6 +991,35 @@ fn live_pause_while_a_blocked_batch_waits_does_not_refuse_it() {
 }
 
 #[test]
+fn live_paused_heartbeats_do_not_refuse_a_finished_batch() {
+    let world = World::new();
+    world.pinned();
+    let pause = |paused| {
+        let (session, (config, mut state)) =
+            Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+        state.set_pause(&config, &session, paused, false).unwrap();
+    };
+    pause(true);
+    for minute in 1..3 {
+        world.now.set(START + minute * MINUTE);
+        assert!(world.cycle().unwrap().paused);
+        assert_eq!(
+            world.state()["last_tick_ms"],
+            json!(START + minute * MINUTE)
+        );
+    }
+    assert!(world.rooms().is_empty());
+    pause(false);
+    world.forget_calls();
+    assert_eq!(world.cycle().unwrap().messages, 3);
+    assert!(world.fake.calls().is_empty());
+    assert_eq!(world.rooms(), ["alpha", "beta", "gamma"]);
+    let state = world.state();
+    assert_eq!(state["claims"]["interval_ms"], json!(START));
+    assert_eq!(state["last_tick_ms"], json!(START + 2 * MINUTE));
+}
+
+#[test]
 fn live_pinned_block_stays_blocked_after_a_restart() {
     let world = World::new();
     world.script("open", 1, &tagged("[UNKNOWN]"));
@@ -992,7 +1040,14 @@ type Change = fn(&mut Value);
 
 #[test]
 fn live_intent_that_contradicts_itself_is_refused() {
-    let cases: [(&str, Change); 22] = [
+    let cases: [(&str, Change); 25] = [
+        ("no start", |p| {
+            p.as_object_mut().unwrap().remove("start_ms");
+        }),
+        ("started after its end", |p| {
+            p["start_ms"] = json!(START + 1)
+        }),
+        ("no messages", |p| p["messages"] = json!([])),
         ("claimed", |p| {
             p["next"]["claims"]["daily_ms"] = json!(START)
         }),
@@ -1097,11 +1152,36 @@ fn live_intent_that_contradicts_itself_is_refused() {
                 p["next"]["claims"]["interval_ms"] = json!(START - 10 * MINUTE - 1);
                 p["next"]["claims"]["last_ms"] = json!(START - 10 * MINUTE - 1);
             }),
+            ("another start", |p| p["start_ms"] = json!(START - 1)),
+            ("started and claimed after its end", |p| {
+                let at = json!(START + 1);
+                p["start_ms"] = at.clone();
+                p["next"]["claims"]["interval_ms"] = at.clone();
+                p["next"]["claims"]["last_ms"] = at;
+            }),
             ("backoff", |p| p["next"]["claims"]["blocks"] = json!(1)),
             ("a room to go on with", |p| {
                 p["next"]["resume"] = json!("beta")
             }),
         ],
+    );
+
+    // The first room was read too early for a cycle that began at the end.
+    let mut world = World::new();
+    world.step = 3000;
+    (0..3).for_each(|room| {
+        let at = START + 3000 * (room as u64 + 1);
+        world.dump(room, at, &[("SYNTHETIC_BODY", "11:40")], |_| {});
+    });
+    refused(
+        &world,
+        &[("a later start and claim", |p| {
+            let at = json!(START + 12_000);
+            assert_eq!(p["at_ms"], at);
+            p["start_ms"] = at.clone();
+            p["next"]["claims"]["interval_ms"] = at.clone();
+            p["next"]["claims"]["last_ms"] = at;
+        })],
     );
 
     // A room that was not opened keeps the failures that it had.
@@ -1137,6 +1217,65 @@ fn live_intent_that_contradicts_itself_is_refused() {
             }),
         ],
     );
+
+    // A room that failed before is not the one that did not fit.
+    let mut world = World::new();
+    world.dumps(START, &[(&"x".repeat(100_000), "11:40")]);
+    world.script("open", 0, &tagged("[NOT_FOUND]"));
+    world.limit = MARGIN + 150_000;
+    refused(
+        &world,
+        &[
+            ("an earlier failure", |p| {
+                p["next"]["resume"] = json!("alpha")
+            }),
+            ("opened after the end", |p| {
+                p["rooms"]["gamma"] = json!("not_opened");
+                p["rooms"]["alpha"] = json!("not_opened");
+            }),
+        ],
+    );
+}
+
+#[test]
+fn live_rooms_of_a_blocked_batch_stop_at_the_one_that_failed() {
+    let pinned = |missing| {
+        let world = World::new();
+        world.script("open", missing, &tagged("[NOT_FOUND]"));
+        world.script("open", 2, &tagged("[UNKNOWN]"));
+        world.pinned();
+        Session::acquire_after(&world.root, |s| s.opened()?.load())
+            .unwrap()
+            .1
+    };
+    let unopened = |pending: &mut Value, slug: &str| {
+        pending["rooms"][slug] = json!("not_opened");
+        for field in ["failures", "failure_cycles"] {
+            if let Some(counts) = pending["next"][field].as_object_mut() {
+                counts.remove(slug);
+            }
+        }
+        let failed = &mut pending["next"]["health"]["failed_rooms"];
+        *failed = json!(failed.as_u64().unwrap() - 1);
+    };
+    let check = |pending: &Value, config: &Runtime, state: &Progress| {
+        let intent: Intent = serde_json::from_value(pending.clone()).unwrap();
+        intent.validate(config, state)
+    };
+    // The failure of the second room can also have ended the cycle.
+    let (config, mut state) = pinned(1);
+    let mut pending = json!(state.pending);
+    unopened(&mut pending, "gamma");
+    assert_eq!(check(&pending, &config, &state), Ok(()));
+    // From the second room on, the first one comes after the end.
+    state.resume = Some("beta".into());
+    pending["next"]["resume"] = json!("beta");
+    assert_eq!(check(&pending, &config, &state), Err(Error::Checkpoint));
+    // A room that was read did not end it, even after one that failed.
+    let (config, state) = pinned(0);
+    let mut pending = json!(state.pending);
+    unopened(&mut pending, "gamma");
+    assert_eq!(check(&pending, &config, &state), Err(Error::Checkpoint));
 }
 
 /// Pin the next cycle, and check that each change of its intent is refused.

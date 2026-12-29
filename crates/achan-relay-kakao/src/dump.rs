@@ -405,10 +405,10 @@ pub fn scan(
     Ok(convert(target, slug, bytes, state, filed_days, stored)?.1)
 }
 
-/// Whether a refused dump was only partly drawn, so another read can help.
+/// Whether a dump was only partly drawn, so another read can help.
 pub(crate) fn unfinished(bytes: &[u8]) -> bool {
-    // The place of an item can be what tells its side, so a refused view with
-    // an item that has none may only have been too early.
+    // The place of an item can be what tells its side, so a view with an item
+    // that has none may only have been too early.
     let placed = |dump: &Dump| {
         let mut items = dump.rows.iter().flat_map(|Object(line)| &line.items);
         items.all(|Object(item)| item.frame.is_some())

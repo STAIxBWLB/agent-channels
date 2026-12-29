@@ -263,7 +263,7 @@ impl Error {
             ),
             BatchFull => (
                 "batch_full",
-                "Too much is new for one batch. The rooms read so far are published. The next cycle reads the other rooms, so let it run.",
+                "Too much is new for one batch. The rooms read so far are published. The next cycle reads the other rooms, so let it run. If this repeats, check that the reader still accepts the bus: it refuses more than 8 MiB of messages in its window.",
             ),
             Checkpoint => (
                 "checkpoint",
