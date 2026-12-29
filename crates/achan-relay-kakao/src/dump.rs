@@ -385,6 +385,18 @@ pub fn scan(
     stored: &Stored,
 ) -> Result<Scan> {
     observation.verify_at(target, target.now_ms)?;
+    convert(target, slug, bytes, state, filed_days, stored)
+}
+
+/// Convert a bounded read of a target that the caller already checked.
+fn convert(
+    target: &Target,
+    slug: &str,
+    bytes: &[u8],
+    state: &mut RelayState,
+    filed_days: &BTreeMap<String, BTreeMap<String, String>>,
+    stored: &Stored,
+) -> Result<Scan> {
     if !crate::bus::valid_slug(slug) {
         return Err(Error::Registry);
     }
