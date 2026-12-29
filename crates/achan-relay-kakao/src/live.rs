@@ -131,7 +131,14 @@ where
         let (mut rooms, mut gaps) = (BTreeMap::new(), BTreeMap::new());
         let (mut messages, mut failed) = (Vec::new(), Vec::new());
         let mut first = None;
-        for room in config.managed_rooms() {
+        // A batch that was full goes on where it stopped. Otherwise busy first
+        // rooms could keep the last ones waiting for ever.
+        let mut order = config.managed_rooms();
+        let resume = order
+            .iter()
+            .position(|r| Some(&r.slug) == state.resume.as_ref());
+        order.rotate_left(resume.unwrap_or(0));
+        for room in order {
             let slug = &room.slug;
             let outcome = if helper.cycle.is_err() {
                 Outcome::NotOpened
@@ -157,6 +164,7 @@ where
                             // are published.
                             messages.truncate(kept);
                             helper.cycle = Err(Error::BatchFull);
+                            next.resume = Some(slug.clone());
                             failed.push(slug.clone());
                             Outcome::Failed
                         } else {
@@ -196,6 +204,7 @@ where
             next.claims.claim(schedule, start, manual)?;
             next.health.ready = true;
             next.blocked = None;
+            next.resume = None;
         }
         next.update_failures(config, start, observed, &failed)?;
         next.seal(schedule, at, &gaps)?;

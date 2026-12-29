@@ -29,7 +29,7 @@ struct Dump {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Line {
-    index: usize,
+    index: Option<usize>,
     frame: Option<Object<Frame>>,
     items: Vec<Object<Item>>,
 }
@@ -294,7 +294,7 @@ impl Dump {
     fn drawn(&self) -> bool {
         let line = |(i, Object(line)): (usize, &Object<Line>)| {
             line.frame.is_some_and(|Object(f)| f.valid())
-                && (i == 0 || self.rows[i - 1].0.index.checked_add(1) == Some(line.index))
+                && line.index.is_some_and(|n| i == 0 || self.rows[i - 1].0.index == n.checked_sub(1))
                 // Only the viewport-sized aggregate may be childless. An
                 // empty last bubble can hide new work even after a known ID.
                 && (!line.items.is_empty()
@@ -407,7 +407,13 @@ pub fn scan(
 
 /// Whether a refused dump was only partly drawn, so another read can help.
 pub(crate) fn unfinished(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<Dump>(bytes).is_ok_and(|dump| !dump.drawn())
+    // The place of an item can be what tells its side, so a refused view with
+    // an item that has none may only have been too early.
+    let placed = |dump: &Dump| {
+        let mut items = dump.rows.iter().flat_map(|Object(line)| &line.items);
+        items.all(|Object(item)| item.frame.is_some())
+    };
+    serde_json::from_slice::<Dump>(bytes).is_ok_and(|dump| !dump.drawn() || !placed(&dump))
 }
 
 /// Convert a bounded read of a target that the caller already checked. The

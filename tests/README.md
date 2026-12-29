@@ -1326,8 +1326,11 @@ The [live cycle tests](../crates/achan-relay-kakao/tests/live.rs) drive
 whole cycles over three rooms with the fake helper in
 `fixtures/relay/helper.sh`, synthetic transcripts and a clock that only the
 test moves. They cover failures of one room and of the environment, stale and
-foreign transcripts, a restart after lost focus, and a process that dies
-between any two steps. No test starts the entry that the `live` feature
+foreign transcripts, and a restart after lost focus. One test runs the cycle
+in a child process that is killed at each helper call. Another cuts the cycle
+off, by unwinding, at each use of the clock and before each storage step. Both
+then run the next cycle and compare the bus with an uninterrupted run. No test
+starts the entry that the `live` feature
 exports, which uses the system clock.
 Physical remounts, a real helper and the dedicated Mac still need
 separate operational verification.

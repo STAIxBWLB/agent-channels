@@ -10,7 +10,8 @@ const FAKE: &str = concat!(
 );
 
 pub(crate) struct Fake {
-    _dir: tempfile::TempDir,
+    /// None in a process that uses the fake helper of its parent.
+    _dir: Option<tempfile::TempDir>,
     pub(crate) root: PathBuf,
 }
 
@@ -28,7 +29,14 @@ impl Fake {
                 .unwrap()
                 .success()
         );
-        Self { _dir: dir, root }
+        Self {
+            _dir: Some(dir),
+            root,
+        }
+    }
+
+    pub(crate) fn at(root: PathBuf) -> Self {
+        Self { _dir: None, root }
     }
 
     /// Replace the answer to one action.
@@ -48,7 +56,17 @@ impl Fake {
     }
 
     pub(crate) fn start(&self) -> Result<Cycle> {
-        Cycle::begin(&self.pin(), |_, _| Ok(()))
+        Self::begin(&self.pin())
+    }
+
+    /// Everything but the signature is checked as usual. Its requirement
+    /// stands for it.
+    pub(crate) fn begin(pin: &Pin) -> Result<Cycle> {
+        Cycle::begin(pin, |_, requirement| {
+            (requirement == "synthetic")
+                .then_some(())
+                .ok_or(Error::Helper)
+        })
     }
 
     pub(crate) fn calls(&self) -> Vec<String> {

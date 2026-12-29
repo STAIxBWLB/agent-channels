@@ -978,6 +978,21 @@ fn rollback_accepts_a_live_root_and_never_replays_into_it() {
             assert_eq!(rolled[key], original[key], "{key}");
         }
         assert_eq!(r.manager.sends(), 0);
+
+        // The old relay reports itself again, without another cycle. Achan's
+        // own state did not change, but the bus says again that it is paused.
+        let shown = r.path("relay/bus/status/relay.json");
+        let old = json!({"state":"running", "heartbeat_at":"2026-01-10T11:50:00+09:00"});
+        set(&shown, &old);
+        assert_eq!(
+            takeover(&r.root, &mut r.manager).unwrap().phase,
+            Phase::Active
+        );
+        let status = get(&shown);
+        assert_eq!(status["state"], "paused");
+        assert_eq!(status["send_enabled"], false);
+        assert_ne!(status["heartbeat_at"], old["heartbeat_at"]);
+        assert_eq!(status["heartbeat_at"].is_null(), first == 0);
     }
 }
 

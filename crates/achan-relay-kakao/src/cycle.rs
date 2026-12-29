@@ -420,7 +420,12 @@ impl Intent {
                     !gap && failing
                 }
                 // Its earlier failures still count, whether there are any.
-                Some(Outcome::NotOpened) => !gap && self.next.blocked.is_some(),
+                Some(Outcome::NotOpened) => {
+                    let (new, old, slug) = (&self.next, outer, &room.slug);
+                    !gap && new.blocked.is_some()
+                        && new.failures.get(slug) == old.failures.get(slug)
+                        && new.failure_cycles.get(slug) == old.failure_cycles.get(slug)
+                }
                 None => false,
             };
             // Nothing is learned about a room that was not read.
@@ -442,7 +447,7 @@ impl Intent {
             || self.gaps.len() != read
             || (self.next.blocked.is_some() && failed == 0)
             || !self.next.counted(config)
-            || (live && !self.settled(outer))
+            || (live && !self.settled(config, outer))
             || self.next.health.truncated != self.gaps.values().filter(|v| **v).count()
             || self.messages.len() > self.gaps.len() * messages::WINDOW
         {
@@ -489,13 +494,32 @@ impl Intent {
     /// Whether the claim, the failures and the health of a live cycle agree.
     /// A blocked one only moves the time of the next try. A pause can change
     /// while the batch waits, and publishing takes it from `outer`.
-    fn settled(&self, outer: &Progress) -> bool {
+    fn settled(&self, config: &Runtime, outer: &Progress) -> bool {
         let next = &self.next;
         let mut claims = outer.claims.clone();
+        // A pause that came later does not undo the claim.
+        claims.paused = false;
+        let claimed = self.manual
+            || if next.blocked.is_some() {
+                claims.blocked(self.at_ms).is_ok()
+            } else {
+                // The slot is the one in which the cycle began.
+                let start = next.claims.last_ms();
+                (outer.last_tick_ms..=self.at_ms).contains(&start)
+                    && claims.claim(&config.schedule, start, false).is_ok()
+            };
         claims.paused = next.claims.paused;
-        let claimed = next.blocked.is_none()
-            || (self.manual || claims.blocked(self.at_ms).is_ok()) && claims == next.claims;
+        let resumed = match next.blocked {
+            None => next.resume.is_none(),
+            Some(Error::BatchFull) => next
+                .resume
+                .as_ref()
+                .is_some_and(|slug| self.rooms.get(slug) == Some(&Outcome::Failed)),
+            Some(_) => next.resume == outer.resume,
+        };
         claimed
+            && claims == next.claims
+            && resumed
             && next.health.ready == next.blocked.is_none()
             && next.health.failed_rooms == next.failures.len()
     }
@@ -523,6 +547,10 @@ struct Progress {
     paused_by_gate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocked: Option<Error>,
+    /// The room that did not fit into the last batch. The next cycle begins
+    /// with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     failures: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
