@@ -183,7 +183,10 @@ fn helper_refuses_every_answer_outside_the_protocol() {
         "line='{}'".into(),
         "exit 0".into(),
         // No line break at the end.
-        "printf '{}'; exit 0".into(),
+        format!(
+            "{}; printf '%s' \"$line\"; exit 0",
+            envelope(PROTOCOL, "status", good)
+        ),
         // The exit code and the answer have to agree.
         "code=1".into(),
         r#"line='{"error":"[REFUSED] x"}'"#.into(),
@@ -195,6 +198,11 @@ fn helper_refuses_every_answer_outside_the_protocol() {
     // The table above starts from an answer that is accepted.
     let fake = Fake::new().answer("status", &envelope(PROTOCOL, "status", good));
     fake.start().unwrap();
+}
+
+#[test]
+fn helper_advice_names_the_system_it_needs() {
+    assert!(Error::Helper.diagnostic().1.contains("only on macOS"));
 }
 
 fn tagged(error: &str) -> String {
@@ -333,6 +341,21 @@ fn helper_calls_end_at_the_limits_of_time_and_output() {
     assert!(start.elapsed() < Duration::from_secs(30));
     sleep(Duration::from_millis(1500));
     assert!(!late.exists());
+
+    // A refused signal fails the call only while a descendant still runs.
+    let refused = |script: &str| {
+        let mut group = None;
+        let args = ["-c".into(), script.into()];
+        let answer = call_with(Path::new("/bin/sh"), &args, long, 99, |id| {
+            group = Some(id);
+            Err(Errno::PERM)
+        });
+        (answer, group.unwrap())
+    };
+    let (answer, group) = refused("/bin/sleep 60 >/dev/null & echo done");
+    kill_process_group(group, Signal::KILL).unwrap();
+    assert_eq!(answer, Err(Error::Helper));
+    assert_eq!(refused("echo done").0, Ok((true, b"done\n".to_vec())));
 
     // An exit in time that is only seen afterwards is late.
     let mut done = Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap();
