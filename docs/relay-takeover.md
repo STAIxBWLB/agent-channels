@@ -467,9 +467,9 @@ protocol that no real helper speaks. The caller pins the path, SHA-256, version
 and code requirement of the helper. The file and its signature are verified
 before each cycle. Only macOS can check a signature, so other systems refuse.
 The calls are `check`, `status`, `open`, `read` and `close`. One room is open at a
-time and is closed on every path out of it. A refused room leaves the others.
-Any other failure opens no further room. No command uses these calls yet, and
-their dumps are not converted.
+time and is closed on every path out of it. A room that could not be opened
+leaves the others. Any other failure opens no further room. No command uses
+these calls yet, and their dumps are not converted.
 
 The live reader still needs a signed, versioned helper, explicit per-room
 consent to opening a room, a bounded retry for stale reads and a recoverable

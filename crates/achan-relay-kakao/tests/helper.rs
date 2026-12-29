@@ -195,14 +195,6 @@ fn helper_failure_of_one_room_leaves_the_others() {
         assert_eq!(cycle.open("A").err(), Some(Error::Selection), "{tag}");
         cycle.open("B").unwrap().close().unwrap();
         assert_eq!(cycle.blocked(), None);
-
-        let fake = Fake::new().answer("read", &tagged(tag));
-        let mut cycle = fake.start().unwrap();
-        let mut room = cycle.open("A").unwrap();
-        assert_eq!(room.read().err(), Some(Error::Selection), "{tag}");
-        drop(room);
-        cycle.open("B").unwrap().close().unwrap();
-        assert_eq!(cycle.blocked(), None);
     }
     // A title that no room can have never reaches the helper.
     let fake = Fake::new();
@@ -238,7 +230,13 @@ fn helper_failure_of_the_environment_opens_no_other_room() {
     // The room that was opened is still closed, once.
     let other = r#"result='{"window_id":9,"scan_id":9,"dump":{}}'"#;
     let old = r#"result='{"window_id":3,"scan_id":0,"dump":{}}'"#;
-    for script in [other, old, &tagged("[NOT_FRONTMOST]"), "exit 0"] {
+    for script in [
+        other,
+        old,
+        &tagged("[NOT_FRONTMOST]"),
+        &tagged("[REFUSED]"),
+        "exit 0",
+    ] {
         let fake = Fake::new().answer("read", script);
         let mut cycle = fake.start().unwrap();
         let mut room = cycle.open("A").unwrap();

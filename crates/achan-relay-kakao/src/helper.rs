@@ -171,12 +171,13 @@ impl Cycle {
         self.blocked.map_or(Ok(()), Err)
     }
 
-    /// Only a failure that is final for one room leaves the cycle usable.
+    /// Only a room that could not be opened leaves the cycle usable. The first
+    /// failure stays.
     fn settle<T>(&mut self, result: Result<T>) -> Result<T> {
         if let Err(error) = result
             && error != Error::Selection
         {
-            self.blocked = Some(error);
+            self.blocked.get_or_insert(error);
         }
         result
     }
@@ -208,7 +209,7 @@ impl Cycle {
             .filter(|line| line.starts_with(b"{") && !line.contains(&b'\n'))
             .ok_or(Error::Helper)?;
         if !success {
-            return Err(refusal(line));
+            return Err(refusal(action, line));
         }
         let answer: Answer<T> = serde_json::from_slice(line).map_err(|_| Error::Helper)?;
         if answer.protocol != PROTOCOL || answer.action != action {
@@ -249,8 +250,7 @@ impl Room<'_> {
         self.shut()
     }
 
-    /// Tried once, even in a blocked cycle. What a failed call did is unknown,
-    /// so every failure blocks.
+    /// Tried once, even in a blocked cycle.
     fn shut(&mut self) -> Result<u64> {
         self.closed = true;
         let option = Some(format!("--window={}", self.window));
@@ -261,10 +261,7 @@ impl Room<'_> {
                 self.cycle
                     .same(self.window, closed.window_id, closed.scan_id)
             });
-        if let Err(error) = closed {
-            self.cycle.blocked.get_or_insert(error);
-        }
-        closed
+        self.cycle.settle(closed)
     }
 }
 
@@ -277,13 +274,14 @@ impl Drop for Room<'_> {
     }
 }
 
-/// The tag decides. The text behind it can name a room and is dropped.
-fn refusal(line: &[u8]) -> Error {
+/// The tag decides. The text behind it can name a room and is dropped. Once a
+/// room is open, no failure is about the room alone.
+fn refusal(action: &str, line: &[u8]) -> Error {
     let Ok(Failure { error }) = serde_json::from_slice(line) else {
         return Error::Helper;
     };
     match error.split_once(' ').map_or(error.as_str(), |(tag, _)| tag) {
-        "[AMBIGUOUS]" | "[NOT_FOUND]" | "[REFUSED]" => Error::Selection,
+        "[AMBIGUOUS]" | "[NOT_FOUND]" | "[REFUSED]" if action == "open" => Error::Selection,
         "[NOT_FRONTMOST]" | "[WINDOW_NOT_READY]" => Error::Screen,
         _ => Error::Helper,
     }
