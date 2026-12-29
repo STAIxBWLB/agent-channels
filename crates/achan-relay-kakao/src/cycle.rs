@@ -697,7 +697,6 @@ impl Progress {
         }
         if let Some(intent) = &state.pending {
             if state.claims.is_started() != config.is_live()
-                || intent.next.claims.is_started() != config.is_live()
                 || intent.next.file_ledger != state.file_ledger
                 || (!intent.files.is_empty() && !state.file_ledger)
                 || intent.next.overrides != state.overrides

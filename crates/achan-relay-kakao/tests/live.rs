@@ -1057,16 +1057,23 @@ fn live_room_failure_counts_once_for_each_daily_entry() {
 
 #[test]
 fn live_pin_without_a_first_start_is_refused() {
-    let world = World::new();
-    world.pinned();
-    let (session, (_, mut state)) =
-        Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
-    state.claims = state.claims.legacy(false);
-    let next = &mut state.pending.as_mut().unwrap().next;
-    next.claims = next.claims.legacy(false);
-    state.save(&session, &mut || Ok(())).unwrap();
-    drop(session);
-    assert_eq!(world.cycle().err(), Some(Error::Checkpoint));
+    for (outer, next) in [(true, true), (true, false), (false, true)] {
+        let world = World::new();
+        world.pinned();
+        let (session, (_, mut state)) =
+            Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+        if outer {
+            state.claims = state.claims.legacy(false);
+        }
+        if next {
+            let next = &mut state.pending.as_mut().unwrap().next;
+            next.claims = next.claims.legacy(false);
+        }
+        state.save(&session, &mut || Ok(())).unwrap();
+        drop(session);
+        let result = world.cycle();
+        assert_eq!(result.err(), Some(Error::Checkpoint), "{outer} {next}");
+    }
 }
 
 /// The files of the bus.

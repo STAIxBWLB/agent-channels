@@ -316,7 +316,14 @@ fn daily_retries_count_once_per_kst_day() {
         tick["scans"][0]["observation"]["protected_dialog"] = json!(true);
     }
     let mut tick = data["ticks"].as_array_mut().unwrap().pop().unwrap();
-    for (offset, expected) in [(0, 1), (60_000, 1), (86_400_000, 2)] {
+    // A manual attempt past midnight counts for the new day, also before its slot.
+    let night = 745 * 60_000;
+    for (offset, action, expected) in [
+        (0, Run, 1),
+        (60_000, Run, 1),
+        (night, Once, 2),
+        (86_400_000, Run, 2),
+    ] {
         if offset > 0 {
             let at = data["ticks"][0]["at_ms"].as_u64().unwrap() + offset;
             tick["at_ms"] = json!(at);
@@ -324,7 +331,7 @@ fn daily_retries_count_once_per_kst_day() {
             data["ticks"].as_array_mut().unwrap().push(tick.clone());
         }
         recording(&root, &data);
-        assert_eq!(run(&root, Run).unwrap_err(), Error::Protected);
+        assert_eq!(run(&root, action).unwrap_err(), Error::Protected);
         assert_eq!(
             read(&root, "bus/status/relay.json")["rooms_failing"],
             json!([{"slug":"alpha","count":expected}])
