@@ -19,6 +19,8 @@ pub use cycle::queue::{QueueStatus, dispatch, legacy_evidence};
 #[cfg(test)]
 #[path = "../tests/queue.rs"]
 mod queue_tests;
+#[cfg(any(test, feature = "live"))]
+pub use cycle::live::live;
 #[cfg(target_os = "macos")]
 pub use cycle::rollback::Host;
 pub use cycle::rollback::{
@@ -84,6 +86,7 @@ pub enum Error {
     Service,
     ServiceBinding,
     StartTimeout,
+    BatchFull,
 }
 
 impl Error {
@@ -128,7 +131,7 @@ impl Error {
             ),
             Helper => (
                 "helper",
-                "Unverified helper response. Check the recorded protocol, version, digest and signature verdict. A live helper runs only on macOS.",
+                "Unverified helper response. Check the recorded protocol, version, digest and signature verdict. A live cycle needs the helper in the settings of its root, and it runs only on macOS.",
             ),
             Permission => (
                 "permission",
@@ -192,7 +195,7 @@ impl Error {
             ),
             LiveRoot => (
                 "marker",
-                "This is a live relay root. This build can only replay recordings. Use an isolated fixture root and keep the live marker in place.",
+                "This is a live relay root. A replay needs a recording. Use an isolated fixture root and keep the live marker in place.",
             ),
             StaleDump => (
                 "stale_dump",
@@ -236,7 +239,7 @@ impl Error {
             ),
             Recording => (
                 "recording",
-                "Missing or invalid runtime recording. Check the local fixture schema and limits. A live root has none, and this build cannot collect there.",
+                "Missing or invalid runtime settings. Check the schema, the limits and the recorded ticks of a fixture root, or the pinned helper of a live root. A live root cannot be replayed.",
             ),
             Blocked => (
                 "blocked",
@@ -257,6 +260,10 @@ impl Error {
             ServiceBinding => (
                 "service_binding",
                 "Unusable service binding. As the relay's own user and never as root, check its schema, the two service names, and an absolute path and SHA-256 for each of six different files. After a takeover, keep using its service names and paths.",
+            ),
+            BatchFull => (
+                "batch_full",
+                "Too much is new for one batch. The rooms read so far are published. The next cycle reads the other rooms, so let it run. If this repeats, check that the reader still accepts the bus: it refuses more than 8 MiB of messages in its window.",
             ),
             Checkpoint => (
                 "checkpoint",

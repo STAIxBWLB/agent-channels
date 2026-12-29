@@ -1,0 +1,1459 @@
+//! Whole live cycles over the fake helper and synthetic dumps. Nothing here is
+//! evidence about a device, a permission or a real chat.
+use super::*;
+use crate::{helper::tests::Fake, storage::WATCH};
+use serde_json::{Value, json};
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    env, fs,
+    os::unix::process::ExitStatusExt,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    path::PathBuf,
+    process::{Command, Stdio},
+    rc::Rc,
+};
+
+/// 2026-01-10T11:45:01+09:00.
+const START: u64 = 1_768_013_101_000;
+const MINUTE: u64 = 60_000;
+const ROOMS: [(&str, &str); 3] = [
+    ("Fixture A", "alpha"),
+    ("Fixture B", "beta"),
+    ("Fixture C", "gamma"),
+];
+const FIRST: [&str; 5] = [
+    "check",
+    "status",
+    "open|--title=Fixture A",
+    "read|--window=3",
+    "close|--window=3",
+];
+
+fn tagged(error: &str) -> String {
+    format!(r#"code=1; line='{{"error":"{error}"}}'"#)
+}
+
+fn pinned(pin: &Pin) -> Value {
+    json!({"path":pin.path, "sha256":pin.sha256, "version":pin.version,
+        "requirement":pin.requirement})
+}
+
+/// Run `script` only for the first call that reaches it.
+fn once(script: &str) -> String {
+    format!("[ -e \"$dir/used\" ] || {{ : > \"$dir/used\"; {script}; }}")
+}
+
+struct World {
+    _dir: Option<tempfile::TempDir>,
+    root: PathBuf,
+    fake: Fake,
+    now: Rc<Cell<u64>>,
+    /// How far the clock moves after each time that it is asked.
+    step: u64,
+    waits: Cell<u32>,
+    /// The most bytes of a saved state.
+    limit: usize,
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["bus", "local"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        fs::write(root.join(".achan-relay"), b"achan-relay-live/v1\n").unwrap();
+        // Each action runs a script of its room, which `open` notes down.
+        let open = r#"room=${2#--title=}; printf '%s' "$room" > "$dir/room"
+            [ -f "$dir/open.$room" ] && . "$dir/open.$room""#;
+        let read = r#"room=$(cat "$dir/room")
+            dump=$(sed "s/70007/$window/;s/70001/$n/" "$dir/dump.$room")
+            result="{\"window_id\":$window,\"scan_id\":$n,\"dump\":$dump}"
+            [ -f "$dir/read.$room" ] && . "$dir/read.$room""#;
+        let close = r#"room=$(cat "$dir/room")
+            [ -f "$dir/close.$room" ] && . "$dir/close.$room""#;
+        let world = Self {
+            _dir: Some(dir),
+            root,
+            fake: Fake::new()
+                .answer("open", open)
+                .answer("read", read)
+                .answer("close", close),
+            now: Rc::new(Cell::new(START)),
+            step: 0,
+            waits: Cell::new(0),
+            limit: storage::LIMIT as usize,
+        };
+        world.settings(|_| {});
+        world.dumps(START, &[("SYNTHETIC_BODY", "11:40")]);
+        world
+    }
+
+    fn settings(&self, change: impl Fn(&mut Value)) {
+        let room = |(name, slug): &(&str, &str)| {
+            json!({"name":name, "chat_id":format!("fixture-{slug}"), "slug":slug,
+                "managed":true, "send_allowed":false, "priority":"high"})
+        };
+        let mut settings = json!({
+            "schema":"achan-relay-runtime/v2",
+            "schedule":{"mode":"interval", "seconds":60},
+            "rooms":ROOMS.iter().map(room).collect::<Vec<_>>(),
+            "live":{"helper":pinned(&self.fake.pin())},
+        });
+        change(&mut settings);
+        fs::write(self.root.join("local/runtime.json"), settings.to_string()).unwrap();
+    }
+
+    /// What the helper runs for one action of one room.
+    fn script(&self, action: &str, room: usize, script: &str) {
+        let name = format!("{action}.{}", ROOMS[room].0);
+        fs::write(self.fake.root.join(name), script).unwrap();
+    }
+
+    fn unscript(&self) {
+        for action in ["open", "read", "close"] {
+            (0..3).for_each(|room| self.script(action, room, ":"));
+        }
+    }
+
+    fn dump(&self, room: usize, at: u64, rows: &[(&str, &str)], change: impl Fn(&mut Value)) {
+        let whole = json!({"x":0, "y":0, "w":400, "h":640});
+        let mut table: Vec<_> = (0..)
+            .zip(rows)
+            .map(|(i, (text, clock))| {
+                json!({"index":10 + i, "frame":{"x":0, "y":60 * i, "w":400, "h":60}, "items":[
+                    {"role":"AXStaticText", "value":"fixture-source",
+                        "frame":{"x":5, "y":60 * i, "w":60, "h":12}},
+                    {"role":"AXTextArea", "value":text,
+                        "frame":{"x":5, "y":60 * i + 15, "w":170, "h":30}},
+                    {"role":"AXStaticText", "value":format!("2\n오전 {clock}"),
+                        "help":"2026. 1. 10.",
+                        "frame":{"x":180, "y":60 * i + 30, "w":40, "h":12}}]})
+            })
+            .collect();
+        table.push(json!({"index":10 + rows.len(), "frame":whole, "items":[]}));
+        let fetched = chrono::DateTime::from_timestamp_millis(at.try_into().unwrap()).unwrap();
+        let mut dump = json!({
+            "chat":ROOMS[room].0, "window_id":70007, "scan_id":70001, "ready":true,
+            "first_minute_complete":true,
+            "fetched_at":fetched.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "transcript":whole, "rows":table});
+        change(&mut dump);
+        let name = format!("dump.{}", ROOMS[room].0);
+        fs::write(
+            self.fake.root.join(name),
+            json!(dump.to_string()).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn dumps(&self, at: u64, rows: &[(&str, &str)]) {
+        (0..3).for_each(|room| self.dump(room, at, rows, |_| {}));
+    }
+
+    /// One cycle of a process that starts for it alone. `each` is called
+    /// before each time that the clock or the helper is used.
+    fn watched(&self, manual: bool, each: impl Fn()) -> Result<Health> {
+        let (session, (config, mut state)) =
+            Session::acquire_after(&self.root, |session| session.opened()?.load())?;
+        let clock = || {
+            each();
+            Ok(self.now.replace(self.now.get() + self.step))
+        };
+        let start = |pin: &Pin| {
+            each();
+            assert_eq!(pin.path, self.fake.pin().path);
+            Fake::begin(pin)
+        };
+        let wait = |time| {
+            assert_eq!(time, REDRAW);
+            self.waits.set(self.waits.get() + 1);
+        };
+        let mut collector = Collector::new(clock, start, wait);
+        assert_eq!(collector.limit, storage::LIMIT as usize);
+        collector.limit = self.limit;
+        let result = collector.cycle(&config, &session, &mut state, manual);
+        // What the caller holds is what the next start will load.
+        let saved = session.opened()?.load()?.1;
+        assert_eq!(json!(state), json!(saved));
+        result
+    }
+
+    /// A process that dies as soon as its cycle is pinned.
+    fn pinned(&self) {
+        let before = self.messages().len();
+        let progress = self.root.join("local/progress.json");
+        WATCH.set(Some(Box::new(move |_| {
+            let state = fs::read(&progress).unwrap_or_else(|_| b"null".to_vec());
+            if !serde_json::from_slice::<Value>(&state).unwrap()[2]["pending"].is_null() {
+                resume_unwind(Box::new(()));
+            }
+        })));
+        let ended = catch_unwind(AssertUnwindSafe(|| self.cycle()));
+        WATCH.set(None);
+        assert!(ended.is_err() && self.messages().len() == before);
+    }
+
+    fn cycle(&self) -> Result<Health> {
+        self.watched(false, || {})
+    }
+
+    fn state(&self) -> Value {
+        let session = Session::acquire_after(&self.root, |session| session.opened()?.load());
+        json!(session.unwrap().1.1)
+    }
+
+    fn status(&self) -> Value {
+        let path = self.root.join("bus/status/relay.json");
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Each message on the bus as its room, text and time of capture.
+    fn messages(&self) -> Vec<(String, String, String)> {
+        let mut found: Vec<_> = tree(&self.root.join("bus/messages"))
+            .into_iter()
+            .map(|(_, bytes)| {
+                let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+                let part = |key: &str| envelope["message"][key].as_str().unwrap().to_owned();
+                (part("room_slug"), part("text"), part("captured_at"))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn rooms(&self) -> Vec<String> {
+        self.messages().into_iter().map(|(room, ..)| room).collect()
+    }
+
+    fn opened(&self) -> Vec<String> {
+        let calls = self.fake.calls();
+        let title = |call: &String| call.strip_prefix("open|--title=Fixture ").map(Into::into);
+        calls.iter().filter_map(title).collect()
+    }
+
+    /// How often the helper was started.
+    fn checks(&self) -> usize {
+        let calls = self.fake.calls();
+        calls.iter().filter(|call| *call == "check").count()
+    }
+
+    fn forget_calls(&self) {
+        let _ = fs::remove_file(self.fake.root.join("calls"));
+    }
+}
+
+fn tree(root: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut all = Vec::new();
+    for entry in fs::read_dir(root).into_iter().flatten() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(tree(&path));
+        } else {
+            all.push((path.clone(), fs::read(path).unwrap()));
+        }
+    }
+    all.sort();
+    all
+}
+
+#[test]
+fn live_rooms_are_published_with_the_time_of_their_own_dump() {
+    // The cycle takes far longer than one dump may be old.
+    let mut world = World::new();
+    world.step = 6000;
+    for room in 0..3 {
+        let at = START + 6000 * (room as u64 + 1);
+        world.dump(room, at, &[("SYNTHETIC_BODY", "11:40")], |_| {});
+    }
+    let health = world.cycle().unwrap();
+    assert_eq!(
+        (health.cycles, health.messages, health.failed_rooms),
+        (1, 3, 0)
+    );
+    assert!(health.ready && !health.pending && !health.send_enabled);
+    let at = |room: &str, time: &str| {
+        let time = format!("2026-01-10T11:45:{time}+09:00");
+        (room.to_owned(), "SYNTHETIC_BODY".to_owned(), time)
+    };
+    assert_eq!(
+        world.messages(),
+        [at("alpha", "07"), at("beta", "13"), at("gamma", "19")]
+    );
+    assert_eq!(world.fake.calls()[..5], FIRST);
+    assert_eq!(world.fake.calls().len(), 2 + 3 * 3);
+
+    // Nothing is due yet, so the app is left alone.
+    world.forget_calls();
+    assert_eq!(world.cycle().unwrap().cycles, 1);
+    assert!(world.fake.calls().is_empty());
+
+    // The same rows and a new one, after a restart.
+    world.step = 0;
+    world.now.set(START + 2 * MINUTE);
+    world.dumps(
+        START + 2 * MINUTE,
+        &[("SYNTHETIC_BODY", "11:40"), ("SYNTHETIC_NEW", "11:46")],
+    );
+    let health = world.cycle().unwrap();
+    assert_eq!(
+        (health.cycles, health.messages, health.truncated),
+        (2, 6, 0)
+    );
+    assert_eq!(world.messages().len(), 6);
+}
+
+#[test]
+fn live_room_failure_publishes_the_other_rooms() {
+    let foreign =
+        |key: &'static str, value: Value| move |dump: &mut Value| dump[key] = value.clone();
+    let undrawn = |dump: &mut Value| {
+        dump["rows"][0]["items"][0]["frame"] = json!({"x":5});
+    };
+    type Case = (&'static str, Box<dyn Fn(&World)>, u32);
+    let rows = [("SYNTHETIC_BODY", "11:40")];
+    let cases: Vec<Case> = vec![
+        // Two chats with one title, and none.
+        (
+            "twice",
+            Box::new(|w| w.script("open", 1, &tagged("[AMBIGUOUS]"))),
+            0,
+        ),
+        (
+            "none",
+            Box::new(|w| w.script("open", 1, &tagged("[NOT_FOUND]"))),
+            0,
+        ),
+        // Not drawn yet or too old, which another read may change.
+        (
+            "drawing",
+            Box::new(move |w| w.dump(1, START, &rows, foreign("ready", json!(false)))),
+            1,
+        ),
+        ("empty", Box::new(|w| w.dump(1, START, &[], |_| {})), 1),
+        (
+            "old",
+            Box::new(move |w| w.dump(1, START - 5001, &rows, |_| {})),
+            1,
+        ),
+        (
+            "blank",
+            Box::new(move |w| w.dump(1, START, &[("", "11:40")], |_| {})),
+            1,
+        ),
+        (
+            "hole",
+            Box::new(move |w| {
+                let rows = [rows[0], ("SECOND", "11:41")];
+                w.dump(1, START, &rows, |d| d["rows"][1]["index"] = json!(12));
+            }),
+            1,
+        ),
+        (
+            "flat",
+            Box::new(move |w| {
+                w.dump(1, START, &rows, |d| {
+                    d["rows"][0]["items"][1]["frame"]["h"] = json!(0)
+                })
+            }),
+            1,
+        ),
+        // The whole view is there, but the converter refuses it.
+        (
+            "many",
+            Box::new(|w| w.dump(1, START, &[("SYNTHETIC_BODY", "11:40"); 101], |_| {})),
+            1,
+        ),
+        (
+            "two files",
+            Box::new(move |w| {
+                let name = json!({"role":"AXStaticText", "file_field":"filename",
+                    "value":"synthetic.pdf", "frame":{"x":5, "y":0, "w":60, "h":12}});
+                w.dump(1, START, &rows, |d| {
+                    d["rows"][0]["items"] = json!([name, name])
+                });
+            }),
+            1,
+        ),
+        (
+            "long name",
+            Box::new(move |w| {
+                w.dump(1, START, &rows, |d| {
+                    d["rows"][0]["items"][0]["value"] = json!("n".repeat(257))
+                });
+            }),
+            1,
+        ),
+        (
+            "no clock",
+            Box::new(move |w| {
+                w.dump(1, START, &rows, |d| {
+                    d["rows"][0]["items"].as_array_mut().unwrap().truncate(2)
+                });
+            }),
+            1,
+        ),
+        // Its time cannot be read, or the identity is not there yet.
+        (
+            "no time",
+            Box::new(move |w| w.dump(1, START, &rows, foreign("fetched_at", json!("")))),
+            1,
+        ),
+        (
+            "no chat",
+            Box::new(move |w| w.dump(1, START, &rows, foreign("chat", Value::Null))),
+            1,
+        ),
+        // From the future.
+        (
+            "early",
+            Box::new(move |w| w.dump(1, START + 1, &rows, |_| {})),
+            0,
+        ),
+        // The dump of another room, window or read.
+        (
+            "chat",
+            Box::new(move |w| w.dump(1, START, &rows, foreign("chat", json!("Fixture A")))),
+            0,
+        ),
+        (
+            "window",
+            Box::new(move |w| w.dump(1, START, &rows, foreign("window_id", json!(3)))),
+            0,
+        ),
+        (
+            "scan",
+            Box::new(move |w| w.dump(1, START, &rows, foreign("scan_id", json!(4)))),
+            0,
+        ),
+        // A row that is still being drawn does not hide any of these.
+        (
+            "early row",
+            Box::new(move |w| w.dump(1, START + 1, &rows, undrawn)),
+            0,
+        ),
+        (
+            "chat row",
+            Box::new(move |w| {
+                w.dump(1, START, &rows, |d| {
+                    undrawn(d);
+                    d["chat"] = json!("Fixture A");
+                });
+            }),
+            0,
+        ),
+    ];
+    for (name, change, waits) in cases {
+        let world = World::new();
+        change(&world);
+        let health = world.cycle().unwrap();
+        assert_eq!(
+            (health.messages, health.failed_rooms, health.pending),
+            (2, 1, false),
+            "{name}"
+        );
+        assert_eq!(world.rooms(), ["alpha", "gamma"], "{name}");
+        // One other read, in a window of its own, or none.
+        assert_eq!(world.waits.get(), waits, "{name}");
+        let opened = 3 + world.waits.get() as usize;
+        assert_eq!(world.opened().len(), opened, "{name}");
+        let state = world.state();
+        assert_eq!(state["failures"], json!({"beta":1}), "{name}");
+        assert_eq!(state["blocked"], Value::Null, "{name}");
+        assert!(state["dates"].get("Fixture B").is_none(), "{name}");
+        assert!(!state["dedupe"].to_string().contains("Fixture B"), "{name}");
+        let failing = json!([{"slug":"beta", "count":1}]);
+        assert_eq!(world.status()["rooms_failing"], failing, "{name}");
+
+        // It is read again in the next slot, and nothing was skipped.
+        world.unscript();
+        world.now.set(START + MINUTE);
+        world.dumps(START + MINUTE, &rows);
+        let health = world.cycle().unwrap();
+        assert_eq!((health.messages, health.failed_rooms), (3, 0), "{name}");
+        assert_eq!(world.rooms(), ["alpha", "beta", "gamma"], "{name}");
+    }
+}
+
+#[test]
+fn live_room_is_read_once_more_while_it_is_drawn() {
+    // The second read of the same room is complete.
+    for damage in [
+        "s/ready\\\\\":true/ready\\\\\":false/",
+        "s/11:45/11:44/;s/02:45/02:44/",
+        r#"s/\\"index\\":10/\\"index\\":null/"#,
+        // The place of the body alone tells whose it is.
+        r#"s/\\"frame\\":{[^{}]*170[^{}]*}/\\"frame\\":null/"#,
+        // The converter would accept the view without the place of the clock.
+        r#"s/\\"frame\\":{[^{}]*180[^{}]*}/\\"frame\\":null/"#,
+        // Only the sender and the clock are there.
+        r#"s/{[^{}]*{[^{}]*}[^{}]*AXTextArea[^{}]*},//"#,
+        // The clock is not there yet.
+        r#"s/,{[^{}]*{[^{}]*}[^{}]*help[^{}]*}//"#,
+    ] {
+        let world = World::new();
+        world.dump(1, START, &[("SYNTHETIC_BODY", "11:40")], |d| {
+            d["rows"][0]["items"].as_array_mut().unwrap().remove(0);
+        });
+        let script = once(&format!(
+            r#"dump=$(printf '%s' "$dump" | sed '{damage}')
+            result="{{\"window_id\":$window,\"scan_id\":$n,\"dump\":$dump}}""#
+        ));
+        world.script("read", 1, &script);
+        assert_eq!(world.cycle().unwrap().messages, 3);
+        assert_eq!(world.waits.get(), 1, "{damage}");
+        assert_eq!(world.opened(), ["A", "B", "B", "C"]);
+        let closed = |call: &&String| call.starts_with("close|");
+        assert_eq!(world.fake.calls().iter().filter(closed).count(), 4);
+    }
+}
+
+#[test]
+fn live_file_is_read_once_more_while_its_row_is_drawn() {
+    // Any item of the row can be the last one, and a name can grow. Such a view
+    // is refused for what it says, before the place of its items matters.
+    for early in 0..6 {
+        let world = World::new();
+        let row = |d: &mut Value| {
+            let items = d["rows"][0]["items"].as_array_mut().unwrap();
+            items[0]["file_field"] = json!("sender");
+            items[1]["role"] = json!("AXStaticText");
+            items[1]["file_field"] = json!("filename");
+            items.push(json!({"role":"AXButton", "title":"Save",
+                "frame":{"x":5, "y":46, "w":40, "h":12}}));
+        };
+        let rows = [("synthetic.pdf", "11:40")];
+        world.dump(1, START, &rows, |d| {
+            row(d);
+            let items = d["rows"][0]["items"].as_array_mut().unwrap();
+            if early < 4 {
+                items.remove(early);
+            } else {
+                items[1]["value"] = json!("synthetic.");
+            }
+            if early == 5 {
+                items[2]["frame"] = Value::Null;
+            }
+        });
+        let dump = |name: &str| world.fake.root.join(format!("{name}.{}", ROOMS[1].0));
+        fs::rename(dump("dump"), dump("early")).unwrap();
+        world.dump(1, START, &rows, row);
+        let script = once(
+            r#"dump=$(sed "s/70007/$window/;s/70001/$n/" "$dir/early.$room")
+            result="{\"window_id\":$window,\"scan_id\":$n,\"dump\":$dump}""#,
+        );
+        world.script("read", 1, &script);
+        assert_eq!(world.cycle().unwrap().messages, 3, "{early}");
+        assert_eq!(world.opened(), ["A", "B", "B", "C"], "{early}");
+        let read = &world.messages()[1];
+        assert_eq!((&*read.0, &*read.1), ("beta", "synthetic.pdf"), "{early}");
+    }
+}
+
+#[test]
+fn live_room_with_an_item_that_never_gets_a_place_fails() {
+    // The sender and the clock also have a place that tells whose a row is.
+    for item in 0..3 {
+        let world = World::new();
+        world.dump(1, START, &[("SYNTHETIC_BODY", "11:40")], |d| {
+            d["rows"][0]["items"][item]["frame"] = Value::Null;
+        });
+        let health = world.cycle().unwrap();
+        assert_eq!((health.messages, health.failed_rooms), (2, 1), "{item}");
+        assert_eq!(world.waits.get(), 1, "{item}");
+        assert_eq!(world.opened(), ["A", "B", "B", "C"], "{item}");
+        assert_eq!(world.rooms(), ["alpha", "gamma"], "{item}");
+        assert_eq!(world.state()["failures"], json!({"beta":1}), "{item}");
+    }
+}
+
+#[test]
+fn live_environment_failure_publishes_what_was_read_and_stays_due() {
+    let slow = tagged("[WINDOW_NOT_READY]");
+    let cases = [
+        ("open", slow.clone(), Error::Screen),
+        ("read", slow.clone(), Error::Screen),
+        ("close", slow, Error::Screen),
+        ("open", tagged("[UNKNOWN]"), Error::Helper),
+        // Another window answered, or it may still be open.
+        (
+            "read",
+            "result='{\"window_id\":99,\"scan_id\":99,\"dump\":\"{}\"}'".into(),
+            Error::Helper,
+        ),
+        ("close", tagged("[REFUSED]"), Error::Helper),
+    ];
+    for (action, script, reason) in cases {
+        let world = World::new();
+        world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
+        world.script(action, 1, &script);
+        assert_eq!(world.cycle().err(), Some(reason), "{action}");
+        assert_eq!(world.opened(), ["A", "B"], "{action}");
+        assert_eq!(world.checks(), 1, "{action}");
+        assert_eq!(world.rooms(), ["alpha"], "{action}");
+        let state = world.state();
+        assert_eq!(state["blocked"], json!(reason), "{action}");
+        assert_eq!(state["pending"], Value::Null, "{action}");
+        // A room that was not opened did not fail.
+        assert_eq!(state["failures"], json!({"beta":1}), "{action}");
+        assert_eq!(state["claims"]["daily_ms"], Value::Null, "{action}");
+        assert_eq!(state["claims"]["blocks"], 1, "{action}");
+        let status = world.status();
+        assert_eq!(status["kakao"]["ready"], false, "{action}");
+        assert_eq!(status["schedule_due"], true, "{action}");
+        assert_eq!(status["last_cycle_finished"], "2026-01-10T11:45:01+09:00");
+
+        // The run of the day waits for the backoff and is then made up for.
+        world.unscript();
+        world.forget_calls();
+        world.now.set(START + MINUTE - 1);
+        let health = world.cycle().unwrap();
+        assert!(!health.ready && world.fake.calls().is_empty());
+        world.now.set(START + MINUTE);
+        world.dumps(START + MINUTE, &[("SYNTHETIC_BODY", "11:40")]);
+        let health = world.cycle().unwrap();
+        assert!(health.ready && !health.schedule_due);
+        assert_eq!((health.messages, health.failed_rooms), (3, 0), "{action}");
+        assert_eq!(world.state()["claims"]["daily_ms"], json!(START + MINUTE));
+    }
+}
+
+#[test]
+fn live_cycle_checks_everything_again_once_after_lost_foreground() {
+    let lost = tagged("[NOT_FRONTMOST]");
+    for action in ["open", "read"] {
+        let world = World::new();
+        world.script(action, 1, &once(&lost));
+        assert_eq!(world.cycle().unwrap().messages, 3, "{action}");
+        assert_eq!(world.opened(), ["A", "B", "B", "C"], "{action}");
+        assert_eq!(world.checks(), 2, "{action}");
+        let calls = world.fake.calls();
+        assert_eq!(calls.iter().filter(|call| *call == "status").count(), 2);
+        assert_eq!(world.waits.get(), 0);
+    }
+    // The window may still be open, so nothing is opened after it.
+    let other = r#"result='{"window_id":99,"scan_id":99}'"#;
+    for (read, close, reason) in [
+        (":", lost.as_str(), Error::Screen),
+        (&lost, &lost, Error::Screen),
+        (&lost, &tagged("[UNKNOWN]"), Error::Screen),
+        (&lost, other, Error::Screen),
+    ] {
+        let world = World::new();
+        world.script("read", 1, read);
+        world.script("close", 1, close);
+        assert_eq!(world.cycle().err(), Some(reason), "{read} {close}");
+        assert_eq!(world.opened(), ["A", "B"], "{read} {close}");
+        assert_eq!(world.checks(), 1, "{read} {close}");
+        assert_eq!(world.rooms(), ["alpha"], "{read} {close}");
+    }
+    // The order of the scans goes on, so an old answer stays refused.
+    let world = World::new();
+    world.script("open", 1, &once(&lost));
+    world.script(
+        "read",
+        1,
+        r#"dump=$(sed "s/70007/$window/;s/70001/1/" "$dir/dump.$room")
+        result="{\"window_id\":$window,\"scan_id\":1,\"dump\":$dump}""#,
+    );
+    assert_eq!(world.cycle().err(), Some(Error::Helper));
+    assert_eq!(world.checks(), 2);
+    assert_eq!(world.rooms(), ["alpha"]);
+    // Once for a cycle, not for each room.
+    let world = World::new();
+    world.script("read", 0, &once(&lost));
+    world.script("open", 1, &lost);
+    assert_eq!(world.cycle().err(), Some(Error::Screen));
+    assert_eq!(world.opened(), ["A", "A", "B"]);
+    assert_eq!(world.rooms(), ["alpha"]);
+
+    // The new checks count as well.
+    let world = World::new();
+    let locked = r#"result='{"running":true,"locked":true,"protected_dialog":false}'"#;
+    let lock = format!(
+        "printf '%s' '{}' > \"$dir/status\"; {lost}",
+        locked.replace('\'', r"'\''")
+    );
+    world.script("open", 1, &lock);
+    assert_eq!(world.cycle().err(), Some(Error::Screen));
+    assert_eq!(world.state()["blocked"], json!(Error::Screen));
+    assert_eq!(world.opened(), ["A", "B"]);
+    assert_eq!(world.rooms(), ["alpha"]);
+}
+
+#[test]
+fn live_cycle_that_reads_no_room_pins_nothing() {
+    // The first room fails with the environment, and all rooms on their own.
+    for rooms in [1, 3] {
+        let world = World::new();
+        let tag = ["[UNKNOWN]", "[NOT_FOUND]"][usize::from(rooms == 3)];
+        (0..rooms).for_each(|room| world.script("open", room, &tagged(tag)));
+        let reason = world.cycle().unwrap_err();
+        let expected = [Error::Helper, Error::Selection][usize::from(rooms == 3)];
+        assert_eq!(reason, expected);
+        assert_eq!(world.opened().len(), rooms);
+        let state = world.state();
+        assert_eq!(state["pending"], Value::Null);
+        assert_eq!(state["blocked"], json!(expected));
+        assert_eq!(state["failures"].as_object().unwrap().len(), rooms);
+        assert_eq!(state["claims"]["interval_ms"], Value::Null);
+        assert_eq!(state["claims"]["blocks"], 1);
+        let status = world.status();
+        assert_eq!(status["last_cycle_finished"], Value::Null);
+        assert_eq!(status["heartbeat_at"], "2026-01-10T11:45:01+09:00");
+        assert!(world.messages().is_empty());
+    }
+}
+
+#[test]
+fn live_refusal_before_the_first_room_claims_no_slot() {
+    let status = |running: bool, locked: bool, dialog: bool| {
+        format!(r#"result='{{"running":{running},"locked":{locked},"protected_dialog":{dialog}}}'"#)
+    };
+    let check = |accessibility: bool| {
+        format!(
+            r#"result='{{"version":"1.0.0","accessibility":{accessibility},"automation":true}}'"#
+        )
+    };
+    let protocol = r#"line='{"protocol":"other","action":"check","result":{"version":"1.0.0","accessibility":true,"automation":true}}'"#;
+    let cases = [
+        // What the settings pin, and then what the helper answers.
+        ("sha256", "0".repeat(64), Error::Helper),
+        ("version", "1.0.1".into(), Error::Helper),
+        ("requirement", "another signer".into(), Error::Helper),
+        ("check", protocol.into(), Error::Helper),
+        ("check", check(false), Error::Permission),
+        ("status", tagged("[UNKNOWN]"), Error::Helper),
+        ("status", status(false, false, false), Error::Screen),
+        ("status", status(true, true, false), Error::Screen),
+        ("status", status(true, false, true), Error::Protected),
+    ];
+    for (part, value, reason) in cases {
+        let world = World::new();
+        let answer = world.fake.root.join(part);
+        let pin = !matches!(part, "check" | "status");
+        world.settings(|s| {
+            s["schedule"] = json!({"mode":"daily", "at":"11:00"});
+            if pin {
+                s["live"]["helper"][part] = json!(value);
+            }
+        });
+        if !pin {
+            fs::write(&answer, &value).unwrap();
+        }
+        assert_eq!(world.cycle().err(), Some(reason), "{part} {value}");
+        assert!(world.opened().is_empty() && world.messages().is_empty());
+        let state = world.state();
+        assert_eq!(state["blocked"], json!(reason), "{part} {value}");
+        assert_eq!(state["claims"]["daily_ms"], Value::Null, "{part} {value}");
+        assert_eq!(state["claims"]["blocks"], 1, "{part} {value}");
+        // No room was opened, so none failed.
+        assert!(state.get("failures").is_none(), "{part} {value}");
+        let status = world.status();
+        assert_eq!(status["kakao"]["ready"], false, "{part} {value}");
+        assert_eq!(status["schedule_due"], true, "{part} {value}");
+
+        // The run of the day waits for the backoff, and is then made up for.
+        world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
+        let _ = fs::remove_file(&answer);
+        world.forget_calls();
+        world.now.set(START + MINUTE - 1);
+        assert!(!world.cycle().unwrap().ready && world.fake.calls().is_empty());
+        world.now.set(START + MINUTE);
+        world.dumps(START + MINUTE, &[("SYNTHETIC_BODY", "11:40")]);
+        assert_eq!(world.cycle().unwrap().messages, 3, "{part} {value}");
+        assert_eq!(world.state()["claims"]["daily_ms"], json!(START + MINUTE));
+    }
+}
+
+#[test]
+fn live_rows_without_the_known_ones_report_a_gap() {
+    let world = World::new();
+    world.cycle().unwrap();
+    world.now.set(START + MINUTE);
+    // One room still shows what is known, and the others do not.
+    let (known, new) = (("SYNTHETIC_BODY", "11:40"), ("SYNTHETIC_NEW", "11:45"));
+    world.dumps(START + MINUTE, &[("SYNTHETIC_LATER", "11:44"), new]);
+    world.dump(1, START + MINUTE, &[known, new], |_| {});
+    let health = world.cycle().unwrap();
+    assert_eq!((health.messages, health.truncated), (8, 2));
+    assert_eq!(world.status()["truncated_last_cycle"], 2);
+}
+
+#[test]
+fn live_pause_keeps_the_app_closed_except_for_a_manual_cycle() {
+    let world = World::new();
+    {
+        let (session, (config, mut state)) =
+            Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+        state.set_pause(&config, &session, true, false).unwrap();
+    }
+    assert!(world.cycle().unwrap().paused);
+    assert!(world.fake.calls().is_empty());
+    let health = world.watched(true, || {}).unwrap();
+    assert_eq!((health.messages, health.paused), (3, true));
+    assert_eq!(world.state()["claims"]["interval_ms"], Value::Null);
+}
+
+#[test]
+fn live_cycle_needs_its_helper_and_a_clock_that_moves_on() {
+    let world = World::new();
+    world.settings(|s| s["live"] = json!({}));
+    let before = tree(&world.root.join("bus"));
+    assert_eq!(world.cycle().err(), Some(Error::Helper));
+    assert!(world.fake.calls().is_empty());
+    assert!(tree(&world.root.join("bus")) == before);
+    assert!(!world.root.join("local/progress.json").exists());
+
+    // A time that the offset moves out of range is refused as well.
+    let last = chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_millis();
+    assert_eq!(
+        crate::cycle::time(last.try_into().unwrap()).err(),
+        Some(Error::Clock)
+    );
+
+    // Neither during a cycle nor after a restart.
+    let world = World::new();
+    let asked = Cell::new(0);
+    let back = || {
+        asked.set(asked.get() + 1);
+        if asked.get() == 4 {
+            world.now.set(START - 1);
+        }
+    };
+    assert_eq!(world.watched(false, back).err(), Some(Error::Clock));
+    assert!(world.messages().is_empty());
+    assert_eq!(world.state()["pending"], Value::Null);
+    world.now.set(START);
+    world.cycle().unwrap();
+    world.now.set(START - 1);
+    assert_eq!(world.cycle().err(), Some(Error::Clock));
+}
+
+#[test]
+fn live_entry_refuses_a_recording_and_a_root_without_a_helper() {
+    let world = World::new();
+    world.settings(|s| s["live"] = json!({}));
+    assert_eq!(live(&world.root, true).err(), Some(Error::Helper));
+    world.settings(|s| {
+        let s = s.as_object_mut().unwrap();
+        s.remove("live");
+        s.insert("ticks".into(), json!([{"at_ms":START, "scans":[]}]));
+    });
+    for marker in ["achan-relay-live/v1\n", "achan-relay-fixture/v1\n"] {
+        fs::write(world.root.join(".achan-relay"), marker).unwrap();
+        let before = tree(&world.root);
+        assert_eq!(live(&world.root, true).err(), Some(Error::Marker));
+        assert!(tree(&world.root) == before, "{marker}");
+    }
+    assert!(world.fake.calls().is_empty());
+}
+
+#[test]
+fn live_cycle_over_midnight_counts_for_the_day_it_began() {
+    // 2026-01-10T23:59:58+09:00. Each question moves the clock by 1 s.
+    let start = 1_768_057_198_000;
+    let mut world = World::new();
+    world.step = 1000;
+    world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
+    world.now.set(start);
+    world.dump(0, start + 1000, &[("SYNTHETIC_BODY", "11:40")], |_| {});
+    world.script("open", 1, &tagged("[NOT_FOUND]"));
+    world.dump(2, start + 2000, &[("SYNTHETIC_BODY", "11:40")], |_| {});
+    let health = world.cycle().unwrap();
+    assert_eq!((health.messages, health.failed_rooms), (2, 1));
+    let state = world.state();
+    assert_eq!(state["claims"]["daily_ms"], json!(start));
+    assert_eq!(state["last_tick_ms"], json!(start + 3000));
+    assert!(
+        state["failure_cycles"]["beta"]
+            .to_string()
+            .contains("2026-01-10")
+    );
+}
+
+/// The files of the bus.
+fn bus(world: &World) -> Vec<(PathBuf, Vec<u8>)> {
+    // A write that was cut off leaves its staging file, which no reader opens.
+    let staged = |path: &PathBuf| {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        name.starts_with(".relay-") && name.ends_with(".tmp")
+    };
+    let files = tree(&world.root.join("bus")).into_iter();
+    let files = files.filter(|(path, _)| !staged(path));
+    let name =
+        |(path, bytes): (PathBuf, _)| (path.strip_prefix(&world.root).unwrap().to_owned(), bytes);
+    files.map(name).collect()
+}
+
+const CHILD: [&str; 2] = ["ACHAN_TEST_LIVE_ROOT", "ACHAN_TEST_LIVE_HELPER"];
+
+#[test]
+#[ignore = "the process that the next test kills"]
+fn live_cycle_to_kill() {
+    let [Some(root), Some(helper)] = CHILD.map(env::var_os) else {
+        return;
+    };
+    let world = World {
+        _dir: None,
+        root: root.into(),
+        fake: Fake::at(helper.into()),
+        now: Rc::new(Cell::new(START)),
+        step: 0,
+        waits: Cell::new(0),
+        limit: storage::LIMIT as usize,
+    };
+    world.cycle().unwrap();
+}
+
+#[test]
+fn live_process_killed_at_any_helper_call_is_made_up_for() {
+    let whole = World::new();
+    whole.cycle().unwrap();
+    let calls = whole.fake.calls();
+    assert_eq!(calls.len(), 2 + 3 * 3);
+    for last in 1..=calls.len() {
+        let world = World::new();
+        // The helper kills the relay that waits for its answer.
+        for action in ["check", "status", "open", "read", "close"] {
+            let path = world.fake.root.join(action);
+            let script = fs::read_to_string(&path).unwrap_or_default();
+            let kill = r#"[ ! -f "$dir/last" ] || [ "$n" != "$(cat "$dir/last")" ] ||
+                kill -KILL "$PPID""#;
+            fs::write(path, format!("{kill}\n{script}\n")).unwrap();
+        }
+        fs::write(world.fake.root.join("last"), last.to_string()).unwrap();
+        let ended = Command::new(env::current_exe().unwrap())
+            .args(["--ignored", "live_cycle_to_kill"])
+            .envs(CHILD.into_iter().zip([&world.root, &world.fake.root]))
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(ended.signal(), Some(9), "call {last}");
+        assert_eq!(world.fake.calls(), calls[..last]);
+        // Nothing was pinned, so each room is read again.
+        assert_eq!(world.state()["pending"], Value::Null, "call {last}");
+        assert!(world.messages().is_empty(), "call {last}");
+        fs::remove_file(world.fake.root.join("last")).unwrap();
+        world.forget_calls();
+        let health = world.cycle().unwrap();
+        assert_eq!((health.cycles, health.messages), (1, 3), "call {last}");
+        assert_eq!(world.fake.calls(), calls);
+        assert!(bus(&world) == bus(&whole), "call {last}");
+    }
+}
+
+#[test]
+fn live_cycle_cut_off_at_any_file_step_is_published_once() {
+    let later = START + MINUTE / 2;
+    let [whole, late] = [START, later].map(|at| {
+        let world = World::new();
+        world.now.set(at);
+        world.dumps(at, &[("SYNTHETIC_BODY", "11:40")]);
+        world.cycle().unwrap();
+        world
+    });
+    let mut seen = BTreeSet::new();
+    for last in 1.. {
+        let world = World::new();
+        let left = Rc::new(Cell::new(last));
+        let kill = {
+            let left = left.clone();
+            move || {
+                left.set(left.get() - 1);
+                if left.get() == 0 {
+                    resume_unwind(Box::new(()));
+                }
+            }
+        };
+        let read = kill.clone();
+        WATCH.set(Some(Box::new(move |_| read())));
+        let ended = catch_unwind(AssertUnwindSafe(|| world.watched(false, kill)));
+        WATCH.set(None);
+        if let Ok(result) = ended {
+            assert_eq!(result.unwrap().messages, 3);
+            break;
+        }
+        let pinned = world.state()["pending"] != Value::Null;
+        let sent = world.messages().len();
+        seen.insert((pinned, sent));
+        world.forget_calls();
+        // It is later now, unless only the end was cut off. A cycle without a
+        // pin reads the rooms again. A pinned one does not see that they say
+        // something else.
+        let again = !pinned && sent == 0;
+        if pinned || again {
+            world.now.set(later);
+            let rows = [("SYNTHETIC_BODY", "11:40")];
+            world.dumps(later, if again { &rows } else { &[] });
+        }
+        let health = world.cycle().unwrap();
+        assert_eq!((health.cycles, health.messages), (1, 3), "read {last}");
+        assert!(!pinned || world.fake.calls().is_empty(), "read {last}");
+        let expected = if again { &late } else { &whole };
+        assert!(bus(&world) == bus(expected), "read {last}");
+    }
+    let expected = [(false, 0), (true, 0), (true, 1), (true, 2), (true, 3)];
+    assert!(expected.iter().all(|step| seen.contains(step)), "{seen:?}");
+    assert!(
+        !seen
+            .iter()
+            .any(|(pinned, messages)| !pinned && *messages > 0 && *messages < 3)
+    );
+}
+
+#[test]
+fn live_batch_that_would_outgrow_the_saved_state_is_split() {
+    let mut world = World::new();
+    world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
+    let body = "x".repeat(100_000);
+    world.dumps(START, &[(&body, "11:40")]);
+    // Room for one body, but not for two.
+    world.limit = MARGIN + 150_000;
+    world.pinned();
+    let saved = world.root.join("local/progress.json");
+    assert!(fs::metadata(&saved).unwrap().len() <= world.limit as u64);
+    assert_eq!(world.opened(), ["A", "B"]);
+    assert_eq!(world.cycle().err(), Some(Error::BatchFull));
+    assert_eq!(world.rooms(), ["alpha"]);
+    let state = world.state();
+    assert_eq!(state["failures"], json!({"beta":1}));
+    assert_eq!(state["claims"]["daily_ms"], Value::Null);
+    assert!(!state["dedupe"].to_string().contains("Fixture B"));
+
+    assert_eq!(state["resume"], "beta");
+
+    // The first room has another large message each time. The run of the day
+    // still goes on where it stopped, until each room was read.
+    let retry = |hour: u64| {
+        let at = START + hour * 60 * MINUTE;
+        world.now.set(at);
+        world.dumps(at, &[(&body, "11:40")]);
+        let (text, clock) = (format!("{hour}{body}"), format!("11:4{hour}"));
+        world.dump(0, at, &[(&text, &clock)], |_| {});
+        world.forget_calls();
+        let ended = world.cycle();
+        assert!(fs::metadata(&saved).unwrap().len() <= world.limit as u64);
+        (ended, world.opened().concat(), world.rooms().join(" "))
+    };
+    // Another failure does not change the place.
+    world.script("open", 1, &tagged("[UNKNOWN]"));
+    let (ended, opened, rooms) = retry(1);
+    assert_eq!(ended.err(), Some(Error::Helper));
+    assert_eq!((&*opened, &*rooms), ("B", "alpha"));
+    assert_eq!(world.state()["resume"], "beta");
+    world.unscript();
+    let (ended, opened, rooms) = retry(2);
+    assert_eq!(ended.err(), Some(Error::BatchFull));
+    assert_eq!((&*opened, &*rooms), ("BC", "alpha beta"));
+    let (ended, opened, rooms) = retry(3);
+    assert_eq!(ended.err(), Some(Error::BatchFull));
+    assert_eq!((&*opened, &*rooms), ("CA", "alpha beta gamma"));
+    assert_eq!(world.state()["resume"], "alpha");
+    let (ended, opened, rooms) = retry(4);
+    let health = ended.unwrap();
+    assert!(health.ready && !health.schedule_due);
+    assert_eq!((&*opened, &*rooms), ("ABC", "alpha alpha beta gamma"));
+    assert_eq!(world.state()["resume"], Value::Null);
+}
+
+#[test]
+fn live_pause_while_a_blocked_batch_waits_does_not_refuse_it() {
+    let world = World::new();
+    world.script("open", 1, &tagged("[UNKNOWN]"));
+    world.pinned();
+    let (session, (config, mut state)) =
+        Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+    state.set_pause(&config, &session, true, false).unwrap();
+    drop(session);
+    assert!(world.cycle().unwrap().paused);
+    assert!(world.rooms().is_empty());
+    let (session, (config, mut state)) =
+        Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+    state.set_pause(&config, &session, false, false).unwrap();
+    drop(session);
+    assert_eq!(world.cycle().err(), Some(Error::Helper));
+    assert_eq!(world.rooms(), ["alpha"]);
+}
+
+#[test]
+fn live_paused_heartbeats_do_not_refuse_a_finished_batch() {
+    let world = World::new();
+    world.pinned();
+    let pause = |paused| {
+        let (session, (config, mut state)) =
+            Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+        state.set_pause(&config, &session, paused, false).unwrap();
+    };
+    pause(true);
+    for minute in 1..3 {
+        world.now.set(START + minute * MINUTE);
+        assert!(world.cycle().unwrap().paused);
+        assert_eq!(
+            world.state()["last_tick_ms"],
+            json!(START + minute * MINUTE)
+        );
+    }
+    assert!(world.rooms().is_empty());
+    pause(false);
+    world.forget_calls();
+    assert_eq!(world.cycle().unwrap().messages, 3);
+    assert!(world.fake.calls().is_empty());
+    assert_eq!(world.rooms(), ["alpha", "beta", "gamma"]);
+    let state = world.state();
+    assert_eq!(state["claims"]["interval_ms"], json!(START));
+    assert_eq!(state["last_tick_ms"], json!(START + 2 * MINUTE));
+}
+
+#[test]
+fn live_pinned_block_stays_blocked_after_a_restart() {
+    let world = World::new();
+    world.script("open", 1, &tagged("[UNKNOWN]"));
+    world.pinned();
+    let pinned = world.state();
+    let rooms = json!({"alpha":{"read":START}, "beta":"failed", "gamma":"not_opened"});
+    assert_eq!(pinned["pending"]["rooms"], rooms);
+    world.forget_calls();
+    assert_eq!(world.cycle().err(), Some(Error::Helper));
+    assert!(world.fake.calls().is_empty());
+    assert_eq!(world.rooms(), ["alpha"]);
+    let state = world.state();
+    assert_eq!(state["blocked"], json!(Error::Helper));
+    assert_eq!(state["claims"]["blocks"], 1);
+}
+
+type Change = fn(&mut Value);
+
+#[test]
+fn live_intent_that_contradicts_itself_is_refused() {
+    let cases: [(&str, Change); 29] = [
+        ("no start", |p| {
+            p.as_object_mut().unwrap().remove("start_ms");
+        }),
+        ("started after its end", |p| {
+            p["start_ms"] = json!(START + 1)
+        }),
+        ("no messages", |p| p["messages"] = json!([])),
+        ("claimed", |p| {
+            p["next"]["claims"]["daily_ms"] = json!(START)
+        }),
+        ("no backoff", |p| p["next"]["claims"]["blocks"] = json!(0)),
+        ("ready", |p| p["next"]["health"]["ready"] = json!(true)),
+        ("a room to go on with", |p| {
+            p["next"]["resume"] = json!("gamma")
+        }),
+        ("a cursor of an unread room", |p| {
+            p["next"]["dedupe"]["high_water"]["Fixture B"] = json!("2026-01-10T11:40:00+09:00")
+        }),
+        ("a ring of an unread room", |p| {
+            p["next"]["dedupe"]["rings"]["Fixture C"] = json!(["0".repeat(64)])
+        }),
+        ("a retry of an unread room", |p| {
+            p["next"]["dedupe"]["retry"]["Fixture C"] = json!(["0".repeat(64)])
+        }),
+        ("a day of an unread room", |p| {
+            p["next"]["dates"]["Fixture B"] = json!({"0".repeat(64):"2026-01-10"})
+        }),
+        ("more than one cycle", |p| {
+            p["next"]["health"]["cycles"] = json!(u64::MAX)
+        }),
+        ("another count", |p| {
+            p["next"]["health"]["failed_rooms"] = json!(2)
+        }),
+        ("no outcomes", |p| p["rooms"] = json!({})),
+        ("one missing", |p| {
+            p["rooms"].as_object_mut().unwrap().remove("gamma");
+        }),
+        ("one unknown", |p| p["rooms"]["delta"] = json!("failed")),
+        ("read later", |p| {
+            p["rooms"]["alpha"] = json!({"read":START + 1})
+        }),
+        ("read earlier", |p| {
+            p["rooms"]["alpha"] = json!({"read":START - 1})
+        }),
+        ("failed with rows", |p| {
+            p["rooms"]["alpha"] = json!("failed")
+        }),
+        ("failure without its count", |p| {
+            p["next"].as_object_mut().unwrap().remove("failures");
+        }),
+        ("no gap", |p| {
+            p["gaps"].as_object_mut().unwrap().remove("alpha");
+        }),
+        ("a gap of a failed room", |p| {
+            p["gaps"]["beta"] = json!(false)
+        }),
+        ("not blocked", |p| {
+            p["next"].as_object_mut().unwrap().remove("blocked");
+        }),
+        ("blocked alone", |p| {
+            p["rooms"]["beta"] = json!("not_opened")
+        }),
+        ("blocked by a room", |p| {
+            p["next"]["blocked"] = json!("Selection")
+        }),
+        ("a message that is only remembered", |p| {
+            p["messages"] = json!([]);
+            p["next"]["health"]["messages"] = json!(0);
+        }),
+        ("no watermark", |p| {
+            p["next"]["dedupe"]["high_water"] = json!({})
+        }),
+        ("files", |p| p["files"] = json!({"alpha":[]})),
+        ("another time", |p| {
+            p["messages"][0]["envelope"]["message"]["captured_at"] =
+                json!("2026-01-10T11:45:00+09:00");
+        }),
+    ];
+    let world = World::new();
+    world.script("open", 1, &tagged("[UNKNOWN]"));
+    world.pinned();
+    let (config, state) = Session::acquire_after(&world.root, |s| s.opened()?.load())
+        .unwrap()
+        .1;
+    let good = json!(state.pending);
+    let check = |pending: &Value| {
+        serde_json::from_value::<Intent>(pending.clone())
+            .map_err(|_| Error::Checkpoint)?
+            .validate(&config, &state)
+    };
+    assert_eq!(check(&good), Ok(()));
+    for (name, change) in cases {
+        let mut pending = good.clone();
+        change(&mut pending);
+        assert_eq!(check(&pending), Err(Error::Checkpoint), "{name}");
+    }
+
+    // Each room was read, so the slot is claimed. A count of failures needs
+    // their rooms here too.
+    let world = World::new();
+    world.now.set(START - 60 * MINUTE);
+    world.dumps(START - 60 * MINUTE, &[("SYNTHETIC_BODY", "10:40")]);
+    world.cycle().unwrap();
+    // A manual cycle claims no slot, but no later claim lies before it.
+    world.now.set(START - 10 * MINUTE);
+    world.dumps(START - 10 * MINUTE, &[("SYNTHETIC_BODY", "11:20")]);
+    world.watched(true, || {}).unwrap();
+    world.now.set(START);
+    world.dumps(START, &[("SYNTHETIC_BODY", "11:40")]);
+    refused(
+        &world,
+        &[
+            ("failed", |p| p["next"]["health"]["failed_rooms"] = json!(1)),
+            ("no claim", |p| {
+                p["next"]["claims"]["interval_ms"] = Value::Null
+            }),
+            ("claimed later", |p| {
+                p["next"]["claims"]["interval_ms"] = json!(START + 1);
+                p["next"]["claims"]["last_ms"] = json!(START + 1);
+            }),
+            ("claimed before the last cycle", |p| {
+                p["next"]["claims"]["interval_ms"] = json!(START - 10 * MINUTE - 1);
+                p["next"]["claims"]["last_ms"] = json!(START - 10 * MINUTE - 1);
+            }),
+            ("started before the end of the manual cycle", |p| {
+                let at = json!(START - 10 * MINUTE - 1000);
+                p["start_ms"] = at.clone();
+                p["next"]["claims"]["interval_ms"] = at.clone();
+                p["next"]["claims"]["last_ms"] = at;
+            }),
+            ("another start", |p| p["start_ms"] = json!(START - 1)),
+            ("started and claimed after its end", |p| {
+                let at = json!(START + 1);
+                p["start_ms"] = at.clone();
+                p["next"]["claims"]["interval_ms"] = at.clone();
+                p["next"]["claims"]["last_ms"] = at;
+            }),
+            ("backoff", |p| p["next"]["claims"]["blocks"] = json!(1)),
+            ("a room to go on with", |p| {
+                p["next"]["resume"] = json!("beta")
+            }),
+        ],
+    );
+
+    // The first room was read too early for a cycle that began at the end.
+    let mut world = World::new();
+    world.step = 3000;
+    (0..3).for_each(|room| {
+        let at = START + 3000 * (room as u64 + 1);
+        world.dump(room, at, &[("SYNTHETIC_BODY", "11:40")], |_| {});
+    });
+    refused(
+        &world,
+        &[
+            ("a later start and claim", |p| {
+                let at = json!(START + 12_000);
+                assert_eq!(p["at_ms"], at);
+                p["start_ms"] = at.clone();
+                p["next"]["claims"]["interval_ms"] = at.clone();
+                p["next"]["claims"]["last_ms"] = at;
+            }),
+            // The second view was too old once the first one had been taken.
+            ("views out of order", |p| {
+                let at = START + 11_001;
+                p["rooms"]["alpha"] = json!({"read":at});
+                p["messages"][0]["envelope"]["message"]["captured_at"] =
+                    json!(crate::cycle::time(at).unwrap());
+            }),
+        ],
+    );
+
+    // The next try of a blocked run waits for its time.
+    let world = World::new();
+    world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
+    world.script("open", 1, &tagged("[UNKNOWN]"));
+    assert_eq!(world.cycle().err(), Some(Error::Helper));
+    world.now.set(START + MINUTE);
+    world.dumps(
+        START + MINUTE,
+        &[("SYNTHETIC_BODY", "11:40"), ("SECOND", "11:41")],
+    );
+    refused(
+        &world,
+        &[("started before its time", |p| {
+            p["start_ms"] = json!(START + MINUTE - 1)
+        })],
+    );
+
+    // A room that was not opened keeps the failures that it had.
+    let world = World::new();
+    world.script("open", 2, &tagged("[NOT_FOUND]"));
+    world.cycle().unwrap();
+    world.now.set(START + MINUTE);
+    world.dumps(START + MINUTE, &[("SYNTHETIC_BODY", "11:40")]);
+    world.script("open", 1, &tagged("[UNKNOWN]"));
+    refused(
+        &world,
+        &[
+            ("another count", |p| {
+                p["next"]["failures"]["gamma"] = json!(2)
+            }),
+            ("another cycle", |p| {
+                let cycles = &mut p["next"]["failure_cycles"];
+                cycles["gamma"] = cycles["beta"].clone();
+            }),
+        ],
+    );
+
+    // The next cycle starts at the room that did not fit, and at no other.
+    let mut world = World::new();
+    world.dumps(START, &[(&"x".repeat(100_000), "11:40")]);
+    world.limit = MARGIN + 150_000;
+    refused(
+        &world,
+        &[
+            ("none", |p| p["next"]["resume"] = Value::Null),
+            ("a room that was read", |p| {
+                p["next"]["resume"] = json!("alpha")
+            }),
+        ],
+    );
+
+    // A room that failed before is not the one that did not fit.
+    let mut world = World::new();
+    world.dumps(START, &[(&"x".repeat(100_000), "11:40")]);
+    world.script("open", 0, &tagged("[NOT_FOUND]"));
+    world.limit = MARGIN + 150_000;
+    refused(
+        &world,
+        &[
+            ("an earlier failure", |p| {
+                p["next"]["resume"] = json!("alpha")
+            }),
+            ("opened after the end", |p| {
+                p["rooms"]["gamma"] = json!("not_opened");
+                p["rooms"]["alpha"] = json!("not_opened");
+            }),
+        ],
+    );
+}
+
+#[test]
+fn live_rooms_of_a_blocked_batch_stop_at_the_one_that_failed() {
+    let pinned = |missing| {
+        let world = World::new();
+        world.script("open", missing, &tagged("[NOT_FOUND]"));
+        world.script("open", 2, &tagged("[UNKNOWN]"));
+        world.pinned();
+        Session::acquire_after(&world.root, |s| s.opened()?.load())
+            .unwrap()
+            .1
+    };
+    let unopened = |pending: &mut Value, slug: &str| {
+        pending["rooms"][slug] = json!("not_opened");
+        for field in ["failures", "failure_cycles"] {
+            if let Some(counts) = pending["next"][field].as_object_mut() {
+                counts.remove(slug);
+            }
+        }
+        let failed = &mut pending["next"]["health"]["failed_rooms"];
+        *failed = json!(failed.as_u64().unwrap() - 1);
+    };
+    let check = |pending: &Value, config: &Runtime, state: &Progress| {
+        let intent: Intent = serde_json::from_value(pending.clone()).unwrap();
+        intent.validate(config, state)
+    };
+    // The failure of the second room can also have ended the cycle.
+    let (config, mut state) = pinned(1);
+    let mut pending = json!(state.pending);
+    unopened(&mut pending, "gamma");
+    assert_eq!(check(&pending, &config, &state), Ok(()));
+    // From the second room on, the first one comes after the end.
+    state.resume = Some("beta".into());
+    pending["next"]["resume"] = json!("beta");
+    assert_eq!(check(&pending, &config, &state), Err(Error::Checkpoint));
+    // A room that was read did not end it, even after one that failed.
+    let (config, state) = pinned(0);
+    let mut pending = json!(state.pending);
+    unopened(&mut pending, "gamma");
+    assert_eq!(check(&pending, &config, &state), Err(Error::Checkpoint));
+}
+
+#[test]
+fn live_room_that_was_not_read_keeps_its_days() {
+    let world = World::new();
+    world.cycle().unwrap();
+    // A checkpoint can bring the day of a message that left the ring.
+    let old = "0".repeat(64);
+    Session::acquire_after(&world.root, |session| {
+        let (config, mut state) = session.opened()?.load()?;
+        for (name, _) in &ROOMS {
+            let days = state.dates.entry((*name).into()).or_default();
+            days.insert(old.clone(), "2026-01-02".into());
+        }
+        state.save(session, &mut || Ok(()))?;
+        Ok(config)
+    })
+    .unwrap();
+    let days = |name: &str| world.state()["dates"][name].clone();
+    let before = days("Fixture B");
+    assert_eq!(before.as_object().unwrap().len(), 2);
+    world.now.set(START + MINUTE);
+    world.dumps(START + MINUTE, &[("SYNTHETIC_BODY", "11:40")]);
+    world.script("open", 1, &tagged("[NOT_FOUND]"));
+    assert_eq!(world.cycle().unwrap().failed_rooms, 1);
+    assert_eq!(days("Fixture B"), before);
+    // The days of a room that was read go with the ring.
+    assert!(days("Fixture A").get(&old).is_none());
+    assert!(days("Fixture C").get(&old).is_none());
+}
+
+/// Pin the next cycle, and check that each change of its intent is refused.
+fn refused(world: &World, cases: &[(&str, Change)]) {
+    world.pinned();
+    let (config, state) = Session::acquire_after(&world.root, |s| s.opened()?.load())
+        .unwrap()
+        .1;
+    let good = json!(state.pending);
+    let check = |pending: &Value| {
+        let intent: Intent = serde_json::from_value(pending.clone()).unwrap();
+        intent.validate(&config, &state)
+    };
+    assert_eq!(check(&good), Ok(()));
+    for (name, change) in cases {
+        let mut pending = good.clone();
+        change(&mut pending);
+        assert_eq!(check(&pending), Err(Error::Checkpoint), "{name}");
+    }
+}

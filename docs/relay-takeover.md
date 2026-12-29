@@ -90,7 +90,8 @@ managed sources are approved for this stage.
 
 **Stage 3 cannot begin with this build**, for three reasons that no command above removes:
 
-- The new relay has no live reader. It only replays recordings.
+- The new relay has no command that reads the real app. Every command only replays
+  recordings.
 - The gate turns sending off in `legacy/config.json` of the takeover directory. The old
   relay reads its own settings file. Until both are the same file, the gate has no proof
   that the old relay's sending is off.
@@ -107,7 +108,7 @@ exactly this:
 | `legacy/config.json` | `{"send_enabled":true}` or `{"send_enabled":false}`, as the old relay is set now. A takeover turns it off |
 | `legacy/held/`, `programs/`, `relay/bus/` | Empty directories |
 | `relay/.achan-relay` | One line, `achan-relay-fixture/v1`, with its line break. A live root has `achan-relay-live/v1` instead |
-| `relay/local/runtime.json` | The new relay's whole `achan-relay-runtime/v1` file: `rooms`, `schedule` and `ticks`, 1 to 512 recorded ticks. `achan-relay-runtime/v2` has either `ticks` or an empty `live` object. With both or neither the export ends with `recording` |
+| `relay/local/runtime.json` | The new relay's whole `achan-relay-runtime/v1` file: `rooms`, `schedule` and `ticks`, 1 to 512 recorded ticks. `achan-relay-runtime/v2` has either `ticks` or a `live` object, which is empty or names the pinned `helper` with its `path`, `sha256`, `version` and `requirement`. With both or neither the export ends with `recording` |
 
 The marker and the settings name the same kind of root: a fixture has `ticks`, a live root
 has `live`. Otherwise the takeover is refused with `relay_marker`. If the two differ later,
@@ -468,13 +469,30 @@ and code requirement of the helper. The file and its signature are verified
 before each cycle. Only macOS can check a signature, so other systems refuse.
 The calls are `check`, `status`, `open`, `read` and `close`. One room is open at a
 time and is closed on every path out of it. A room that could not be opened
-leaves the others. Any other failure opens no further room. No command uses
-these calls yet, and their dumps are not converted.
+leaves the others. Any other failure opens no further room.
+
+One live cycle joins these calls to the converter and the bus. No command uses
+it yet. Each room is converted as soon as it is read, and carries the time of
+its own dump. A room whose view is too old, cannot be converted, or has an item
+without a place on the screen is read once more after two seconds, because any
+part of a row can be drawn last. A dump of another room, window or read, or one
+from the future, fails the room at once. When the app loses focus while a room is in use, all checks run
+again once in a cycle, unless a window may still be open. When the new messages
+no longer fit into the saved state, the cycle ends as `batch_full`: the rooms
+read so far are published, and the next cycle starts at the room that did not
+fit and goes around to the ones before it. The limit
+holds for one cycle. The portable reader has its own: it refuses a bus whose
+messages within its `window_days` exceed 8 MiB in all rooms together, however
+many cycles wrote them. Check that before a cutover. What was
+read is saved before anything reaches the bus, so a cycle that is cut off is
+published once by the next start, without opening the app. After a failure of
+the environment the rooms read so far are published, the relay stays blocked
+and the run stays due. A daily run stays due only until midnight KST: one that
+ended blocked, or was cut off before its pin, is not made up for the next day.
 
 The live reader still needs a signed, versioned helper, explicit per-room
-consent to opening a room, a bounded retry for stale reads and a recoverable
-publication loop. No stage of the takeover is advanced by the converter
-or the helper calls.
+consent to opening a room, and a command that repeats the cycle. No stage of
+the takeover is advanced by the converter, the helper calls or the cycle.
 
 ## Exporting the old relay's checkpoint
 
@@ -571,7 +589,7 @@ continues from its last own cycle, and would file everything that the new relay
 collected since then a second time. Do not start it on the real machine before a person
 has settled that state. This is unverified, and stage 3 may not begin without a plan for it.
 
-The new relay also has no live reader yet. It only replays recordings, so an accepted
+The new relay also has no command that reads the real app yet, so an accepted
 export does not make stage 3 possible by itself.
 
 ## Offline checks

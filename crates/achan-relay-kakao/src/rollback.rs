@@ -1610,13 +1610,13 @@ impl Gate {
             Err(Stop::Hold(_)) => return Ok(()),
         };
         let paused = relay.state.claims.paused;
-        if paused && relay.state.paused_by_gate {
-            return Ok(());
+        let held = paused && relay.state.paused_by_gate;
+        if !held {
+            // Under the locks no operator can change this any more. It is saved
+            // before the gate's pause takes its place, and counts only once.
+            self.journal.paused = paused;
+            self.save()?;
         }
-        // Under the locks no operator can change this any more. It is saved
-        // before the gate's pause takes its place, and counts only once.
-        self.journal.paused = paused;
-        self.save()?;
         let Some(locks) = self.locks.take() else {
             return Err(Error::Busy);
         };
@@ -1624,7 +1624,12 @@ impl Gate {
         let (done, locks) = match Session::adopt(&path, dir, locks, false, relay.config.is_live()) {
             Ok(session) => {
                 let (state, config) = (&mut relay.state, &relay.config);
-                let done = state.set_pause(config, &session, true, true);
+                let done = if held {
+                    // The other relay may have reported itself since then.
+                    state.finish(&session, &mut || Ok(()))
+                } else {
+                    state.set_pause(config, &session, true, true)
+                };
                 (done, session.release())
             }
             Err((error @ (Error::Busy | Error::Storage), locks)) => (Err(error), locks),
@@ -1704,7 +1709,8 @@ impl Gate {
             let dedupe = session.local().join("dedupe.json");
             session.put(&dedupe, &encode(&state.dedupe)?, false, &mut guard)?;
             // The state is last. Without it the relay refuses to start.
-            state.save(&session, &mut guard)
+            // The bus reports the pause even before the first tick.
+            state.finish(&session, &mut guard)
         };
         let written = write();
         self.locks = Some(session.release());

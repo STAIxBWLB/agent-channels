@@ -348,6 +348,29 @@ fn expiry_after_the_pin_blocks_staging_and_competing_records_are_never_replaced(
 }
 
 #[test]
+fn a_snapshot_stops_when_the_settings_change_while_it_is_written() {
+    let mut live = json_bytes(include_bytes!("../../../tests/fixtures/relay/runtime.json"));
+    live["schema"] = json!("achan-relay-runtime/v2");
+    live.as_object_mut().unwrap().remove("ticks").unwrap();
+    live["live"] = json!({});
+    // The first call comes before the pin, the later ones between the files.
+    for change in 1..4 {
+        let (_tmp, root, mut session) = setup();
+        let mut calls = 0;
+        let mut clock = || {
+            calls += 1;
+            if calls == change {
+                fs::write(root.join("local/runtime.json"), live.to_string()).unwrap();
+            }
+            Ok(10_000)
+        };
+        assert_eq!(timed(&mut session, &mut clock), Err(Error::Marker));
+        assert_eq!(calls, change);
+        assert!(!root.join("local/dedupe.json").exists());
+    }
+}
+
+#[test]
 fn a_snapshot_is_refused_beside_live_settings_whatever_the_marker_says() {
     let recorded = json_bytes(include_bytes!("../../../tests/fixtures/relay/runtime.json"));
     let mut live = recorded.clone();

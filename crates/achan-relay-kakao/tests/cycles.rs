@@ -946,6 +946,30 @@ fn paused_once_recovers_only_a_manual_intent() {
     }
 }
 
+/// Only a live cycle records what became of each room.
+#[test]
+fn a_replayed_intent_with_live_outcomes_is_refused() {
+    let (_tmp, root) = setup();
+    let data = interrupt_publication(&root, Once);
+    recording(&root, &data);
+    let at = &data["ticks"][0]["at_ms"];
+    // The field has its own place in the pin. Anywhere else the checksum
+    // refuses the state first.
+    let next = "\"next\":{";
+    let saved = fs::read(root.join("local/progress.json")).unwrap();
+    progress(&root, |state| {
+        assert_eq!(state.matches(next).count(), 1);
+        state.replace(
+            next,
+            &format!("\"rooms\":{{\"alpha\":{{\"read\":{at}}}}},{next}"),
+        )
+    });
+    assert_eq!(run(&root, Once).unwrap_err(), Error::Checkpoint);
+    assert!(!root.join("local/dedupe.json").exists());
+    fs::write(root.join("local/progress.json"), saved).unwrap();
+    assert_eq!(run(&root, Once).unwrap().cycles, 1);
+}
+
 #[test]
 fn pending_gap_and_messages_survive_a_shortened_scan() {
     let (_tmp, root) = setup();
@@ -1466,6 +1490,13 @@ fn a_recording_replays_the_same_under_both_versions() {
 #[test]
 fn settings_name_exactly_one_form() {
     let (_tmp, root) = setup();
+    let pin = json!({"path":"/opt/fixture/helper", "sha256":"a".repeat(64),
+        "version":"1.0.0", "requirement":"identifier fixture"});
+    let helper = |key: &str, value: Value| {
+        let mut pin = pin.clone();
+        pin[key] = value;
+        form(2, None, Some(json!({"helper":pin})))
+    };
     let same = || Some(json!("same"));
     let live = || Some(json!({}));
     for (case, settings) in [
@@ -1479,6 +1510,19 @@ fn settings_name_exactly_one_form() {
         form(2, Some(json!([])), None),
         form(2, None, Some(json!([]))),
         form(2, None, Some(json!({"room":"alpha"}))),
+        form(2, None, Some(json!({"helper":null}))),
+        form(2, None, Some(json!({"helper":"/opt/fixture/helper"}))),
+        form(
+            2,
+            None,
+            Some(json!({"helper":{"path":"/opt/fixture/helper"}})),
+        ),
+        helper("path", json!("helper")),
+        helper("sha256", json!("A".repeat(64))),
+        helper("sha256", json!("a".repeat(63))),
+        helper("version", json!("")),
+        helper("requirement", json!("")),
+        helper("team", json!("fixture")),
         form(3, same(), None),
         form(3, None, live()),
     ]

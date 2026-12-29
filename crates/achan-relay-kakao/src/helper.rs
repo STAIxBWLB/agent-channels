@@ -20,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub use crate::cycle::Pin;
+
 const PROTOCOL: &str = "achan-kakao-helper/v0-draft";
 const SHORT: Duration = Duration::from_secs(10);
 const OPEN: Duration = Duration::from_secs(90);
@@ -27,15 +29,6 @@ const READ: Duration = Duration::from_secs(60);
 const LINE: usize = 4096;
 /// The converter's limit for a dump, doubled by escapes, and its envelope.
 const DUMP: usize = 2 * 1024 * 1024 + LINE;
-
-/// The one helper that the caller trusts. No part has a default.
-pub struct Pin {
-    pub path: PathBuf,
-    pub sha256: String,
-    pub version: String,
-    /// The code requirement that the system checks the signature against.
-    pub requirement: String,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +97,9 @@ pub struct Cycle {
     path: PathBuf,
     scan: u64,
     blocked: Option<Error>,
+    /// Only the foreground was lost, and no window may still be open. Only
+    /// a room action reports that.
+    lost: bool,
 }
 
 impl Cycle {
@@ -119,18 +115,17 @@ impl Cycle {
         let real = pin.path.canonicalize().map_err(|_| Error::Helper)?;
         // Paths compare by component, which hides a second spelling of one.
         if real.as_os_str() != pin.path.as_os_str()
-            || [&pin.version, &pin.requirement]
-                .iter()
-                .any(|value| value.trim().is_empty())
+            || !pin.formed()
             || hashed(&pin.path).map_err(|_| Error::Helper)?.as_ref() != Some(&pin.sha256)
         {
             return Err(Error::Helper);
         }
         signed(&pin.path, &pin.requirement)?;
-        let cycle = Self {
+        let mut cycle = Self {
             path: pin.path.clone(),
             scan: 0,
             blocked: None,
+            lost: false,
         };
         let check: Check = cycle.ask("check", None, SHORT, LINE)?;
         if check.version != pin.version {
@@ -152,6 +147,19 @@ impl Cycle {
     /// The failure after which this cycle opens no other room.
     pub fn blocked(&self) -> Option<Error> {
         self.blocked
+    }
+
+    /// Whether a new start may open the same room again.
+    pub(crate) fn lost(&self) -> bool {
+        self.lost
+    }
+
+    /// Keep the scan order of the cycle that this one replaces.
+    pub(crate) fn follow(self, last: &Self) -> Self {
+        Self {
+            scan: last.scan,
+            ..self
+        }
     }
 
     /// Open the only room with exactly this title. `Selection` is final for
@@ -200,7 +208,7 @@ impl Cycle {
     }
 
     fn ask<T: DeserializeOwned>(
-        &self,
+        &mut self,
         action: &str,
         option: Option<String>,
         limit: Duration,
@@ -217,7 +225,9 @@ impl Cycle {
             .filter(|line| line.trim_ascii_start().starts_with(b"{") && !line.contains(&b'\n'))
             .ok_or(Error::Helper)?;
         if !success {
-            return Err(refusal(action, line));
+            let (reason, lost) = refusal(action, line);
+            self.lost |= lost && self.blocked.is_none();
+            return Err(reason);
         }
         let answer: Answer<T> = serde_json::from_slice(line).map_err(|_| Error::Helper)?;
         if answer.protocol != PROTOCOL || answer.action != action {
@@ -269,6 +279,8 @@ impl Room<'_> {
                 self.cycle
                     .same(self.window, closed.window_id, closed.scan_id)
             });
+        // The window may still be open, so nothing else is opened after it.
+        self.cycle.lost &= closed.is_ok();
         self.cycle.settle(closed)
     }
 }
@@ -283,15 +295,19 @@ impl Drop for Room<'_> {
 }
 
 /// The tag decides. The text behind it can name a room and is dropped. Once a
-/// room is open, no failure is about the room alone.
-fn refusal(action: &str, line: &[u8]) -> Error {
+/// room is open, no failure is about the room alone. The second value tells
+/// whether the app lost the foreground.
+fn refusal(action: &str, line: &[u8]) -> (Error, bool) {
     let Ok(Failure { error }) = serde_json::from_slice(line) else {
-        return Error::Helper;
+        return (Error::Helper, false);
     };
     match error.split_once(' ').map_or(error.as_str(), |(tag, _)| tag) {
-        "[AMBIGUOUS]" | "[NOT_FOUND]" | "[REFUSED]" if action == "open" => Error::Selection,
-        "[NOT_FRONTMOST]" | "[WINDOW_NOT_READY]" => Error::Screen,
-        _ => Error::Helper,
+        "[AMBIGUOUS]" | "[NOT_FOUND]" | "[REFUSED]" if action == "open" => {
+            (Error::Selection, false)
+        }
+        "[NOT_FRONTMOST]" => (Error::Screen, true),
+        "[WINDOW_NOT_READY]" => (Error::Screen, false),
+        _ => (Error::Helper, false),
     }
 }
 
@@ -398,4 +414,4 @@ fn ended(child: &Child, end: Instant) -> bool {
 
 #[cfg(test)]
 #[path = "../tests/helper.rs"]
-mod tests;
+pub(crate) mod tests;

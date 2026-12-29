@@ -1322,6 +1322,19 @@ The [cycle tests](../crates/achan-relay-kakao/tests/cycles.rs) use the
 unchanged portable reader and cover lock contention, backoff, pause,
 restart, expired observations and interrupted writes. On macOS also run
 `cargo test --locked --offline -p achan-cli --features relay --test cli relay:: -- --test-threads=2`.
+The [live cycle tests](../crates/achan-relay-kakao/tests/live.rs) drive
+whole cycles over three rooms with the fake helper in
+`fixtures/relay/helper.sh`, synthetic transcripts and a clock that only the
+test moves. They cover failures of one room and of the environment, stale and
+foreign transcripts, and a restart after lost focus. One test runs the cycle
+in a child process that is killed at each helper call. Another cuts the cycle
+off, by unwinding, at each use of the clock, at each start of the helper and at
+each read of a saved file after the first room was opened, including the reads
+that check a write, but not those of the binding. No cut falls between the rename of a new file and the sync
+of its directory. Both tests then run the next cycle
+and compare the bus with an uninterrupted run. The entry that the `live`
+feature exports uses the system clock. Its tests only cover what it refuses
+before a helper starts, never a cycle.
 Physical remounts, a real helper and the dedicated Mac still need
 separate operational verification.
 
@@ -1431,9 +1444,9 @@ Both `io describe kakao` and `doctor --provider kakao` report
 `authorized` and `runnable` remain false.
 The doctor's `relay` field reports heartbeat age, collection age, schedule,
 pause, driver readiness, failed rooms, truncation and registry counts separately.
-A heartbeat older than three one-minute intervals is stale. A relay that was
-paused before its first read has none, and is reported as `never`. If only the
-relay read fails, the doctor keeps the provider details. Kakao refusals put
+A heartbeat older than three one-minute intervals is stale. A live relay
+that was paused before its first read publishes `heartbeat_at: null` and is
+reported as `never`. A missing status is not. If only the relay read fails, the doctor keeps the provider details. Kakao refusals put
 the machine code in `error` and guidance in `advice`.
 
 The read-only `io kakao compare` checks the bus against the independent

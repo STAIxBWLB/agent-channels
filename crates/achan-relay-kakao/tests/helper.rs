@@ -9,13 +9,14 @@ const FAKE: &str = concat!(
     "/../../tests/fixtures/relay/helper.sh"
 );
 
-struct Fake {
-    _dir: tempfile::TempDir,
-    root: PathBuf,
+pub(crate) struct Fake {
+    /// None in a process that uses the fake helper of its parent.
+    _dir: Option<tempfile::TempDir>,
+    pub(crate) root: PathBuf,
 }
 
 impl Fake {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         // Copied by another process. A child of a parallel test could
@@ -28,16 +29,23 @@ impl Fake {
                 .unwrap()
                 .success()
         );
-        Self { _dir: dir, root }
+        Self {
+            _dir: Some(dir),
+            root,
+        }
+    }
+
+    pub(crate) fn at(root: PathBuf) -> Self {
+        Self { _dir: None, root }
     }
 
     /// Replace the answer to one action.
-    fn answer(self, action: &str, script: &str) -> Self {
+    pub(crate) fn answer(self, action: &str, script: &str) -> Self {
         fs::write(self.root.join(action), script).unwrap();
         self
     }
 
-    fn pin(&self) -> Pin {
+    pub(crate) fn pin(&self) -> Pin {
         let path = self.root.join("helper");
         Pin {
             sha256: format!("{:x}", Sha256::digest(fs::read(&path).unwrap())),
@@ -47,11 +55,21 @@ impl Fake {
         }
     }
 
-    fn start(&self) -> Result<Cycle> {
-        Cycle::begin(&self.pin(), |_, _| Ok(()))
+    pub(crate) fn start(&self) -> Result<Cycle> {
+        Self::begin(&self.pin())
     }
 
-    fn calls(&self) -> Vec<String> {
+    /// Everything but the signature is checked as usual. Its requirement
+    /// stands for it.
+    pub(crate) fn begin(pin: &Pin) -> Result<Cycle> {
+        Cycle::begin(pin, |_, requirement| {
+            (requirement == "synthetic")
+                .then_some(())
+                .ok_or(Error::Helper)
+        })
+    }
+
+    pub(crate) fn calls(&self) -> Vec<String> {
         let log = fs::read_to_string(self.root.join("calls")).unwrap_or_default();
         log.lines().map(Into::into).collect()
     }

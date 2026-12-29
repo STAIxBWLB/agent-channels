@@ -86,7 +86,7 @@ pub(crate) struct Capture {
     content: Option<String>,
 }
 
-fn valid_hash(s: &str) -> bool {
+pub(crate) fn valid_hash(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())

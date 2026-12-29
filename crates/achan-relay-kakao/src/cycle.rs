@@ -2,20 +2,24 @@
 //! driver's observation. The session lock covers the complete input stream.
 use crate::{
     Clock, Driver, Error, FakeDriver, Observation, RelayState, Result, Session, Target,
+    driver::MAX_AGE_MS,
     files::{self, Capture, Limits},
     messages::{self, Row},
     schedule::{Claims, Schedule},
     session::Opened,
-    storage::{digest, empty, encode, fetch},
+    storage::{Object, digest, empty, encode, fetch},
 };
 use chrono::{DateTime, FixedOffset, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
+#[cfg(any(test, feature = "live"))]
+#[path = "live.rs"]
+pub(crate) mod live;
 #[path = "operator.rs"]
 mod operator;
 #[path = "queue.rs"]
@@ -76,10 +80,42 @@ struct Runtime {
     schedule: Schedule,
     #[serde(default, deserialize_with = "present")]
     ticks: Option<Vec<Tick>>,
-    /// Reads the real app instead of a recording. It has no settings yet, and
-    /// one that this build does not know is refused.
+    /// Reads the real app instead of a recording. A setting that this build
+    /// does not know is refused.
     #[serde(default, deserialize_with = "present")]
-    live: Option<BTreeMap<String, serde::de::IgnoredAny>>,
+    live: Option<Object<Live>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Live {
+    /// A root can be paused, imported and inspected without a helper. Only a
+    /// cycle needs one.
+    #[serde(default, deserialize_with = "present")]
+    helper: Option<Object<Pin>>,
+}
+
+/// The one helper that the caller trusts. No part has a default.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pin {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub version: String,
+    /// The code requirement that the system checks the signature against.
+    pub requirement: String,
+}
+
+impl Pin {
+    /// The form alone. It does not look at the file.
+    pub(crate) fn formed(&self) -> bool {
+        let text = |value: &str| !value.trim().is_empty() && !value.contains(char::is_control);
+        self.path.is_absolute()
+            && self.path.to_str().is_some_and(text)
+            && files::valid_hash(&self.sha256)
+            && text(&self.version)
+            && text(&self.requirement)
+    }
 }
 
 /// A key with `null` is present, so it cannot hide a mixture.
@@ -115,6 +151,8 @@ fn is_zero(value: &usize) -> bool {
 }
 
 pub(crate) fn time(ms: u64) -> Result<String> {
+    // Formatting would panic on a time that the offset moves out of range.
+    crate::schedule::kst(ms)?;
     let utc = DateTime::from_timestamp_millis(ms.try_into().map_err(|_| Error::Clock)?)
         .filter(|t| t.timestamp() > 0)
         .ok_or(Error::Clock)?;
@@ -150,6 +188,16 @@ impl Runtime {
         rooms
     }
 
+    /// The managed rooms as a live cycle opens them. A batch that was full
+    /// goes on where it stopped. Otherwise busy first rooms could keep the
+    /// last ones waiting for ever.
+    fn rooms_from(&self, resume: Option<&str>) -> Vec<&Room> {
+        let mut rooms = self.managed_rooms();
+        let first = rooms.iter().position(|r| Some(&*r.slug) == resume);
+        rooms.rotate_left(first.unwrap_or(0));
+        rooms
+    }
+
     /// The one loader. It only sees bytes, so every caller decides which open
     /// directory they come from.
     fn parse(bytes: Option<Vec<u8>>) -> Result<Self> {
@@ -160,7 +208,9 @@ impl Runtime {
             ("achan-relay-runtime/v1" | "achan-relay-runtime/v2", Some(ticks), None) => {
                 (1..=512).contains(&ticks.len())
             }
-            ("achan-relay-runtime/v2", None, Some(live)) => live.is_empty(),
+            ("achan-relay-runtime/v2", None, Some(live)) => {
+                live.0.helper.as_ref().is_none_or(|pin| pin.0.formed())
+            }
             _ => false,
         };
         if !bytes.trim_ascii_start().starts_with(b"{")
@@ -231,6 +281,10 @@ impl Tick {
             }
             Ok(current)
         }
+    }
+    /// A manual tick can leave rooms out. A scheduled one cannot.
+    fn observed(&self, manual: bool) -> impl Fn(&str) -> bool + '_ {
+        move |slug| !manual || self.scans.iter().any(|scan| scan.slug == slug)
     }
     fn scan(&self, room: &Room) -> Result<&Scan> {
         self.scans
@@ -319,37 +373,96 @@ fn differs(first: &Value, observed: &Value) -> bool {
     normalized != *observed
 }
 
+/// What a live cycle did with one managed room.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    /// With the time at which the helper made the dump.
+    Read(u64),
+    Failed,
+    /// An earlier failure ended the cycle before this room.
+    NotOpened,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Intent {
     at_ms: u64,
+    /// When a live cycle began. Its claim counts from here, whatever
+    /// heartbeats follow while the batch waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_ms: Option<u64>,
     manual: bool,
     gaps: BTreeMap<String, bool>,
     messages: Vec<Publication>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     files: BTreeMap<String, Vec<Capture>>,
+    /// Every managed room of a live cycle. A recording has none, because it
+    /// is only planned when each room was read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rooms: BTreeMap<String, Outcome>,
     next: Box<Progress>,
 }
 
 impl Intent {
     // A checksum detects damage, not authority. Reconstruct every allowed
     // relative destination from the pinned identity and the bound registry.
-    fn validate(&self, config: &Runtime, key: &str) -> Result<()> {
-        let captured = time(self.at_ms)?;
+    // `outer` is the state that holds this intent.
+    fn validate(&self, config: &Runtime, outer: &Progress) -> Result<()> {
+        let finished = time(self.at_ms)?;
+        let managed = config.managed_rooms();
+        let live = config.is_live();
+        let outcome = |slug: &str| {
+            if live {
+                self.rooms.get(slug).copied()
+            } else {
+                Some(Outcome::Read(self.at_ms))
+            }
+        };
+        let (mut read, mut failed) = (0, 0);
+        for room in &managed {
+            let (gap, failing) = (
+                self.gaps.contains_key(&room.slug),
+                self.next.failures.contains_key(&room.slug),
+            );
+            let agrees = match outcome(&room.slug) {
+                Some(Outcome::Read(at)) => {
+                    read += 1;
+                    at <= self.at_ms && gap && !failing
+                }
+                Some(Outcome::Failed) => {
+                    failed += 1;
+                    !gap && failing
+                }
+                Some(Outcome::NotOpened) => !gap && self.next.blocked.is_some(),
+                None => false,
+            };
+            // Nothing is learned about a room that was not read.
+            if !agrees || (!gap && !self.next.remembers(outer, &room.name)) {
+                return Err(Error::Checkpoint);
+            }
+        }
+        let new = self.messages.iter().filter(|item| !item.existing).count();
         if self.next.pending.is_some()
             || self.next.paused_by_gate
-            || self.next.config != key
+            || outer.health.messages.checked_add(new as u64) != Some(self.next.health.messages)
+            || outer.health.cycles.checked_add(1) != Some(self.next.health.cycles)
+            || self.next.config != outer.config
             || self.next.health.send_enabled
             || self.next.health.pending
             || self.next.last_tick_ms != self.at_ms
-            || self.next.health.last_cycle_finished.as_deref() != Some(captured.as_str())
-            || self.next.blocked.is_some()
-            || !self.next.failures.is_empty()
-            || self.gaps.len() != config.managed_rooms().len()
-            || config
-                .rooms
-                .iter()
-                .any(|r| r.managed && !self.gaps.contains_key(&r.slug))
+            || self.next.health.last_cycle_finished.as_deref() != Some(finished.as_str())
+            || self.rooms.len() != if live { managed.len() } else { 0 }
+            || (live && !self.files.is_empty())
+            // A cycle that read nothing pins nothing.
+            || read == 0
+            || self.gaps.len() != read
+            || (self.next.blocked.is_some() && failed == 0)
+            || !self.next.counted(config)
+            || self.start_ms.is_some() != live
+            || self
+                .start_ms
+                .is_some_and(|start| !self.settled(config, outer, start))
             || self.next.health.truncated != self.gaps.values().filter(|v| **v).count()
             || self.messages.len() > self.gaps.len() * messages::WINDOW
         {
@@ -361,7 +474,6 @@ impl Intent {
             if item.envelope["schema"] != "kakao-msg/v1"
                 || item.envelope["provider"] != "kakao"
                 || item.envelope["kind"] != "message"
-                || msg["captured_at"] != captured
             {
                 return Err(Error::Checkpoint);
             }
@@ -370,14 +482,14 @@ impl Intent {
                 .iter()
                 .find(|r| r.managed && msg["room_slug"] == r.slug && msg["chat"] == r.name)
                 .ok_or(Error::Checkpoint)?;
+            match outcome(&room.slug) {
+                Some(Outcome::Read(at)) if msg["captured_at"] == time(at)? => {}
+                _ => return Err(Error::Checkpoint),
+            }
             let hash = msg["id"]
                 .as_str()
                 .and_then(|id| id.strip_prefix("sha256:"))
-                .filter(|s| {
-                    s.len() == 64
-                        && s.bytes()
-                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                })
+                .filter(|s| files::valid_hash(s))
                 .ok_or(Error::Checkpoint)?;
             let sent = crate::bus::timestamp(msg["sent_at"].as_str().ok_or(Error::Checkpoint)?)
                 .map_err(|_| Error::Checkpoint)?;
@@ -392,6 +504,102 @@ impl Intent {
             }
         }
         Ok(())
+    }
+
+    /// Whether the newest message of a room is its watermark, or an older one
+    /// still is. A watermark without its message would hide that message.
+    fn marked(&self, outer: &Progress, room: &str) -> bool {
+        let time = |text: &str| crate::bus::timestamp(text).ok();
+        let mark = |state: &Progress| state.dedupe.high_water.get(room).and_then(|at| time(at));
+        let sent = self.messages.iter().map(|item| &item.envelope["message"]);
+        let newest = sent
+            .filter(|msg| msg["chat"] == room)
+            .filter_map(|msg| msg["sent_at"].as_str().and_then(time))
+            .max();
+        mark(&self.next) == mark(outer).max(newest)
+    }
+
+    /// Whether the claim, the order of the rooms, the failures and the health
+    /// of a live cycle agree. A blocked one only moves the time of the next
+    /// try. A pause and its heartbeats can change `outer` while the batch
+    /// waits, and publishing takes the pause from there.
+    fn settled(&self, config: &Runtime, outer: &Progress, start: u64) -> bool {
+        let next = &self.next;
+        let mut claims = outer.claims.clone();
+        // A pause that came later does not undo the claim.
+        claims.paused = false;
+        // The slot is the one in which the cycle began.
+        let claimed = self.manual
+            || if next.blocked.is_some() {
+                claims.due(&config.schedule, start, false) == Ok(true)
+                    && claims.blocked(self.at_ms).is_ok()
+            } else {
+                claims.claim(&config.schedule, start, false).is_ok()
+            };
+        claims.paused = next.claims.paused;
+        // The room that ended the cycle failed, and none after it was opened.
+        let order = config.rooms_from(outer.resume.as_deref());
+        let opened = |slug: &str| self.rooms.get(slug) != Some(&Outcome::NotOpened);
+        let tried = order.iter().take_while(|room| opened(&room.slug)).count();
+        let (tried, left) = order.split_at(tried);
+        // Each view was still fresh after the start and the views before it.
+        let mut latest = start;
+        // The saved time of the last cycle has whole seconds.
+        let ended = outer.health.last_cycle_finished.as_deref();
+        let after = ended.is_none_or(|ended| {
+            crate::bus::timestamp(ended)
+                .is_ok_and(|ended| ended.timestamp_millis() <= start.cast_signed())
+        });
+        let fresh = tried.iter().all(|room| match self.rooms.get(&room.slug) {
+            Some(Outcome::Read(at)) => {
+                let fresh = at.saturating_add(MAX_AGE_MS) >= latest;
+                latest = latest.max(*at);
+                fresh
+            }
+            _ => true,
+        });
+        let last = tried
+            .last()
+            .map(|room| &room.slug)
+            .filter(|slug| self.rooms.get(*slug) == Some(&Outcome::Failed));
+        let resumed = match next.blocked {
+            None => next.resume.is_none(),
+            Some(Error::BatchFull) => last.is_some() && next.resume.as_ref() == last,
+            // What the helper or the app can end a cycle with.
+            Some(Error::Helper | Error::Permission | Error::Protected | Error::Screen) => {
+                last.is_some() && next.resume == outer.resume
+            }
+            Some(_) => false,
+        };
+        let failed: Vec<_> = self
+            .rooms
+            .iter()
+            .filter(|(_, outcome)| **outcome == Outcome::Failed)
+            .map(|(slug, _)| slug.clone())
+            .collect();
+        let mut counts = Progress {
+            failures: outer.failures.clone(),
+            failure_cycles: outer.failure_cycles.clone(),
+            ..Progress::default()
+        };
+        start <= self.at_ms
+            && after
+            && claimed
+            && config
+                .managed_rooms()
+                .iter()
+                .all(|room| self.marked(outer, &room.name))
+            && claims == next.claims
+            && fresh
+            && resumed
+            && !left.iter().any(|room| opened(&room.slug))
+            && counts
+                .update_failures(config, start, opened, &failed)
+                .is_ok()
+            && counts.failures == next.failures
+            && counts.failure_cycles == next.failure_cycles
+            && next.health.ready == next.blocked.is_none()
+            && next.health.failed_rooms == next.failures.len()
     }
 }
 
@@ -417,6 +625,11 @@ struct Progress {
     paused_by_gate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocked: Option<Error>,
+    /// The room that did not fit into the last batch. The next cycle begins
+    /// with it. This is only an order: the run stays due, so a relay that does
+    /// not know it, as after a rollback, still reads every room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     failures: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -468,11 +681,7 @@ impl Progress {
         if version != "achan-relay-progress/v2"
             || digest(&state)? != checksum
             || state.health.send_enabled
-            || state.health.failed_rooms > config.rooms.len()
-            || state.failures.iter().any(|(slug, count)| {
-                *count == 0 || !config.rooms.iter().any(|r| r.managed && &r.slug == slug)
-            })
-            || (!state.failures.is_empty() && state.failures.len() != state.health.failed_rooms)
+            || !state.counted(config)
             || state.health.truncated > config.rooms.len()
             || state
                 .health
@@ -496,9 +705,27 @@ impl Progress {
             {
                 return Err(Error::Checkpoint);
             }
-            intent.validate(config, &key)?;
+            intent.validate(config, &state)?;
         }
         Ok(state)
+    }
+
+    /// Whether this state knows the same about a room as the one before it.
+    fn remembers(&self, before: &Self, room: &str) -> bool {
+        let (new, old) = (&self.dedupe, &before.dedupe);
+        new.rings.get(room) == old.rings.get(room)
+            && new.retry.get(room) == old.retry.get(room)
+            && new.high_water.get(room) == old.high_water.get(room)
+            && self.dates.get(room) == before.dates.get(room)
+    }
+
+    /// Failures only name managed rooms, and agree with the reported number.
+    fn counted(&self, config: &Runtime) -> bool {
+        self.health.failed_rooms <= config.rooms.len()
+            && self.failures.iter().all(|(slug, count)| {
+                *count > 0 && config.rooms.iter().any(|r| r.managed && &r.slug == slug)
+            })
+            && (self.failures.is_empty() || self.failures.len() == self.health.failed_rooms)
     }
 
     /// Pause or resume, in one save with who asked for it.
@@ -532,16 +759,19 @@ impl Progress {
         let bytes = encode(&("achan-relay-progress/v2", digest(self)?, self))?;
         session.put(&session.local().join("progress.json"), &bytes, false, guard)
     }
+
+    /// Count one failure per room and cycle. A room that was not `observed`
+    /// keeps its count.
     fn update_failures(
         &mut self,
         config: &Runtime,
-        tick: &Tick,
-        manual: bool,
+        at: u64,
+        observed: impl Fn(&str) -> bool,
         failed: &[String],
     ) -> Result<()> {
         let cycle = match config.schedule {
-            Schedule::Daily { .. } => crate::schedule::kst(tick.at_ms)?.date().to_string(),
-            Schedule::Interval { .. } => tick.at_ms.to_string(),
+            Schedule::Daily { .. } => crate::schedule::kst(at)?.date().to_string(),
+            Schedule::Interval { .. } => at.to_string(),
         };
         self.failures.retain(|slug, _| {
             config
@@ -551,7 +781,7 @@ impl Progress {
         });
         for room in config.managed_rooms() {
             let slug = &room.slug;
-            if manual && !tick.scans.iter().any(|scan| &scan.slug == slug) {
+            if !observed(slug) {
                 continue;
             }
             if !failed.contains(slug) {
@@ -588,7 +818,12 @@ impl Progress {
         self.health.schedule_due = self.claims.scheduled(schedule, at)?;
         Ok(())
     }
-    fn finish(&self, session: &Session, guard: &mut impl FnMut() -> Result<()>) -> Result<()> {
+    /// The status goes first. The state is what the next start relies on.
+    pub(crate) fn finish(
+        &self,
+        session: &Session,
+        guard: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         let h = &self.health;
         let failing: Vec<_> = self
             .failures
@@ -630,25 +865,15 @@ impl Relay<'_> {
         let manual = state.pending.as_ref().map_or(self.manual, |p| p.manual);
         // A paused run only emits heartbeats, even with a manual intent on disk.
         if (!self.manual && state.claims.paused) || !state.claims.due(schedule, at, manual)? {
-            state.last_tick_ms = at;
-            state.heartbeat(schedule, at)?;
-            state.finish(session, &mut || Ok(()))?;
-            return Ok(state.health.clone());
+            return state.idle(schedule, session, at);
         }
 
         let selection = match preflight(self.config, tick, clock, driver) {
             Ok(s) => s,
             Err((reason, failed)) => {
                 let mut blocked = state.clone();
-                // A recovery recheck can update health, never the pinned
-                // intent, retry deadline or a later paused heartbeat.
-                if !manual && state.pending.is_none() {
-                    blocked.claims.blocked(at)?;
-                }
-                blocked.last_tick_ms = blocked.last_tick_ms.max(at);
-                blocked.blocked = Some(reason);
-                blocked.update_failures(self.config, tick, manual, &failed)?;
-                blocked.health.ready = false;
+                blocked.block(at, manual, reason)?;
+                blocked.update_failures(self.config, at, tick.observed(manual), &failed)?;
                 blocked.heartbeat(schedule, blocked.last_tick_ms)?;
                 blocked.finish(session, &mut || Ok(()))?;
                 *state = blocked;
@@ -676,6 +901,47 @@ impl Relay<'_> {
 }
 
 impl Progress {
+    /// Only report. Nothing is due, or the relay is paused.
+    fn idle(&mut self, schedule: &Schedule, session: &Session, at: u64) -> Result<Health> {
+        self.last_tick_ms = at;
+        self.heartbeat(schedule, at)?;
+        self.finish(session, &mut || Ok(()))?;
+        Ok(self.health.clone())
+    }
+
+    /// The environment failed. The slot stays due and is tried again later.
+    fn block(&mut self, at: u64, manual: bool, reason: Error) -> Result<()> {
+        // A recovery recheck can update health, never the pinned intent,
+        // retry deadline or a later paused heartbeat.
+        if !manual && self.pending.is_none() {
+            self.claims.blocked(at)?;
+        }
+        self.last_tick_ms = self.last_tick_ms.max(at);
+        self.blocked = Some(reason);
+        self.health.ready = false;
+        Ok(())
+    }
+
+    /// Never replace an unfinished scheduled batch with a manual one.
+    fn admit(&self, manual: bool) -> Result<()> {
+        if !manual || self.pending.as_ref().is_none_or(|p| p.manual) {
+            Ok(())
+        } else if self.claims.paused {
+            Err(Error::Paused)
+        } else {
+            Err(Error::RetryLater)
+        }
+    }
+
+    /// The bus must not hold a status before the first progress is saved.
+    /// Without progress, only an empty bus is accepted.
+    fn begin(&self, session: &Session) -> Result<()> {
+        if self.last_tick_ms == 0 && self.pending.is_none() {
+            self.save(session, &mut || Ok(()))?;
+        }
+        Ok(())
+    }
+
     /// Put the pinned intent on the bus. Never derive publications, gaps or
     /// dedupe state from a source again.
     fn publish(
@@ -752,6 +1018,113 @@ impl Progress {
         Ok(self.health.clone())
     }
 
+    /// The state after this batch, before any room is added to it.
+    fn draft(&self, session: &Session) -> Result<Self> {
+        session.verify_binding()?;
+        session.check_output(&session.bus().join("rooms/rooms.json"))?;
+        session.check_output(&session.bus().join("status/relay.json"))?;
+        session.check_output(&session.local().join("dedupe.json"))?;
+        let mut next = self.clone();
+        // Not part of the batch. It is carried over when the batch finishes.
+        next.paused_by_gate = false;
+        Ok(next)
+    }
+
+    /// Add what one room showed to `next` and to the publications.
+    fn collect(
+        &mut self,
+        next: &mut Self,
+        session: &Session,
+        room: &Room,
+        scan: messages::Scan,
+        messages: &mut Vec<Publication>,
+    ) -> Result<()> {
+        let comparisons = scan.suppressed.into_iter().map(|event| (event, true));
+        for (event, suppressed) in
+            comparisons.chain(scan.events.into_iter().map(|event| (event, false)))
+        {
+            let destination = format!("messages/{}/{}/{}", room.slug, event.day, event.name);
+            let prior = match session
+                .existing_message(&session.bus().join(&destination), &event.envelope)
+            {
+                // This row is comparison-only. An unavailable or foreign
+                // record provides no evidence and is never written.
+                Ok(None)
+                | Err(Error::UnreadableMessage | Error::MessageIdentity | Error::Isolation)
+                    if suppressed =>
+                {
+                    continue;
+                }
+                result => result?,
+            };
+            let different = prior.as_ref().is_some_and(|p| differs(p, &event.envelope));
+            if different {
+                next.health.content_differences = next
+                    .health
+                    .content_differences
+                    .checked_add(1)
+                    .ok_or(Error::Checkpoint)?;
+            }
+            next.dates
+                .entry(room.name.clone())
+                .or_default()
+                .entry(event.hash.clone())
+                .and_modify(|day| {
+                    if *day < event.day {
+                        day.clone_from(&event.day);
+                    }
+                })
+                .or_insert(event.day.clone());
+            if suppressed {
+                continue;
+            }
+            if prior.is_none() {
+                next.health.messages = next
+                    .health
+                    .messages
+                    .checked_add(1)
+                    .ok_or(Error::Checkpoint)?;
+            }
+            messages::record(&mut self.dedupe, &room.name, &event, false)?;
+            messages::record(&mut next.dedupe, &room.name, &event, true)?;
+            messages.push(Publication {
+                destination,
+                existing: prior.is_some(),
+                different,
+                // Store only the planned recording, never an untrusted
+                // bus payload. Existing identities always win on disk.
+                envelope: event.envelope,
+            });
+        }
+        Ok(())
+    }
+
+    /// Finish the batch. The caller already set the claim, the failures and
+    /// whether the relay is ready.
+    fn seal(&mut self, config: &Runtime, at: u64, gaps: &BTreeMap<String, bool>) -> Result<()> {
+        let managed = config.managed_rooms();
+        for (room, dates) in &mut self.dates {
+            // A room that was not read keeps what is known about it.
+            if managed
+                .iter()
+                .any(|r| &r.name == room && !gaps.contains_key(&r.slug))
+            {
+                continue;
+            }
+            dates.retain(|hash, _| {
+                self.dedupe
+                    .rings
+                    .get(room)
+                    .is_some_and(|ring| ring.contains(hash))
+            });
+        }
+        self.last_tick_ms = at;
+        self.health.truncated = gaps.values().filter(|v| **v).count();
+        self.health.last_cycle_finished = Some(time(at)?);
+        self.health.cycles = self.health.cycles.checked_add(1).ok_or(Error::Checkpoint)?;
+        self.heartbeat(&config.schedule, at)
+    }
+
     fn plan(
         &mut self,
         config: &Runtime,
@@ -759,15 +1132,9 @@ impl Progress {
         manual: bool,
         session: &Session,
     ) -> Result<Intent> {
-        session.verify_binding()?;
-        session.check_output(&session.bus().join("rooms/rooms.json"))?;
-        session.check_output(&session.bus().join("status/relay.json"))?;
-        session.check_output(&session.local().join("dedupe.json"))?;
+        let mut next = self.draft(session)?;
         let at = tick.at_ms;
         let captured = time(at)?;
-        let mut next = self.clone();
-        // Not part of the batch. It is carried over when the batch finishes.
-        next.paused_by_gate = false;
         let mut gaps = BTreeMap::new();
         let mut messages = Vec::new();
         let mut files = BTreeMap::new();
@@ -788,89 +1155,24 @@ impl Progress {
                 &|ids| session.stored_messages(&room.slug, ids),
             )?;
             gaps.insert(room.slug.clone(), scan.gap);
-            let comparisons = scan.suppressed.into_iter().map(|event| (event, true));
-            for (event, suppressed) in
-                comparisons.chain(scan.events.into_iter().map(|event| (event, false)))
-            {
-                let destination = format!("messages/{}/{}/{}", room.slug, event.day, event.name);
-                let prior =
-                    match session
-                        .existing_message(&session.bus().join(&destination), &event.envelope)
-                    {
-                        // This row is comparison-only. An unavailable or foreign
-                        // record provides no evidence and is never written.
-                        Ok(None)
-                        | Err(
-                            Error::UnreadableMessage | Error::MessageIdentity | Error::Isolation,
-                        ) if suppressed => continue,
-                        result => result?,
-                    };
-                let different = prior.as_ref().is_some_and(|p| differs(p, &event.envelope));
-                if different {
-                    next.health.content_differences = next
-                        .health
-                        .content_differences
-                        .checked_add(1)
-                        .ok_or(Error::Checkpoint)?;
-                }
-                next.dates
-                    .entry(room.name.clone())
-                    .or_default()
-                    .entry(event.hash.clone())
-                    .and_modify(|day| {
-                        if *day < event.day {
-                            day.clone_from(&event.day);
-                        }
-                    })
-                    .or_insert(event.day.clone());
-                if suppressed {
-                    continue;
-                }
-                if prior.is_none() {
-                    next.health.messages = next
-                        .health
-                        .messages
-                        .checked_add(1)
-                        .ok_or(Error::Checkpoint)?;
-                }
-                messages::record(&mut self.dedupe, &room.name, &event, false)?;
-                messages::record(&mut next.dedupe, &room.name, &event, true)?;
-                messages.push(Publication {
-                    destination,
-                    existing: prior.is_some(),
-                    different,
-                    // Store only the planned recording, never an untrusted
-                    // bus payload. Existing identities always win on disk.
-                    envelope: event.envelope,
-                });
-            }
-        }
-        for (room, dates) in &mut next.dates {
-            dates.retain(|hash, _| {
-                next.dedupe
-                    .rings
-                    .get(room)
-                    .is_some_and(|ring| ring.contains(hash))
-            });
+            self.collect(&mut next, session, room, scan, &mut messages)?;
         }
         next.claims.claim(&config.schedule, at, manual)?;
-        next.last_tick_ms = at;
         next.health.ready = true;
         next.blocked = None;
-        next.update_failures(config, tick, manual, &[])?;
-        next.health.truncated = gaps.values().filter(|v| **v).count();
-        next.health.last_cycle_finished = Some(captured);
-        next.health.cycles = next.health.cycles.checked_add(1).ok_or(Error::Checkpoint)?;
-        next.heartbeat(&config.schedule, at)?;
+        next.update_failures(config, at, tick.observed(manual), &[])?;
+        next.seal(config, at, &gaps)?;
         let intent = Intent {
             at_ms: at,
+            start_ms: None,
             manual,
             messages,
             files,
             gaps,
+            rooms: BTreeMap::new(),
             next: Box::new(next),
         };
-        intent.validate(config, &self.config)?;
+        intent.validate(config, self)?;
         Ok(intent)
     }
 }
@@ -961,20 +1263,11 @@ fn apply(
         state.set_pause(config, session, action == Pause, false)?;
         return Ok(state.health.clone());
     }
-    // Never replace an unfinished scheduled batch with a manual one.
-    if action == Once && state.pending.as_ref().is_some_and(|p| !p.manual) {
-        return Err(if state.claims.paused {
-            Error::Paused
-        } else {
-            Error::RetryLater
-        });
-    }
+    state.admit(action == Once)?;
     if pending.is_none() && upcoming.is_none() && action == Once {
         return Err(Error::Exhausted);
     }
-    if state.last_tick_ms == 0 && state.pending.is_none() {
-        state.save(session, &mut || Ok(()))?;
-    }
+    state.begin(session)?;
     let retry = pending.filter(|_| !state.claims.paused || action == Once);
     let ticks = ticks[start..]
         .iter()

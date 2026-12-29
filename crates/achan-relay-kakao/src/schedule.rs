@@ -1,7 +1,7 @@
 //! Decisions use only the injected Unix clock. The caller owns the session
 //! lock and persists a successful claim before starting a collection.
 use crate::{Error, Result};
-use chrono::{DateTime, NaiveDateTime, NaiveTime, TimeDelta};
+use chrono::{DateTime, Datelike, NaiveDateTime, NaiveTime, TimeDelta};
 use serde::{Deserialize, Serialize};
 
 const MINUTE: u64 = 60_000;
@@ -10,6 +10,8 @@ const RETRY_MINUTES: [u64; 6] = [0, 1, 2, 4, 8, 15];
 pub(crate) fn kst(ms: u64) -> Result<NaiveDateTime> {
     DateTime::from_timestamp_millis(ms.try_into().map_err(|_| Error::Clock)?)
         .and_then(|utc| utc.naive_utc().checked_add_signed(TimeDelta::hours(9)))
+        // A timestamp on the bus has a year of four digits.
+        .filter(|kst| kst.year() <= 9999)
         .ok_or(Error::Clock)
 }
 
@@ -44,7 +46,7 @@ impl Schedule {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Claims {
     pub paused: bool,
@@ -188,6 +190,14 @@ mod tests {
         let tomorrow = now + 24 * 60 * MINUTE;
         c.blocked(tomorrow).unwrap();
         assert!(c.due(&s, tomorrow + MINUTE, false).unwrap());
+    }
+
+    #[test]
+    fn a_year_that_a_timestamp_cannot_hold_is_refused() {
+        // 9999-12-31T23:59:59.999+09:00
+        let last = 253_402_268_399_999;
+        assert!(kst(last).is_ok());
+        assert_eq!(kst(last + 1), Err(Error::Clock));
     }
 
     #[test]
