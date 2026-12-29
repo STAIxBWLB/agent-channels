@@ -128,7 +128,7 @@ impl Error {
             ),
             Helper => (
                 "helper",
-                "Unverified helper response. Check the recorded protocol, version, digest and signature verdict.",
+                "Unverified helper response. Check the recorded protocol, version, digest and signature verdict. A live helper runs only on macOS.",
             ),
             Permission => (
                 "permission",

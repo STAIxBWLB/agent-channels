@@ -183,7 +183,10 @@ fn helper_refuses_every_answer_outside_the_protocol() {
         "line='{}'".into(),
         "exit 0".into(),
         // No line break at the end.
-        "printf '{}'; exit 0".into(),
+        format!(
+            "{}; printf '%s' \"$line\"; exit 0",
+            envelope(PROTOCOL, "status", good)
+        ),
         // The exit code and the answer have to agree.
         "code=1".into(),
         r#"line='{"error":"[REFUSED] x"}'"#.into(),
@@ -195,6 +198,11 @@ fn helper_refuses_every_answer_outside_the_protocol() {
     // The table above starts from an answer that is accepted.
     let fake = Fake::new().answer("status", &envelope(PROTOCOL, "status", good));
     fake.start().unwrap();
+}
+
+#[test]
+fn helper_advice_names_the_system_it_needs() {
+    assert!(Error::Helper.diagnostic().1.contains("only on macOS"));
 }
 
 fn tagged(error: &str) -> String {
@@ -333,6 +341,18 @@ fn helper_calls_end_at_the_limits_of_time_and_output() {
     assert!(start.elapsed() < Duration::from_secs(30));
     sleep(Duration::from_millis(1500));
     assert!(!late.exists());
+
+    // A refused signal is no failure once the group is empty.
+    let mut live = Command::new("/bin/sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = Pid::from_child(&live);
+    assert!(!gone(Err(Errno::PERM), group));
+    live.kill().unwrap();
+    live.wait().unwrap();
+    assert!(gone(Err(Errno::PERM), group));
 
     // An exit in time that is only seen afterwards is late.
     let mut done = Command::new("/bin/sh").args(["-c", ":"]).spawn().unwrap();
