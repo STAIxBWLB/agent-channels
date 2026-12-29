@@ -487,8 +487,16 @@ many cycles wrote them. Check that before a cutover. What was
 read is saved before anything reaches the bus, so a cycle that is cut off is
 published once by the next start, without opening the app. After a failure of
 the environment the rooms read so far are published, the relay stays blocked
-and the run stays due. A daily run stays due only until midnight KST: one that
-ended blocked, or was cut off before its pin, is not made up for the next day.
+and the run stays due.
+
+A daily run that midnight KST overtakes stays due as well, whether it ended
+blocked, was cut off or was missed during sleep, downtime or a pause. It counts
+for its own day, so the run of the new day still takes place at its time. Only
+the last run whose time has passed is made up for, by one cycle, however many
+days went by. The relay notes when it was first started and owes nothing from
+before that. A run that the old relay had claimed counts as the last one, so
+the first start after a takeover can make up for a later one. A rollback leaves
+the note out, and the old relay runs the new day as usual.
 
 The live reader still needs a signed, versioned helper, explicit per-room
 consent to opening a room, and a command that repeats the cycle. No stage of

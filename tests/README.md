@@ -1224,7 +1224,8 @@ serializes controls and collection. Preflight and publication process
 managed rooms from high to medium to low priority, in configuration
 order within each priority. The heartbeat lists each failing room by
 `slug` and consecutive `count` in `rooms_failing`. A clean read resets
-only that room. Daily retries count once per Korean calendar day. In
+only that room. Daily retries count once per Korean calendar day. In a
+live relay they count once per daily run, also after midnight. In
 interval mode each distinct tick counts once, including recovery retries.
 A manual attempt changes only the counters for managed rooms with a
 scan. Missing scans still block preflight. CLI health reports only the
@@ -1332,7 +1333,9 @@ off, by unwinding, at each use of the clock, at each start of the helper and at
 each read of a saved file after the first room was opened, including the reads
 that check a write, but not those of the binding. No cut falls between the rename of a new file and the sync
 of its directory. Both tests then run the next cycle
-and compare the bus with an uninterrupted run. The entry that the `live`
+and compare the bus with an uninterrupted run. The daily tests end a run
+blocked, cut off, missed or paused before midnight, and start again in the
+night, days later and at the time of the next run. The entry that the `live`
 feature exports uses the system clock. Its tests only cover what it refuses
 before a helper starts, never a cycle.
 Physical remounts, a real helper and the dedicated Mac still need

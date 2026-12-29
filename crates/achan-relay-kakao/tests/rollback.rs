@@ -296,7 +296,7 @@ fn rollback_preview_is_read_only_and_reports_only_counts() {
 
 #[test]
 fn rollback_preview_and_takeover_refuse_every_unsafe_start() {
-    let cases: [(&str, &str, Value, &str); 14] = [
+    let cases: [(&str, &str, Value, &str); 15] = [
         (
             "services.json",
             "/achan/loaded",
@@ -341,6 +341,7 @@ fn rollback_preview_and_takeover_refuse_every_unsafe_start() {
             "incompatible_protocol",
         ),
         (CHECKPOINT, "/claims/future", json!(1), "checkpoint"),
+        (CHECKPOINT, "/claims/since_ms", json!(1), "checkpoint"),
         (CHECKPOINT, "/dedupe/future", json!(1), "checkpoint"),
         (CHECKPOINT, "/last_tick_ms", json!(1), "checkpoint"),
         (
@@ -964,6 +965,8 @@ fn rollback_accepts_a_live_root_and_never_replays_into_it() {
         let (config, mut state) = loaded(&relay);
         state.set_pause(&config, &session, false, false).unwrap();
         drop(session);
+        // A first start is achan's own. The old relay would not read it.
+        r.reseal(|state| assert!(state.claims.started(state.last_tick_ms)));
         let found = rollback(&r.root, &mut r.manager).unwrap();
         assert_eq!(found.phase, Phase::RolledBack);
         let status = get(&r.path("relay/bus/status/relay.json"));
@@ -973,7 +976,7 @@ fn rollback_accepts_a_live_root_and_never_replays_into_it() {
         );
         assert!(loaded(&relay).1.health.paused);
         let rolled = get(&r.path(CHECKPOINT));
-        assert_eq!(rolled["claims"]["paused"], false);
+        assert_eq!(rolled["claims"], original["claims"]);
         for key in ["counts", "dedupe", "last_tick_ms", "rooms"] {
             assert_eq!(rolled[key], original[key], "{key}");
         }

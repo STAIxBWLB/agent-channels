@@ -5,6 +5,7 @@ use chrono::{DateTime, Datelike, NaiveDateTime, NaiveTime, TimeDelta};
 use serde::{Deserialize, Serialize};
 
 const MINUTE: u64 = 60_000;
+const DAY: i64 = 24 * 60 * 60_000;
 const RETRY_MINUTES: [u64; 6] = [0, 1, 2, 4, 8, 15];
 
 pub(crate) fn kst(ms: u64) -> Result<NaiveDateTime> {
@@ -44,6 +45,16 @@ impl Schedule {
             Self::Interval { seconds } => kst(interval(*seconds)?).map(|_| ()),
         }
     }
+
+    /// The latest daily entry that has passed. An interval has none.
+    pub fn entry(&self, now_ms: u64) -> Result<Option<u64>> {
+        let Self::Daily { at } = self else {
+            return Ok(None);
+        };
+        let past = kst(now_ms)?.time() - time(at)?;
+        let past = past.num_milliseconds().rem_euclid(DAY);
+        Ok(now_ms.checked_sub(past.unsigned_abs()))
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -54,14 +65,40 @@ pub(crate) struct Claims {
     daily_ms: Option<u64>,
     interval_ms: Option<u64>,
     blocks: usize,
+    /// When a live root was first started. A daily run that midnight overtook
+    /// is made up for since then, and `daily_ms` is the entry that a run
+    /// counts for. A recording has none: its run is due on its own day only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    since_ms: Option<u64>,
 }
 
 impl Claims {
+    /// Note the first start of a live root. A later one changes nothing.
+    pub fn started(&mut self, now_ms: u64) -> bool {
+        let first = self.since_ms.is_none();
+        self.since_ms.get_or_insert(now_ms);
+        first
+    }
+
+    pub fn is_started(&self) -> bool {
+        self.since_ms.is_some()
+    }
+
+    /// The claims in the form of the old relay, which has no first start.
+    pub fn legacy(&self, paused: bool) -> Self {
+        Self {
+            paused,
+            since_ms: None,
+            ..self.clone()
+        }
+    }
+
     fn check(&self, now_ms: u64) -> Result<NaiveDateTime> {
         if self.blocks >= RETRY_MINUTES.len() {
             return Err(Error::Invalid);
         }
         if now_ms < self.last_ms
+            || self.since_ms.is_some_and(|t| t > now_ms)
             || self.daily_ms.is_some_and(|t| t > self.last_ms)
             || self.interval_ms.is_some_and(|t| t > self.last_ms)
         {
@@ -75,6 +112,12 @@ impl Claims {
         let now = self.check(now_ms)?;
         match schedule {
             Schedule::Daily { at } => {
+                if let Some(since) = self.since_ms {
+                    let entry = schedule.entry(now_ms)?;
+                    return Ok(entry.is_some_and(|entry| {
+                        self.daily_ms.map_or(entry >= since, |last| entry > last)
+                    }));
+                }
                 let previous = self.daily_ms.map(kst).transpose()?;
                 Ok(now.time() >= time(at)? && previous.is_none_or(|t| t.date() != now.date()))
             }
@@ -126,6 +169,9 @@ impl Claims {
             return Ok(());
         }
         match schedule {
+            Schedule::Daily { .. } if self.since_ms.is_some() => {
+                self.daily_ms = schedule.entry(now_ms)?;
+            }
             Schedule::Daily { .. } => self.daily_ms = Some(now_ms),
             Schedule::Interval { .. } => self.interval_ms = Some(now_ms),
         }
@@ -160,6 +206,53 @@ mod tests {
         c.claim(&s, slot + 1, true).unwrap();
         assert!(!c.due(&s, slot + 2, false).unwrap());
         assert!(c.due(&s, slot + 24 * 60 * MINUTE, false).unwrap());
+    }
+
+    #[test]
+    fn live_daily_run_is_due_once_per_entry_since_the_first_start() {
+        let day = DAY.unsigned_abs();
+        let s = Schedule::Daily { at: "11:00".into() };
+        let slot = 10 * day + 2 * 60 * MINUTE; // 02:00 UTC
+        assert_eq!(s.entry(slot - 1), Ok(Some(slot - day)));
+        assert_eq!(s.entry(slot), Ok(Some(slot)));
+        assert_eq!(s.entry(slot + day - 1), Ok(Some(slot)));
+        assert_eq!(s.entry(0), Ok(None));
+        assert_eq!(Schedule::Interval { seconds: 30 }.entry(slot), Ok(None));
+
+        // An entry from before the first start is not owed, and only that one.
+        for (since, today) in [(slot - 1, true), (slot, true), (slot + 1, false)] {
+            let mut c = Claims::default();
+            assert!(c.started(since) && !c.started(since + day));
+            assert_eq!(c.due(&s, since - 1, true), Err(Error::Clock));
+            assert_eq!(c.due(&s, slot + 1, false), Ok(today), "{since}");
+            assert_eq!(c.due(&s, slot + day - 1, false), Ok(today), "{since}");
+            assert_eq!(c.due(&s, slot + day, false), Ok(true), "{since}");
+        }
+
+        // A run that ended blocked before midnight is made up for after it, and
+        // after days only the last entry that passed is.
+        let night = slot + 13 * 60 * MINUTE;
+        for (now, entry) in [(night, slot), (night + 5 * day, slot + 5 * day)] {
+            let mut c = Claims::default();
+            c.started(slot - 1);
+            c.blocked(night - MINUTE).unwrap();
+            let mut c = restart(&c);
+            assert!(c.due(&s, now, false).unwrap());
+            c.claim(&s, now, false).unwrap();
+            assert_eq!(c.daily_ms, Some(entry));
+            assert!(!c.due(&s, entry + day - 1, false).unwrap());
+            assert!(c.due(&s, entry + day, false).unwrap());
+            // The old relay compares days. It still runs the next one.
+            let old = c.legacy(false);
+            assert!(!old.is_started() && old.due(&s, entry + day, false).unwrap());
+        }
+
+        // A run that the old relay started is the last one that was claimed.
+        let mut c = Claims::default();
+        c.claim(&s, slot + 5 * MINUTE, false).unwrap();
+        c.started(slot + 6 * MINUTE);
+        assert!(!c.due(&s, slot + day - 1, false).unwrap());
+        assert!(c.due(&s, slot + day, false).unwrap());
     }
 
     #[test]

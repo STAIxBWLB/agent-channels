@@ -742,7 +742,8 @@ impl Checkpoint {
 
     fn progress(&self, config: &Runtime, pending_files: usize) -> Result<Progress> {
         let managed = |slug: &String| config.rooms.iter().any(|r| r.managed && &r.slug == slug);
-        if self.failures.iter().any(|(s, n)| *n == 0 || !managed(s))
+        if self.claims.is_started()
+            || self.failures.iter().any(|(s, n)| *n == 0 || !managed(s))
             || self
                 .failure_cycles
                 .keys()
@@ -793,10 +794,8 @@ impl Checkpoint {
     }
 
     fn advanced(&self, state: &Progress, paused: bool, files: Option<Value>) -> Self {
-        let mut claims = state.claims.clone();
-        claims.paused = paused;
         Self {
-            claims,
+            claims: state.claims.legacy(paused),
             last_tick_ms: state.last_tick_ms,
             last_cycle_finished: state.health.last_cycle_finished.clone(),
             counts: Counts {
@@ -861,8 +860,7 @@ struct Evidence {
 impl Evidence {
     fn new(state: &Progress, files: Option<&Value>, config: &Runtime) -> Result<Self> {
         bounded(&state.dedupe)?;
-        let mut claims = state.claims.clone();
-        claims.paused = false;
+        let claims = state.claims.legacy(false);
         let batch = state.pending.as_ref().map(|intent| {
             let mut files = Vec::new();
             for room in config.managed_rooms() {
