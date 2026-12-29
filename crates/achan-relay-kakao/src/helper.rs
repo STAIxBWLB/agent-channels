@@ -111,9 +111,12 @@ impl Cycle {
     }
 
     fn begin(pin: &Pin, signed: fn(&Path, &str) -> Result<()>) -> Result<Self> {
-        if [&pin.version, &pin.requirement]
-            .iter()
-            .any(|value| value.trim().is_empty())
+        let real = pin.path.canonicalize().map_err(|_| Error::Helper)?;
+        // Paths compare by component, which hides a second spelling of one.
+        if real.as_os_str() != pin.path.as_os_str()
+            || [&pin.version, &pin.requirement]
+                .iter()
+                .any(|value| value.trim().is_empty())
             || hashed(&pin.path).map_err(|_| Error::Helper)?.as_ref() != Some(&pin.sha256)
         {
             return Err(Error::Helper);
@@ -290,13 +293,18 @@ fn refusal(action: &str, line: &[u8]) -> Error {
 /// The system's own check of the signature. The helper has no say in it.
 #[cfg(target_os = "macos")]
 fn signed(path: &Path, requirement: &str) -> Result<()> {
+    verify(Path::new("/usr/bin/codesign"), path, requirement)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn verify(codesign: &Path, path: &Path, requirement: &str) -> Result<()> {
     let args = [
         "--verify".into(),
         "--strict".into(),
         format!("-R={requirement}").into(),
         path.into(),
     ];
-    match call(Path::new("/usr/bin/codesign"), &args, SHORT, LINE)? {
+    match call(codesign, &args, SHORT, LINE)? {
         (true, _) => Ok(()),
         _ => Err(Error::Helper),
     }

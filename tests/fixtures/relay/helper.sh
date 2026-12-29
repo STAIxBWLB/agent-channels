@@ -15,6 +15,8 @@ status) result='{"running":true,"locked":false,"protected_dialog":false}' ;;
 open) result="{\"window_id\":$n}" ;;
 read) result="{\"window_id\":$window,\"scan_id\":$n,\"dump\":\"{\\\"rows\\\": [1.50]}\"}" ;;
 close) result="{\"window_id\":$window,\"scan_id\":$n}" ;;
+# Not an action. The tests also use this file in place of `codesign`.
+--verify) result=null ;;
 *) exit 64 ;;
 esac
 [ -f "$dir/$1" ] && . "$dir/$1"

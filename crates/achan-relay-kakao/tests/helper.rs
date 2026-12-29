@@ -96,7 +96,7 @@ fn helper_is_not_run_before_its_file_and_signature_are_verified() {
     let fake = Fake::new();
     let link = fake.root.join("link");
     std::os::unix::fs::symlink(fake.root.join("helper"), &link).unwrap();
-    let change: [fn(&mut Pin, &Path); 8] = [
+    let change: [fn(&mut Pin, &Path); 10] = [
         |pin, _| pin.sha256 = "0".repeat(64),
         |pin, _| pin.sha256.clear(),
         |pin, _| pin.version = " ".into(),
@@ -107,6 +107,9 @@ fn helper_is_not_run_before_its_file_and_signature_are_verified() {
             pin.sha256 = format!("{:x}", Sha256::digest(fs::read(&pin.path).unwrap()));
         },
         |pin, _| pin.path = PathBuf::new(),
+        // The same file, spelled in another way.
+        |pin, link| pin.path = link.with_file_name("./helper"),
+        |pin, link| pin.path = format!("{}//helper", link.parent().unwrap().display()).into(),
         |pin, link| pin.path = link.into(),
         |pin, link| pin.path = link.with_file_name("missing"),
     ];
@@ -335,13 +338,26 @@ fn helper_calls_end_at_the_limits_of_time_and_output() {
     assert!(done.wait().unwrap().success());
 }
 
+#[test]
+fn helper_signature_needs_a_verifier_that_succeeds() {
+    let check = |fake: &Fake| verify(&fake.root.join("helper"), Path::new("/a b"), "c \"d\" e");
+    let fake = Fake::new();
+    assert_eq!(check(&fake), Ok(()));
+    assert_eq!(fake.calls(), ["--verify --strict -R=c \"d\" e /a b"]);
+    for script in ["code=1", "code=3", "kill -9 $$"] {
+        let fake = Fake::new().answer("--verify", script);
+        assert_eq!(check(&fake), Err(Error::Helper), "{script}");
+    }
+    let missing = verify(Path::new("/nonexistent"), Path::new("/a"), "b");
+    assert_eq!(missing, Err(Error::Helper));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
+#[ignore = "needs the trust service of the host, which a sandbox can block"]
 fn helper_signature_is_checked_by_the_system() {
     let tool = Path::new("/bin/echo");
-    // A sandbox can block the system's trust service, which this needs.
-    let trusted = signed(tool, "anchor apple");
-    assert_eq!(trusted, Ok(()), "can this host verify any Apple program?");
+    assert_eq!(signed(tool, "anchor apple"), Ok(()));
     let other = r#"anchor apple generic and certificate leaf[subject.OU] = "NONE""#;
     for requirement in [other, "not a requirement(", "/bin/echo"] {
         assert_eq!(signed(tool, requirement), Err(Error::Helper));
