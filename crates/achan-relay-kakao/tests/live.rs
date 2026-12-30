@@ -184,9 +184,11 @@ impl World {
             assert_eq!(pin.path, self.fake.pin().path);
             Fake::begin(pin)
         };
-        // Only the time between two turns passes for the clock.
-        let wait = |time| match time {
-            TURN => self.now.set(self.now.get() + HALF),
+        // Only the time between two turns passes for the clock. It is written
+        // down here again, so that another one does not go unnoticed.
+        let turn = Duration::from_millis(HALF);
+        let wait = move |time| match time {
+            time if time == turn => self.now.set(self.now.get() + HALF),
             REDRAW => self.waits.set(self.waits.get() + 1),
             _ => panic!("{time:?}"),
         };
@@ -1381,6 +1383,47 @@ fn live_loop_ends_when_it_cannot_look_at_the_place_of_a_message() {
                 fs::set_permissions(place.parent().unwrap(), open).unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn live_row_that_is_only_compared_needs_no_readable_message() {
+    // The stored message can be damaged or too large to be read. It is never
+    // written. Only a row to publish waits until its place is free.
+    let large = vec![b' '; usize::try_from(storage::LIMIT).unwrap() + 1];
+    let (old, next) = (("SYNTHETIC_OLD", "11:39"), ("SYNTHETIC_NEXT", "11:41"));
+    for (row, foreign) in [old, next]
+        .into_iter()
+        .flat_map(|row| [b"{".to_vec(), b"{}".to_vec(), large.clone()].map(|bytes| (row, bytes)))
+    {
+        let twin = World::new();
+        twin.dumps(START, &[row]);
+        twin.cycle().unwrap();
+        let (place, _) = tree(&twin.root.join("bus/messages/alpha")).remove(0);
+        let world = World::new();
+        world.cycle().unwrap();
+        let place = world.root.join(place.strip_prefix(&twin.root).unwrap());
+        fs::write(&place, &foreign).unwrap();
+
+        world.now.set(START + 2 * MINUTE);
+        let rows = [old, ("SYNTHETIC_BODY", "11:40"), next];
+        world.dumps(world.now.get(), &rows);
+        world.turns(1, |_| {}).unwrap();
+        assert_eq!(fs::read(&place).unwrap(), foreign);
+        if row == next {
+            assert_eq!(world.status()["blocked"], "unreadable_message");
+            fs::remove_file(&place).unwrap();
+            world.now.set(START + 4 * MINUTE);
+            world.dumps(world.now.get(), &rows);
+            world.turns(1, |_| {}).unwrap();
+        } else {
+            fs::remove_file(&place).unwrap();
+        }
+        assert_eq!(world.status()["blocked"], Value::Null);
+        let published = world.messages();
+        let texts = published.iter().map(|(_, text, _)| text.as_str());
+        let expected = ["SYNTHETIC_BODY", "SYNTHETIC_NEXT"].repeat(3);
+        assert_eq!(texts.collect::<Vec<_>>(), expected);
     }
 }
 
