@@ -585,10 +585,12 @@ also applied while a cycle cannot be finished or published. If a request answers
 - The room that is open is read to its end and closed. No other room is opened, and the helper
   is not started again. While the helper starts, no other call of it begins, and a call that
   fails then does not block the relay. A request to resume does not end a cycle.
+- A read or a close that begins after the stop and fails does not count: the room is left as if
+  it had not been opened. A call that has already begun when the stop comes keeps its result.
 - What was read is published. If no room was read, only the heartbeat is saved.
-- The run stays due, unless the last room was already open. The next cycle reads every room and
-  publishes nothing twice. A stop counts as no failure and clears none. A room that failed on
-  its own before the stop counts as usual if another room was read.
+- The run stays due, unless the last room was already open and could be read. The next cycle
+  reads every room and publishes nothing twice. A stop counts as no failure and clears none. A
+  room that failed on its own before the stop counts as usual if another room was read.
 - A call of the helper that has begun is not cut short. It has a limit of 90 seconds for opening
   a room, 60 for reading it and 10 for the others, so a stop can take minutes. A service manager
   needs a longer exit timeout than that, or it kills the process.

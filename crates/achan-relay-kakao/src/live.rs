@@ -607,7 +607,8 @@ where
     }
 
     /// The inner error also tells whether another read can help. `None` means
-    /// that the cycle was asked to end, and the room was not opened.
+    /// that the cycle was asked to end before the room was opened, or before the
+    /// call that then failed.
     fn attempt(
         &mut self,
         room: &Room,
@@ -628,8 +629,11 @@ where
         };
         let at = self.now()?;
         known.pinned.beat(known.schedule, known.session, at, None)?;
+        let mut asked = || stop() || halts(known.session);
+        let ended = asked();
         let reading = match window.read() {
             Ok(reading) => reading,
+            Err(_) if ended => return Ok(None),
             Err(reason) => return Ok(Some(Err((reason, false)))),
         };
         let target = Target {
@@ -661,22 +665,24 @@ where
             },
             Err,
         );
+        let late = ended || asked();
         let closed = window.close();
         if let Some(error) = broken.get() {
             return Err(error);
         }
         // Only the close confirms that this was still the same window.
         if let Err(reason) = closed {
-            return Ok(Some(Err((reason, false))));
+            return Ok((!late).then_some(Err((reason, false))));
         }
-        Ok(Some(match converted {
+        let result = match converted {
             // Without the place of each item, a row can name another sender.
             Ok(_) if dump::unplaced(&reading.dump) => Err((Error::StaleDump, true)),
             Ok((at, scan)) => Ok(Read { at, dedupe, scan }),
             // Any part of a row can be drawn last, so no refused view of this
             // read is known to be final.
             Err(reason) => Err((reason, foreign.is_none())),
-        }))
+        };
+        Ok((result.is_ok() || !ended).then_some(result))
     }
 }
 

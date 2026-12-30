@@ -2861,6 +2861,58 @@ fn live_stop_counts_only_what_failed_before_it() {
 }
 
 #[test]
+fn live_stop_excuses_what_fails_after_it() {
+    // The stop comes while the room opens, or while it is read. What began
+    // after it can fail, and says nothing about a run that goes on.
+    let late = "touch \"$dir/asked\"";
+    for (action, failure) in [
+        ("read", tagged("[UNKNOWN]")),
+        ("read", tagged("[NOT_FOUND]")),
+        ("close", tagged("[UNKNOWN]")),
+        ("dump", "ready".into()),
+        ("dump", "chat".into()),
+    ] {
+        for (earlier, asked) in [(0, true), (0, false), (1, true), (1, false)] {
+            let world = World::new();
+            world.daily();
+            let before = world.state();
+            if action == "close" {
+                world.script("read", earlier, late);
+            }
+            if action == "dump" {
+                world.dump(earlier, START, &[("SYNTHETIC_BODY", "11:40")], |dump| {
+                    let ready = failure == "ready";
+                    dump[&failure] = if ready { json!(false) } else { json!("Other") };
+                });
+            } else {
+                world.script(action, earlier, &failure);
+            }
+            let stop = || {
+                let now = if action == "close" {
+                    world.fake.root.join("asked").exists()
+                } else {
+                    world.opened().len() > earlier
+                };
+                if now && !asked {
+                    leave(&world, REQUEST, PAUSE);
+                }
+                now && asked
+            };
+            let case = format!("{action} {failure} {earlier} {asked}");
+            let health = world.stopping(&stop).unwrap();
+            assert_eq!(world.opened().len(), earlier + 1, "{case}");
+            assert_eq!(health.cycles, earlier as u64, "{case}");
+            assert!(health.schedule_due && health.failed_rooms == 0, "{case}");
+            assert_eq!(world.rooms(), ["alpha"][..earlier], "{case}");
+            let state = world.state();
+            for key in ["claims", "failures", "blocked", "pending", "resume"] {
+                assert_eq!(state[key], before[key], "{case} {key}");
+            }
+        }
+    }
+}
+
+#[test]
 fn live_stop_starts_no_helper_and_no_other_read() {
     // The machine was used, or the room was not drawn yet. Both ask for more.
     for lost in [true, false] {
@@ -3463,7 +3515,7 @@ fn live_once_applies_a_request_when_it_cannot_publish() {
         let ended = world
             .reader(&|| {})
             .command(&world.root, RelayAction::Once, &mut || {
-                if world.opened().len() == 1 && !asked {
+                if closed(&world) == 1 && !asked {
                     asked = true;
                     fs::create_dir_all(path.parent().unwrap()).unwrap();
                     if link {
@@ -3503,7 +3555,7 @@ fn live_request_is_applied_in_the_turn_that_cannot_publish() {
     let path = world.root.join(path.strip_prefix(&twin.root).unwrap());
     let mut asked = false;
     let ended = world.run(&mut || {
-        if world.opened().len() == 1 && !asked {
+        if closed(&world) == 1 && !asked {
             asked = true;
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, "{}").unwrap();
