@@ -1605,10 +1605,11 @@ impl Gate {
     // A stopped service does not prove that its last writer finished. Pause
     // achan under the same locks that every session needs, and keep them.
     fn own(&mut self) -> Result<()> {
+        if self.turn.is_none() {
+            self.turn = Some(Lock::acquire(self.root.relay.root.try_clone()?)?);
+        }
         if self.locks.is_none() {
-            let turn = Lock::acquire(self.root.relay.root.try_clone()?)?;
             self.locks = Some(self.root.relay_locks()?);
-            self.turn = Some(turn);
         }
         let seen = self.take()?;
         let mut relay = match self.relay_ready(&seen) {
@@ -1782,14 +1783,17 @@ impl Gate {
         }
         if role == Role::Achan {
             // Achan takes the same locks itself. The check after its start
-            // reads the evidence again without them.
+            // reads the evidence again without them. An operator still waits,
+            // since a start that fails can change the owner again.
             self.locks = None;
-            self.turn = None;
         }
         let started = manager.start(role).map_err(Stop::from).and_then(|()| {
             let seen = self.take()?;
             self.confirm(manager, role, &seen)
         });
+        if role == Role::Achan && started.is_ok() {
+            self.turn = None;
+        }
         self.guarded(manager, started)
     }
 

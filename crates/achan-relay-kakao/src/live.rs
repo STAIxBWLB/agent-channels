@@ -3,7 +3,7 @@
 //! read. The loop repeats it.
 use super::{
     Error, Health, Intent, Outcome, Pin, Progress, REQUEST, RelayAction, Request, Room, Runtime,
-    Schedule, TAKEN, ends, forget, request,
+    Schedule, TAKEN, ends, request,
 };
 use crate::{
     Clock, RelayState, Result, Session, Target, dump, helper, messages,
@@ -145,7 +145,7 @@ struct Known<'a> {
 impl<C, S, W> Collector<C, S, W>
 where
     C: Clock,
-    S: FnMut(&Pin) -> Result<helper::Cycle>,
+    S: FnMut(&Pin, Stop) -> Result<Option<helper::Cycle>>,
     W: FnMut(Duration),
 {
     pub(super) fn new(clock: C, start: S, wait: W) -> Self {
@@ -181,7 +181,7 @@ where
             Doctor => {
                 let session = Session::held(root)?;
                 let (config, mut state) = load(&session)?;
-                (self.start)(config.helper()?)?;
+                (self.start)(config.helper()?, &mut || false)?;
                 state.presence();
                 state.health.ready = true;
                 return Ok(Some(state.health));
@@ -215,16 +215,14 @@ where
                 result?.map(|_| state.health)?
             }
             _ => {
-                // Nobody else can leave one now, so each of them is older.
-                forget(&session.locks[0].0)?;
-                let setting = |state: &Progress| (state.claims.paused, state.paused_by_gate);
-                let before = setting(&state);
-                self.set(&config, &session, &mut state, action == Pause)
+                let paused = action == Pause;
+                let before = setting(&session, &state);
+                self.replace(&config, &session, &mut state, paused)
                     .map_err(|error| match load(&session) {
                         // It is saved before the status file is written.
-                        Ok((_, saved)) if setting(&saved) == before => error,
+                        Ok((_, saved)) if setting(&session, &saved) == before => error,
                         // Nobody can tell, but nothing was to change either.
-                        Err(_) if before == (action == Pause, false) => error,
+                        Err(_) if before == Some((paused, false)) => error,
                         _ => Error::PauseUnconfirmed,
                     })?;
                 state.health
@@ -248,6 +246,8 @@ where
             self.turn(config, session, state, stop)?;
             (self.wait)(TURN);
         }
+        // A new root that was stopped before its first turn has no state yet.
+        state.presence();
         Ok(state.health.clone())
     }
 
@@ -310,6 +310,29 @@ where
             self.set(config, session, state, paused)?;
             storage::discard(dir, TAKEN)?;
         }
+    }
+
+    /// Pause or resume in place of every request that waits. Nobody else can
+    /// leave one now, so each of them is older. The newest one stays until this
+    /// choice waits too, so a crash never brings an older one back.
+    fn replace(
+        &mut self,
+        config: &Runtime,
+        session: &Session,
+        state: &mut Progress,
+        paused: bool,
+    ) -> Result<()> {
+        let dir = &session.locks[0].0;
+        if !storage::absent(dir, REQUEST) {
+            storage::rename(dir, REQUEST, TAKEN)?;
+        }
+        if storage::absent(dir, TAKEN) {
+            return self.set(config, session, state, paused);
+        }
+        ask(dir, paused, File::sync_all)?;
+        // It can be damaged, so it is not applied first.
+        storage::discard(dir, TAKEN)?;
+        self.obey(config, session, state)
     }
 
     /// Pause or resume. Without any time, only a paused relay is known to
@@ -408,13 +431,13 @@ where
         let mut next = pinned.draft(session)?;
         // The heartbeat above can take long. Nothing was read yet, so the slot
         // stays due.
-        if stop() || halts(session) {
+        let Some(cycle) = self.begin(pin, session, stop) else {
             let at = self.now()?;
             return state.idle(config, session, at).map(Ok);
-        }
+        };
         let mut helper = Helper {
             pin,
-            cycle: (self.start)(pin),
+            cycle,
             restarted: false,
             stop,
         };
@@ -532,6 +555,17 @@ where
         Ok(state.blocked.filter(|_| !cut).map_or(Ok(health), Err))
     }
 
+    /// Start a helper. `None` means that the cycle was asked to end before the
+    /// start or during it. A failure of that start is then no reason to block.
+    fn begin(&mut self, pin: &Pin, session: &Session, stop: Stop) -> Option<Result<helper::Cycle>> {
+        let mut ended = || stop() || halts(session);
+        let started = (self.start)(pin, &mut ended);
+        if ended() {
+            return None;
+        }
+        started.transpose()
+    }
+
     /// The outer error ends the cycle. The inner one is the failure of this
     /// room, and `helper` tells whether another can be opened. `None` means
     /// that the cycle was asked to end before this room gave any result.
@@ -553,11 +587,11 @@ where
             match (cycle.blocked(), result) {
                 // Someone used the machine. Check everything again, once.
                 (Some(_), _) if cycle.lost() && !helper.restarted => {
-                    if (helper.stop)() || halts(known.session) {
+                    let Some(new) = self.begin(helper.pin, known.session, helper.stop) else {
                         return Ok(None);
-                    }
+                    };
                     helper.restarted = true;
-                    helper.cycle = (self.start)(helper.pin).map(|new| new.follow(cycle));
+                    helper.cycle = new.map(|new| new.follow(cycle));
                 }
                 (Some(reason), _) => {
                     helper.cycle = Err(reason);
@@ -653,6 +687,19 @@ fn halts(session: &Session) -> bool {
         request(&session.locks[0].0, REQUEST),
         Ok(None | Some(false))
     )
+}
+
+/// The setting that the next start works with, and whether a gate made it. A
+/// request that waits decides it. `None` means that one cannot be read.
+fn setting(session: &Session, state: &Progress) -> Option<(bool, bool)> {
+    for name in [REQUEST, TAKEN] {
+        match request(&session.locks[0].0, name) {
+            Ok(None) => {}
+            Ok(Some(paused)) => return Some((paused, false)),
+            Err(_) => return None,
+        }
+    }
+    Some((state.claims.paused, state.paused_by_gate))
 }
 
 /// Leave a request. Once it has its name the holder can apply it, so a failure

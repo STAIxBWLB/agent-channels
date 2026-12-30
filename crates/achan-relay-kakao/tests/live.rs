@@ -1,7 +1,10 @@
 //! Whole live cycles over the fake helper and synthetic dumps. Nothing here is
 //! evidence about a device, a permission or a real chat.
 use super::*;
-use crate::{helper::tests::Fake, storage::WATCH};
+use crate::{
+    helper::tests::Fake,
+    storage::{CHANGED, WATCH},
+};
 use serde_json::{Value, json};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::{
@@ -38,7 +41,7 @@ const FIRST: [&str; 5] = [
 
 type Reader<'a> = Collector<
     Box<dyn FnMut() -> Result<u64> + 'a>,
-    Box<dyn FnMut(&Pin) -> Result<helper::Cycle> + 'a>,
+    Box<dyn FnMut(&Pin, Stop) -> Result<Option<helper::Cycle>> + 'a>,
     Box<dyn FnMut(Duration) + 'a>,
 >;
 
@@ -185,10 +188,10 @@ impl World {
             each();
             Ok(self.now.replace(self.now.get() + self.step))
         };
-        let start = |pin: &Pin| {
+        let start = |pin: &Pin, ended: Stop| {
             each();
             assert_eq!(pin.path, self.fake.pin().path);
-            Fake::begin(pin)
+            Fake::begin(pin, ended)
         };
         // Only the time between two turns passes for the clock. It is written
         // down here again, so that another one does not go unnoticed.
@@ -1257,7 +1260,7 @@ fn live_loop_reports_a_clock_that_went_back_until_it_has_caught_up() {
 fn live_loop_goes_on_after_a_clock_that_tells_no_time() {
     let world = World::new();
     let asked = Cell::new(0);
-    let fake = |pin: &Pin| Fake::begin(pin);
+    let fake = |pin: &Pin, ended: Stop| Fake::begin(pin, ended);
     let clock = || {
         asked.set(asked.get() + 1);
         // A turn asks twice, once more for the heartbeat. The later times have
@@ -1295,7 +1298,7 @@ fn live_first_heartbeat_without_a_cycle_leaves_a_root_that_starts() {
         }
     };
     let turns = Cell::new(0);
-    let start = |_: &Pin| panic!("no cycle is due");
+    let start = |_: &Pin, _: Stop| panic!("no cycle is due");
     Collector::new(clock, start, |_| turns.set(turns.get() + 1))
         .command(&world.root, RelayAction::Run, &mut || turns.get() == 1)
         .unwrap();
@@ -3204,6 +3207,117 @@ fn live_pause_and_resume_drop_older_requests() {
     }
 }
 
+/// A crash between two changes leaves the older setting or the new one, and
+/// never goes back from the new one.
+#[test]
+fn live_pause_and_resume_survive_a_crash_with_an_older_request() {
+    use RelayAction::*;
+    for (action, wanted) in [(Pause, true), (Resume, false)] {
+        for (older, setting) in [(PAUSE, true), (RESUME, false)] {
+            for name in [REQUEST, TAKEN] {
+                let case = format!("{action:?} {older} {name}");
+                let world = World::new();
+                leave(&world, name, older);
+                let copies = tempfile::tempdir().unwrap();
+                let all = copies.path().canonicalize().unwrap();
+                let taken = Rc::new(Cell::new(0));
+                let (root, count, to) = (world.root.clone(), taken.clone(), all.clone());
+                CHANGED.set(Some(Box::new(move |_| {
+                    let mut copy = Command::new("cp");
+                    let to = to.join(count.get().to_string());
+                    let copied = copy.arg("-Rp").arg(&root).arg(to).status();
+                    assert!(copied.unwrap().success());
+                    count.set(count.get() + 1);
+                })));
+                let health = world.command(action);
+                CHANGED.set(None);
+                assert_eq!(health.unwrap().paused, wanted, "{case}");
+                assert!(requests(&world).is_empty(), "{case}");
+                let after: Vec<_> = (0..taken.get())
+                    .map(|copy| {
+                        // The root is bound to its directories, so they stay.
+                        for dir in ["local", "bus"].map(|name| world.root.join(name)) {
+                            let old = dir.with_extension("old");
+                            fs::create_dir(&old).unwrap();
+                            for entry in fs::read_dir(&dir).unwrap() {
+                                let entry = entry.unwrap();
+                                fs::rename(entry.path(), old.join(entry.file_name())).unwrap();
+                            }
+                            fs::remove_dir_all(old).unwrap();
+                        }
+                        let mut back = Command::new("cp");
+                        let from = all.join(copy.to_string()).join(".");
+                        let copied = back.arg("-Rp").arg(from).arg(&world.root).status();
+                        assert!(copied.unwrap().success());
+                        world.command(Once).unwrap().paused
+                    })
+                    .collect();
+                assert_eq!(after.last(), Some(&wanted), "{case}");
+                let new = after.iter().position(|paused| *paused == wanted).unwrap();
+                let (old, new) = after.split_at(new);
+                assert!(
+                    old.iter().all(|paused| *paused == setting),
+                    "{case} {after:?}"
+                );
+                assert!(
+                    new.iter().all(|paused| *paused == wanted),
+                    "{case} {after:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The choice waits already, so nobody may say that nothing changed.
+#[test]
+fn live_pause_and_resume_that_still_wait_are_not_called_failed() {
+    use RelayAction::*;
+    for (action, older) in [(Pause, RESUME), (Resume, PAUSE)] {
+        let world = World::new();
+        leave(&world, REQUEST, older);
+        let [new, taken] = [REQUEST, TAKEN].map(|name| world.root.join("local").join(name));
+        // The older one is gone when it is to be dropped, which then fails.
+        CHANGED.set(Some(Box::new(move |_| {
+            if new.exists() && taken.exists() {
+                fs::remove_file(&taken).unwrap();
+            }
+        })));
+        let result = world.command(action);
+        CHANGED.set(None);
+        assert_eq!(result.err(), Some(Error::PauseUnconfirmed), "{action:?}");
+        assert_eq!(requests(&world), [REQUEST]);
+        assert_eq!(world.command(Once).unwrap().paused, action == Pause);
+    }
+}
+
+#[test]
+fn live_requests_are_dropped_with_the_newest_last() {
+    let world = World::new();
+    let dir = File::open(world.root.join("local")).unwrap();
+    leave(&world, TAKEN, PAUSE);
+    leave(&world, REQUEST, RESUME);
+    let order = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = order.clone();
+    CHANGED.set(Some(Box::new(move |name| {
+        seen.borrow_mut().push(name.to_owned());
+    })));
+    crate::cycle::forget(&dir).unwrap();
+    CHANGED.set(None);
+    assert_eq!(*order.borrow(), [TAKEN, REQUEST]);
+}
+
+#[test]
+fn live_stop_before_the_first_turn_answers_like_status() {
+    let world = World::new();
+    let health = world.run(&mut || true).unwrap();
+    let status = world.command(RelayAction::Status).unwrap();
+    assert_eq!(health.state, "running");
+    assert_eq!(
+        serde_json::to_value(health).unwrap(),
+        serde_json::to_value(status).unwrap()
+    );
+}
+
 #[test]
 fn live_pause_and_resume_work_one_at_a_time() {
     use RelayAction::*;
@@ -3225,7 +3339,7 @@ fn live_pause_and_resume_work_one_at_a_time() {
             if name == "progress.json" {
                 let mut other = Collector::new(
                     || -> Result<u64> { panic!("clock") },
-                    |_: &Pin| -> Result<helper::Cycle> { panic!("helper") },
+                    |_: &Pin, _: Stop| -> Result<Option<helper::Cycle>> { panic!("helper") },
                     |_| {},
                 );
                 let answer = other.command(&root, second, &mut || false);
@@ -3286,6 +3400,53 @@ fn live_request_during_the_first_heartbeat_starts_no_helper() {
     fs::remove_file(world.root.join("local").join(REQUEST)).unwrap();
     assert!(world.cycle().unwrap().ready);
     assert_eq!(world.rooms(), ["alpha", "beta", "gamma"]);
+}
+
+/// A signal or a request during a call of the helper lets no other one begin,
+/// and what that call answers is no reason to block.
+#[test]
+fn live_stop_during_a_helper_start_ends_it() {
+    let failed = tagged("[UNKNOWN]");
+    for restart in [false, true] {
+        for asked in [true, false] {
+            for (last, answer) in [
+                ("check", None),
+                ("check", Some(&failed)),
+                ("status", Some(&failed)),
+            ] {
+                let case = format!("{restart} {asked} {last} {answer:?}");
+                let world = World::new();
+                if restart {
+                    world.script("open", 0, &tagged("[NOT_FRONTMOST]"));
+                }
+                let begun = |calls: &[String]| calls.iter().filter(|call| *call == last).count();
+                let nth = 1 + usize::from(restart);
+                if let Some(answer) = answer {
+                    // Only the start that is asked to end fails.
+                    let script = format!(
+                        "if [ \"$(grep -cx {last} \"$dir/calls\")\" -ge {nth} ]; then\n{answer}\nfi"
+                    );
+                    fs::write(world.fake.root.join(last), script).unwrap();
+                }
+                let stop = || {
+                    let now = begun(&world.fake.calls()) == nth;
+                    if now && !asked {
+                        leave(&world, REQUEST, PAUSE);
+                    }
+                    now && asked
+                };
+                let health = world.stopping(&stop).unwrap();
+                assert!(health.schedule_due && health.cycles == 0, "{case}");
+                let calls = world.fake.calls();
+                assert_eq!(calls.last().map(String::as_str), Some(last), "{case}");
+                assert_eq!(begun(&calls), nth, "{case}");
+                let state = world.state();
+                assert_eq!(state["blocked"], Value::Null, "{case}");
+                assert_eq!(state["claims"]["blocks"], 0, "{case}");
+                assert_eq!(state["failures"], Value::Null, "{case}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -3379,9 +3540,9 @@ mod process {
         let ended = signals().unwrap();
         // A later run of the same process adds no handlers.
         assert!(Arc::ptr_eq(&ended, &signals().unwrap()));
-        let start = |pin: &Pin| {
+        let start = |pin: &Pin, ended: Stop| {
             assert_eq!(pin.path, fake.pin().path);
-            Fake::begin(pin)
+            Fake::begin(pin, ended)
         };
         let mut reader = Collector::new(|| Ok(START), start, |time| nap(time, &ended));
         let stop = &mut || ended.load(Ordering::Relaxed);

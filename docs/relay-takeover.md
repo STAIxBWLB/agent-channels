@@ -569,21 +569,26 @@ request counts. In a cycle, `run` applies it when the cycle ends, and a request 
 ends the cycle after the open room. While `run` waits, it applies it within 30 seconds.
 `doctor` applies none, and a `run` can end before it does. Then the next `run` or `once`
 applies it first. A `pause` or `resume` that finds the root free takes effect at once and
-drops every request that waits, also a damaged one. Only one `pause` or `resume` works at
-a time. While another one works, or a takeover or rollback changes the owner, the answer
-is `busy` and no request is left, so repeat the command. A request is also applied while a
-cycle cannot be finished or published. If a request answers `pause_unconfirmed`, it was
-left but may not outlast a loss of power.
+replaces every request that waits, also a damaged one. An older request is dropped only
+after the new choice was saved, so a crash in between does not bring it back. Only one
+`pause` or `resume` works at a time. While another one works, or a takeover or rollback
+holds the root, the answer is `busy` and no request is left, so repeat the command. That
+includes the start of `achan` by a takeover, until the start is confirmed. Use neither
+command during a first takeover: before the takeover holds the root, they can save a new
+state there, and the takeover then stops with the hold `relay_state_present`. A request is
+also applied while a cycle cannot be finished or published. If a request answers
+`pause_unconfirmed`, it was left but may not outlast a loss of power.
 
 `TERM`, `INT` or `QUIT` asks `run` to stop. It exits with 0 and answers with its health, like
 `status`. A stop and a request to pause end a cycle in the same way:
 
 - The room that is open is read to its end and closed. No other room is opened, and the helper
-  is not started again. A request to resume does not end a cycle.
+  is not started again. While the helper starts, no other call of it begins, and a call that
+  fails then does not block the relay. A request to resume does not end a cycle.
 - What was read is published. If no room was read, only the heartbeat is saved.
-- The run stays due. The next cycle reads every room and publishes nothing twice. A stop
-  counts as no failure and clears none. A room that failed on its own before the stop counts
-  as usual if another room was read.
+- The run stays due, unless the last room was already open. The next cycle reads every room and
+  publishes nothing twice. A stop counts as no failure and clears none. A room that failed on
+  its own before the stop counts as usual if another room was read.
 - A call of the helper that has begun is not cut short. It has a limit of 90 seconds for opening
   a room, 60 for reading it and 10 for the others, so a stop can take minutes. A service manager
   needs a longer exit timeout than that, or it kills the process.

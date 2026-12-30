@@ -1085,6 +1085,20 @@ fn rollback_applies_no_request_for_another_owner() {
     }
 }
 
+/// A `pause` or `resume` that comes while a gate has the root.
+fn refused(relay: &Path, action: RelayAction) {
+    let mut other = super::live::Collector::new(
+        || -> Result<u64> { panic!("clock") },
+        |_: &Pin, _: &mut dyn FnMut() -> bool| panic!("helper"),
+        |_| {},
+    );
+    let answer = other.command(relay, action, &mut || false);
+    assert_eq!(answer.err(), Some(Error::Busy), "{action:?}");
+    for name in [REQUEST, TAKEN] {
+        assert!(!relay.join("local").join(name).exists(), "{action:?}");
+    }
+}
+
 /// Neither owner may find a request that came while the other one was stopped.
 #[test]
 fn no_request_is_left_while_a_gate_changes_the_owner() {
@@ -1100,15 +1114,8 @@ fn no_request_is_left_while_a_gate_changes_the_owner() {
         if !owned {
             free.push(step.to_owned());
         } else {
-            for action in [RelayAction::Pause, RelayAction::Resume] {
-                let mut other = super::live::Collector::new(
-                    || -> Result<u64> { panic!("clock") },
-                    |_: &Pin| -> Result<crate::helper::Cycle> { panic!("helper") },
-                    |_| {},
-                );
-                let answer = other.command(&relay, action, &mut || false);
-                assert_eq!(answer.err(), Some(Error::Busy), "{step}");
-            }
+            refused(&relay, RelayAction::Pause);
+            refused(&relay, RelayAction::Resume);
         }
         for name in [REQUEST, TAKEN] {
             assert!(!relay.join("local").join(name).exists(), "{step}");
@@ -1123,6 +1130,23 @@ fn no_request_is_left_while_a_gate_changes_the_owner() {
         ["previewed", "journal", "achan_started", "active", "journal"]
     );
     assert!(!taken(&relay));
+}
+
+/// The start of Achan can still fail and give the root back to the old relay.
+#[test]
+fn no_request_is_left_while_a_gate_starts_achan() {
+    let r = Rehearsal::new();
+    r.live();
+    let mut manager = Failing {
+        inner: manage(&r.root).unwrap(),
+        at: "asked",
+        role: Role::Achan,
+        started: false,
+    };
+    takeover(&r.root, &mut manager).unwrap();
+    assert!(manager.started);
+    // Then the root is free again.
+    drop(Lock::acquire(File::open(r.path("relay")).unwrap()).unwrap());
 }
 
 #[test]
@@ -2140,6 +2164,11 @@ impl ServiceManager for Failing {
             // The completion that was there before the start is gone again.
             "undone" => fs::remove_file(root.join(DONE).join("maybe.json")).unwrap(),
             "moved" => fs::rename(&root, root.with_extension("away")).unwrap(),
+            "asked" => {
+                for action in [RelayAction::Pause, RelayAction::Resume] {
+                    refused(&root.join("relay"), action);
+                }
+            }
             "older" => drop(fs::copy(root.join("older.json"), root.join(CHECKPOINT)).unwrap()),
             _ => {}
         }

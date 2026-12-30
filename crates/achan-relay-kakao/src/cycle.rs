@@ -457,9 +457,10 @@ fn ends(error: Error) -> bool {
     }
 }
 
-/// Drop every request, so that none is applied later or for another owner.
+/// Drop every request, so that none is applied later or for another owner. The
+/// newest one goes last, so a crash never leaves only an older one.
 fn forget(dir: &File) -> Result<()> {
-    for name in [REQUEST, TAKEN] {
+    for name in [TAKEN, REQUEST] {
         if !crate::storage::absent(dir, name) {
             crate::storage::discard(dir, name)?;
         }
