@@ -12,15 +12,17 @@ does not start stage 2 or 3 either.
 ## Before the first step
 
 Do not begin while one of these is missing. Assign each role to a person and record that
-privately.
+privately. The expected results follow version 1 of the agreed protocol,
+`docs/reader-protocol.md` in the helper's repository. If the pinned release reports more
+than that version establishes, correct the affected steps before the run.
 
 | Needed | From | Record |
 | --- | --- | --- |
 | A signed release of the helper from its own repository. achan never builds or signs one | Helper maintainer | Release version, SHA-256 and code requirement |
-| Both sides agreed on the protocol. The reviewed commit of achan speaks it, and no longer the draft | Both maintainers | Protocol name, commit |
+| The reviewed commit of achan speaks the agreed protocol `agent-kakao-reader/v1`, and no longer the draft | achan maintainer | Commit |
 | Approval for part A, and another one for part B, each with a date and an end | Device operator | Yes or no, for each part |
 | The rooms of the test. The owner of each one agreed that it is opened, which can mark its messages as read | Provider account owner | Number of rooms, and one yes for each |
-| Accessibility and Automation, granted by the owner beforehand in the system settings | Device operator | Granted or not, for each |
+| Accessibility for this helper, granted by the owner beforehand in the system settings. It is a program of its own, so a grant for another one does not count. It needs no Automation | Device operator | Granted or not |
 | For A5, A7 and part B: no other program drives the app. If the old relay runs on this device, use another one, or get a separate approval to stop it and a time to start it again. Otherwise it can open the app or a room during these steps | Relay operator | Which of the two, exit codes before and after |
 
 Use a room made for the test, with members who know about it. Do not begin with a room that
@@ -52,8 +54,8 @@ new root for another list of rooms, for example when an owner says no after all,
 another schedule. Never copy state from the old relay into it.
 
 The **main root** is the one of part A and of every step that names no other. Give it all
-rooms of these steps, at least two, and an interval schedule. B6, B9 and the daily run after
-B20 each need a root of their own. Before its first `once` or `run`, every new root goes
+rooms of these steps, at least two, and an interval schedule. B5, B6, the small room of B7,
+B9 and the daily run after B20 each need a root of their own. Before its first `once` or `run`, every new root goes
 through A2 and A3: `doctor` answers `registry`, each owner of its rooms has agreed and
 `read_allowed` says so, then `doctor` answers `"ok": true`. Only one root is in use at a time.
 
@@ -83,7 +85,7 @@ are the pinned values.
 | A2 | `"$achan" --workspace "$root" relay kakao doctor --json`, with the app open and the screen unlocked | `registry`, because no owner's answer is in the settings yet. The helper was checked before that |
 | A3 | Write `"read_allowed": true` for each room whose owner agreed. Then `doctor` | `"ok": true` |
 | A4 | `doctor` with a changed digit in the pinned digest, and then with another `version`. Restore the settings after each | `helper` both times |
-| A5 | `doctor` with the app closed, and with the screen locked | `screen` both times |
+| A5 | `doctor` with the app closed. Open it again, then `doctor` with the screen locked | `screen` with the app closed. With the screen locked `screen` too, but only if the helper can tell. It may answer that it does not know, and `doctor` then goes on. Record that as `lock not detected`. The check of the lock stays unverified, and the step has not failed |
 | A6 | List the files in `$root` with their digests | Only the marker and the settings. `doctor` wrote nothing |
 | A7 | Note how many unread messages the app shows for each test room. Take `read_allowed` out of one managed room. Run `doctor`, and only if it answers `registry` run `once`. Then put the line back. The answer of a room that is not managed does not count: without it `once` would open the others | `registry` both times. No window opened, the unread counts are the same and `bus/` has no message. From now on the root is bound to its place and to its settings |
 
@@ -99,33 +101,54 @@ every step. Compare with what the app shows, not with another tool.
 
 Have a person send the messages of a step by hand, from another account.
 
+Before B1, prepare each managed room of the main root and close its window. Its view must be
+filled with short known texts, without a date line, a join notice, a photo or a file, because
+one such row makes the whole room unreadable. Do the same again when a new day has begun.
+
+After each `once`, note `failed_rooms` and `truncated` of `status --json` too. A cycle in
+which a room failed can still end with exit code 0. The helper cannot tell yet whether the
+first minute in view is complete. Until it can, every read of a room with earlier messages
+counts as truncated, so that count alone proves nothing.
+
+A message from another person loses its sender label when the start of its run scrolls out of
+the view. A later read can then store it again, with the sender `(unknown)`. This is a known
+limit and no reason to stop. Count these copies apart from the other results.
+
 | Step | Do | Expect |
 | --- | --- | --- |
-| B1 | Three short texts in one room, then `once` | Exit code 0. The window of each managed room opens and closes once. Each visible message is on the bus once, with its sender and minute |
-| B2 | `once` again without a new message | No new message on the bus. The digests of the stored messages are the same |
+| B1 | Three short texts in one room, then `once` | Exit code 0 and `failed_rooms` 0. The window of each managed room opens and closes once. Each visible message of every room is on the bus once, with its minute and its sender. The sender is `(unknown)` only where its label is above the view |
+| B2 | `once` again without a new message | `failed_rooms` 0 and no new message on the bus. The digests of the stored messages are the same |
 | B3 | Two new texts, one of them twice in the same minute, then `once` | Exactly the new ones, the repeated text twice |
 | B4 | A long text that the app shortens, then `once` | The visible part, with `text_truncated: true` and `expanded: false`. Nothing was expanded |
-| B5 | A file, then `once` | One record with the file name and no path. Nothing new in the download directory |
+| B5 | A file, then `once` | The room counts as failed and nothing of this read is published, because the helper cannot tell which label is the file name. Nothing new in the download directory |
 | B6 | A photo without text, then `once` | The room counts as failed and nothing of this read is published. This kind of row is not supported yet |
-| B7 | A room with too few messages to fill the window, and one with many, then `once` | The same rows as in the app. An empty or partly drawn table is never a success |
-| B8 | In a room that was read before, more new messages than one view holds, then `once` | The visible ones, and the room counts as truncated |
+| B7 | A room with too few messages to fill the window, and one with many, then `once` | The room with many: the same rows as in the app. The small one: the same, or it counts as failed if its view shows a date line or a notice. An empty or partly drawn table is never a success |
+| B8 | In a room that was read before, more new messages than one view holds, then `once` | The visible ones once each, and the room counts as truncated |
 | B9 | Two rooms, one of which has a title that two test chats share, then `once` | The ambiguous room fails and is not opened. The other one is published |
 
-B6 and B9 each use a [new root](#the-program-and-the-root) with rooms of their own, because
-a room with a photo stays unreadable until the photo has left the view, and the ambiguous one
-fails in every cycle.
+B5, B6, the small room of B7 and B9 each use a [new root](#the-program-and-the-root) with
+rooms of their own. A room with a file, a photo or a date line stays unreadable until that row
+has left the view, and the ambiguous one fails in every cycle.
+
+If the pinned release does name the label of a file name, B5 expects one record with that
+name and without a path instead. Record which of the two applied.
 
 ### Interruptions of a cycle
 
 Use at least two rooms. Repeat a step up to three times if the moment was missed, and record
-how often. The next `once` or `run` must publish every message once.
+how often.
+
+Before each of B10 to B13, and of B18 and B19, send a new text that no other message repeats
+to the room that will be open. After the interruption, note whether it is on the bus. After
+the next cycle it must be there exactly once. B13 and B19 only count as a recovery if the
+text was not on the bus before that cycle. Otherwise the moment was missed.
 
 | Step | Do | Expect |
 | --- | --- | --- |
 | B10 | Bring another app to the front while a room is open | The room is opened once more, or the cycle ends with `screen` and opens no other room |
 | B11 | Lock the screen while a room is open | `screen`, or a failed read. No other room is opened. After unlocking, the next cycle publishes what is missing |
-| B12 | Open the window of a test room by hand, then `once` | The room is read. Record whether its window was closed afterwards |
-| B13 | End `achan` with `KILL` while a room is open, by its process ID. Then `once` | The window that stayed open is taken over and closed. No window is left |
+| B12 | Open the window of a test room by hand, then `once` | The room is read and its window stays open, because the reader never closes a window that was open before. Then close it by hand |
+| B13 | End `achan` with `KILL` while a room is open, by its process ID. Then `once` | The room is read through the window that stayed open, and no second one opens for it. That window stays open, because the helper cannot tell who opened it. Then close it by hand. That is part of the test, not of the recovery |
 
 ### The loop
 
@@ -139,7 +162,7 @@ a second one. After a step that ends `run`, start it again and note the new proc
 | B16 | `pause` while the first room is open. Go on when its window is closed and `status` says `paused`. Then `resume` | The open room is read and closed, and no other one is opened. After the resume `status` says `running` and the next cycle reads the rest |
 | B17 | `doctor`, `once` and a second `run` while the first one lives | `busy` each time |
 | B18 | `kill -TERM <pid>` while a room is open | The room is read to its end and closed. Exit code 0. Record how many seconds it took |
-| B19 | In a new `run`: `kill -TERM <pid>` while a room is open, and the same again before that room is closed | The process is ended by the signal, at once. The next start publishes each message once |
+| B19 | In a new `run`: `kill -TERM <pid>` while a room is open, and the same again before that room is closed | The process is ended by the signal, at once. The next start publishes each message once. A window that stayed open is handled as in B13 |
 | B20 | With `run` started again, let the device sleep for longer than one interval, then wake and unlock it | One cycle makes up for it, not one for each missed run |
 
 Then repeat B20 for a daily run. End `run` of the main root. Prepare a new root whose daily
@@ -153,7 +176,7 @@ makes up for the run.
 | Step | Do | Expect |
 | --- | --- | --- |
 | B21 | End every `run`. Count the messages in `bus/` of the main root. Copy that `bus/` and read the copy with each tool that will use the bus, the portable reader as described below | Each accepts it, with that count and the same IDs. The portable reader reports none as incomplete |
-| B22 | From the old relay's bus, with its owner's approval, add up the sizes of the whole message files of all rooms that the portable reader will scan, over all KST date directories from `window_days` days ago through today. Do it for the busiest such stretch | At most 8 MiB for all rooms and days together. Otherwise settle that before stage 3 |
+| B22 | From the old relay's bus, with its owner's approval, add up the sizes of the whole message files of all rooms that the portable reader will scan, over all KST date directories from `window_days` days ago through today. Do it for the busiest such stretch. Also count the entries of the fullest directory that the reader lists, whatever they are | At most 8 MiB for all rooms and days together, and at most 4,096 entries in each directory. Otherwise settle that before stage 3 |
 
 The reader takes only a marked, private workspace, never the root itself. Make a new private
 directory with this content, then run `achan --workspace <directory> io kakao collect --json`
@@ -178,16 +201,17 @@ These stay unverified on a device, also after a passed list:
 
 - A dialog of the system or the app during a cycle, and a helper that does not answer. Do
   not provoke either. The tests cover both with the fake helper.
+- The lock of the screen, if A5 recorded `lock not detected`, and the app's own lock.
 - A wrong clock. Never change the clock of the device for a test.
 - A full disk and a loss of power.
 - Sending, saving files and expanding long messages. The reader has no command for them.
-- Rows that the converter refuses, such as date separators and join notices. A room that
-  shows one fails until it has left the view. Record how often that happens in part B.
+- Reading files, photos, date lines and join notices. A room that shows one fails until it
+  has left the view. Record how often that happens in part B.
 - The service that starts the relay, and its exit timeout. Those belong to stage 3.
 
 ## Afterwards
 
-1. End `run` with `TERM` and check that no window of a test room is open.
+1. End `run` with `TERM`. Close every window of a test room that is still open by hand.
 2. Set `read_allowed` to `false` for every room.
 3. Start the old relay again if it was stopped, and compare its exit code with the one from
    before. Check that it finished a cycle.
