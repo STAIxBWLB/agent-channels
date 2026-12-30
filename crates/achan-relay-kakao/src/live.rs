@@ -16,6 +16,7 @@ use signal_hook::flag;
 use std::{cell::Cell, collections::BTreeMap, fs::File, io, path::Path, time::Duration};
 #[cfg(feature = "live")]
 use std::{
+    cell::OnceCell,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
@@ -39,7 +40,8 @@ const LOOK: Duration = Duration::from_millis(250);
 /// other root is refused. Doctor, Once and Run start the pinned helper, and
 /// Once and Run open rooms of the real app. Run goes on until a signal asks
 /// it to end. Such a signal asks the whole process, so a later Run ends at once
-/// too. From the first Run on, the process handles the first signal itself.
+/// too. The process handles a signal itself only while a Run holds the root,
+/// and then only the first one. Use one Run at a time in a process.
 ///
 /// `None` means that another process holds the root, and that a pause or a
 /// resume was only left for it as a request.
@@ -53,41 +55,100 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Option<Health>> {
             .try_into()
             .map_err(|_| Error::Clock)
     };
-    // Any other command is short, and ends as every program does.
-    let ended = if action == RelayAction::Run {
-        signals()?
-    } else {
-        Arc::default()
-    };
-    let wait = |time| nap(time, &ended);
-    Collector::new(clock, helper::Cycle::start, wait)
-        .command(root, action, &mut || ended.load(Ordering::Relaxed))
+    until_signal(root, action, clock, helper::Cycle::start)
 }
 
-/// Set by the first signal that asks the process to end. The second one ends
-/// it at once, as if nothing handled it.
+/// Run a command. A Run ends when a signal asks for it. Any other command is
+/// short, and ends as every program does. So does a Run that is not admitted.
 #[cfg(feature = "live")]
-fn signals() -> Result<Arc<AtomicBool>> {
-    // Handlers add up. Those of an earlier run would end the process at the
-    // first signal of a later one, so every run of a process shares them.
-    static ENDED: LazyLock<Result<Arc<AtomicBool>>> = LazyLock::new(|| {
-        let ended = Arc::<AtomicBool>::default();
-        for &signal in signal_hook::consts::TERM_SIGNALS {
-            // They run in this order, so the first signal finds the flag unset.
-            flag::register_conditional_default(signal, Arc::clone(&ended))
-                .and_then(|_| flag::register(signal, Arc::clone(&ended)))
-                .map_err(|_| Error::Storage)?;
+fn until_signal(
+    root: &Path,
+    action: RelayAction,
+    clock: impl Clock,
+    start: impl FnMut(&Pin, Stop) -> Result<Option<helper::Cycle>>,
+) -> Result<Option<Health>> {
+    let heard = OnceCell::new();
+    // Without the handlers no signal could end the loop, so it does not begin.
+    let ended = || match heard.get() {
+        Some(Ok(signals)) => Listening::ended(signals),
+        Some(Err(_)) => true,
+        None => false,
+    };
+    // The loop asks this first when it holds the root.
+    let mut stop = || {
+        if action == RelayAction::Run {
+            heard.get_or_init(listen);
         }
-        Ok(ended)
-    });
-    ENDED.clone()
+        ended()
+    };
+    let wait = |time| nap(time, &ended);
+    let health = Collector::new(clock, start, wait).command(root, action, &mut stop);
+    match heard.into_inner() {
+        Some(Err(error)) => Err(error),
+        _ => health,
+    }
+}
+
+/// What the handlers share. Handlers add up, so every Run of a process uses
+/// the same ones.
+#[cfg(feature = "live")]
+struct Signals {
+    /// The next signal ends the process, as if nothing handled it. This holds
+    /// unless a Run waits for its first signal.
+    last: Arc<AtomicBool>,
+    /// A signal came during a Run.
+    ended: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "live")]
+static SIGNALS: LazyLock<Result<Signals>> = LazyLock::new(|| {
+    let last = Arc::new(AtomicBool::new(true));
+    let ended = Arc::<AtomicBool>::default();
+    for &signal in signal_hook::consts::TERM_SIGNALS {
+        // They run in this order, so the first signal of a Run finds `last`
+        // unset. Until all of them are there, a signal ends the process.
+        flag::register_conditional_default(signal, Arc::clone(&last))
+            .and_then(|_| flag::register(signal, Arc::clone(&last)))
+            .and_then(|_| flag::register(signal, Arc::clone(&ended)))
+            .map_err(|_| Error::Storage)?;
+    }
+    Ok(Signals { last, ended })
+});
+
+/// While this lives, the first signal only asks the process to end.
+// ponytail: one for all runs of a process. The end of one of two runs at a time
+// makes the next signal end the other at once. Count them if that is needed.
+#[cfg(feature = "live")]
+struct Listening(&'static Signals);
+
+#[cfg(feature = "live")]
+fn listen() -> Result<Listening> {
+    let signals = SIGNALS.as_ref().map_err(Clone::clone)?;
+    // One that came during an earlier Run was the first.
+    let ended = signals.ended.load(Ordering::SeqCst);
+    signals.last.store(ended, Ordering::SeqCst);
+    Ok(Listening(signals))
+}
+
+#[cfg(feature = "live")]
+impl Listening {
+    fn ended(&self) -> bool {
+        self.0.ended.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(feature = "live")]
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.0.last.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Sleep, but not on after a signal.
 #[cfg(feature = "live")]
-fn nap(time: Duration, ended: &AtomicBool) {
+fn nap(time: Duration, ended: &dyn Fn() -> bool) {
     let end = Instant::now() + time;
-    while !ended.load(Ordering::Relaxed) {
+    while !ended() {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;

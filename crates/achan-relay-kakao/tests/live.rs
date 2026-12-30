@@ -3692,29 +3692,72 @@ fn live_request_is_applied_in_the_turn_that_cannot_publish() {
 mod process {
     use super::*;
 
-    #[test]
-    #[ignore = "the process that the next tests send signals to"]
-    fn live_loop_to_signal() {
-        let [Some(root), Some(helper)] = CHILD.map(env::var_os) else {
-            return;
-        };
-        let fake = Fake::at(helper.into());
-        let ended = signals().unwrap();
-        // A later run of the same process adds no handlers.
-        assert!(Arc::ptr_eq(&ended, &signals().unwrap()));
+    /// The loop on the root that the parent names, over its fake helper.
+    fn run(root: &Path) -> Result<Option<Health>> {
         let start = |pin: &Pin, ended: Stop| {
+            let fake = Fake::at(env::var_os(CHILD[1]).unwrap().into());
             assert_eq!(pin.path, fake.pin().path);
             Fake::begin(pin, ended)
         };
-        let mut reader = Collector::new(|| Ok(START), start, |time| nap(time, &ended));
-        let stop = &mut || ended.load(Ordering::Relaxed);
-        let health = reader.command(&PathBuf::from(root), RelayAction::Run, stop);
-        assert!(health.unwrap().is_some());
+        until_signal(root, RelayAction::Run, || Ok(START), start)
+    }
+
+    /// A run that another holder of the root refuses.
+    fn refused(root: &Path) {
+        let _held = Session::held(root).unwrap();
+        assert_eq!(run(root).err(), Some(Error::Busy));
+    }
+
+    #[test]
+    #[ignore = "the process that the next tests send signals to"]
+    fn live_loop_to_signal() {
+        let Some(root) = env::var_os(CHILD[0]).map(PathBuf::from) else {
+            return;
+        };
+        // What an earlier run of the process left changes nothing.
+        refused(&root);
+        assert!(run(&root).unwrap().is_some());
+        // The signal asked the process, so a later run ends at once.
+        assert!(run(&root).unwrap().is_some());
+    }
+
+    #[test]
+    #[ignore = "the process that signals itself while no run is active"]
+    fn live_no_loop_to_signal() {
+        let Some(root) = env::var_os(CHILD[0]).map(PathBuf::from) else {
+            return;
+        };
+        if root.join("local").join(REQUEST).exists() {
+            assert_eq!(run(&root).err(), Some(Error::Request));
+        } else {
+            refused(&root);
+        }
+        signalled();
+    }
+
+    #[test]
+    #[ignore = "the process that signals itself before a run listens"]
+    fn live_handlers_alone_to_signal() {
+        if env::var_os(CHILD[0]).is_some() {
+            assert!(SIGNALS.is_ok());
+            signalled();
+        }
+    }
+
+    fn signalled() {
+        let me = std::process::id().to_string();
+        let sent = Command::new("/bin/kill").arg(me).status();
+        assert!(sent.unwrap().success());
+        std::thread::sleep(Duration::from_secs(1));
     }
 
     fn looping(world: &World) -> std::process::Child {
+        child(world, "live_loop_to_signal")
+    }
+
+    fn child(world: &World, test: &str) -> std::process::Child {
         Command::new(env::current_exe().unwrap())
-            .args(["--ignored", "live_loop_to_signal"])
+            .args(["--ignored", test])
             .envs(CHILD.into_iter().zip([&world.root, &world.fake.root]))
             .stdout(Stdio::null())
             .spawn()
@@ -3772,6 +3815,22 @@ mod process {
             .status();
         assert!(sent.unwrap().success() && end(child).success());
         assert_eq!(world.rooms(), ["alpha", "beta", "gamma"]);
+    }
+
+    /// Neither a run that was refused nor one that failed keeps the first
+    /// signal from ending the process.
+    #[test]
+    fn live_process_without_a_run_ends_at_the_first_signal() {
+        for request in [None, Some("{")] {
+            let world = World::new();
+            if let Some(request) = request {
+                leave(&world, REQUEST, request);
+            }
+            let status = end(child(&world, "live_no_loop_to_signal"));
+            assert_eq!(status.signal(), Some(15), "{request:?} {status}");
+        }
+        let status = end(child(&World::new(), "live_handlers_alone_to_signal"));
+        assert_eq!(status.signal(), Some(15), "{status}");
     }
 
     #[test]
