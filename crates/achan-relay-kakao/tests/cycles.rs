@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 
@@ -239,6 +239,11 @@ fn a_stored_file_tells_two_messages_with_one_old_id_apart() {
         fs::remove_file(day.join(name(id))).unwrap();
         fs::write(day.join(name(stored)), &text).unwrap();
         progress(&root, |state| state.replace(id, old));
+        // Links beside it are no evidence either.
+        let link = std::os::unix::fs::symlink::<&str, PathBuf>;
+        link("2026-01-10", day.with_file_name("2026-01-08")).unwrap();
+        fs::create_dir(day.with_file_name("2026-01-07")).unwrap();
+        link("other", day.with_file_name("2026-01-07").join(name(stored))).unwrap();
 
         // A file that cannot be read is no evidence, so the old ID holds.
         let expected = if broken { 1 } else { 2 };
@@ -1134,6 +1139,10 @@ fn obstruction_before_and_after_intent_never_overwrites_foreign_bytes() {
             assert!(fs::read_to_string(&dest).unwrap() == bytes);
             fs::remove_file(&dest).unwrap();
         }
+        fs::write(&dest, "").unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(run(&root, Once).unwrap_err(), Error::UnreadableMessage);
+        fs::remove_file(&dest).unwrap();
         symlink(root.join(INPUT), &dest).unwrap();
         assert_eq!(run(&root, Once).unwrap_err(), Error::Isolation);
         assert_eq!(run(&root, Status).unwrap().pending, pending);

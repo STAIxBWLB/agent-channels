@@ -41,14 +41,16 @@ fn invoke(root: &Path, args: &[&str], code: i32) -> String {
 }
 
 #[test]
-fn no_build_of_the_command_turns_on_the_live_reader() {
+fn only_the_live_feature_turns_on_the_live_reader() {
     let cli = include_str!("../../crates/achan-cli/Cargo.toml");
     let line = cli
         .lines()
         .find(|line| line.starts_with("achan-relay-kakao = "))
         .unwrap();
     assert!(line.contains("features = [\"fixture\"]"), "{line}");
-    assert!(!cli.contains("achan-relay-kakao/"));
+    assert!(!cli.contains("default = ["));
+    assert!(cli.contains("\nlive = [\"relay\", \"achan-relay-kakao?/live\"]\n"));
+    assert_eq!(cli.matches("achan-relay-kakao").count(), 4);
     let relay = include_str!("../../crates/achan-relay-kakao/Cargo.toml");
     assert!(relay.contains("\ndefault = []\nfixture = []\n"));
     assert!(relay.contains("\nlive = []\n"));
@@ -78,6 +80,8 @@ fn no_build_of_the_command_turns_on_the_live_reader() {
     for scope in [command, workspace] {
         let relay = resolved(scope, "relay");
         assert_eq!(relay.as_deref(), Some("[default,fixture]"));
+        let live = resolved(scope, "live");
+        assert_eq!(live.as_deref(), Some("[default,fixture,live]"));
     }
 }
 
@@ -170,9 +174,9 @@ mod macos {
         assert!(text.contains("Content differences"));
     }
 
-    #[test]
-    fn a_live_root_starts_no_command_of_this_build() {
-        let (_tmp, root) = isolated();
+    /// Its settings name no helper, so no command can start one.
+    fn live() -> (TempDir, PathBuf) {
+        let (tmp, root) = isolated();
         let file = root.join("local/runtime.json");
         let mut data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         data["schema"] = Value::from("achan-relay-runtime/v2");
@@ -180,6 +184,14 @@ mod macos {
         data["live"] = Value::Object(Default::default());
         fs::write(file, data.to_string()).unwrap();
         fs::write(root.join(".achan-relay"), b"achan-relay-live/v1\n").unwrap();
+        (tmp, root)
+    }
+
+    /// Also when another package of the build turns the library feature on.
+    #[cfg(not(feature = "live"))]
+    #[test]
+    fn a_live_root_starts_no_command_of_this_build() {
+        let (_tmp, root) = live();
         let before = snapshot(&root);
         for name in ["doctor", "status", "once", "run", "pause", "resume"] {
             assert_eq!(action(&root, name, 1)["error"], "marker");
@@ -187,6 +199,38 @@ mod macos {
         let text = invoke(&root, &["relay", "kakao", "panel", "8765", "--json"], 1);
         assert!(text.contains("\"marker\""));
         assert_eq!(snapshot(&root), before);
+    }
+
+    // `run` has no test here, because it would not end.
+    #[cfg(feature = "live")]
+    #[test]
+    fn a_live_root_takes_the_commands_of_a_live_build() {
+        let (_tmp, root) = live();
+        let help = invoke(&root, &["relay", "kakao", "--help"], 0);
+        assert!(help.contains("real app") && !help.contains("fixture driver"));
+        let before = snapshot(&root);
+        assert_eq!(action(&root, "status", 0)["heartbeat_at"], "");
+        let text = invoke(&root, &["relay", "kakao", "panel", "8765", "--json"], 1);
+        assert!(text.contains("\"marker\"") && text.contains("live relay root"));
+        assert_eq!(action(&root, "doctor", 1)["error"], "helper");
+        assert_eq!(snapshot(&root), before);
+        assert_eq!(action(&root, "pause", 0)["paused"], true);
+        assert_eq!(action(&root, "once", 1)["error"], "helper");
+        assert_eq!(action(&root, "status", 0)["paused"], true);
+        assert_eq!(action(&root, "resume", 0)["paused"], false);
+        let text = invoke(&root, &["relay", "kakao", "status"], 0);
+        assert!(text.contains("live") && !text.contains("fixture"));
+        assert!(!root.join("bus/messages").exists());
+    }
+
+    /// The recording stays usable in a build that can also read the real app.
+    #[cfg(feature = "live")]
+    #[test]
+    fn a_fixture_never_starts_the_live_reader() {
+        let (_tmp, root) = isolated();
+        let text = invoke(&root, &["relay", "kakao", "status"], 0);
+        assert!(text.contains("fixture"));
+        assert_eq!(action(&root, "run", 0)["messages"], 1);
     }
 
     #[test]

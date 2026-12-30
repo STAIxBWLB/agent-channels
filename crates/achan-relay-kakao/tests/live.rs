@@ -3,6 +3,7 @@
 use super::*;
 use crate::{helper::tests::Fake, storage::WATCH};
 use serde_json::{Value, json};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::{
     cell::Cell,
     collections::BTreeSet,
@@ -17,6 +18,8 @@ use std::{
 /// 2026-01-10T11:45:01+09:00.
 const START: u64 = 1_768_013_101_000;
 const MINUTE: u64 = 60_000;
+/// Between two turns of the loop.
+const HALF: u64 = MINUTE / 2;
 const DAY: u64 = 24 * 60 * MINUTE;
 /// 11:00 on the day of `START`.
 const ENTRY: u64 = START - 45 * MINUTE - 1000;
@@ -32,6 +35,12 @@ const FIRST: [&str; 5] = [
     "read|--window=3",
     "close|--window=3",
 ];
+
+type Reader<'a> = Collector<
+    Box<dyn FnMut() -> Result<u64> + 'a>,
+    Box<dyn FnMut(&Pin) -> Result<helper::Cycle> + 'a>,
+    Box<dyn FnMut(Duration) + 'a>,
+>;
 
 fn tagged(error: &str) -> String {
     format!(r#"code=1; line='{{"error":"{error}"}}'"#)
@@ -164,11 +173,8 @@ impl World {
         (0..3).for_each(|room| self.dump(room, at, rows, |_| {}));
     }
 
-    /// One cycle of a process that starts for it alone. `each` is called
-    /// before each time that the clock or the helper is used.
-    fn watched(&self, manual: bool, each: impl Fn()) -> Result<Health> {
-        let (session, (config, mut state)) =
-            Session::acquire_after(&self.root, |session| session.opened()?.load())?;
+    /// `each` is called before each time that the clock or the helper is used.
+    fn reader<'a>(&'a self, each: &'a dyn Fn()) -> Reader<'a> {
         let clock = || {
             each();
             Ok(self.now.replace(self.now.get() + self.step))
@@ -178,13 +184,42 @@ impl World {
             assert_eq!(pin.path, self.fake.pin().path);
             Fake::begin(pin)
         };
-        let wait = |time| {
-            assert_eq!(time, REDRAW);
-            self.waits.set(self.waits.get() + 1);
+        // Only the time between two turns passes for the clock.
+        let wait = |time| match time {
+            TURN => self.now.set(self.now.get() + HALF),
+            REDRAW => self.waits.set(self.waits.get() + 1),
+            _ => panic!("{time:?}"),
         };
-        let mut collector = Collector::new(clock, start, wait);
+        let mut collector = Reader::new(Box::new(clock), Box::new(start), Box::new(wait));
         assert_eq!(collector.limit, storage::LIMIT as usize);
         collector.limit = self.limit;
+        collector
+    }
+
+    fn command(&self, action: RelayAction) -> Result<Health> {
+        let once = || panic!("{action:?} repeats");
+        self.reader(&|| {}).command(&self.root, action, once)
+    }
+
+    /// The loop for some turns. `after` is called after each of them, when the
+    /// clock has moved on to the next.
+    fn turns(&self, turns: usize, after: impl Fn(usize)) -> Result<Health> {
+        let mut turn = 0;
+        self.reader(&|| {})
+            .command(&self.root, RelayAction::Run, || {
+                if turn > 0 {
+                    after(turn - 1);
+                }
+                turn += 1;
+                turn > turns
+            })
+    }
+
+    /// One cycle of a process that starts for it alone.
+    fn watched(&self, manual: bool, each: impl Fn()) -> Result<Health> {
+        let (session, (config, mut state)) =
+            Session::acquire_after(&self.root, |session| session.opened()?.load())?;
+        let mut collector = self.reader(&each);
         let result = collector.cycle(&config, &session, &mut state, manual);
         // What the caller holds is what the next start will load.
         let saved = session.opened()?.load()?.1;
@@ -272,9 +307,10 @@ fn tree(root: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
 
 #[test]
 fn live_rooms_are_published_with_the_time_of_their_own_dump() {
-    // The cycle takes far longer than one dump may be old.
+    // The cycle takes far longer than one dump may be old. The clock is asked
+    // before a room is opened, before it is read and after that.
     let mut world = World::new();
-    world.step = 6000;
+    world.step = 2000;
     for room in 0..3 {
         let at = START + 6000 * (room as u64 + 1);
         world.dump(room, at, &[("SYNTHETIC_BODY", "11:40")], |_| {});
@@ -851,23 +887,688 @@ fn live_cycle_needs_its_helper_and_a_clock_that_moves_on() {
 }
 
 #[test]
-fn live_entry_refuses_a_recording_and_a_root_without_a_helper() {
+fn live_commands_refuse_a_recording_and_a_root_without_a_helper() {
+    use RelayAction::*;
     let world = World::new();
     world.settings(|s| s["live"] = json!({}));
-    assert_eq!(live(&world.root, true).err(), Some(Error::Helper));
+    for action in [Doctor, Once] {
+        assert_eq!(world.command(action).err(), Some(Error::Helper));
+    }
     fs::remove_file(world.root.join("local/progress.json")).unwrap();
     world.settings(|s| {
         let s = s.as_object_mut().unwrap();
         s.remove("live");
         s.insert("ticks".into(), json!([{"at_ms":START, "scans":[]}]));
     });
-    for marker in ["achan-relay-live/v1\n", "achan-relay-fixture/v1\n"] {
-        fs::write(world.root.join(".achan-relay"), marker).unwrap();
-        let before = tree(&world.root);
-        assert_eq!(live(&world.root, true).err(), Some(Error::Marker));
-        assert!(tree(&world.root) == before, "{marker}");
+    let before = tree(&world.root);
+    for action in [Doctor, Status, Once, Run, Pause, Resume] {
+        assert_eq!(world.command(action).err(), Some(Error::Marker));
     }
+    assert!(tree(&world.root) == before);
+    // The marker alone says which commands a root gets.
+    let marker = world.root.join(".achan-relay");
+    assert!(crate::is_live(&world.root));
+    fs::write(&marker, "achan-relay-fixture/v1\n").unwrap();
+    assert!(!crate::is_live(&world.root));
+    // Also when it changed after it was asked for.
+    let before = tree(&world.root);
+    for action in [Doctor, Status, Once, Run, Pause, Resume] {
+        assert_eq!(world.command(action).err(), Some(Error::Marker));
+    }
+    assert!(tree(&world.root) == before);
+    fs::remove_file(marker).unwrap();
+    assert!(!crate::is_live(&world.root));
     assert!(world.fake.calls().is_empty());
+}
+
+#[test]
+fn live_root_is_refused_by_the_commands_of_a_recording() {
+    use RelayAction::*;
+    let world = World::new();
+    let before = tree(&world.root);
+    for action in [Doctor, Status, Once, Run, Pause, Resume, Panel(0)] {
+        let refused = crate::run(&world.root, action).err();
+        assert_eq!(refused, Some(Error::LiveRoot));
+    }
+    assert!(tree(&world.root) == before);
+}
+
+#[test]
+fn live_look_writes_nothing_and_refuses_a_root_that_is_not_its_own() {
+    use RelayAction::*;
+    // A new root stays unbound, with a helper and without one.
+    for helper in [true, false] {
+        let world = World::new();
+        if !helper {
+            world.settings(|s| s["live"] = json!({}));
+        }
+        let before = tree(&world.root);
+        assert!(!world.command(Status).unwrap().ready);
+        let checked = world.command(Doctor).map(|health| health.ready);
+        assert_eq!(checked, if helper { Ok(true) } else { Err(Error::Helper) });
+        assert!(tree(&world.root) == before);
+    }
+    let world = World::new();
+    world.cycle().unwrap();
+    world.forget_calls();
+    let refused = |reason| {
+        for action in [Status, Doctor] {
+            assert_eq!(world.command(action).err(), Some(reason));
+        }
+    };
+    let running = world.root.join("local/incumbent.running");
+    fs::write(&running, "").unwrap();
+    refused(Error::Incumbent);
+    fs::remove_file(running).unwrap();
+    fs::rename(world.root.join("bus"), world.root.join("old")).unwrap();
+    fs::create_dir(world.root.join("bus")).unwrap();
+    refused(Error::Binding);
+    assert!(world.fake.calls().is_empty());
+}
+
+#[test]
+fn live_commands_do_what_they_say() {
+    use RelayAction::*;
+    let world = World::new();
+    assert_eq!(world.command(Panel(0)).err(), Some(Error::LiveRoot));
+    assert!(!world.command(Status).unwrap().ready);
+    assert!(world.fake.calls().is_empty());
+
+    // The doctor asks the helper, opens no room and leaves the bus alone.
+    let before = bus(&world);
+    assert!(world.command(Doctor).unwrap().ready);
+    assert_eq!(world.fake.calls(), ["check", "status"]);
+    assert!(bus(&world) == before);
+    let answer = world.fake.root.join("status");
+    fs::write(&answer, tagged("[UNKNOWN]")).unwrap();
+    assert_eq!(world.command(Doctor).err(), Some(Error::Helper));
+    fs::remove_file(answer).unwrap();
+    assert!(!world.command(Status).unwrap().ready);
+
+    // A manual cycle ignores the pause, and the schedule after it.
+    assert!(world.command(Pause).unwrap().paused);
+    assert_eq!(world.status()["state"], "paused");
+    for cycles in 1..3 {
+        let health = world.command(Once).unwrap();
+        assert_eq!((health.cycles, health.paused), (cycles, true));
+    }
+    assert_eq!(world.opened().len(), 6);
+    let health = world.command(Resume).unwrap();
+    assert_eq!((health.state.as_str(), health.paused), ("running", false));
+    let health = world.command(Status).unwrap();
+    assert!(health.ready && !health.paused);
+    assert_eq!((health.cycles, health.messages), (2, 3));
+}
+
+/// What the loop shows after each turn.
+fn shown(world: &World) -> (Value, Value, Value) {
+    let status = world.status();
+    let beat = chrono::DateTime::parse_from_rfc3339(status["heartbeat_at"].as_str().unwrap());
+    let beat = u64::try_from(beat.unwrap().timestamp_millis()).unwrap();
+    assert_eq!(beat, (world.now.get() - HALF) / 1000 * 1000);
+    (
+        status["state"].clone(),
+        status["kakao"]["ready"].clone(),
+        status["blocked"].clone(),
+    )
+}
+
+/// The saved state while the loop holds the lock.
+fn saved(world: &World) -> Value {
+    let bytes = fs::read(world.root.join("local/progress.json")).unwrap();
+    serde_json::from_slice::<Value>(&bytes).unwrap()[2].clone()
+}
+
+fn redraw(world: &World) {
+    world.dumps(world.now.get(), &[("SYNTHETIC_BODY", "11:40")]);
+}
+
+#[test]
+fn live_loop_runs_what_is_due_and_keeps_the_heartbeat() {
+    use RelayAction::*;
+    let world = World::new();
+    let opened = Cell::new(3);
+    let health = world.turns(6, |turn| {
+        assert_eq!(shown(&world), (json!("running"), json!(true), Value::Null));
+        // The schedule has one run for each minute.
+        assert_eq!(world.opened().len(), opened.get(), "{turn}");
+        opened.set(opened.get() + if turn % 2 == 1 { 3 } else { 0 });
+        redraw(&world);
+        // The loop owns the root for its whole life. A look is free.
+        for action in [Doctor, Once, Run, Pause, Resume] {
+            assert_eq!(world.command(action).err(), Some(Error::Busy));
+        }
+        assert!(world.command(Status).unwrap().ready);
+    });
+    let health = health.unwrap();
+    assert_eq!((health.cycles, health.messages), (3, 3));
+    // The next start goes on from there.
+    assert_eq!(world.cycle().unwrap().cycles, 4);
+}
+
+#[test]
+fn live_loop_keeps_the_heartbeat_of_a_pause() {
+    let world = World::new();
+    pause(&world, true);
+    let health = world.turns(4, |_| {
+        assert_eq!(shown(&world), (json!("paused"), json!(false), Value::Null));
+        assert_eq!(world.status()["schedule_due"], true);
+    });
+    assert_eq!(health.unwrap().cycles, 0);
+    assert!(world.fake.calls().is_empty());
+}
+
+#[test]
+fn live_loop_waits_longer_after_each_failure_and_recovers() {
+    // A helper that fails, and settings that name none.
+    for pinned in [true, false] {
+        let world = World::new();
+        let answer = world.fake.root.join("status");
+        fs::write(&answer, tagged("[UNKNOWN]")).unwrap();
+        if !pinned {
+            world.settings(|s| s["live"] = json!({}));
+        }
+        let tries = std::cell::RefCell::new(BTreeSet::new());
+        let ended = world.turns(152, |turn| {
+            let state = saved(&world);
+            tries
+                .borrow_mut()
+                .insert((state["claims"]["last_ms"].as_u64().unwrap() - START) / MINUTE);
+            if turn == 121 {
+                fs::remove_file(&answer).unwrap();
+            }
+            redraw(&world);
+            let expected = if pinned && turn >= 150 {
+                (json!("running"), json!(true), Value::Null)
+            } else {
+                (json!("running"), json!(false), json!("helper"))
+            };
+            assert_eq!(shown(&world), expected, "{turn}");
+        });
+        let health = ended.unwrap();
+        assert_eq!(health.cycles, u64::from(pinned));
+        let tries: Vec<_> = tries.into_inner().into_iter().collect();
+        assert_eq!(tries, [0, 1, 3, 7, 15, 30, 45, 60, 75], "{pinned}");
+        assert_eq!(world.checks(), if pinned { 9 } else { 0 });
+        // What it saved is what the next start loads.
+        assert_eq!(
+            world.state()["claims"]["blocks"],
+            if pinned { 0 } else { 5 }
+        );
+    }
+}
+
+#[test]
+fn live_loop_reports_a_clock_that_went_back_until_it_has_caught_up() {
+    let world = World::new();
+    let before = Cell::new(Value::Null);
+    let running = (json!("running"), json!(true), Value::Null);
+    let ended = world.turns(6, |turn| match turn {
+        0 => {
+            assert_eq!(shown(&world), running);
+            before.set(saved(&world));
+            world.now.set(START - MINUTE);
+        }
+        1 | 2 => {
+            let clock = (json!("running"), json!(false), json!("clock"));
+            assert_eq!(shown(&world), clock);
+            let state = before.take();
+            assert_eq!(saved(&world), state);
+            before.set(state);
+        }
+        _ => {
+            assert_eq!(shown(&world), running, "{turn}");
+            redraw(&world);
+        }
+    });
+    assert_eq!(ended.unwrap().cycles, 2);
+    assert_eq!(world.opened().len(), 6);
+}
+
+#[test]
+fn live_loop_goes_on_after_a_clock_that_tells_no_time() {
+    let world = World::new();
+    let asked = Cell::new(0);
+    let fake = |pin: &Pin| Fake::begin(pin);
+    let clock = || {
+        asked.set(asked.get() + 1);
+        // A turn asks twice, once more for the heartbeat. The later times have
+        // no date.
+        match asked.get() {
+            1..=3 => Err(Error::Clock),
+            4..=6 => Ok(u64::MAX),
+            _ => Ok(START),
+        }
+    };
+    let mut turns = 0;
+    let stop = || {
+        turns += 1;
+        assert!(turns == 5 || bus(&world).is_empty());
+        turns > 4
+    };
+    let ended = Collector::new(clock, fake, |_| {}).command(&world.root, RelayAction::Run, stop);
+    assert_eq!(ended.unwrap().cycles, 1);
+}
+
+#[test]
+fn live_first_heartbeat_without_a_cycle_leaves_a_root_that_starts() {
+    // Only the second question of the first turn has an answer, ten seconds
+    // before the daily run.
+    let world = World::new();
+    world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:45"}));
+    let asked = Cell::new(0);
+    let clock = || {
+        asked.set(asked.get() + 1);
+        if asked.get() == 1 {
+            Err(Error::Clock)
+        } else {
+            Ok(START - 11_000)
+        }
+    };
+    let turns = Cell::new(0);
+    let stop = || turns.replace(turns.get() + 1) == 1;
+    let start = |_: &Pin| panic!("no cycle is due");
+    Collector::new(clock, start, |_| {})
+        .command(&world.root, RelayAction::Run, stop)
+        .unwrap();
+    assert_eq!(world.status()["blocked"], "clock");
+    // The run came due before the next usable time.
+    assert_eq!(world.cycle().unwrap().messages, 3);
+}
+
+#[test]
+fn live_first_start_is_not_before_what_the_state_knows() {
+    // A state that was taken over has cycles, but no first start.
+    let world = World::new();
+    world.cycle().unwrap();
+    let (session, (_, mut state)) =
+        Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+    state.claims = state.claims.legacy(false);
+    state.save(&session, &mut || Ok(())).unwrap();
+    drop(session);
+    let before = world.state();
+    world.now.set(START - 1);
+    world.turns(1, |_| {}).unwrap();
+    assert_eq!(world.state(), before);
+    assert_eq!(world.status()["blocked"], "clock");
+    world.now.set(START + 1);
+    world.turns(1, |_| {}).unwrap();
+    assert_eq!(world.state()["claims"]["since_ms"], json!(START + 1));
+}
+
+#[test]
+fn live_loop_makes_up_once_for_what_it_slept_through() {
+    let world = World::new();
+    world.daily();
+    let ended = world.turns(6, |turn| {
+        if turn == 1 {
+            world.now.set(ENTRY + 5 * DAY + MINUTE);
+        }
+        redraw(&world);
+    });
+    assert_eq!(ended.unwrap().cycles, 2);
+    assert_eq!(world.opened().len(), 6);
+    assert_eq!(world.state()["claims"]["daily_ms"], json!(ENTRY + 5 * DAY));
+}
+
+#[test]
+fn live_loop_ends_when_the_root_is_no_longer_its_own() {
+    type Case = (Error, fn(&World));
+    let progress = |world: &World| world.root.join("local/progress.json");
+    let cases: [Case; 8] = [
+        (Error::Checkpoint, |world| {
+            let size = usize::try_from(storage::LIMIT).unwrap() + 1;
+            fs::write(world.root.join("local/progress.json"), vec![b' '; size]).unwrap();
+        }),
+        (Error::Checkpoint, |world| {
+            fs::write(world.root.join("local/progress.json"), "{}").unwrap();
+        }),
+        (Error::Checkpoint, |world| {
+            fs::remove_file(world.root.join("local/progress.json")).unwrap();
+        }),
+        // Here the status and the state could still be written.
+        (Error::Isolation, |world| {
+            let room = world.root.join("bus/messages/alpha");
+            fs::remove_dir_all(&room).unwrap();
+            fs::write(room, "").unwrap();
+            world.dumps(world.now.get(), &[("SYNTHETIC_NEXT", "11:41")]);
+        }),
+        (Error::Marker, |world| {
+            fs::write(world.root.join(".achan-relay"), "achan-relay-fixture/v1\n").unwrap();
+        }),
+        (Error::Incumbent, |world| {
+            fs::write(world.root.join("local/incumbent.running"), "").unwrap();
+        }),
+        (Error::Binding, |world| {
+            fs::rename(world.root.join("bus"), world.root.join("old")).unwrap();
+            fs::create_dir(world.root.join("bus")).unwrap();
+        }),
+        (Error::Isolation, |world| {
+            let path = world.root.join("bus/status/relay.json");
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(path).unwrap();
+        }),
+    ];
+    for (reason, change) in cases {
+        let world = World::new();
+        let turns = Cell::new(0);
+        let changed = Cell::new(None);
+        let ended = world.turns(9, |turn| {
+            turns.set(turn + 1);
+            if turn == 1 {
+                change(&world);
+                changed.set(Some((fs::read(progress(&world)).ok(), bus(&world))));
+            }
+        });
+        assert_eq!((ended.err(), turns.get()), (Some(reason), 2));
+        // The next start finds the damage as it was, and no newer status.
+        if reason == Error::Checkpoint {
+            let left = (fs::read(progress(&world)).ok(), bus(&world));
+            assert_eq!(Some(left), changed.take());
+        }
+    }
+}
+
+#[test]
+fn live_state_that_changed_during_a_cycle_is_not_replaced() {
+    // Once before the rooms are pinned, once before a failure is saved.
+    for answer in [":", &tagged("[UNKNOWN]")] {
+        for change in ["printf '{}' >", "rm"] {
+            for action in [RelayAction::Once, RelayAction::Run] {
+                let world = World::new();
+                let progress = world.root.join("local/progress.json");
+                let script = format!("{change} '{}'\n{answer}", progress.display());
+                world.script("open", 0, &script);
+                let ended = if action == RelayAction::Run {
+                    world.turns(9, |turn| panic!("{turn}"))
+                } else {
+                    world.command(action)
+                };
+                assert_eq!(ended.err(), Some(Error::Checkpoint), "{script}");
+                let left = fs::read(&progress).ok();
+                assert_eq!(left, (change != "rm").then(|| b"{}".to_vec()));
+                assert!(world.messages().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
+    // An ID that the old relay gave to a text with a pipe is looked up in the
+    // files of the room.
+    let text = "SYNTHETIC|PIPE";
+    let old = format!("Fixture A|11:40|fixture-source|{text}");
+    let old = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(old));
+    let name = format!("x-{}.json", &old[..8]);
+    let damages: [&dyn Fn(&Path); 3] = [
+        &|room| {
+            fs::remove_dir_all(room).unwrap();
+            fs::write(room, "").unwrap();
+        },
+        &|room| {
+            let (day, moved) = (room.join("2026-01-10"), room.join("../moved"));
+            fs::rename(&day, &moved).unwrap();
+            symlink(moved, day).unwrap();
+        },
+        &|room| symlink("other.json", room.join("2026-01-10").join(&name)).unwrap(),
+    ];
+    // Whether the window closes says nothing about the bus.
+    let unknown = tagged("[UNKNOWN]");
+    let cases = damages.iter().flat_map(|d| [(d, ":"), (d, &*unknown)]);
+    for (damage, close) in cases {
+        let world = World::new();
+        world.cycle().unwrap();
+        let (session, (_, mut state)) =
+            Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+        let ring = state.dedupe.rings.get_mut("Fixture A").unwrap();
+        ring.insert(0, old.clone());
+        state.save(&session, &mut || Ok(())).unwrap();
+        drop(session);
+        damage(&world.root.join("bus/messages/alpha"));
+        world.now.set(START + 2 * MINUTE);
+        world.dumps(world.now.get(), &[(text, "11:40")]);
+        world.script("close", 0, close);
+        let ended = world.turns(9, |turn| panic!("{turn}"));
+        assert_eq!(ended.err(), Some(Error::Isolation), "{close}");
+        assert_eq!(world.opened().len(), 4);
+    }
+}
+
+#[test]
+fn live_loop_ends_when_it_cannot_look_at_the_place_of_a_message() {
+    type Damage = fn(&World, &Path);
+    let damages: [(Error, Damage); 3] = [
+        (Error::Storage, |_, place| {
+            let closed = fs::Permissions::from_mode(0o000);
+            fs::set_permissions(place.parent().unwrap(), closed).unwrap();
+        }),
+        (Error::Isolation, |_, place| {
+            symlink("other.json", place).unwrap();
+        }),
+        (Error::Isolation, |world, place| {
+            let (day, moved) = (place.parent().unwrap(), world.root.join("moved"));
+            fs::rename(day, &moved).unwrap();
+            symlink(moved, day).unwrap();
+        }),
+    ];
+    // One row is new. The other is older than the last one that is known, so
+    // it is only compared.
+    for row in [("SYNTHETIC_NEXT", "11:41"), ("SYNTHETIC_OLD", "11:39")] {
+        let twin = World::new();
+        twin.dumps(START, &[row]);
+        twin.cycle().unwrap();
+        let (place, _) = tree(&twin.root.join("bus/messages/alpha")).remove(0);
+        let place = place.strip_prefix(&twin.root).unwrap();
+        for (case, (reason, damage)) in damages.into_iter().enumerate() {
+            let world = World::new();
+            world.cycle().unwrap();
+            let place = world.root.join(place);
+            damage(&world, &place);
+            // Root ignores the mode.
+            if reason == Error::Storage && fs::read_dir(place.parent().unwrap()).is_ok() {
+                continue;
+            }
+            world.now.set(START + 2 * MINUTE);
+            let mut rows = [("SYNTHETIC_BODY", "11:40"), row];
+            rows.sort_by_key(|(_, clock)| *clock);
+            world.dumps(world.now.get(), &rows);
+            let ended = world.turns(9, |turn| panic!("{turn}"));
+            assert_eq!(ended.err(), Some(reason), "{row:?} {case}");
+            assert_eq!(world.status()["blocked"], Value::Null);
+            if reason == Error::Storage {
+                let open = fs::Permissions::from_mode(0o700);
+                fs::set_permissions(place.parent().unwrap(), open).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn live_error_between_two_runs_leaves_the_next_one_on_time() {
+    let world = World::new();
+    world.cycle().unwrap();
+    let before = world.state()["claims"].clone();
+    let opened = Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+    let (session, (config, mut state)) = opened;
+    let mut reader = world.reader(&|| {});
+    for _ in 0..2 {
+        reader
+            .refuse(&config, &session, &mut state, Error::Busy)
+            .unwrap();
+        assert_eq!(world.status()["blocked"], "busy");
+    }
+    drop(session);
+    assert_eq!(world.state()["claims"], before);
+    // The reason stays until the next cycle, which comes on time.
+    let blocked = [json!("busy"), Value::Null];
+    let opened = world.opened().len();
+    let turns = |turn: usize| {
+        assert_eq!(world.status()["blocked"], blocked[usize::from(turn == 2)]);
+        assert_eq!(world.status()["kakao"]["ready"], json!(turn == 2));
+        redraw(&world);
+    };
+    world.turns(3, turns).unwrap();
+    assert_eq!(world.opened().len(), opened + 3);
+}
+
+#[test]
+fn live_loop_ends_on_the_errors_of_its_root() {
+    use Error::*;
+    // The guide for operators has the same list. Marker stands for LiveRoot.
+    for error in [
+        Storage,
+        Conflict,
+        Checkpoint,
+        Marker,
+        LiveRoot,
+        Binding,
+        BindingCorrupt,
+        IdentityUnavailable,
+        Isolation,
+        NonCanonical,
+        MissingDirectory,
+        Incumbent,
+    ] {
+        assert!(ends(error), "{error:?}");
+    }
+    for error in [Busy, Clock, Helper, Screen, UnreadableMessage, BatchFull] {
+        assert!(!ends(error), "{error:?}");
+    }
+}
+
+#[test]
+fn live_loop_waits_for_the_place_of_a_pinned_message() {
+    // Another file took it after the batch was pinned. One is no message, and
+    // one is too large to be read.
+    let large = vec![b' '; usize::try_from(storage::LIMIT).unwrap() + 1];
+    for foreign in [b"{}".to_vec(), large] {
+        let (world, twin) = (World::new(), World::new());
+        world.pinned();
+        twin.cycle().unwrap();
+        let taken = world.root.join("bus/messages");
+        let expected = tree(&twin.root.join("bus/messages"));
+        for (path, _) in &expected {
+            let path = taken.join(path.strip_prefix(twin.root.join("bus/messages")).unwrap());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, &foreign).unwrap();
+        }
+        let opened = world.opened().len();
+        let ended = world.turns(3, |turn| {
+            let status = world.status();
+            if turn < 2 {
+                assert_eq!(status["blocked"], "unreadable_message", "{turn}");
+                assert_eq!(status["kakao"]["ready"], false);
+            } else {
+                assert!(status["blocked"].is_null(), "{turn}");
+            }
+            if turn == 1 {
+                fs::remove_dir_all(&taken).unwrap();
+            }
+        });
+        assert_eq!(ended.unwrap().cycles, 1);
+        assert_eq!(world.opened().len(), opened);
+        assert_eq!(world.messages(), twin.messages());
+    }
+}
+
+#[test]
+fn live_pinned_batch_waits_longer_after_each_failed_publication() {
+    let (world, twin) = (World::new(), World::new());
+    world.pinned();
+    twin.cycle().unwrap();
+    let bus = twin.root.join("bus/messages");
+    let (path, _) = tree(&bus).remove(0);
+    let taken = world.root.join("bus/messages");
+    let path = taken.join(path.strip_prefix(&bus).unwrap());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "{}").unwrap();
+
+    let tries = Rc::new(std::cell::RefCell::new(BTreeSet::new()));
+    let (name, noted) = (path.file_name().unwrap().to_owned(), tries.clone());
+    let clock = world.now.clone();
+    let minute = |now: u64| (now - START) as f64 / MINUTE as f64;
+    WATCH.set(Some(Box::new(move |read| {
+        if read == name {
+            noted.borrow_mut().insert(clock.get());
+        }
+    })));
+    let opened = Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+    let (session, (config, mut state)) = opened;
+    let claims = state.claims.clone();
+    let mut reader = world.reader(&|| {});
+    let turn = |reader: &mut Reader, state: &mut Progress| {
+        reader.turn(&config, &session, state).unwrap();
+        world.now.set(world.now.get() + HALF);
+        shown(&world)
+    };
+    let waiting = (json!("running"), json!(false), json!("unreadable_message"));
+    for _ in 0..2 * 46 {
+        assert_eq!(turn(&mut reader, &mut state), waiting);
+    }
+    // A new start tries at once.
+    let mut reader = world.reader(&|| {});
+    assert_eq!(turn(&mut reader, &mut state), waiting);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(turn(&mut reader, &mut state), waiting);
+    assert!(state.pending.is_some() && state.claims == claims);
+    let done = (json!("running"), json!(true), Value::Null);
+    assert_eq!(turn(&mut reader, &mut state), done);
+    WATCH.set(None);
+    let tries: Vec<_> = tries.borrow().iter().copied().map(minute).collect();
+    assert_eq!(tries[..8], [0.0, 1.0, 3.0, 7.0, 15.0, 30.0, 45.0, 46.0]);
+    assert_eq!(world.messages(), twin.messages());
+    // The next batch starts with the shortest delay.
+    assert_eq!(reader.retry, Claims::default());
+}
+
+#[test]
+fn live_heartbeat_moves_on_within_a_cycle() {
+    // Each call to the helper can take longer than a minute.
+    let mut world = World::new();
+    world.step = MINUTE;
+    let status = world.root.join("bus/status/relay.json");
+    for action in ["open", "read"] {
+        let copy = format!("cp '{}' \"$dir/{action}ed.$room\"", status.display());
+        (0..3).for_each(|room| world.script(action, room, &copy));
+    }
+    for room in 0..3 {
+        let at = START + MINUTE * (3 * room as u64 + 3);
+        world.dump(room, at, &[("SYNTHETIC_BODY", "11:40")], |_| {});
+    }
+    world.cycle().unwrap();
+    for (room, (name, _)) in ROOMS.iter().enumerate() {
+        for (n, action) in ["open", "read"].iter().enumerate() {
+            let bytes = fs::read(world.fake.root.join(format!("{action}ed.{name}"))).unwrap();
+            let seen: Value = serde_json::from_slice(&bytes).unwrap();
+            let time = format!("2026-01-10T11:{}:01+09:00", 46 + 3 * room + n);
+            assert_eq!(seen["heartbeat_at"], time, "{name} {action}");
+            assert_eq!(seen["state"], "running");
+            assert_eq!(seen["last_cycle_finished"], Value::Null);
+            // The status that the cycle began with knew of no run.
+            assert_eq!(seen["schedule_due"], true);
+        }
+    }
+}
+
+#[test]
+fn live_heartbeat_within_a_cycle_keeps_the_reason_of_the_last_one() {
+    let world = World::new();
+    let answer = world.fake.root.join("status");
+    fs::write(&answer, tagged("[UNKNOWN]")).unwrap();
+    assert_eq!(world.cycle().err(), Some(Error::Helper));
+    fs::remove_file(answer).unwrap();
+    let status = world.root.join("bus/status/relay.json");
+    let copy = format!("cp '{}' \"$dir/seen\"", status.display());
+    world.script("read", 2, &copy);
+    world.command(RelayAction::Once).unwrap();
+    let seen = fs::read(world.fake.root.join("seen")).unwrap();
+    let seen: Value = serde_json::from_slice(&seen).unwrap();
+    assert_eq!(
+        (&seen["blocked"], &seen["kakao"]["ready"]),
+        (&json!("helper"), &json!(false))
+    );
+    assert_eq!(world.status()["blocked"], Value::Null);
 }
 
 #[test]
@@ -879,14 +1580,14 @@ fn live_cycle_over_midnight_counts_for_the_day_it_began() {
     world.daily();
     world.step = 1000;
     world.now.set(start);
-    world.dump(0, start + 1000, &[("SYNTHETIC_BODY", "11:40")], |_| {});
+    world.dump(0, start + 3000, &[("SYNTHETIC_BODY", "11:40")], |_| {});
     world.script("open", 1, &tagged("[NOT_FOUND]"));
-    world.dump(2, start + 2000, &[("SYNTHETIC_BODY", "11:40")], |_| {});
+    world.dump(2, start + 7000, &[("SYNTHETIC_BODY", "11:40")], |_| {});
     let health = world.cycle().unwrap();
     assert_eq!((health.messages, health.failed_rooms), (2, 1));
     let state = world.state();
     assert_eq!(state["claims"]["daily_ms"], json!(ENTRY));
-    assert_eq!(state["last_tick_ms"], json!(start + 3000));
+    assert_eq!(state["last_tick_ms"], json!(start + 8000));
     assert!(
         state["failure_cycles"]["beta"]
             .to_string()
@@ -1195,7 +1896,18 @@ fn live_cycle_cut_off_at_any_file_step_is_published_once() {
         assert_eq!((health.cycles, health.messages), (1, 3), "read {last}");
         assert!(!pinned || world.fake.calls().is_empty(), "read {last}");
         let expected = if again { &late } else { &whole };
-        assert!(bus(&world) == bus(expected), "read {last}");
+        // A recovered batch differs in nothing but its heartbeat.
+        let mut status = expected.status();
+        if pinned {
+            status["heartbeat_at"] = late.status()["heartbeat_at"].clone();
+        }
+        assert_eq!(world.status(), status, "read {last}");
+        let rest = |world| {
+            let files = bus(world).into_iter();
+            let files = files.filter(|(path, _)| !path.ends_with("status/relay.json"));
+            files.collect::<Vec<_>>()
+        };
+        assert!(rest(&world) == rest(expected), "read {last}");
     }
     let expected = [(false, 0), (true, 0), (true, 1), (true, 2), (true, 3)];
     assert!(expected.iter().all(|step| seen.contains(step)), "{seen:?}");
@@ -1259,6 +1971,117 @@ fn live_batch_that_would_outgrow_the_saved_state_is_split() {
     assert!(health.ready && !health.schedule_due);
     assert_eq!((&*opened, &*rooms), ("ABC", "alpha alpha beta gamma"));
     assert_eq!(world.state()["resume"], Value::Null);
+}
+
+#[test]
+fn live_pause_takes_the_time_of_the_first_start() {
+    // A takeover brings the time of the old relay's last cycle with it.
+    for last in [0, START - 60 * MINUTE] {
+        let world = World::new();
+        cut_off(&world);
+        let (session, (_, mut state)) =
+            Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+        state.last_tick_ms = last;
+        state.save(&session, &mut || Ok(())).unwrap();
+        drop(session);
+        for (action, name) in [
+            (RelayAction::Pause, "paused"),
+            (RelayAction::Resume, "running"),
+        ] {
+            assert_eq!(world.command(action).unwrap().state, name);
+            let status = world.status();
+            assert_eq!(status["state"], name);
+            assert_eq!(status["heartbeat_at"], "2026-01-10T11:45:01+09:00");
+        }
+        assert_eq!(world.state()["last_tick_ms"], json!(last));
+        assert_eq!(world.cycle().unwrap().cycles, 1);
+    }
+}
+
+#[test]
+fn live_resume_before_any_start_has_a_time() {
+    let world = World::new();
+    world.command(RelayAction::Pause).unwrap();
+    assert_eq!(world.status()["heartbeat_at"], Value::Null);
+    // Without a time it stays paused.
+    let (before, now) = (tree(&world.root), world.now.replace(u64::MAX));
+    let refused = world.command(RelayAction::Resume).err();
+    assert_eq!(refused, Some(Error::Clock));
+    assert!(tree(&world.root) == before);
+    world.now.set(now);
+    world.command(RelayAction::Resume).unwrap();
+    let status = world.status();
+    assert_eq!(status["state"], "running");
+    assert_eq!(status["heartbeat_at"], "2026-01-10T11:45:01+09:00");
+    assert_eq!(world.cycle().unwrap().cycles, 1);
+}
+
+#[test]
+fn live_root_without_a_start_owes_no_run() {
+    // The run of today is already past.
+    let world = World::new();
+    world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
+    for action in [RelayAction::Pause, RelayAction::Resume] {
+        assert!(!world.command(action).unwrap().schedule_due);
+        assert_eq!(world.status()["schedule_due"], false);
+    }
+    // Nor is one owed while the clock is behind the time of that resume.
+    world.now.set(START - MINUTE);
+    let ended = world.turns(1, |_| {
+        assert_eq!(world.status()["blocked"], "clock");
+        assert_eq!(world.status()["schedule_due"], false);
+    });
+    assert_eq!(ended.unwrap().cycles, 0);
+    assert_eq!(world.state()["claims"].get("since_ms"), None);
+}
+
+#[test]
+fn live_status_can_come_right_before_the_first_save() {
+    let world = World::new();
+    world.cycle().unwrap();
+    let local = world.root.join("local");
+    let runtime = || Runtime::parse(fs::read(local.join("runtime.json")).ok()).unwrap();
+    // The state is there from the time `from` that it is asked for.
+    let parse = |from: usize, vacant: bool, mirror: bool| {
+        let asked = Cell::new(0);
+        let file = |name: &str| {
+            if name == "progress.json" {
+                asked.set(asked.get() + 1);
+                if asked.get() < from {
+                    return Ok(None);
+                }
+            }
+            let here = name != "dedupe.json" || mirror;
+            Ok(fs::read(local.join(name)).ok().filter(|_| here))
+        };
+        let state = Progress::parse(file, || Ok(vacant), &mut runtime());
+        state.map(|state| state.health.cycles)
+    };
+    for (vacant, mirror) in [(false, false), (true, true)] {
+        assert_eq!(parse(1, vacant, mirror), Ok(1));
+        assert_eq!(parse(2, vacant, mirror), Ok(1));
+        assert_eq!(parse(3, vacant, mirror), Err(Error::Checkpoint));
+    }
+    assert_eq!(parse(2, true, false), Ok(0));
+}
+
+#[test]
+fn live_recovered_batch_has_the_heartbeat_of_now() {
+    let world = World::new();
+    world.pinned();
+    // The clock is not behind the batch.
+    world.now.set(START - 1);
+    assert_eq!(world.cycle().err(), Some(Error::Clock));
+    assert!(world.rooms().is_empty());
+    world.now.set(START + 10 * MINUTE);
+    world.forget_calls();
+    let ended = world.turns(1, |_| {
+        assert_eq!(shown(&world), (json!("running"), json!(true), Value::Null));
+    });
+    assert_eq!(ended.unwrap().messages, 3);
+    assert!(world.fake.calls().is_empty());
+    // The run that it belongs to stays the one of the batch.
+    assert_eq!(world.state()["claims"]["interval_ms"], json!(START));
 }
 
 #[test]
@@ -1495,16 +2318,16 @@ fn live_intent_that_contradicts_itself_is_refused() {
 
     // The first room was read too early for a cycle that began at the end.
     let mut world = World::new();
-    world.step = 3000;
+    world.step = 1500;
     (0..3).for_each(|room| {
-        let at = START + 3000 * (room as u64 + 1);
+        let at = START + 4500 * (room as u64 + 1);
         world.dump(room, at, &[("SYNTHETIC_BODY", "11:40")], |_| {});
     });
     refused(
         &world,
         &[
             ("a later start and claim", |p| {
-                let at = json!(START + 12_000);
+                let at = json!(START + 15_000);
                 assert_eq!(p["at_ms"], at);
                 p["start_ms"] = at.clone();
                 p["next"]["claims"]["interval_ms"] = at.clone();
@@ -1512,7 +2335,7 @@ fn live_intent_that_contradicts_itself_is_refused() {
             }),
             // The second view was too old once the first one had been taken.
             ("views out of order", |p| {
-                let at = START + 11_001;
+                let at = START + 14_001;
                 p["rooms"]["alpha"] = json!({"read":at});
                 p["messages"][0]["envelope"]["message"]["captured_at"] =
                     json!(crate::cycle::time(at).unwrap());

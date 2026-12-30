@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [features]
 relay = ["dep:achan-relay-kakao"]
+# Reads the real app through a pinned helper. No released build has it.
+live = ["relay", "achan-relay-kakao?/live"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 achan-relay-kakao = { path = "../achan-relay-kakao", optional = true, features = ["fixture"] }

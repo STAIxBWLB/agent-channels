@@ -90,8 +90,9 @@ managed sources are approved for this stage.
 
 **Stage 3 cannot begin with this build**, for three reasons that no command above removes:
 
-- The new relay has no command that reads the real app. Every command only replays
-  recordings.
+- No released build has a command that reads the real app. Its commands only replay
+  recordings. A build with the `live` feature [reads a live root](#a-live-root), but no
+  helper that it could read with exists yet.
 - The gate turns sending off in `legacy/config.json` of the takeover directory. The old
   relay reads its own settings file. Until both are the same file, the gate has no proof
   that the old relay's sending is off.
@@ -117,11 +118,12 @@ the send queue off and moves late requests out of it. It changes no state or sta
 The export takes the rooms file alone, which may lie outside a relay directory, so it checks
 no marker. The takeover does that before it uses the exported checkpoint.
 
-The export, the takeover and the rollback accept a live root. No command of this build reads
-into one: `doctor`, `status`, `once`, `run`, `pause`, `resume` and `panel` end with `marker`
-and create no binding. `collect` shows `relay_config` in its preview, and ends with
-`recording` when it is applied. For a live root whose marker and settings agree, both mean
-only that this build collects from a recording. There is nothing to restore or repair.
+The export, the takeover and the rollback accept a live root. A build without the `live`
+feature, which is every released one, runs nothing else in it: `doctor`, `status`, `once`,
+`run`, `pause`, `resume` and `panel` end with `marker` and create no binding. `collect`
+shows `relay_config` in its preview, and ends with `recording` when it is applied. For a
+live root whose marker and settings agree, both mean only that `collect` works on a
+recording. There is nothing to restore or repair.
 
 `legacy/checkpoint.json` is not there yet. The takeover reads the checkpoint from that path
 only, and the rooms from `relay/local/runtime.json` only, so the export must name exactly
@@ -404,7 +406,7 @@ dedupe or file evidence is refused, because it could change their meaning.
 ## Offline transcript checks
 
 The optional `live` library feature exposes a converter for synthetic Accessibility
-dumps. It has no command. The expected room, window, scan and
+dumps. The expected room, window, scan and
 time are checked independently of the dump. This fixture format does not settle
 the helper wire protocol or verify a device.
 
@@ -477,8 +479,7 @@ The calls are `check`, `status`, `open`, `read` and `close`. One room is open at
 time and is closed on every path out of it. A room that could not be opened
 leaves the others. Any other failure opens no further room.
 
-One live cycle joins these calls to the converter and the bus. No command uses
-it yet. Each room is converted as soon as it is read, and carries the time of
+One live cycle joins these calls to the converter and the bus. Each room is converted as soon as it is read, and carries the time of
 its own dump. A room whose view is too old, cannot be converted, or has an item
 without a place on the screen is read once more after two seconds, because any
 part of a row can be drawn last. A dump of another room, window or read, or one
@@ -504,9 +505,55 @@ before that. A run that the old relay had claimed counts as the last one, so
 the first start after a takeover can make up for a later one. A rollback leaves
 the note out, and the old relay runs the new day as usual.
 
-The live reader still needs a signed, versioned helper, explicit per-room
-consent to opening a room, and a command that repeats the cycle. No stage of
-the takeover is advanced by the converter, the helper calls or the cycle.
+### A live root
+
+A build with the `live` feature of `achan-cli` runs these commands on a live root. They
+read the real app, so each needs its own approval. No release has the feature, and the
+tests use only the fake helper.
+
+| Command | On a live root |
+| --- | --- |
+| `status` | Reads the saved state. It works while a loop runs, but not on a root that is not its own |
+| `doctor` | Checks the helper and asks it for its state. It opens no room and writes nothing in the root |
+| `once` | One cycle now, also while the relay is paused. It claims no scheduled run |
+| `run` | Repeats the cycle when it is due, until its process ends |
+| `pause`, `resume` | Change the saved setting |
+| `panel` | Refused with `marker` |
+
+The first `once`, `run`, `pause` or `resume` also binds a new root to its place. A relay
+that is paused before its first start has no heartbeat yet. Its first `resume` gives it one.
+
+`run` holds the lock of the root as long as it lives. Until it ends, `doctor`, `once`,
+`pause`, `resume` and a second `run` answer `busy`. It reads `runtime.json` once, so a change of the
+settings needs a new start. It waits 30 seconds after each turn. A turn looks whether a
+run is due and writes the heartbeat to `bus/status/relay.json`, also while the relay is
+paused, blocked or waiting. Within a cycle the heartbeat is written before a room is opened
+and before it is read, so a slow call of the helper makes the gap longer. In that file
+`blocked` names what keeps the relay from reading or publishing, or is null. The reason
+stays until a cycle ends without one.
+
+- After sleep or downtime one cycle makes up for what was missed.
+- A clock behind the last recorded time starts no cycle. The heartbeat says `clock` until
+  the clock has caught up. A clock that gives no usable time leaves the heartbeat to grow
+  stale.
+- A batch that was read but could not be published is tried again after 1, 2, 4, 8 and then
+  every 15 minutes, and no room is read before it is published. A new start tries at once.
+- The loop ends when its root is damaged or no longer its own: `storage`, `conflict`,
+  `checkpoint`, `marker`, `binding`, `binding_corrupt`, `identity_unavailable`,
+  `isolation`, `non_canonical`, `missing_directory` or `incumbent`. `checkpoint` also
+  says that something else changed or removed `local/progress.json`. The loop looks
+  at the start of each turn and again right before each save, and leaves that file as it is.
+  It also ends when it cannot write its heartbeat. Any other error is named there and
+  tried again. A lookup of older messages ends it with `isolation` when the folder of a
+  room has a visible entry that is no day folder, such as a link. The place of a
+  message ends it with `storage` when it cannot be read, and with `isolation` when it is a
+  link or below one.
+- Nothing asks the loop to stop yet. Whatever ends the process leaves a state that the
+  next start goes on with, but the window of a room can stay open.
+
+The live reader still needs a signed, versioned helper and explicit per-room
+consent to opening a room. No stage of the takeover is advanced by the converter, the
+helper calls, the cycle or the loop.
 
 ## Exporting the old relay's checkpoint
 
@@ -603,7 +650,7 @@ continues from its last own cycle, and would file everything that the new relay
 collected since then a second time. Do not start it on the real machine before a person
 has settled that state. This is unverified, and stage 3 may not begin without a plan for it.
 
-The new relay also has no command that reads the real app yet, so an accepted
+No released build has a command that reads the real app either, so an accepted
 export does not make stage 3 possible by itself.
 
 ## Offline checks
@@ -615,6 +662,7 @@ cargo test --locked --offline -p achan-relay-kakao export -- --test-threads=2
 cargo test --locked --offline -p achan-cli --test cli rollback:: -- --test-threads=2
 # macOS only
 cargo test --locked --offline -p achan-cli --features relay --test cli rollback:: -- --test-threads=2
+cargo test --locked --offline -p achan-cli --features live --test cli relay:: -- --test-threads=2
 ```
 
 `scripts/check-inert.sh <achan>` runs default commands of a built or packaged

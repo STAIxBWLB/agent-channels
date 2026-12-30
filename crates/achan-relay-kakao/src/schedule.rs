@@ -74,14 +74,27 @@ pub(crate) struct Claims {
 
 impl Claims {
     /// Note the first start of a live root. A later one changes nothing.
+    #[cfg(any(test, feature = "live"))]
     pub fn started(&mut self, now_ms: u64) -> bool {
         let first = self.since_ms.is_none();
         self.since_ms.get_or_insert(now_ms);
         first
     }
 
+    /// The claims of a live root that starts now, if it never did before.
+    pub fn begun(&self, now_ms: u64) -> Self {
+        Self {
+            since_ms: self.since_ms.or(Some(now_ms)),
+            ..self.clone()
+        }
+    }
+
     pub fn is_started(&self) -> bool {
         self.since_ms.is_some()
+    }
+
+    pub fn since(&self) -> Option<u64> {
+        self.since_ms
     }
 
     /// The claims in the form of the old relay, which has no first start.
@@ -133,7 +146,7 @@ impl Claims {
     }
 
     // check() must succeed before either subtraction or indexing.
-    fn available(&self, now_ms: u64) -> bool {
+    pub fn available(&self, now_ms: u64) -> bool {
         now_ms - self.last_ms >= RETRY_MINUTES[self.blocks] * MINUTE
     }
 

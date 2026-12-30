@@ -20,6 +20,8 @@ use std::{
 #[cfg(any(test, feature = "live"))]
 #[path = "live.rs"]
 pub(crate) mod live;
+#[cfg(all(feature = "live", not(test)))]
+pub use live::run as run_live;
 #[path = "operator.rs"]
 mod operator;
 #[path = "queue.rs"]
@@ -653,15 +655,19 @@ impl Progress {
         if file("snapshot.sha256")?.is_some() {
             return Err(Error::Conflict);
         }
-        let Some(bytes) = file("progress.json")? else {
-            if !vacant()? || file("dedupe.json")?.is_some() {
-                return Err(Error::Checkpoint);
+        let mut saved = file("progress.json")?;
+        if saved.is_none() {
+            if vacant()? && file("dedupe.json")?.is_none() {
+                return Ok(Self {
+                    config: key,
+                    ..Self::default()
+                });
             }
-            return Ok(Self {
-                config: key,
-                ..Self::default()
-            });
-        };
+            // A reader without the lock can ask right before the first save.
+            // Nothing else is written before it, so the state is there by now.
+            saved = file("progress.json")?;
+        }
+        let bytes = saved.ok_or(Error::Checkpoint)?;
         let (_, _, state): (String, String, Self) =
             serde_json::from_slice(&bytes).map_err(|_| Error::Checkpoint)?;
         if state.file_ledger && file("file-claims.json")?.is_none() {
@@ -744,7 +750,7 @@ impl Progress {
         self.claims.paused = paused;
         self.paused_by_gate = by_gate;
         match self.latest(config) {
-            Some(at) => self.heartbeat(&config.schedule, at)?,
+            Some(at) => self.heartbeat(config, at)?,
             None => self.presence(),
         }
         self.save(session, &mut || Ok(()))?;
@@ -752,17 +758,25 @@ impl Progress {
     }
 
     /// The last time this state knows. A live root has none before its first
-    /// cycle.
+    /// start, which can come long after the last cycle of the old relay.
     fn latest(&self, config: &Runtime) -> Option<u64> {
-        if self.last_tick_ms > 0 {
-            return Some(self.last_tick_ms);
+        let last = self.claims.since().max(Some(self.last_tick_ms));
+        if last > Some(0) {
+            return last;
         }
         config.ticks.iter().flatten().next().map(|tick| tick.at_ms)
     }
 
     fn save(&self, session: &Session, guard: &mut impl FnMut() -> Result<()>) -> Result<()> {
         let file = session.local().join("progress.json");
-        session.put(&file, &self.sealed()?, false, guard)
+        let bytes = self.sealed()?;
+        // The guard runs again right before the file is replaced.
+        session.put(&file, &bytes, false, &mut || {
+            guard()?;
+            session.check_progress()
+        })?;
+        session.saved_progress(bytes);
+        Ok(())
     }
 
     /// The bytes of the saved state. The checksum finds damage. It does not
@@ -819,28 +833,68 @@ impl Progress {
 
     fn presence(&mut self) {
         self.health.paused = self.claims.paused;
-        self.health.state = if self.claims.paused {
+        self.health.state = self.condition().into();
+        self.health.pending = self.pending.is_some();
+    }
+
+    fn condition(&self) -> &'static str {
+        if self.claims.paused {
             "paused"
         } else {
             "running"
         }
-        .into();
-        self.health.pending = self.pending.is_some();
     }
 
-    fn heartbeat(&mut self, schedule: &Schedule, at: u64) -> Result<()> {
+    fn heartbeat(&mut self, config: &Runtime, at: u64) -> Result<()> {
         self.presence();
         self.health.heartbeat_at = time(at)?;
-        self.health.schedule_due = self.claims.scheduled(schedule, at)?;
+        // A live root owes nothing from before its first start.
+        self.health.schedule_due = if config.is_live() {
+            self.claims.begun(at).scheduled(&config.schedule, at)?
+        } else {
+            self.claims.scheduled(&config.schedule, at)?
+        };
         Ok(())
     }
+
+    /// Only tell the bus that the relay still runs, and what is in its way
+    /// now. The saved state stays, so this also shows a time behind it.
+    #[cfg(any(test, feature = "live"))]
+    fn beat(
+        &self,
+        schedule: &Schedule,
+        session: &Session,
+        at: u64,
+        reason: Option<Error>,
+    ) -> Result<()> {
+        let mut health = self.health.clone();
+        health.state = self.condition().into();
+        health.heartbeat_at = time(at)?;
+        // At a time behind the state, nothing new is known about the schedule.
+        if let Ok(due) = self.claims.begun(at).scheduled(schedule, at) {
+            health.schedule_due = due;
+        }
+        health.ready &= reason.is_none();
+        self.show(session, &health, reason.or(self.blocked), &mut || Ok(()))
+    }
+
     /// The status goes first. The state is what the next start relies on.
     pub(crate) fn finish(
         &self,
         session: &Session,
         guard: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        let h = &self.health;
+        self.show(session, &self.health, self.blocked, guard)?;
+        self.save(session, guard)
+    }
+
+    fn show(
+        &self,
+        session: &Session,
+        h: &Health,
+        blocked: Option<Error>,
+        guard: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         let failing: Vec<_> = self
             .failures
             .iter()
@@ -848,18 +902,21 @@ impl Progress {
             .collect();
         // A live root that was paused before its first read has no time yet.
         let heartbeat = Some(&h.heartbeat_at).filter(|at| !at.is_empty());
-        let status = json!({"state":h.state,"heartbeat_at":heartbeat,
+        let mut status = json!({"state":h.state,"heartbeat_at":heartbeat,
             "last_cycle_finished":h.last_cycle_finished, "schedule_due":h.schedule_due,
             "kakao":{"ready":h.ready},"send_enabled":false,
             "rooms_failing":failing,
             "truncated_last_cycle":h.truncated});
+        // A replay has the exact status of the old relay.
+        if session.is_live() {
+            status["blocked"] = json!(blocked.map(Error::code));
+        }
         session.put(
             &session.bus().join("status/relay.json"),
             &encode(&status)?,
             false,
             guard,
-        )?;
-        self.save(session, guard)
+        )
     }
 }
 
@@ -881,7 +938,7 @@ impl Relay<'_> {
         let manual = state.pending.as_ref().map_or(self.manual, |p| p.manual);
         // A paused run only emits heartbeats, even with a manual intent on disk.
         if (!self.manual && state.claims.paused) || !state.claims.due(schedule, at, manual)? {
-            return state.idle(schedule, session, at);
+            return state.idle(self.config, session, at);
         }
 
         let selection = match preflight(self.config, tick, clock, driver) {
@@ -890,7 +947,7 @@ impl Relay<'_> {
                 let mut blocked = state.clone();
                 blocked.block(at, manual, reason)?;
                 blocked.update_failures(self.config, at, tick.observed(manual), &failed)?;
-                blocked.heartbeat(schedule, blocked.last_tick_ms)?;
+                blocked.heartbeat(self.config, blocked.last_tick_ms)?;
                 blocked.finish(session, &mut || Ok(()))?;
                 *state = blocked;
                 return Err(reason);
@@ -918,9 +975,9 @@ impl Relay<'_> {
 
 impl Progress {
     /// Only report. Nothing is due, or the relay is paused.
-    fn idle(&mut self, schedule: &Schedule, session: &Session, at: u64) -> Result<Health> {
+    fn idle(&mut self, config: &Runtime, session: &Session, at: u64) -> Result<Health> {
         self.last_tick_ms = at;
-        self.heartbeat(schedule, at)?;
+        self.heartbeat(config, at)?;
         self.finish(session, &mut || Ok(()))?;
         Ok(self.health.clone())
     }
@@ -1028,7 +1085,7 @@ impl Progress {
         next.claims.paused = self.claims.paused;
         next.paused_by_gate = self.paused_by_gate;
         next.last_tick_ms = next.last_tick_ms.max(self.last_tick_ms);
-        next.heartbeat(&config.schedule, next.last_tick_ms)?;
+        next.heartbeat(config, next.last_tick_ms)?;
         next.finish(session, guard)?;
         *self = next;
         Ok(self.health.clone())
@@ -1065,12 +1122,11 @@ impl Progress {
             {
                 // This row is comparison-only. An unavailable or foreign
                 // record provides no evidence and is never written.
-                Ok(None)
-                | Err(Error::UnreadableMessage | Error::MessageIdentity | Error::Isolation)
-                    if suppressed =>
-                {
+                Ok(None) | Err(Error::UnreadableMessage | Error::MessageIdentity) if suppressed => {
                     continue;
                 }
+                // A link in the bus of a live root is no matter of this row.
+                Err(Error::Isolation) if suppressed && !session.is_live() => continue,
                 result => result?,
             };
             let different = prior.as_ref().is_some_and(|p| differs(p, &event.envelope));
@@ -1138,7 +1194,7 @@ impl Progress {
         self.health.truncated = gaps.values().filter(|v| **v).count();
         self.health.last_cycle_finished = Some(time(at)?);
         self.health.cycles = self.health.cycles.checked_add(1).ok_or(Error::Checkpoint)?;
-        self.heartbeat(&config.schedule, at)
+        self.heartbeat(config, at)
     }
 
     fn plan(
@@ -1193,11 +1249,17 @@ impl Progress {
     }
 }
 
-/// Only the marked synthetic recording is accepted. Run is finite and
-/// consumes remaining ticks. Once consumes a single manual tick.
+/// Whether the marker names a live root. It says nothing else about it.
+pub fn is_live(root: &Path) -> bool {
+    Opened::at(root).and_then(|opened| opened.marked()) == Ok(true)
+}
+
+/// Only the marked synthetic recording is accepted, whatever features this
+/// crate was built with. Run is finite there and consumes remaining ticks. Once
+/// consumes a single manual tick.
 pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
     use RelayAction::*;
-    Session::inspect_only(root)?;
+    Session::look(root, false)?;
     if let Panel(port) = action {
         return operator::serve(root, port);
     }
@@ -1263,7 +1325,7 @@ fn apply(
         })
         .transpose()?;
     let latest = state.latest(config).ok_or(Error::Recording)?;
-    state.heartbeat(&config.schedule, latest)?;
+    state.heartbeat(config, latest)?;
     let Some(session) = session else {
         if action == Doctor {
             let tick = pending
