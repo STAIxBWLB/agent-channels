@@ -941,6 +941,12 @@ The Python tests replace the HTTPS client and block DNS. No profile or
 service is needed. Check the [outbound contract](../docs/io-transports.md#external-submission)
 for v2 requests. The examples below describe v1 requests and simulations.
 
+## Kakao queue helper
+
+Run `python3 -IB tests/kakao_send.py`. It runs the packaged script on
+synthetic workspaces and checks the folder that receives the request for
+quoted and unquoted `relay_root` values, with and without a comment.
+
 ## Signed approval and simulated delivery
 
 Run `cargo test --locked --offline --workspace delivery -- --test-threads=2`.
