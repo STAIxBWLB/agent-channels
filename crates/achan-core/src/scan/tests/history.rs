@@ -132,3 +132,27 @@ fn large_legacy_raw_files_are_streamed_past_the_document_limit() {
     assert_eq!(result["evidence"]["hashed_raw_files"], 2);
     assert_eq!(result["channels"][0]["count"], 0);
 }
+
+#[test]
+fn terminal_strings_are_raw_paths_but_directories_and_labels_are_gaps() {
+    let (_root, ws, drop) = fixture();
+    let item = ws.terminal[0].join("old");
+    fs::create_dir_all(item.join("raw/attachments")).unwrap();
+    for name in ["carried", "label"] {
+        fs::write(item.join("raw").join(name), name).unwrap();
+        fs::write(drop.join(name), name).unwrap();
+    }
+    fs::write(
+        item.join(&ws.manifest),
+        record(
+            "old",
+            "[raw/carried, {filed: raw/label}, {path: raw/attachments}, {path: raw/attachments/}]",
+        ),
+    )
+    .unwrap();
+    let report = ws.scan_drops(None).unwrap();
+    assert_eq!(report["channels"][0]["count"], 1);
+    assert_eq!(report["evidence"]["unverified_files"], 3);
+    assert_eq!(report["evidence"]["hashed_raw_files"], 1);
+    assert!(ws.cleanup(None).is_err());
+}

@@ -70,8 +70,8 @@ impl Evidence {
         terminal: bool,
         bundle: bool,
     ) -> Result<Option<String>> {
-        // Some terminal entries use a string, a workspace-relative destination,
-        // or just a name. These are labels only, never paths to open.
+        // A terminal string may itself be a raw path. Filed destinations
+        // and original names are labels only, never paths to open.
         let label = match file.get("path") {
             Some(path) => path,
             None if terminal => file
@@ -85,7 +85,8 @@ impl Evidence {
         if !relative(rel) || location.contains(['\\', char::MIN]) {
             return Err(Error::Manifest);
         }
-        let local = rel.starts_with(raw) && rel != raw && file.get("path").is_some();
+        let local =
+            rel.starts_with(raw) && rel != raw && (file.is_string() || file.get("path").is_some());
         if local {
             check_path(&dir.join(rel))?;
         }
@@ -113,7 +114,7 @@ impl Evidence {
             return Ok(None);
         }
         let path = dir.join(rel);
-        if terminal && !path.try_exists()? {
+        if terminal && (!path.try_exists()? || path.symlink_metadata()?.is_dir()) {
             return Ok(None);
         }
         // Attachments and growing logs can exceed the manifest size limit.
