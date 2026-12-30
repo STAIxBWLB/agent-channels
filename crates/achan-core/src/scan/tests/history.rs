@@ -102,3 +102,33 @@ fn history_cannot_follow_a_link_or_supply_a_hash_for_an_unsafe_path() {
     fs::write(&path, "[").unwrap();
     assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
 }
+
+#[test]
+fn large_legacy_raw_files_are_streamed_past_the_document_limit() {
+    use std::io::Write;
+    let (_root, ws, drop) = fixture();
+    for (state, id, name, hash) in [
+        (&ws.terminal[0], "old", "attachment", "null"),
+        (&ws.pending, "live", "messages.jsonl", "'-'"),
+    ] {
+        let item = state.join(id);
+        fs::create_dir_all(item.join("raw")).unwrap();
+        let raw = item.join("raw").join(name);
+        let mut f = fs::File::create(&raw).unwrap();
+        f.write_all(id.as_bytes()).unwrap();
+        f.set_len(DOCUMENT_LIMIT + 1).unwrap();
+        std::mem::drop(f);
+        fs::copy(&raw, drop.join(name)).unwrap();
+        fs::write(
+            item.join(&ws.manifest),
+            record(
+                id,
+                &format!("[{{path: raw/{name}, role: primary, sha256: {hash}}}]"),
+            ),
+        )
+        .unwrap();
+    }
+    let result = ws.scan_drops(None).unwrap();
+    assert_eq!(result["evidence"]["hashed_raw_files"], 2);
+    assert_eq!(result["channels"][0]["count"], 0);
+}

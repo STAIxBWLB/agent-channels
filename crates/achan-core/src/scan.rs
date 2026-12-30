@@ -374,9 +374,9 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Drop, Outcome};
 
     mod history;
-    use crate::{Drop, Outcome};
 
     fn fixture() -> (tempfile::TempDir, Workspace, PathBuf) {
         let root = crate::linkless_tempdir();

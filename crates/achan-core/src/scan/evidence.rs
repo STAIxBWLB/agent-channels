@@ -1,9 +1,10 @@
 //! Evidence for the read-only residual count. Never authorize cleanup from this view.
 use super::{DOCUMENT_LIMIT, check_path, item_id_matches, relative};
-use crate::{Error, Manifest, RequestError, Result, Workspace, signature::read_bounded};
+use crate::{
+    Error, Manifest, RequestError, Result, Workspace, item::file_hash, signature::read_bounded,
+};
 use serde::Serialize;
 use serde_norway::Value;
-use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::Path};
 
 #[derive(Default, Serialize)]
@@ -27,7 +28,7 @@ impl Evidence {
         }
         let bytes =
             read_bounded(&path, DOCUMENT_LIMIT, RequestError::Io).map_err(|_| Error::Input)?;
-        if terminal && bytes.is_empty() {
+        if terminal && bytes.iter().all(u8::is_ascii_whitespace) {
             self.empty_manifests += 1;
             return Ok(());
         }
@@ -92,7 +93,7 @@ impl Evidence {
             return Err(Error::Manifest);
         }
         let hash = match file.get("sha256") {
-            None => "",
+            None | Some(Value::Null) => "",
             Some(v) => v.as_str().ok_or(Error::Manifest)?,
         };
         let hex = hash.bytes().all(|b| b.is_ascii_hexdigit());
@@ -115,10 +116,10 @@ impl Evidence {
         if terminal && !path.try_exists()? {
             return Ok(None);
         }
-        let bytes =
-            read_bounded(&path, DOCUMENT_LIMIT, RequestError::Io).map_err(|_| Error::Input)?;
+        // Attachments and growing logs can exceed the manifest size limit.
+        let digest = file_hash(&path)?;
         self.hashed_raw_files += 1;
-        Ok(Some(format!("{:x}", Sha256::digest(bytes))))
+        Ok(Some(digest))
     }
 }
 
