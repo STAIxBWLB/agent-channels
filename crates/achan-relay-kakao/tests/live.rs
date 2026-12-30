@@ -3222,6 +3222,30 @@ fn live_request_survives_a_process_that_dies_while_it_applies_one() {
 }
 
 #[test]
+fn live_request_that_is_no_file_of_the_relay_ends_the_cycle_at_once() {
+    // The root is damaged then, so nothing more is published or written.
+    for opened in [0, 1] {
+        let world = World::new();
+        let place = world.root.join("local").join(REQUEST);
+        let status = || fs::read(world.root.join("bus/status/relay.json")).ok();
+        let (asked, before) = (Cell::new(0), Cell::new(None));
+        let ended = world.run(&mut || {
+            asked.set(asked.get() + 1);
+            // The first question is the one before the turn.
+            if asked.get() > 1 && world.opened().len() == opened && !place.is_symlink() {
+                symlink(world.root.join("local/runtime.json"), &place).unwrap();
+                before.set(status());
+            }
+            false
+        });
+        assert_eq!(ended.err(), Some(Error::Isolation), "{opened}");
+        assert!(world.rooms().is_empty(), "{opened}");
+        assert_eq!(status(), before.take(), "{opened}");
+        assert_eq!((world.opened().len(), closed(&world)), (opened, opened));
+    }
+}
+
+#[test]
 fn live_request_that_cannot_be_read_ends_the_loop_until_a_new_one() {
     use RelayAction::*;
     for name in [REQUEST, TAKEN] {

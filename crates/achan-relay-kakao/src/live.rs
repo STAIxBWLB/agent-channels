@@ -431,7 +431,7 @@ where
         let mut next = pinned.draft(session)?;
         // The heartbeat above can take long. Nothing was read yet, so the slot
         // stays due.
-        let Some(cycle) = self.begin(pin, session, stop) else {
+        let Some(cycle) = self.begin(pin, session, stop)? else {
             let at = self.now()?;
             return state.idle(config, session, at).map(Ok);
         };
@@ -557,13 +557,27 @@ where
 
     /// Start a helper. `None` means that the cycle was asked to end before the
     /// start or during it. A failure of that start is then no reason to block.
-    fn begin(&mut self, pin: &Pin, session: &Session, stop: Stop) -> Option<Result<helper::Cycle>> {
-        let mut ended = || stop() || halts(session);
+    fn begin(
+        &mut self,
+        pin: &Pin,
+        session: &Session,
+        stop: Stop,
+    ) -> Result<Option<Result<helper::Cycle>>> {
+        // The start only takes a yes or a no.
+        let broken = Cell::new(None);
+        let mut ended = || {
+            stop()
+                || halts(session).unwrap_or_else(|error| {
+                    broken.set(Some(error));
+                    true
+                })
+        };
         let started = (self.start)(pin, &mut ended);
-        if ended() {
-            return None;
+        let ended = ended();
+        if let Some(error) = broken.get() {
+            return Err(error);
         }
-        started.transpose()
+        Ok(if ended { None } else { started.transpose() })
     }
 
     /// The outer error ends the cycle. The inner one is the failure of this
@@ -587,7 +601,7 @@ where
             match (cycle.blocked(), result) {
                 // Someone used the machine. Check everything again, once.
                 (Some(_), _) if cycle.lost() && !helper.restarted => {
-                    let Some(new) = self.begin(helper.pin, known.session, helper.stop) else {
+                    let Some(new) = self.begin(helper.pin, known.session, helper.stop)? else {
                         return Ok(None);
                     };
                     helper.restarted = true;
@@ -620,7 +634,7 @@ where
         let at = self.now()?;
         known.pinned.beat(known.schedule, known.session, at, None)?;
         // Right before the room opens. The heartbeat can take long too.
-        if stop() || halts(known.session) {
+        if stop() || halts(known.session)? {
             return Ok(None);
         }
         let mut window = match cycle.open(&room.name) {
@@ -629,8 +643,8 @@ where
         };
         let at = self.now()?;
         known.pinned.beat(known.schedule, known.session, at, None)?;
-        let mut asked = || stop() || halts(known.session);
-        let ended = asked();
+        let mut asked = || -> Result<bool> { Ok(stop() || halts(known.session)?) };
+        let ended = asked()?;
         let reading = match window.read() {
             Ok(reading) => reading,
             Err(_) if ended => return Ok(None),
@@ -665,7 +679,7 @@ where
             },
             Err,
         );
-        let late = ended || asked();
+        let late = ended || asked()?;
         let closed = window.close();
         if let Some(error) = broken.get() {
             return Err(error);
@@ -687,12 +701,12 @@ where
 }
 
 /// Whether a request waits that ends a cycle. One that cannot be read does so
-/// too, and is then refused by `obey`.
-fn halts(session: &Session) -> bool {
-    !matches!(
-        request(&session.locks[0].0, REQUEST),
-        Ok(None | Some(false))
-    )
+/// too, and is then refused by `obey`. Any other error is one of the root.
+fn halts(session: &Session) -> Result<bool> {
+    match request(&session.locks[0].0, REQUEST) {
+        Err(Error::Request) => Ok(true),
+        asked => Ok(asked? == Some(true)),
+    }
 }
 
 /// The setting that the next start works with, and whether a gate made it. A
