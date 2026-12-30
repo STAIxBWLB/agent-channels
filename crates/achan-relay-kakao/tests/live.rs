@@ -3246,6 +3246,28 @@ fn live_request_that_is_no_file_of_the_relay_ends_the_cycle_at_once() {
 }
 
 #[test]
+fn live_request_never_moves_the_heartbeat_back() {
+    let world = World::new();
+    world.cycle().unwrap();
+    world.now.set(START + HALF);
+    let before = Cell::new(Value::Null);
+    let ended = world
+        .reader(&|| {})
+        .command(&world.root, RelayAction::Once, &mut || {
+            if world.opened().len() == 4 {
+                leave(&world, REQUEST, PAUSE);
+                before.set(world.status()["heartbeat_at"].clone());
+                world.now.set(START);
+            }
+            false
+        });
+    assert_eq!(ended.err(), Some(Error::Clock));
+    let status = world.status();
+    assert_eq!(status["state"], "paused");
+    assert_eq!(status["heartbeat_at"], before.take());
+}
+
+#[test]
 fn live_request_that_cannot_be_read_ends_the_loop_until_a_new_one() {
     use RelayAction::*;
     for name in [REQUEST, TAKEN] {

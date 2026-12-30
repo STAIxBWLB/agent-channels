@@ -347,6 +347,8 @@ where
         if !paused && state.latest(config).is_none() {
             state.last_tick_ms = self.now()?;
         }
+        // The heartbeats of a cycle that ended early are not in the state.
+        state.last_tick_ms = state.last_tick_ms.max(self.last);
         state.set_pause(config, session, paused, false)
     }
 
