@@ -53,7 +53,7 @@ fn only_the_live_feature_turns_on_the_live_reader() {
     assert_eq!(cli.matches("achan-relay-kakao").count(), 4);
     let relay = include_str!("../../crates/achan-relay-kakao/Cargo.toml");
     assert!(relay.contains("\ndefault = []\nfixture = []\n"));
-    assert!(relay.contains("\nlive = []\n"));
+    assert!(relay.contains("\nlive = [\"dep:signal-hook\"]\n"));
     let release = include_str!("../../.github/workflows/release.yml");
     assert!(!release.contains("features"));
     // What cargo resolves, since another package could turn a feature on. The
@@ -119,7 +119,9 @@ mod macos {
         let reply: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(reply["ok"], code == 0);
         if code == 0 {
-            assert_eq!(reply["send_enabled"], false);
+            // A request that waits says nothing about the state.
+            let waits = reply.get("requested").is_some();
+            assert!(waits || reply["send_enabled"] == false, "{reply}");
         } else {
             assert!(reply["advice"].as_str().is_some_and(|s| !s.is_empty()));
         }
@@ -201,7 +203,6 @@ mod macos {
         assert_eq!(snapshot(&root), before);
     }
 
-    // `run` has no test here, because it would not end.
     #[cfg(feature = "live")]
     #[test]
     fn a_live_root_takes_the_commands_of_a_live_build() {
@@ -221,6 +222,63 @@ mod macos {
         let text = invoke(&root, &["relay", "kakao", "status"], 0);
         assert!(text.contains("live") && !text.contains("fixture"));
         assert!(!root.join("bus/messages").exists());
+    }
+
+    /// It names no helper, so the loop only waits between its tries.
+    #[cfg(feature = "live")]
+    #[test]
+    fn a_live_run_takes_requests_and_ends_when_it_is_asked_to() {
+        use std::time::{Duration, Instant};
+        let (_tmp, root) = live();
+        let workspace = root.to_str().unwrap();
+        let mut run = Command::new(env!("CARGO_BIN_EXE_achan"))
+            .args(["--workspace", workspace, "relay", "kakao", "run", "--json"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        while action(&root, "status", 0)["heartbeat_at"] == "" && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for name in ["pause", "resume", "pause"] {
+            let asked = action(&root, name, 0);
+            assert_eq!(asked["requested"], name);
+            assert!(asked.get("paused").is_none(), "{asked}");
+        }
+        let text = invoke(&root, &["relay", "kakao", "pause"], 0);
+        assert!(text.contains("Requested") && !text.contains("Paused"));
+        assert_eq!(action(&root, "once", 1)["error"], "busy");
+        let sent = Command::new("/bin/kill").arg(run.id().to_string()).status();
+        assert!(sent.unwrap().success());
+        while run.try_wait().unwrap().is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = run.kill();
+        let ended = run.wait_with_output().unwrap();
+        assert!(ended.status.success(), "{ended:?}");
+        let health: Value = serde_json::from_slice(&ended.stdout).unwrap();
+        assert_eq!(health["ok"], true);
+        // Whatever the loop did not apply waits for the next command.
+        action(&root, "once", 1);
+        assert_eq!(action(&root, "status", 0)["paused"], true);
+        assert_eq!(action(&root, "resume", 0)["paused"], false);
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn a_live_root_names_what_to_check_there() {
+        let (_tmp, root) = live();
+        let link = root.join("local/control.json");
+        std::os::unix::fs::symlink(root.join("local/runtime.json"), &link).unwrap();
+        let refused = action(&root, "once", 1);
+        assert_eq!(refused["error"], "isolation");
+        assert!(refused["advice"].as_str().unwrap().contains("YYYY-MM-DD"));
+        // The next direct command drops it, wherever it was left.
+        assert_eq!(action(&root, "pause", 0)["paused"], true);
+        fs::write(&link, "{").unwrap();
+        assert_eq!(action(&root, "run", 1)["error"], "request");
+        assert_eq!(action(&root, "resume", 0)["paused"], false);
+        assert_eq!(action(&root, "once", 1)["error"], "helper");
     }
 
     /// The recording stays usable in a build that can also read the real app.

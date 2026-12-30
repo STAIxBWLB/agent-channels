@@ -82,16 +82,44 @@ pub fn run(root: &Path, action: &Action, json: bool, report: &mut Report) -> (Va
     // Another package of this build can turn the feature of the library on.
     // Only the feature of this command lets it start the live reader.
     #[cfg(feature = "live")]
-    let run = if live {
-        achan_relay_kakao::run_live
-    } else {
-        achan_relay_kakao::run
-    };
-    #[cfg(not(feature = "live"))]
-    let run = achan_relay_kakao::run;
-    match run(root, action) {
+    if live {
+        return match achan_relay_kakao::run_live(root, action) {
+            Ok(Some(health)) => (healthy(health, report), false),
+            Ok(None) => (requested(action, report), false),
+            Err(error) => advise(error, live_advice(error), report),
+        };
+    }
+    match achan_relay_kakao::run(root, action) {
         Ok(health) => (healthy(health, report), false),
         Err(error) => refused(error, report),
+    }
+}
+
+/// Another process holds the root, so nothing has changed yet.
+#[cfg(feature = "live")]
+fn requested(action: RelayAction, report: &mut Report) -> Value {
+    let name = if action == RelayAction::Pause {
+        "pause"
+    } else {
+        "resume"
+    };
+    let note = "Another command holds this directory. A run or once applies the request after its cycle, and a pause ends that cycle after the open room. If it ends before that, the next one does. Check the result with status.";
+    report.kv(&[("Requested", name.to_owned())], 2, &Default::default());
+    report.note(note, None);
+    json!({"ok":true, "requested":name, "note":note})
+}
+
+/// A live root has no recording, and it can meet entries of other programs.
+#[cfg(feature = "live")]
+fn live_advice(error: Error) -> &'static str {
+    match error {
+        Error::Conflict => {
+            "Conflicting evidence. Something else changed or replaced a file of this directory. Stop it, then check local/progress.json and the files in bus/messages before a new start."
+        }
+        Error::Isolation => {
+            "Unsafe local path. Use private directories and regular files without links. In bus/messages, the folder of a room has only day folders, which are named YYYY-MM-DD. Move any other visible entry out of it."
+        }
+        _ => error.advice(),
     }
 }
 

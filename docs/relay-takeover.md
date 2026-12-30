@@ -515,9 +515,9 @@ tests use only the fake helper.
 | --- | --- |
 | `status` | Reads the saved state. It works while a loop runs, but not on a root that is not its own |
 | `doctor` | Checks the helper and asks it for its state. It opens no room and writes nothing in the root |
-| `once` | One cycle now, also while the relay is paused. It claims no scheduled run |
-| `run` | Repeats the cycle when it is due, until its process ends |
-| `pause`, `resume` | Change the saved setting, then the status file |
+| `once` | One cycle now, also while the relay is paused. It claims no scheduled run. It follows a request like `run` does |
+| `run` | Repeats the cycle when it is due, until it gets `TERM`, `INT` or `QUIT` |
+| `pause`, `resume` | Change the saved setting, then the status file. While another command holds the root they leave a request instead |
 | `panel` | Refused with `marker` |
 
 The first `once`, `run`, `pause` or `resume` also binds a new root to its place. A relay
@@ -526,8 +526,9 @@ When `pause` or `resume` answers `pause_unconfirmed`, the command did not finish
 setting may already be saved. Check it with `status` before a restart. Repeating the command
 names the cause.
 
-`run` holds the lock of the root as long as it lives. Until it ends, `doctor`, `once`,
-`pause`, `resume` and a second `run` answer `busy`. It reads `runtime.json` once, so a change of the
+`run` holds the lock of the root as long as it lives. Until it ends, `doctor`, `once`
+and a second `run` answer `busy`, and `pause` and `resume` leave a
+[request](#pause-resume-and-stop-a-live-run). It reads `runtime.json` once, so a change of the
 settings needs a new start. It waits 30 seconds after each turn. A turn looks whether a
 run is due and writes the heartbeat to `bus/status/relay.json`, also while the relay is
 paused, blocked or waiting. Within a cycle the heartbeat is written before a room is opened
@@ -543,7 +544,8 @@ stays until a cycle ends without one.
   every 15 minutes, and no room is read before it is published. A new start tries at once.
 - The loop ends when its root is damaged or no longer its own: `storage`, `conflict`,
   `checkpoint`, `marker`, `binding`, `binding_corrupt`, `identity_unavailable`,
-  `isolation`, `non_canonical`, `missing_directory` or `incumbent`. `checkpoint` also
+  `isolation`, `non_canonical`, `missing_directory` or `incumbent`. It also ends with
+  `request` when a request cannot be read. `checkpoint` also
   says that something else changed or removed `local/progress.json`. The loop looks
   at the start of each turn and again right before each save, and leaves that file as it is.
   It also ends when it cannot write its heartbeat. Any other error is named there and
@@ -556,8 +558,33 @@ stays until a cycle ends without one.
   older than the last known one of their room. If that message is damaged or too large, the
   row is skipped and the file stays as it is. A row to be published that has such a file in
   its place is reported as `unreadable_message` and tried again.
-- Nothing asks the loop to stop yet. Whatever ends the process leaves a state that the
-  next start goes on with, but the window of a room can stay open.
+
+#### Pause, resume and stop a live run
+
+`pause` and `resume` answer `requested` when another command holds the root. That says only
+that the request was saved, so check the result with `status`. The newest request counts. In a
+cycle, `run` applies it when the cycle ends, and a request to pause ends the cycle after the open
+room. While `run` waits, it applies it within 30 seconds. `doctor` applies none, and a `run` can
+end before it does. Then the next `run` or `once` applies it first. A direct `pause` or `resume`
+drops any request that still waits, also a damaged one.
+
+`TERM`, `INT` or `QUIT` asks `run` to stop. It exits with 0 and answers with its health, like
+`status`. A stop and a request to pause end a cycle in the same way:
+
+- The room that is open is read to its end and closed. No other room is opened, and the helper
+  is not started again. A request to resume does not end a cycle.
+- What was read is published. If no room was read, only the heartbeat is saved.
+- The run stays due. The next cycle reads every room and publishes nothing twice. A stop
+  counts as no failure and clears none. A room that failed on its own before the stop counts
+  as usual if another room was read.
+- A call of the helper that has begun is not cut short. It has a limit of 90 seconds for opening
+  a room, 60 for reading it and 10 for the others, so a stop can take minutes. A service manager
+  needs a longer exit timeout than that, or it kills the process.
+
+A second signal ends the process at once. So can a kill, a crash or a loss of power. The next
+start then goes on from the saved state and reads again what was not saved. Only the window of
+a room can stay open. The next `open` of that room has to take it over, which the helper must
+ensure. The window of a room that is never opened again stays open until someone closes it.
 
 The live reader still needs a signed, versioned helper and explicit per-room
 consent to opening a room. No stage of the takeover is advanced by the converter, the

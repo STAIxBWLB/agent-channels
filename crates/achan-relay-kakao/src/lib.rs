@@ -5,9 +5,10 @@
 //!
 //! With the feature `live`, `run_live` runs the commands of a live root. It
 //! starts the pinned screen helper that the settings name. It can open and read
-//! the rooms managed there, once or in a loop that does not end by itself. No
-//! released build has that feature. [`run`] stays what it is with that feature,
-//! which another package of the same build can turn on.
+//! the rooms managed there, once or in a loop that goes on until a termination
+//! signal. While another process holds the root, `pause` and `resume` leave a
+//! request for it. No released build has that feature. [`run`] stays what it is
+//! with that feature, which another package of the same build can turn on.
 //!
 //! [`takeover`] and [`rollback`] stop both relay services through the given
 //! [`ServiceManager`] and start the one that owns the bus afterwards. After a
@@ -103,6 +104,7 @@ pub enum Error {
     StartTimeout,
     PauseUnconfirmed,
     BatchFull,
+    Request,
 }
 
 impl Error {
@@ -284,6 +286,10 @@ impl Error {
             BatchFull => (
                 "batch_full",
                 "Too much is new for one batch. The rooms read so far are published. The next cycle reads the other rooms, so let it run. If this repeats, check that the reader still accepts the bus: it refuses more than 8 MiB of messages in its window.",
+            ),
+            Request => (
+                "request",
+                "A pause or resume that waits for the relay cannot be read, so the relay does not go on. Run `pause` or `resume` again. It replaces the damaged request.",
             ),
             Checkpoint => (
                 "checkpoint",

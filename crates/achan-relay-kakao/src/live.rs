@@ -5,7 +5,18 @@ use super::{Error, Health, Intent, Outcome, Pin, Progress, RelayAction, Room, Ru
 use crate::{
     Clock, RelayState, Result, Session, Target, dump, helper, messages, schedule::Claims, storage,
 };
-use std::{cell::Cell, collections::BTreeMap, path::Path, time::Duration};
+use serde::{Deserialize, Serialize};
+#[cfg(feature = "live")]
+use signal_hook::flag;
+use std::{cell::Cell, collections::BTreeMap, ffi::OsStr, fs::File, path::Path, time::Duration};
+#[cfg(feature = "live")]
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 /// How long a partly drawn room may take before its one other read.
 const REDRAW: Duration = Duration::from_secs(2);
@@ -15,13 +26,23 @@ const MARGIN: usize = 64 * 1024;
 /// Between two turns of the loop. A due run waits at most this long, and the
 /// reader calls a heartbeat stale after three minutes.
 const TURN: Duration = Duration::from_secs(30);
+/// How long a sleeping loop may take to see a signal.
+#[cfg(feature = "live")]
+const LOOK: Duration = Duration::from_millis(250);
+/// What `pause` and `resume` leave for the process that holds the root.
+const REQUEST: &str = "control.json";
+/// A request while it is applied. A newer one can then arrive next to it.
+const TAKEN: &str = "control.taken";
 
 /// Run a command on a live root with the real clock, helper and sleep. Any
 /// other root is refused. Doctor, Once and Run start the pinned helper, and
-/// Once and Run open rooms of the real app. Run goes on until its process
-/// ends.
+/// Once and Run open rooms of the real app. Run goes on until a signal asks
+/// it to end.
+///
+/// `None` means that another process holds the root, and that a pause or a
+/// resume was only left for it as a request.
 #[cfg(all(feature = "live", not(test)))]
-pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
+pub fn run(root: &Path, action: RelayAction) -> Result<Option<Health>> {
     let clock = || {
         std::time::UNIX_EPOCH
             .elapsed()
@@ -30,9 +51,42 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
             .try_into()
             .map_err(|_| Error::Clock)
     };
-    // Nothing asks this loop to stop yet. Whatever ends the process leaves a
-    // state that the next start goes on with.
-    Collector::new(clock, helper::Cycle::start, std::thread::sleep).command(root, action, || false)
+    // Any other command is short, and ends as every program does.
+    let ended = if action == RelayAction::Run {
+        signals()?
+    } else {
+        Arc::default()
+    };
+    let wait = |time| nap(time, &ended);
+    Collector::new(clock, helper::Cycle::start, wait)
+        .command(root, action, &mut || ended.load(Ordering::Relaxed))
+}
+
+/// Set by the first signal that asks the process to end. The second one ends
+/// it at once, as if nothing handled it.
+#[cfg(feature = "live")]
+fn signals() -> Result<Arc<AtomicBool>> {
+    let ended = Arc::<AtomicBool>::default();
+    for &signal in signal_hook::consts::TERM_SIGNALS {
+        // They run in this order, so the first signal finds the flag unset.
+        flag::register_conditional_default(signal, Arc::clone(&ended))
+            .and_then(|_| flag::register(signal, Arc::clone(&ended)))
+            .map_err(|_| Error::Storage)?;
+    }
+    Ok(ended)
+}
+
+/// Sleep, but not on after a signal.
+#[cfg(feature = "live")]
+fn nap(time: Duration, ended: &AtomicBool) {
+    let end = Instant::now() + time;
+    while !ended.load(Ordering::Relaxed) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(LOOK));
+    }
 }
 
 /// Whether an error ends the loop. The root is then damaged, or no longer
@@ -43,7 +97,8 @@ fn ends(error: Error) -> bool {
     // There is no wildcard, so that a new error has to be placed here.
     match error {
         Storage | Conflict | Checkpoint | Marker | LiveRoot | Binding | BindingCorrupt
-        | IdentityUnavailable | Isolation | NonCanonical | MissingDirectory | Incumbent => true,
+        | IdentityUnavailable | Isolation | NonCanonical | MissingDirectory | Incumbent
+        | Request => true,
         Invalid | Driver | Forbidden | OperatorToken | FileConfirmation | PublicationPending
         | StaleRevision | PortBusy | Listen | Helper | Permission | Protected | Screen
         | Selection | Busy | UnreadableMessage | MissingCapture | MessageIdentity | StaleDump
@@ -86,6 +141,17 @@ struct Helper<'a> {
     pin: &'a Pin,
     cycle: Result<helper::Cycle>,
     restarted: bool,
+    stop: Stop<'a>,
+}
+
+/// Whether the process was asked to end.
+type Stop<'a> = &'a mut dyn FnMut() -> bool;
+
+/// A pause or a resume for the process that holds the root.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    paused: bool,
 }
 
 /// What a read is compared with.
@@ -117,8 +183,8 @@ where
         &mut self,
         root: &Path,
         action: RelayAction,
-        stop: impl FnMut() -> bool,
-    ) -> Result<Health> {
+        stop: Stop,
+    ) -> Result<Option<Health>> {
         use RelayAction::*;
         match action {
             // The panel works on a recording.
@@ -127,7 +193,7 @@ where
             Status => {
                 let (_, mut state) = Session::look(root, true)?.load()?;
                 state.presence();
-                return Ok(state.health);
+                return Ok(Some(state.health));
             }
             // The start of a helper asks it for its state and opens no room.
             // The lock keeps it apart from the helper of a loop. Nothing is
@@ -138,24 +204,39 @@ where
                 (self.start)(config.helper()?)?;
                 state.presence();
                 state.health.ready = true;
-                return Ok(state.health);
+                return Ok(Some(state.health));
             }
             Once | Run | Pause | Resume => {}
         }
-        let (session, (config, mut state)) = Session::acquire_after(root, load)?;
-        match action {
-            Run => self.repeat(&config, &session, &mut state, stop),
-            Once => self.cycle(&config, &session, &mut state, true),
+        let held = Session::acquire_after(root, load);
+        if held.as_ref().err() == Some(&Error::Busy) && matches!(action, Pause | Resume) {
+            let request = Request {
+                paused: action == Pause,
+            };
+            let dirs = Session::look(root, true)?;
+            storage::place(&dirs.local, REQUEST, &storage::encode(&request)?)?;
+            return Ok(None);
+        }
+        let (session, (config, mut state)) = held?;
+        let health = match action {
+            Run => self.repeat(&config, &session, &mut state, stop)?,
+            Once => {
+                self.obey(&config, &session, &mut state)?;
+                let result = self.attended(&config, &session, &mut state, true, stop)?;
+                self.obey(&config, &session, &mut state)?;
+                result.map(|_| state.health)?
+            }
             _ => {
-                // Without any time, only a paused relay is known to wait. One
-                // that is resumed is expected to run from now on.
-                if action == Resume && state.latest(&config).is_none() {
-                    state.last_tick_ms = self.now()?;
+                // This command is newer than any request.
+                let dir = &session.locks[0].0;
+                for name in [REQUEST, TAKEN] {
+                    if !storage::absent(dir, name) {
+                        storage::discard(dir, name)?;
+                    }
                 }
                 let setting = |state: &Progress| (state.claims.paused, state.paused_by_gate);
                 let before = setting(&state);
-                state
-                    .set_pause(&config, &session, action == Pause, false)
+                self.set(&config, &session, &mut state, action == Pause)
                     .map_err(|error| match load(&session) {
                         // It is saved before the status file is written.
                         Ok((_, saved)) if setting(&saved) == before => error,
@@ -163,9 +244,10 @@ where
                         Err(_) if before == (action == Pause, false) => error,
                         _ => Error::PauseUnconfirmed,
                     })?;
-                Ok(state.health)
+                state.health
             }
-        }
+        };
+        Ok(Some(health))
     }
 
     /// Hold the root until `stop`, with a heartbeat in every turn.
@@ -174,13 +256,13 @@ where
         config: &Runtime,
         session: &Session,
         state: &mut Progress,
-        mut stop: impl FnMut() -> bool,
+        stop: Stop,
     ) -> Result<Health> {
         while !stop() {
             // Only this loop writes the state. Damage to it, or another one in
             // its place, is evidence, so nothing is read or published then.
             session.check_progress()?;
-            self.turn(config, session, state)?;
+            self.turn(config, session, state, stop)?;
             (self.wait)(TURN);
         }
         Ok(state.health.clone())
@@ -188,8 +270,18 @@ where
 
     /// One cycle, if it is due. An error that is returned ends the loop. That
     /// is also one that the heartbeat could not be written with.
-    fn turn(&mut self, config: &Runtime, session: &Session, state: &mut Progress) -> Result<()> {
-        let mut result = self.attended(config, session, state, false).map(drop);
+    fn turn(
+        &mut self,
+        config: &Runtime,
+        session: &Session,
+        state: &mut Progress,
+        stop: Stop,
+    ) -> Result<()> {
+        // A pause that ended the cycle does not wait for the next turn.
+        let mut result = self
+            .obey(config, session, state)
+            .and_then(|()| self.attended(config, session, state, false, stop))
+            .and_then(|_| self.obey(config, session, state));
         if let Err(reason) = result
             && reason != Error::Clock
             && !ends(reason)
@@ -214,6 +306,39 @@ where
             Err(Error::Clock) => Ok(()),
             result => result,
         }
+    }
+
+    /// Apply every request that waits. Each one is moved aside first, so a
+    /// crash leaves it for the next start, and a newer one is never dropped
+    /// with it.
+    fn obey(&mut self, config: &Runtime, session: &Session, state: &mut Progress) -> Result<()> {
+        let dir = &session.locks[0].0;
+        loop {
+            if storage::absent(dir, TAKEN) {
+                if storage::absent(dir, REQUEST) {
+                    return Ok(());
+                }
+                storage::rename(dir, REQUEST, TAKEN)?;
+            }
+            let paused = request(dir, TAKEN)?.ok_or(Error::Request)?;
+            self.set(config, session, state, paused)?;
+            storage::discard(dir, TAKEN)?;
+        }
+    }
+
+    /// Pause or resume. Without any time, only a paused relay is known to
+    /// wait. One that is resumed is expected to run from now on.
+    fn set(
+        &mut self,
+        config: &Runtime,
+        session: &Session,
+        state: &mut Progress,
+        paused: bool,
+    ) -> Result<()> {
+        if !paused && state.latest(config).is_none() {
+            state.last_tick_ms = self.now()?;
+        }
+        state.set_pause(config, session, paused, false)
     }
 
     /// Save why a cycle ended before it could say so itself.
@@ -251,18 +376,9 @@ where
         Ok(now)
     }
 
-    /// One cycle that nothing else drives. `manual` ignores the schedule and a
-    /// pause.
-    fn cycle(
-        &mut self,
-        config: &Runtime,
-        session: &Session,
-        state: &mut Progress,
-        manual: bool,
-    ) -> Result<Health> {
-        self.attended(config, session, state, manual)?
-    }
-
+    /// One cycle. `manual` ignores the schedule and a pause. A stop, or a pause
+    /// that waits, ends it before the next room is opened.
+    ///
     /// The outer error is one of the relay itself, such as its clock or its
     /// storage. It leaves nothing pinned. The inner one is the reason of a
     /// blocked cycle, which is saved after the rooms that it did read were
@@ -273,6 +389,7 @@ where
         session: &Session,
         state: &mut Progress,
         manual: bool,
+        stop: Stop,
     ) -> Result<Result<Health>> {
         let schedule = &config.schedule;
         let pinned = state.pending.as_ref().map_or(0, |intent| intent.at_ms);
@@ -307,13 +424,14 @@ where
             pin,
             cycle: (self.start)(pin),
             restarted: false,
+            stop,
         };
         let (mut rooms, mut gaps) = (BTreeMap::new(), BTreeMap::new());
         let (mut messages, mut failed) = (Vec::new(), Vec::new());
-        let mut first = None;
+        let (mut first, mut cut) = (None, false);
         for room in config.rooms_from(state.resume.as_deref()) {
             let slug = &room.slug;
-            let outcome = if helper.cycle.is_err() {
+            let outcome = if cut || helper.cycle.is_err() {
                 Outcome::NotOpened
             } else {
                 let known = Known {
@@ -323,7 +441,11 @@ where
                     next: &next,
                 };
                 match self.read(room, &mut helper, &known)? {
-                    Ok(read) => {
+                    None => {
+                        cut = true;
+                        Outcome::NotOpened
+                    }
+                    Some(Ok(read)) => {
                         let (mut base, mut draft) = (pinned.clone(), next.clone());
                         let (kept, gap) = (messages.len(), read.scan.gap);
                         draft.dedupe = read.dedupe;
@@ -347,7 +469,7 @@ where
                             Outcome::Read(read.at)
                         }
                     }
-                    Err(reason) => {
+                    Some(Err(reason)) => {
                         first.get_or_insert(reason);
                         failed.push(slug.clone());
                         Outcome::Failed
@@ -362,6 +484,9 @@ where
         // The claim and the failures count for the entry that had passed when
         // the cycle began.
         let observed = |slug: &str| rooms.get(slug) != Some(&Outcome::NotOpened);
+        if cut && gaps.is_empty() {
+            return state.idle(config, session, at).map(Ok);
+        }
         if gaps.is_empty() {
             let reason = blocked.or(first).ok_or(Error::Checkpoint)?;
             let mut ended = state.clone();
@@ -374,7 +499,7 @@ where
         }
         if let Some(reason) = blocked {
             next.block(at, manual, reason)?;
-        } else {
+        } else if !cut {
             next.claims.claim(schedule, start, manual)?;
             next.health.ready = true;
             next.blocked = None;
@@ -390,6 +515,7 @@ where
             messages,
             files: BTreeMap::new(),
             rooms,
+            cut,
             next: Box::new(next),
         };
         intent.validate(config, &pinned)?;
@@ -407,36 +533,50 @@ where
         session: &Session,
         state: &mut Progress,
     ) -> Result<Result<Health>> {
+        let cut = state.pending.as_ref().is_some_and(|intent| intent.cut);
         let health = state.publish(config, session, &mut || Ok(()))?;
         self.retry = Claims::default();
-        Ok(state.blocked.map_or(Ok(health), Err))
+        // What blocked an earlier cycle is no result of one that was cut.
+        Ok(state.blocked.filter(|_| !cut).map_or(Ok(health), Err))
     }
 
     /// The outer error ends the cycle. The inner one is the failure of this
-    /// room, and `helper` tells whether another can be opened.
-    fn read(&mut self, room: &Room, helper: &mut Helper, known: &Known) -> Result<Result<Read>> {
+    /// room, and `helper` tells whether another can be opened. `None` means
+    /// that the cycle was asked to end before this room gave any result.
+    fn read(
+        &mut self,
+        room: &Room,
+        helper: &mut Helper,
+        known: &Known,
+    ) -> Result<Option<Result<Read>>> {
         let mut reread = false;
         loop {
             let cycle = match &mut helper.cycle {
                 Ok(cycle) => cycle,
-                Err(reason) => return Ok(Err(*reason)),
+                Err(reason) => return Ok(Some(Err(*reason))),
             };
+            if (helper.stop)() || halts(known.session) {
+                return Ok(None);
+            }
             let result = self.attempt(room, cycle, known)?;
             match (cycle.blocked(), result) {
                 // Someone used the machine. Check everything again, once.
                 (Some(_), _) if cycle.lost() && !helper.restarted => {
+                    if (helper.stop)() || halts(known.session) {
+                        return Ok(None);
+                    }
                     helper.restarted = true;
                     helper.cycle = (self.start)(helper.pin).map(|new| new.follow(cycle));
                 }
                 (Some(reason), _) => {
                     helper.cycle = Err(reason);
-                    return Ok(Err(reason));
+                    return Ok(Some(Err(reason)));
                 }
                 (None, Err((_, true))) if !reread => {
                     reread = true;
                     (self.wait)(REDRAW);
                 }
-                (None, result) => return Ok(result.map_err(|(reason, _)| reason)),
+                (None, result) => return Ok(Some(result.map_err(|(reason, _)| reason))),
             }
         }
     }
@@ -507,6 +647,24 @@ where
             Err(reason) => Ok(Err((reason, foreign.is_none()))),
         }
     }
+}
+
+/// Whether a request waits that ends a cycle. One that cannot be read does so
+/// too, and is then refused by `obey`.
+fn halts(session: &Session) -> bool {
+    !matches!(
+        request(&session.locks[0].0, REQUEST),
+        Ok(None | Some(false))
+    )
+}
+
+/// The setting that a request asks for.
+fn request(dir: &File, name: &str) -> Result<Option<bool>> {
+    let Some(bytes) = storage::fetch(dir, OsStr::new(name))? else {
+        return Ok(None);
+    };
+    let request: Request = serde_json::from_slice(&bytes).map_err(|_| Error::Request)?;
+    Ok(Some(request.paused))
 }
 
 /// Save when a new root was first started.

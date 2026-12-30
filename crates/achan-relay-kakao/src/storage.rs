@@ -385,6 +385,14 @@ pub(crate) fn relocate(from: &File, to: &File, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Move a file to another name in its directory, over what has that name.
+#[cfg(any(test, feature = "live"))]
+pub(crate) fn rename(dir: &File, name: &str, to: &str) -> Result<()> {
+    fs::renameat(dir, name, dir, to).map_err(isolation)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
 pub(crate) fn discard(dir: &File, name: &str) -> Result<()> {
     fs::unlinkat(dir, name, AtFlags::empty()).map_err(isolation)?;
     dir.sync_all()?;

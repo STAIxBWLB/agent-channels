@@ -490,8 +490,9 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
             #[cfg(feature = "live")]
             flags.extend([
                 "  In a live directory, once and run open rooms of the real app, and doctor asks",
-                "  its helper. Get approval first. run repeats until its process ends, and only",
-                "  status works meanwhile. There is no panel, and nothing is sent.",
+                "  its helper. Get approval first. run repeats until TERM, INT or QUIT, and closes",
+                "  the open room first. Meanwhile status works, and pause and resume leave a",
+                "  request that run applies. There is no panel, and nothing is sent.",
             ]);
         }
         if topic == "item" {
