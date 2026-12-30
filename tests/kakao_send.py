@@ -11,19 +11,20 @@ SCRIPT = Path(__file__).resolve().parents[1] / "skills/achan-send/scripts/kakao_
 
 class RelayRoot(unittest.TestCase):
     def test_hash_is_a_comment_only_outside_quotes(self):
+        # Relative roots keep the temporary path, which may itself contain " #", out of the YAML.
         for value, folder in [
-            ('"{base}/Project #1/relay"', "Project #1/relay"),
-            ("'{base}/Project #1/relay'", "Project #1/relay"),
-            ('"{base}/Project #1/relay" # the "old" one', "Project #1/relay"),
-            ('"{base}/relay" # note', "relay"),
-            ("{base}/relay # note", "relay"),
-            ("{base}/relay#1", "relay#1"),
-            ("{base}/relay", "relay"),
+            ('"Project #1/relay"', "Project #1/relay"),
+            ("'Project #1/relay'", "Project #1/relay"),
+            ('"Project #1/relay" # the "old" one', "Project #1/relay"),
+            ('"relay" # note', "relay"),
+            ("relay # note", "relay"),
+            ("relay#1", "relay#1"),
+            ("relay", "relay"),
         ]:
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp).resolve()
                 (base / "workspace.config.yaml").write_text(
-                    f"io:\n  providers:\n    kakao:\n      relay_root: {value.format(base=base)}\n", encoding="utf-8")
+                    f"io:\n  providers:\n    kakao:\n      relay_root: {value}\n", encoding="utf-8")
                 result = subprocess.run([sys.executable, "-IB", SCRIPT, "--work", base, "--chat", "room", "--text", "hi"],
                                         cwd=base, capture_output=True, text=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stderr)

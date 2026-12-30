@@ -35,7 +35,7 @@ def _section_chain_value(text: str, chain: list[str], key: str) -> str | None:
     """Indentation-aware scan for a nested YAML value (e.g. io.providers.kakao.relay_root).
 
     Tracks the section path by indent depth; ignores comments and quoted
-    values are unwrapped. No regex backtracking, no cross-section leaks.
+    values are unwrapped. No cross-section leaks.
     """
 
     def indent_of(line: str) -> int:
