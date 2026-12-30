@@ -120,7 +120,7 @@ fn live_advice(error: Error) -> &'static str {
             "Unsafe local path. Use private directories and regular files without links. In bus/messages, the folder of a room has only day folders, which are named YYYY-MM-DD. Move any other visible entry out of it."
         }
         Error::Registry => {
-            "Invalid room selection, or a managed room that is not cleared for reading. Opening a room can mark its messages as read. Set read_allowed to true in local/runtime.json for each managed room whose owner agrees, and managed to false for any other. Then start the command again. Names, IDs and slugs must be unique."
+            "Invalid room selection, or a managed room that is not cleared for reading. Opening a room can mark its messages as read. Once the owner of each managed room agrees, set read_allowed to true for it in local/runtime.json and start the command again. The rest of the room list is fixed after the first start, so leaving a room out then needs a new root. Names, IDs and slugs must be unique."
         }
         _ => error.advice(),
     }

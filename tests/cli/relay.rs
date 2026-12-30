@@ -142,6 +142,20 @@ mod macos {
         assert_eq!(action(&root, "status", 0)["failed_rooms"], 1);
     }
 
+    /// Whatever this build does with the answer.
+    #[test]
+    fn a_consent_that_is_no_plain_yes_or_no_is_refused() {
+        let (_tmp, root) = isolated();
+        let file = root.join("local/runtime.json");
+        let mut data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for (answer, code) in [(Value::from("yes"), 1), (Value::from(false), 0)] {
+            data["rooms"][0]["read_allowed"] = answer;
+            fs::write(&file, data.to_string()).unwrap();
+            let reply = action(&root, "status", code);
+            assert!(code == 0 || reply["error"] == "recording", "{reply}");
+        }
+    }
+
     #[test]
     fn panel_requires_local_fixture_credentials_before_binding() {
         let (_tmp, root) = isolated();
@@ -184,6 +198,9 @@ mod macos {
         data["schema"] = Value::from("achan-relay-runtime/v2");
         data.as_object_mut().unwrap().remove("ticks").unwrap();
         data["live"] = Value::Object(Default::default());
+        for room in data["rooms"].as_array_mut().unwrap() {
+            room["read_allowed"] = Value::from(true);
+        }
         fs::write(file, data.to_string()).unwrap();
         fs::write(root.join(".achan-relay"), b"achan-relay-live/v1\n").unwrap();
         (tmp, root)
@@ -287,17 +304,31 @@ mod macos {
         let (_tmp, root) = live();
         let file = root.join("local/runtime.json");
         let mut data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        data["live"] = serde_json::json!({"helper":{"path":"/nonexistent/helper",
-            "sha256":"0".repeat(64), "version":"1.0.0", "requirement":"anchor apple"}});
+        let mut second = data["rooms"][0].clone();
+        for (key, value) in [
+            ("name", "Fixture B"),
+            ("chat_id", "other"),
+            ("slug", "beta"),
+        ] {
+            second[key] = Value::from(value);
+        }
+        data["rooms"].as_array_mut().unwrap().push(second);
+        let settings = data.to_string();
+        data["rooms"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("read_allowed");
         fs::write(&file, data.to_string()).unwrap();
+        // The settings name no helper either, which hides nothing.
         let refused = action(&root, "once", 1);
         assert_eq!(refused["error"], "registry");
-        assert!(refused["advice"].as_str().unwrap().contains("read_allowed"));
-        // With every answer in place, the next check is the helper itself.
-        for room in data["rooms"].as_array_mut().unwrap() {
-            room["read_allowed"] = Value::from(true);
-        }
+        let advice = refused["advice"].as_str().unwrap();
+        assert!(advice.contains("read_allowed") && advice.contains("new root"));
+        // The answer can change in a root that was started, the list cannot.
+        data["rooms"][1]["managed"] = Value::from(false);
         fs::write(&file, data.to_string()).unwrap();
+        assert_eq!(action(&root, "once", 1)["error"], "conflict");
+        fs::write(&file, settings).unwrap();
         assert_eq!(action(&root, "once", 1)["error"], "helper");
     }
 

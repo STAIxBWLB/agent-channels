@@ -880,7 +880,22 @@ fn live_room_is_opened_only_after_its_owner_agreed() {
             daily(s);
             change(s);
         });
-        for manual in [true, false] {
+        // Settings without a helper do not hide what else is missing.
+        let bare = |s: &mut Value| {
+            daily(s);
+            change(s);
+            s["live"] = json!({});
+        };
+        let pinned = |s: &mut Value| {
+            daily(s);
+            change(s);
+        };
+        for (manual, helper) in [(true, false), (false, false), (true, true), (false, true)] {
+            if helper {
+                world.settings(pinned);
+            } else {
+                world.settings(bare);
+            }
             let refused = world.watched(manual, || {});
             assert_eq!(refused.err(), Some(Error::Registry), "{name}");
         }
@@ -1323,6 +1338,43 @@ fn live_loop_waits_longer_after_each_failure_and_recovers() {
             if pinned { 0 } else { 5 }
         );
     }
+}
+
+#[test]
+fn live_loop_waits_for_a_consent_and_reads_it_at_its_next_start() {
+    let world = World::new();
+    world.daily();
+    let daily = json!({"mode":"daily", "at":"11:00"});
+    world.settings(|s| {
+        s["schedule"] = daily.clone();
+        s["rooms"][1]["read_allowed"] = json!(false);
+    });
+    let refused = (json!("running"), json!(false), json!("registry"));
+    let tries = std::cell::RefCell::new(Vec::new());
+    let ended = world.turns(20, |turn| {
+        assert_eq!(shown(&world), refused, "{turn}");
+        let state = saved(&world);
+        assert_eq!(state["claims"]["daily_ms"], Value::Null, "{turn}");
+        tries.borrow_mut().push(state["claims"]["blocks"].clone());
+        if turn == 2 {
+            world.settings(|s| s["schedule"] = daily.clone());
+        }
+    });
+    assert!(ended.unwrap().schedule_due);
+    // It is tried again after 1, 2 and 4 minutes, with two turns in each.
+    let count = |n: u64| tries.borrow().iter().filter(|b| **b == json!(n)).count();
+    assert_eq!([1, 2, 3, 4].map(count), [2, 4, 8, 6]);
+    assert!(world.fake.calls().is_empty());
+
+    // A new start reads the answer. It keeps to the delay, unlike `once`.
+    let ended = world.turns(14, |turn| {
+        redraw(&world);
+        let running = (json!("running"), json!(true), Value::Null);
+        let expected = if turn < 10 { &refused } else { &running };
+        assert_eq!(shown(&world), *expected, "{turn}");
+    });
+    assert_eq!(ended.unwrap().messages, 3);
+    assert_ne!(world.state()["claims"]["daily_ms"], Value::Null);
 }
 
 #[test]

@@ -504,8 +504,8 @@ where
             *state = recovered;
             return Ok(result);
         }
-        let pin = config.helper()?;
         config.allowed()?;
+        let pin = config.helper()?;
 
         let mut pinned = state.clone();
         let mut next = pinned.draft(session)?;

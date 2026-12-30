@@ -528,8 +528,14 @@ first. Record a yes as `"read_allowed": true` in the entry of that room under `r
 stands in for it. While a managed room lacks it, `once` and `run` read nothing and name
 `registry` before the helper starts, so the run stays due. `doctor` checks the helper first and
 then says the same. A batch that was already read is still published. The answer is written
-neither to the bus nor to the saved state, so it can change without a new root, and it takes
-effect at the next start. No export or takeover sets it.
+neither to the bus, the saved state nor an exported checkpoint, so it can change without a new
+root, and it takes effect at the next start. No export or takeover sets it. After a refusal
+`run` still waits for its next try, at most 15 minutes, while `once` reads at once.
+
+Settle the room list before the first start. The first `once`, `run`, `pause` or `resume` saves
+it, also when it is refused for a missing yes, and a later change of `managed` answers
+`conflict`. If an owner says no after that, the relay reads no room at all. Set up a new root
+without that room to go on.
 
 The first `once`, `run`, `pause` or `resume` also binds a new root to its place. A relay
 that is paused before its first start has no heartbeat yet. Its first `resume` gives it one.

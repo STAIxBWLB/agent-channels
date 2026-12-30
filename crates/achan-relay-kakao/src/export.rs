@@ -899,6 +899,8 @@ fn carry(
             "room_difference",
         );
         let mut raw = raw.as_object().ok_or(Error::Recording)?.clone();
+        // An answer of the owner that can change. No copy of it may stay behind.
+        raw.remove("read_allowed");
         let extras = [chat.map(|c| &c.extra), entry.map(|e| &e.extra)];
         for (key, value) in extras.into_iter().flatten().flatten() {
             match raw.get(key) {

@@ -148,6 +148,8 @@ fn export_writes_the_same_checkpoint_for_a_live_root() {
     fs::remove_file(s.r.path(CHECKPOINT)).unwrap();
     assert!(s.export("recorded.json").unwrap().written);
     s.r.live();
+    // The owner's answer is for the live relay alone.
+    s.r.edit(SETTINGS, "/rooms/0/read_allowed", json!(true));
     assert!(s.export(CHECKPOINT).unwrap().written);
     let read = |name: &str| fs::read(s.r.path(name)).unwrap();
     assert!(read("recorded.json") == read(CHECKPOINT));
