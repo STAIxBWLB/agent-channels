@@ -900,10 +900,13 @@ fn carry(
         );
         let mut raw = raw.as_object().ok_or(Error::Recording)?.clone();
         // An answer of the owner that can change. No copy of it may stay behind.
-        raw.remove("read_allowed");
+        // A field of the incumbent with that name has no place in it either.
+        const ANSWER: &str = "read_allowed";
+        raw.remove(ANSWER);
         let extras = [chat.map(|c| &c.extra), entry.map(|e| &e.extra)];
         for (key, value) in extras.into_iter().flatten().flatten() {
             match raw.get(key) {
+                _ if key == ANSWER => blockers.when(true, "room_difference"),
                 Some(own) => blockers.when(own != value, "room_difference"),
                 None => {
                     raw.insert(key.clone(), value.clone());

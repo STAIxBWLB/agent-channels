@@ -842,7 +842,7 @@ fn export_keeps_the_newest_messages_and_only_open_failures() {
 
 #[test]
 fn export_refuses_unfinished_work_and_every_difference() {
-    let edits: [(&str, &str, Value, &str); 17] = [
+    let edits: [(&str, &str, Value, &str); 18] = [
         (
             HISTORY_FILE,
             "/resume",
@@ -918,6 +918,12 @@ fn export_refuses_unfinished_work_and_every_difference() {
         ),
         (ROOMS, "/rooms/0/slug", json!("beta"), "room_difference"),
         (ROOMS, "/rooms/0/chat_id", json!("other"), "room_difference"),
+        (
+            ROOMS,
+            "/rooms/0/read_allowed",
+            json!(true),
+            "room_difference",
+        ),
         (ROOMS, "/rooms/0/ambiguous", json!(true), "room_ambiguous"),
         (ROOMS, "/rooms/0/name", json!("Fixture a"), "room_missing"),
         (
@@ -1050,6 +1056,7 @@ fn export_refuses_unfinished_work_and_every_difference() {
         ("enabled: true", "enabled: false", "room_difference"),
         ("high", "low", "room_difference"),
         ("note: kept", "send_allowed: true", "room_difference"),
+        ("note: kept", "read_allowed: true", "room_difference"),
         ("ui:", "files:\n  enabled: true\nui:", "file_saving_on"),
         ("11:45", "11:44", "schedule_difference"),
         ("schedule:\n  time: \"11:45\"\n", "", "schedule_difference"),
