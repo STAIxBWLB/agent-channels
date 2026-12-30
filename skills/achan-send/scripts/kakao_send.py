@@ -58,8 +58,13 @@ def _section_chain_value(text: str, chain: list[str], key: str) -> str | None:
             # Section header — push and continue.
             path.append((depth, name))
             continue
-        # Leaf value. Strip inline comments outside quotes.
-        value = value.split(" #", 1)[0].strip().strip("\"'").strip()
+        # Leaf value. A " #" inside quotes is part of the value, not a comment.
+        # ponytail: no YAML escapes inside quotes; use a YAML parser if a path needs one.
+        quoted = re.match(r"""(["'])(.*?)\1(?:\s+#.*)?$""", value)
+        if quoted:
+            value = quoted.group(2).strip()
+        else:
+            value = value.split(" #", 1)[0].strip().strip("\"'").strip()
         if current == chain and name == key and value:
             return value
         # A leaf at this level still counts as a node on the stack path only

@@ -20,6 +20,7 @@ jobs:
         run: |
           python3 -IB tests/provider_send.py
           python3 -IB tests/provider_tools.py
+          python3 -IB tests/kakao_send.py
           python3 -IB tests/telegram_session.py
           python3 -m venv "$RUNNER_TEMP/telethon"
           "$RUNNER_TEMP/telethon/bin/pip" install --require-hashes -r tests/telethon.txt
