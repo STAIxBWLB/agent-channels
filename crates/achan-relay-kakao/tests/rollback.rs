@@ -633,10 +633,7 @@ fn rollback_holds_state_without_an_exact_old_form() {
     let mut state: Progress = serde_json::from_value(doc[2].clone()).unwrap();
     config.rooms[0].priority = "low".into();
     state.config = config_key(&r.path("relay"));
-    set(
-        &progress,
-        &json!(["achan-relay-progress/v2", digest(&state).unwrap(), state]),
-    );
+    fs::write(&progress, state.sealed().unwrap()).unwrap();
     hold(&mut r, "room_changes");
 }
 
@@ -898,6 +895,30 @@ fn rollback_before_the_import_creates_no_binding() {
     let found = rollback(&r.root, &mut r.manager).unwrap();
     assert_eq!(found.phase, Phase::RolledBack);
     assert!(!r.path("relay/local/binding.json").exists());
+}
+
+#[test]
+fn rollback_keeps_the_room_that_the_next_live_cycle_begins_with() {
+    let mut r = Rehearsal::new();
+    r.live();
+    takeover(&r.root, &mut r.manager).unwrap();
+    // The first batch was full. The one after the next takeover was not.
+    for (resume, cycles) in [(Some("beta"), 9), (None, 20)] {
+        r.reseal(|state| {
+            state.health.cycles += 1;
+            state.resume = resume.map(String::from);
+        });
+        rollback(&r.root, &mut r.manager).unwrap();
+        // The old relay works, so the next takeover imports its checkpoint.
+        r.edit(CHECKPOINT, "/counts/cycles", json!(cycles));
+        for step in ["import_planned", "import_written"] {
+            let stopped = takeover_checked(&r.root, &mut r.manager, &mut stop_at(step));
+            assert_eq!(stopped.err(), Some(Error::Storage), "{step}");
+        }
+        takeover(&r.root, &mut r.manager).unwrap();
+        let state = loaded(&r.path("relay")).1;
+        assert_eq!(state.resume.as_deref(), resume);
+    }
 }
 
 #[test]
@@ -1544,8 +1565,7 @@ impl Rehearsal {
         let path = self.path(PROGRESS);
         let mut state: Progress = serde_json::from_value(get(&path)[2].clone()).unwrap();
         change(&mut state);
-        let digest = digest(&state).unwrap();
-        set(&path, &json!(["achan-relay-progress/v2", digest, state]));
+        fs::write(&path, state.sealed().unwrap()).unwrap();
     }
 
     /// An ordinary Resume and Run, outside the rehearsal.
@@ -4616,8 +4636,7 @@ fn exchange(local: &Path, away: &Path, decoy: &Path) {
     if path.exists() {
         let mut state: Progress = serde_json::from_value(get(&path)[2].clone()).unwrap();
         state.health.cycles += 50;
-        let digest = digest(&state).unwrap();
-        set(&path, &json!(["achan-relay-progress/v2", digest, state]));
+        fs::write(&path, state.sealed().unwrap()).unwrap();
     }
     fs::rename(local, away).unwrap();
     symlink(decoy, local).unwrap();

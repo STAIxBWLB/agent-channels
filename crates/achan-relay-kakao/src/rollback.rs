@@ -1064,6 +1064,10 @@ struct Journal {
     /// The two services of the open round. Another pair cannot go on with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     services: Option<String>,
+    /// The room achan had to begin with when the old relay took over. The old
+    /// checkpoint has no place for it, so the next takeover gives it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume: Option<String>,
 }
 
 const REASONS: [&str; 23] = [
@@ -1213,6 +1217,7 @@ impl Gate {
             paused: true,
             resumed: false,
             services: None,
+            resume: None,
         });
         if journal.schema != "achan-takeover/v3" {
             return Err(Error::Checkpoint);
@@ -1667,11 +1672,12 @@ impl Gate {
             .as_ref()
             .and_then(|r| r.revision)
             .filter(|r| *r > 0);
+        state.resume.clone_from(&self.journal.resume);
         let claims = saved.file_claims.as_ref().map(files::normal).transpose()?;
         let evidence = Evidence::new(&state, claims.as_ref(), &config)?;
         let before = seen.hashes()?;
         let ledger = saved.file_claims.as_ref().map(files::sealed).transpose()?;
-        let progress = encode(&("achan-relay-progress/v2", digest(&state)?, &state))?;
+        let progress = state.sealed()?;
         let after = [
             Some(sha(&progress)),
             ledger.map_or(before[1].clone(), |bytes| Some(sha(&bytes))),
@@ -1728,6 +1734,7 @@ impl Gate {
             .saved
             .advanced(&relay.state, self.journal.paused, relay.claims.clone());
         let bytes = encode(&next)?;
+        self.journal.resume.clone_from(&relay.state.resume);
         self.journal.planned = Some(Plan {
             old: [old.sha.clone(), sha(&bytes)],
             relay: relay.evidence.clone(),

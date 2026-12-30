@@ -1,4 +1,14 @@
-//! Replay a finite, synthetic Kakao session. No device or transport access.
+//! The Kakao relay: its replay, its live cycle and the takeover between relays.
+//!
+//! [`run`] and [`collect`] replay a finite, synthetic recording into a fixture
+//! root. They start no helper and open no room.
+//!
+//! With the feature `live`, `live` starts the pinned screen helper that the
+//! settings of a live root name. It can open and read the rooms managed there.
+//! No released build has that feature.
+//!
+//! [`takeover`], [`collect`] and [`rollback`] stop and start both relay
+//! services through the given [`ServiceManager`].
 #![cfg(all(unix, any(test, feature = "fixture", feature = "live")))]
 
 mod bus;

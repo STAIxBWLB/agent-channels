@@ -627,7 +627,8 @@ struct Progress {
     blocked: Option<Error>,
     /// The room that did not fit into the last batch. The next cycle begins
     /// with it. This is only an order: the run stays due, so a relay that does
-    /// not know it, as after a rollback, still reads every room.
+    /// not know it still reads every room. A rollback notes it for the next
+    /// takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resume: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -661,7 +662,7 @@ impl Progress {
                 ..Self::default()
             });
         };
-        let (version, checksum, state): (String, String, Self) =
+        let (_, _, state): (String, String, Self) =
             serde_json::from_slice(&bytes).map_err(|_| Error::Checkpoint)?;
         if state.file_ledger && file("file-claims.json")?.is_none() {
             return Err(Error::Checkpoint);
@@ -678,8 +679,10 @@ impl Progress {
             room.managed = true;
             room.priority.clone_from(priority);
         }
-        if version != "achan-relay-progress/v2"
-            || digest(&state)? != checksum
+        // The state is read back in the one form it is saved in, with its
+        // version and checksum. A key that is there twice would hide one of
+        // its values from every check below.
+        if state.sealed()? != bytes
             || state.health.send_enabled
             || (state.claims.is_started() && !config.is_live())
             || !state.counted(config)
@@ -758,8 +761,14 @@ impl Progress {
     }
 
     fn save(&self, session: &Session, guard: &mut impl FnMut() -> Result<()>) -> Result<()> {
-        let bytes = encode(&("achan-relay-progress/v2", digest(self)?, self))?;
-        session.put(&session.local().join("progress.json"), &bytes, false, guard)
+        let file = session.local().join("progress.json");
+        session.put(&file, &self.sealed()?, false, guard)
+    }
+
+    /// The bytes of the saved state. The checksum finds damage. It does not
+    /// vouch for a state that someone edited.
+    fn sealed(&self) -> Result<Vec<u8>> {
+        encode(&("achan-relay-progress/v2", digest(self)?, self))
     }
 
     /// Count one failure per room and cycle, or per daily run. A room that was
