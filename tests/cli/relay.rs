@@ -283,6 +283,26 @@ mod macos {
 
     #[cfg(feature = "live")]
     #[test]
+    fn a_live_root_asks_for_the_consent_of_each_room() {
+        let (_tmp, root) = live();
+        let file = root.join("local/runtime.json");
+        let mut data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        data["live"] = serde_json::json!({"helper":{"path":"/nonexistent/helper",
+            "sha256":"0".repeat(64), "version":"1.0.0", "requirement":"anchor apple"}});
+        fs::write(&file, data.to_string()).unwrap();
+        let refused = action(&root, "once", 1);
+        assert_eq!(refused["error"], "registry");
+        assert!(refused["advice"].as_str().unwrap().contains("read_allowed"));
+        // With every answer in place, the next check is the helper itself.
+        for room in data["rooms"].as_array_mut().unwrap() {
+            room["read_allowed"] = Value::from(true);
+        }
+        fs::write(&file, data.to_string()).unwrap();
+        assert_eq!(action(&root, "once", 1)["error"], "helper");
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
     fn a_live_root_names_what_to_do_after_its_settings_changed() {
         let (_tmp, root) = live();
         action(&root, "pause", 0);

@@ -114,7 +114,7 @@ impl World {
     fn settings(&self, change: impl Fn(&mut Value)) {
         let room = |(name, slug): &(&str, &str)| {
             json!({"name":name, "chat_id":format!("fixture-{slug}"), "slug":slug,
-                "managed":true, "send_allowed":false, "priority":"high"})
+                "managed":true, "send_allowed":false, "priority":"high", "read_allowed":true})
         };
         let mut settings = json!({
             "schema":"achan-relay-runtime/v2",
@@ -858,6 +858,102 @@ fn live_refusal_before_the_first_room_claims_no_slot() {
         world.dumps(START + MINUTE, &[("SYNTHETIC_BODY", "11:40")]);
         assert_eq!(world.cycle().unwrap().messages, 3, "{part} {value}");
         assert_eq!(world.state()["claims"]["daily_ms"], json!(ENTRY));
+    }
+}
+
+#[test]
+fn live_room_is_opened_only_after_its_owner_agreed() {
+    let answers: [(&str, Change); 2] = [
+        ("missing", |s| {
+            s["rooms"][1]
+                .as_object_mut()
+                .unwrap()
+                .remove("read_allowed");
+        }),
+        ("no", |s| s["rooms"][1]["read_allowed"] = json!(false)),
+    ];
+    let daily = |s: &mut Value| s["schedule"] = json!({"mode":"daily", "at":"11:00"});
+    for (name, change) in answers {
+        let world = World::new();
+        world.daily();
+        world.settings(|s| {
+            daily(s);
+            change(s);
+        });
+        for manual in [true, false] {
+            let refused = world.watched(manual, || {});
+            assert_eq!(refused.err(), Some(Error::Registry), "{name}");
+        }
+        // Not even the state of the app is asked for.
+        assert!(world.fake.calls().is_empty(), "{name}");
+        assert!(world.messages().is_empty(), "{name}");
+        assert_eq!(world.state()["claims"]["daily_ms"], Value::Null, "{name}");
+        // Doctor checks the helper first.
+        let doctor = world.command(RelayAction::Doctor);
+        assert_eq!(doctor.err(), Some(Error::Registry), "{name}");
+        assert!(world.checks() == 1 && world.opened().is_empty(), "{name}");
+        // The answer is no part of what ties the state to its settings.
+        world.settings(daily);
+        assert!(world.command(RelayAction::Doctor).is_ok(), "{name}");
+        // A refused run is tried again after a while, like any other.
+        world.now.set(START + MINUTE);
+        world.dumps(START + MINUTE, &[("SYNTHETIC_BODY", "11:40")]);
+        let health = world.cycle().unwrap();
+        assert_eq!((health.messages, health.schedule_due), (3, false), "{name}");
+    }
+
+    // Leave to send is no leave to read.
+    let world = World::new();
+    world.settings(|s| {
+        s["rooms"][1]["send_allowed"] = json!(true);
+        s["rooms"][1]["read_allowed"] = json!(false);
+    });
+    assert_eq!(world.cycle().err(), Some(Error::Registry));
+    assert!(world.fake.calls().is_empty());
+}
+
+#[test]
+fn live_consent_counts_for_each_room_that_is_opened() {
+    let world = World::new();
+    // A room that is not managed needs none.
+    let two = |s: &mut Value| {
+        s["rooms"][2]["managed"] = json!(false);
+        s["rooms"][2]["read_allowed"] = json!(false);
+    };
+    world.settings(two);
+    assert_eq!(world.cycle().unwrap().messages, 2);
+    // An override that manages it does not agree for its owner.
+    let (session, (_, mut state)) =
+        Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+    state.overrides = [("gamma".to_owned(), "low".to_owned())].into();
+    let progress = world.root.join("local/progress.json");
+    fs::write(&progress, state.sealed().unwrap()).unwrap();
+    drop(session);
+    world.now.set(START + MINUTE);
+    world.forget_calls();
+    assert_eq!(world.cycle().err(), Some(Error::Registry));
+    assert!(world.fake.calls().is_empty());
+
+    // What was read before the owner withdrew is still published.
+    let world = World::new();
+    world.pinned();
+    world.forget_calls();
+    world.settings(|s| s["rooms"][0]["read_allowed"] = json!(false));
+    assert_eq!(world.cycle().unwrap().messages, 3);
+    world.now.set(START + MINUTE);
+    assert_eq!(world.cycle().err(), Some(Error::Registry));
+    assert!(world.fake.calls().is_empty());
+
+    // Neither the bus nor the saved state shows the answer.
+    let shown = |(_, bytes): (_, Vec<u8>)| String::from_utf8_lossy(&bytes).contains("read_allowed");
+    assert!(!tree(&world.root.join("bus")).into_iter().any(shown));
+    let state = fs::read_to_string(world.root.join("local/progress.json")).unwrap();
+    assert!(!state.contains("read_allowed"));
+
+    // Only a plain yes or no is an answer.
+    for answer in [json!("yes"), json!(1), Value::Null] {
+        world.settings(|s| s["rooms"][0]["read_allowed"] = answer.clone());
+        assert_eq!(world.cycle().err(), Some(Error::Recording), "{answer}");
     }
 }
 

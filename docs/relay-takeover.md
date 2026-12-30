@@ -522,6 +522,15 @@ tests use only the fake helper.
 | `pause`, `resume` | Change the saved setting, then the status file. While another command holds the root they leave a request instead |
 | `panel` | Refused with `marker` |
 
+Opening a room can mark its messages as read, so the owner of each managed room has to agree
+first. Record a yes as `"read_allowed": true` in the entry of that room under `rooms` in
+`relay/local/runtime.json`. A missing entry is a no, and neither `managed` nor `send_allowed`
+stands in for it. While a managed room lacks it, `once` and `run` read nothing and name
+`registry` before the helper starts, so the run stays due. `doctor` checks the helper first and
+then says the same. A batch that was already read is still published. The answer is written
+neither to the bus nor to the saved state, so it can change without a new root, and it takes
+effect at the next start. No export or takeover sets it.
+
 The first `once`, `run`, `pause` or `resume` also binds a new root to its place. A relay
 that is paused before its first start has no heartbeat yet. Its first `resume` gives it one.
 When `pause` or `resume` answers `pause_unconfirmed`, the command did not finish, but the
@@ -600,8 +609,8 @@ start then goes on from the saved state and reads again what was not saved. Only
 a room can stay open. The next `open` of that room has to take it over, which the helper must
 ensure. The window of a room that is never opened again stays open until someone closes it.
 
-The live reader still needs a signed, versioned helper and explicit per-room
-consent to opening a room. No stage of the takeover is advanced by the converter, the
+The live reader still needs a signed, versioned helper, and the owner's consent for each
+room that it opens. No stage of the takeover is advanced by the converter, the
 helper calls, the cycle or the loop.
 
 ## Exporting the old relay's checkpoint
