@@ -909,8 +909,59 @@ fn live_commands_refuse_a_recording_and_a_root_without_a_helper() {
     assert!(crate::is_live(&world.root));
     fs::write(&marker, "achan-relay-fixture/v1\n").unwrap();
     assert!(!crate::is_live(&world.root));
+    // Also when it changed after it was asked for.
+    let before = tree(&world.root);
+    for action in [Doctor, Status, Once, Run, Pause, Resume] {
+        assert_eq!(world.command(action).err(), Some(Error::Marker));
+    }
+    assert!(tree(&world.root) == before);
     fs::remove_file(marker).unwrap();
     assert!(!crate::is_live(&world.root));
+    assert!(world.fake.calls().is_empty());
+}
+
+#[test]
+fn live_root_is_refused_by_the_commands_of_a_recording() {
+    use RelayAction::*;
+    let world = World::new();
+    let before = tree(&world.root);
+    for action in [Doctor, Status, Once, Run, Pause, Resume, Panel(0)] {
+        let refused = crate::run(&world.root, action).err();
+        assert_eq!(refused, Some(Error::LiveRoot));
+    }
+    assert!(tree(&world.root) == before);
+}
+
+#[test]
+fn live_look_writes_nothing_and_refuses_a_root_that_is_not_its_own() {
+    use RelayAction::*;
+    // A new root stays unbound, with a helper and without one.
+    for helper in [true, false] {
+        let world = World::new();
+        if !helper {
+            world.settings(|s| s["live"] = json!({}));
+        }
+        let before = tree(&world.root);
+        assert!(!world.command(Status).unwrap().ready);
+        let checked = world.command(Doctor).map(|health| health.ready);
+        assert_eq!(checked, if helper { Ok(true) } else { Err(Error::Helper) });
+        assert!(tree(&world.root) == before);
+    }
+    let world = World::new();
+    world.cycle().unwrap();
+    world.forget_calls();
+    let refused = |reason| {
+        for action in [Status, Doctor] {
+            assert_eq!(world.command(action).err(), Some(reason));
+        }
+    };
+    let running = world.root.join("local/incumbent.running");
+    fs::write(&running, "").unwrap();
+    refused(Error::Incumbent);
+    fs::remove_file(running).unwrap();
+    fs::rename(world.root.join("bus"), world.root.join("old")).unwrap();
+    fs::create_dir(world.root.join("bus")).unwrap();
+    refused(Error::Binding);
     assert!(world.fake.calls().is_empty());
 }
 
@@ -1080,19 +1131,19 @@ fn live_loop_goes_on_after_a_clock_that_tells_no_time() {
     let fake = |pin: &Pin| Fake::begin(pin);
     let clock = || {
         asked.set(asked.get() + 1);
-        // The first turn asks twice, once more for the heartbeat. The last
-        // time has no date.
+        // A turn asks twice, once more for the heartbeat. The later times have
+        // no date.
         match asked.get() {
             1..=3 => Err(Error::Clock),
-            4 => Ok(u64::MAX),
+            4..=6 => Ok(u64::MAX),
             _ => Ok(START),
         }
     };
     let mut turns = 0;
     let stop = || {
         turns += 1;
-        assert!(turns == 4 || bus(&world).is_empty());
-        turns > 3
+        assert!(turns == 5 || bus(&world).is_empty());
+        turns > 4
     };
     let ended = Collector::new(clock, fake, |_| {}).command(&world.root, RelayAction::Run, stop);
     assert_eq!(ended.unwrap().cycles, 1);
@@ -1116,7 +1167,14 @@ fn live_loop_makes_up_once_for_what_it_slept_through() {
 #[test]
 fn live_loop_ends_when_the_root_is_no_longer_its_own() {
     type Case = (Error, fn(&World));
-    let cases: [Case; 5] = [
+    let progress = |world: &World| world.root.join("local/progress.json");
+    let cases: [Case; 7] = [
+        (Error::Checkpoint, |world| {
+            fs::write(world.root.join("local/progress.json"), "{}").unwrap();
+        }),
+        (Error::Checkpoint, |world| {
+            fs::remove_file(world.root.join("local/progress.json")).unwrap();
+        }),
         // Here the status and the state could still be written.
         (Error::Isolation, |world| {
             let room = world.root.join("bus/messages/alpha");
@@ -1143,13 +1201,19 @@ fn live_loop_ends_when_the_root_is_no_longer_its_own() {
     for (reason, change) in cases {
         let world = World::new();
         let turns = Cell::new(0);
+        let changed = Cell::new(None);
         let ended = world.turns(9, |turn| {
             turns.set(turn + 1);
             if turn == 1 {
                 change(&world);
+                changed.set(fs::read(progress(&world)).ok());
             }
         });
         assert_eq!((ended.err(), turns.get()), (Some(reason), 2));
+        // The next start finds the damage as it was.
+        if reason == Error::Checkpoint {
+            assert_eq!(fs::read(progress(&world)).ok(), changed.take());
+        }
     }
 }
 
@@ -1609,7 +1673,18 @@ fn live_cycle_cut_off_at_any_file_step_is_published_once() {
         assert_eq!((health.cycles, health.messages), (1, 3), "read {last}");
         assert!(!pinned || world.fake.calls().is_empty(), "read {last}");
         let expected = if again { &late } else { &whole };
-        assert!(bus(&world) == bus(expected), "read {last}");
+        // A recovered batch differs in nothing but its heartbeat.
+        let mut status = expected.status();
+        if pinned {
+            status["heartbeat_at"] = late.status()["heartbeat_at"].clone();
+        }
+        assert_eq!(world.status(), status, "read {last}");
+        let rest = |world| {
+            let files = bus(world).into_iter();
+            let files = files.filter(|(path, _)| !path.ends_with("status/relay.json"));
+            files.collect::<Vec<_>>()
+        };
+        assert!(rest(&world) == rest(expected), "read {last}");
     }
     let expected = [(false, 0), (true, 0), (true, 1), (true, 2), (true, 3)];
     assert!(expected.iter().all(|step| seen.contains(step)), "{seen:?}");
@@ -1673,6 +1748,68 @@ fn live_batch_that_would_outgrow_the_saved_state_is_split() {
     assert!(health.ready && !health.schedule_due);
     assert_eq!((&*opened, &*rooms), ("ABC", "alpha alpha beta gamma"));
     assert_eq!(world.state()["resume"], Value::Null);
+}
+
+#[test]
+fn live_pause_takes_the_time_of_the_first_start() {
+    // A takeover brings the time of the old relay's last cycle with it.
+    for last in [0, START - 60 * MINUTE] {
+        let world = World::new();
+        cut_off(&world);
+        let (session, (_, mut state)) =
+            Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+        state.last_tick_ms = last;
+        state.save(&session, &mut || Ok(())).unwrap();
+        drop(session);
+        for (action, name) in [
+            (RelayAction::Pause, "paused"),
+            (RelayAction::Resume, "running"),
+        ] {
+            assert_eq!(world.command(action).unwrap().state, name);
+            let status = world.status();
+            assert_eq!(status["state"], name);
+            assert_eq!(status["heartbeat_at"], "2026-01-10T11:45:01+09:00");
+        }
+        assert_eq!(world.state()["last_tick_ms"], json!(last));
+        assert_eq!(world.cycle().unwrap().cycles, 1);
+    }
+}
+
+#[test]
+fn live_resume_before_any_start_has_a_time() {
+    let world = World::new();
+    world.command(RelayAction::Pause).unwrap();
+    assert_eq!(world.status()["heartbeat_at"], Value::Null);
+    // Without a time it stays paused.
+    let (before, now) = (tree(&world.root), world.now.replace(u64::MAX));
+    let refused = world.command(RelayAction::Resume).err();
+    assert_eq!(refused, Some(Error::Clock));
+    assert!(tree(&world.root) == before);
+    world.now.set(now);
+    world.command(RelayAction::Resume).unwrap();
+    let status = world.status();
+    assert_eq!(status["state"], "running");
+    assert_eq!(status["heartbeat_at"], "2026-01-10T11:45:01+09:00");
+    assert_eq!(world.cycle().unwrap().cycles, 1);
+}
+
+#[test]
+fn live_recovered_batch_has_the_heartbeat_of_now() {
+    let world = World::new();
+    world.pinned();
+    // The clock is not behind the batch.
+    world.now.set(START - 1);
+    assert_eq!(world.cycle().err(), Some(Error::Clock));
+    assert!(world.rooms().is_empty());
+    world.now.set(START + 10 * MINUTE);
+    world.forget_calls();
+    let ended = world.turns(1, |_| {
+        assert_eq!(shown(&world), (json!("running"), json!(true), Value::Null));
+    });
+    assert_eq!(ended.unwrap().messages, 3);
+    assert!(world.fake.calls().is_empty());
+    // The run that it belongs to stays the one of the batch.
+    assert_eq!(world.state()["claims"]["interval_ms"], json!(START));
 }
 
 #[test]

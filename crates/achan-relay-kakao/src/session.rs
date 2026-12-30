@@ -291,16 +291,19 @@ pub struct Session {
 
 impl Session {
     /// Check an uninitialized copy or verify its existing evidence without
-    /// taking ownership, creating a binding, or upgrading a v1 binding. Every
-    /// command that starts here replays a recording, so it refuses a live root.
-    pub(crate) fn inspect_only(root: &Path) -> Result<()> {
-        let root = absolute(root)?;
-        let (dirs, ids, live) = inspect(&root)?;
-        if live {
-            return Err(Error::LiveRoot);
+    /// taking ownership, creating a binding, or upgrading a v1 binding. The
+    /// caller works on one kind of root, so the other one is refused.
+    pub(crate) fn look(root: &Path, live: bool) -> Result<Opened> {
+        let (dirs, ids, marked) = inspect(&absolute(root)?)?;
+        if marked != live {
+            return Err(if marked {
+                Error::LiveRoot
+            } else {
+                Error::Marker
+            });
         }
         existing(&dirs, &ids)?;
-        Ok(())
+        Ok(dirs)
     }
 
     /// Read-only prerequisites of an import. The old relay may still run. The
@@ -379,9 +382,24 @@ impl Session {
         root: &Path,
         ready: impl FnOnce(&Self) -> Result<T>,
     ) -> Result<(Self, T)> {
+        let session = Self::lock(root)?;
+        let value = session.bind(false, ready)?;
+        Ok((session, value))
+    }
+
+    /// Own the root for as long as this lives, and write nothing. A new root
+    /// stays unbound.
+    #[cfg(any(test, feature = "live"))]
+    pub(crate) fn held(root: &Path) -> Result<Self> {
+        let session = Self::lock(root)?;
+        session.check()?;
+        Ok(session)
+    }
+
+    fn lock(root: &Path) -> Result<Self> {
         let root = absolute(root)?;
         let (dirs, ids, live) = inspect(&root)?;
-        let session = Self {
+        Ok(Self {
             local: root.join("local"),
             bus: root.join("bus"),
             root,
@@ -389,9 +407,7 @@ impl Session {
             live,
             dir: dirs.root,
             locks: [Lock::acquire(dirs.local)?, Lock::acquire(dirs.bus)?],
-        };
-        let value = session.bind(false, ready)?;
-        Ok((session, value))
+        })
     }
 
     fn bind<T>(&self, import: bool, ready: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
@@ -470,7 +486,7 @@ mod tests {
     }
 
     fn refused(root: &Path, error: Error) {
-        assert_eq!(Session::inspect_only(root), Err(error));
+        assert_eq!(Session::look(root, false).err(), Some(error));
         assert_eq!(Session::acquire(root).err(), Some(error));
     }
 
@@ -481,7 +497,7 @@ mod tests {
         let mut session = Session::acquire(&root).unwrap();
         let original = fs::read(&path).unwrap();
         let inode = path.metadata().unwrap().ino();
-        assert!(Session::inspect_only(&root).is_ok());
+        assert!(Session::look(&root, false).is_ok());
         // Pretend the live session was opened before a device renumbering.
         // The old runtime view still agrees with the persistent document.
         for (device, _) in &mut session.ids.runtime {
@@ -507,7 +523,7 @@ mod tests {
         let legacy = serde_json::to_vec(&("achan-relay-binding/v1", ids.runtime)).unwrap();
         fs::write(&file, &legacy).unwrap();
         let bus = Lock::acquire(File::open(root.join("bus")).unwrap()).unwrap();
-        Session::inspect_only(&root).unwrap();
+        Session::look(&root, false).unwrap();
         assert_eq!(Session::acquire(&root).err(), Some(Error::Busy));
         assert_eq!(fs::read(&file).unwrap(), legacy);
         drop(bus);
@@ -525,7 +541,7 @@ mod tests {
         fs::write(&file, &legacy).unwrap();
         Session::acquire(&root).unwrap().verify_binding().unwrap();
         assert_eq!(fs::read(&file).unwrap(), binding(&ids.persistent).unwrap());
-        Session::inspect_only(&root).unwrap();
+        Session::look(&root, false).unwrap();
     }
 
     #[test]
@@ -534,7 +550,7 @@ mod tests {
         let local = root.join("local");
         let file = local.join("binding.json");
         fs::write(local.join("runtime.json"), b"{}").unwrap();
-        Session::inspect_only(&root).unwrap();
+        Session::look(&root, false).unwrap();
         assert!(!file.exists());
         for name in [
             "progress.json",

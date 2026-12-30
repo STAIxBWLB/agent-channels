@@ -513,14 +513,15 @@ tests use only the fake helper.
 
 | Command | On a live root |
 | --- | --- |
-| `status` | Reads the saved state. It works at any time |
-| `doctor` | Checks the helper and asks it for its state. It opens no room and saves no progress |
+| `status` | Reads the saved state. It works while a loop runs, but not on a root that is not its own |
+| `doctor` | Checks the helper and asks it for its state. It opens no room and writes nothing in the root |
 | `once` | One cycle now, also while the relay is paused. It claims no scheduled run |
 | `run` | Repeats the cycle when it is due, until its process ends |
 | `pause`, `resume` | Change the saved setting |
 | `panel` | Refused with `marker` |
 
-The first command other than `status` and `panel` also binds a new root to its place.
+The first `once`, `run`, `pause` or `resume` also binds a new root to its place. A relay
+that is paused before its first start has no heartbeat yet. Its first `resume` gives it one.
 
 `run` holds the lock of the root as long as it lives. Until it ends, `doctor`, `once`,
 `pause`, `resume` and a second `run` answer `busy`. It reads `runtime.json` once, so a change of the
@@ -535,8 +536,9 @@ reason stays until a cycle ends without one.
   stale.
 - The loop ends when its root is damaged or no longer its own: `storage`, `conflict`,
   `checkpoint`, `marker`, `binding`, `binding_corrupt`, `identity_unavailable`,
-  `isolation`, `non_canonical`, `missing_directory` or `incumbent`. It also ends when it
-  cannot write its heartbeat. Any other error is named there and tried again.
+  `isolation`, `non_canonical`, `missing_directory` or `incumbent`. `checkpoint` also
+  says that something else changed or removed `local/progress.json`. The loop leaves that
+  file as it is. It also ends when it cannot write its heartbeat. Any other error is named there and tried again.
 - Nothing asks the loop to stop yet. Whatever ends the process leaves a state that the
   next start goes on with, but the window of a room can stay open.
 

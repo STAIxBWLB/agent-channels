@@ -85,6 +85,10 @@ impl Claims {
         self.since_ms.is_some()
     }
 
+    pub fn since(&self) -> Option<u64> {
+        self.since_ms
+    }
+
     /// The claims in the form of the old relay, which has no first start.
     pub fn legacy(&self, paused: bool) -> Self {
         Self {

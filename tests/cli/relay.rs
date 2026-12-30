@@ -187,6 +187,7 @@ mod macos {
         (tmp, root)
     }
 
+    /// Also when another package of the build turns the library feature on.
     #[cfg(not(feature = "live"))]
     #[test]
     fn a_live_root_starts_no_command_of_this_build() {
@@ -211,8 +212,8 @@ mod macos {
         assert_eq!(action(&root, "status", 0)["heartbeat_at"], "");
         let text = invoke(&root, &["relay", "kakao", "panel", "8765", "--json"], 1);
         assert!(text.contains("\"marker\"") && text.contains("live relay root"));
-        assert_eq!(snapshot(&root), before);
         assert_eq!(action(&root, "doctor", 1)["error"], "helper");
+        assert_eq!(snapshot(&root), before);
         assert_eq!(action(&root, "pause", 0)["paused"], true);
         assert_eq!(action(&root, "once", 1)["error"], "helper");
         assert_eq!(action(&root, "status", 0)["paused"], true);

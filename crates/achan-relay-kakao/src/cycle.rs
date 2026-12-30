@@ -20,6 +20,8 @@ use std::{
 #[cfg(any(test, feature = "live"))]
 #[path = "live.rs"]
 pub(crate) mod live;
+#[cfg(all(feature = "live", not(test)))]
+pub use live::run as run_live;
 #[path = "operator.rs"]
 mod operator;
 #[path = "queue.rs"]
@@ -752,10 +754,11 @@ impl Progress {
     }
 
     /// The last time this state knows. A live root has none before its first
-    /// cycle.
+    /// start, which can come long after the last cycle of the old relay.
     fn latest(&self, config: &Runtime) -> Option<u64> {
-        if self.last_tick_ms > 0 {
-            return Some(self.last_tick_ms);
+        let last = self.claims.since().max(Some(self.last_tick_ms));
+        if last > Some(0) {
+            return last;
         }
         config.ticks.iter().flatten().next().map(|tick| tick.at_ms)
     }
@@ -1226,17 +1229,12 @@ pub fn is_live(root: &Path) -> bool {
     Opened::at(root).and_then(|opened| opened.marked()) == Ok(true)
 }
 
-/// Without the feature `live`, only the marked synthetic recording is
-/// accepted. Run is finite there and consumes remaining ticks. Once consumes a
-/// single manual tick. On a live root, Run goes on until its process ends.
+/// Only the marked synthetic recording is accepted, whatever features this
+/// crate was built with. Run is finite there and consumes remaining ticks. Once
+/// consumes a single manual tick.
 pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
     use RelayAction::*;
-    // A test never reaches a real helper or a loop without an end.
-    #[cfg(all(feature = "live", not(test)))]
-    if is_live(root) {
-        return live::run(root, action);
-    }
-    Session::inspect_only(root)?;
+    Session::look(root, false)?;
     if let Panel(port) = action {
         return operator::serve(root, port);
     }

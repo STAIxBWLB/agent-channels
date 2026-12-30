@@ -1,7 +1,7 @@
 //! The commands on a live root. A cycle reads the rooms of the real app one
 //! after another through the pinned helper, then pins and publishes what it
 //! read. The loop repeats it.
-use super::{Error, Health, Intent, Opened, Outcome, Pin, Progress, RelayAction, Room, Runtime};
+use super::{Error, Health, Intent, Outcome, Pin, Progress, RelayAction, Room, Runtime};
 use crate::{Clock, RelayState, Result, Session, Target, dump, helper, messages, storage};
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
@@ -14,9 +14,12 @@ const MARGIN: usize = 64 * 1024;
 /// reader calls a heartbeat stale after three minutes.
 const TURN: Duration = Duration::from_secs(30);
 
-/// Run a command with the real clock, helper and sleep.
+/// Run a command on a live root with the real clock, helper and sleep. Any
+/// other root is refused. Doctor, Once and Run start the pinned helper, and
+/// Once and Run open rooms of the real app. Run goes on until its process
+/// ends.
 #[cfg(all(feature = "live", not(test)))]
-pub(super) fn run(root: &Path, action: RelayAction) -> Result<Health> {
+pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
     let clock = || {
         std::time::UNIX_EPOCH
             .elapsed()
@@ -113,26 +116,33 @@ where
             Panel(_) => return Err(Error::LiveRoot),
             // It only looks, so it also works while a loop runs.
             Status => {
-                let (_, mut state) = Opened::at(root)?.load()?;
+                let (_, mut state) = Session::look(root, true)?.load()?;
                 state.presence();
                 return Ok(state.health);
             }
-            Doctor | Once | Run | Pause | Resume => {}
-        }
-        let (session, (config, mut state)) =
-            Session::acquire_after(root, |session| session.opened()?.load())?;
-        match action {
-            Run => self.repeat(&config, &session, &mut state, stop),
-            Once => self.cycle(&config, &session, &mut state, true),
             // The start of a helper asks it for its state and opens no room.
-            // The lock keeps it apart from the helper of a loop.
+            // The lock keeps it apart from the helper of a loop. Nothing is
+            // written, so a new root stays unbound.
             Doctor => {
+                let session = Session::held(root)?;
+                let (config, mut state) = load(&session)?;
                 (self.start)(config.helper()?)?;
                 state.presence();
                 state.health.ready = true;
-                Ok(state.health)
+                return Ok(state.health);
             }
+            Once | Run | Pause | Resume => {}
+        }
+        let (session, (config, mut state)) = Session::acquire_after(root, load)?;
+        match action {
+            Run => self.repeat(&config, &session, &mut state, stop),
+            Once => self.cycle(&config, &session, &mut state, true),
             _ => {
+                // Without any time, only a paused relay is known to wait. One
+                // that is resumed is expected to run from now on.
+                if action == Resume && state.latest(&config).is_none() {
+                    state.last_tick_ms = self.now()?;
+                }
                 state.set_pause(&config, &session, action == Pause, false)?;
                 Ok(state.health)
             }
@@ -147,8 +157,17 @@ where
         state: &mut Progress,
         mut stop: impl FnMut() -> bool,
     ) -> Result<Health> {
+        // Only this loop writes the state. Damage to it, or another one in its
+        // place, is evidence that the next save would cover.
+        let local = session.opened()?.local;
+        let saved = || storage::fetch(&local, "progress.json".as_ref());
+        let mut known = saved()?;
         while !stop() {
+            if saved()? != known {
+                return Err(Error::Checkpoint);
+            }
             self.turn(config, session, state)?;
+            known = saved()?;
             (self.wait)(TURN);
         }
         Ok(state.health.clone())
@@ -195,9 +214,11 @@ where
         Ok(())
     }
 
-    /// The clock never goes back, neither here nor behind the saved state.
+    /// The clock never goes back, neither here nor behind the saved state. A
+    /// time without a date is none, so it must not become the last one.
     fn now(&mut self) -> Result<u64> {
         let now = self.clock.now_ms()?;
+        crate::schedule::kst(now)?;
         if now < self.last {
             return Err(Error::Clock);
         }
@@ -229,7 +250,8 @@ where
         manual: bool,
     ) -> Result<Result<Health>> {
         let schedule = &config.schedule;
-        self.last = self.last.max(state.last_tick_ms);
+        let pinned = state.pending.as_ref().map_or(0, |intent| intent.at_ms);
+        self.last = self.last.max(state.last_tick_ms).max(pinned);
         let start = self.now()?;
         state.admit(manual)?;
         // This comes before anything can be due, so that a run that is cut off
@@ -244,8 +266,13 @@ where
             return state.idle(schedule, session, start).map(Ok);
         }
         // A pinned batch is complete. It needs no helper and waits for no slot.
+        // Only the heartbeat is of now.
         if state.pending.is_some() {
-            return publish(config, session, state);
+            let mut recovered = state.clone();
+            recovered.last_tick_ms = start;
+            let result = publish(config, session, &mut recovered)?;
+            *state = recovered;
+            return Ok(result);
         }
         let pin = config.helper()?;
 
@@ -434,6 +461,14 @@ where
             Err(reason) => Ok(Err((reason, foreign.is_none()))),
         }
     }
+}
+
+/// The marker may have changed since the caller chose this reader.
+fn load(session: &Session) -> Result<(Runtime, Progress)> {
+    if !session.is_live() {
+        return Err(Error::Marker);
+    }
+    session.opened()?.load()
 }
 
 /// Nothing is read again, so no source can expire while this writes.

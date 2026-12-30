@@ -3712,7 +3712,7 @@ fn gate_tells_an_unreadable_relay_marker_from_a_missing_one() {
     let relay = r.path("relay");
     let marker = r.path("relay/.achan-relay");
     let every = |expected: Error| {
-        assert_eq!(Session::inspect_only(&relay), Err(expected));
+        assert_eq!(Session::look(&relay, false).err(), Some(expected));
         assert_eq!(Session::acquire(&relay).err(), Some(expected));
         let found = preview(&r.root, &r.manager);
         if expected == Error::Marker {

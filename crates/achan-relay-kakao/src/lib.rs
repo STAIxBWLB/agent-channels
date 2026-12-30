@@ -3,10 +3,11 @@
 //! [`run`] and [`collect`] replay a finite, synthetic recording into a fixture
 //! root. They start no helper and open no room.
 //!
-//! With the feature `live`, [`run`] also accepts a live root. There it starts
-//! the pinned screen helper that the settings name. It can open and read the
-//! rooms managed there, once or in a loop that does not end by itself. No
-//! released build has that feature.
+//! With the feature `live`, `run_live` runs the commands of a live root. It
+//! starts the pinned screen helper that the settings name. It can open and read
+//! the rooms managed there, once or in a loop that does not end by itself. No
+//! released build has that feature. [`run`] stays what it is with that feature,
+//! which another package of the same build can turn on.
 //!
 //! [`takeover`] and [`rollback`] stop both relay services through the given
 //! [`ServiceManager`] and start the one that owns the bus afterwards. After a
@@ -39,6 +40,8 @@ pub use cycle::rollback::{
     BoundManager, Export, FakeManager, Machine, Phase, Preview, Process, Role, ServiceManager,
     Status, collect, collect_noted, export, preview, preview_collection, rollback, takeover,
 };
+#[cfg(all(feature = "live", not(test)))]
+pub use cycle::run_live;
 pub use cycle::{Health, RelayAction, is_live, run};
 pub use driver::{Driver, FakeDriver, Observation, Target};
 pub use session::Session;
