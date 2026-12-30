@@ -765,7 +765,14 @@ impl Progress {
 
     fn save(&self, session: &Session, guard: &mut impl FnMut() -> Result<()>) -> Result<()> {
         let file = session.local().join("progress.json");
-        session.put(&file, &self.sealed()?, false, guard)
+        let bytes = self.sealed()?;
+        // The guard runs again right before the file is replaced.
+        session.put(&file, &bytes, false, &mut || {
+            guard()?;
+            session.check_progress()
+        })?;
+        session.saved_progress(bytes);
+        Ok(())
     }
 
     /// The bytes of the saved state. The checksum finds damage. It does not
@@ -844,10 +851,20 @@ impl Progress {
     /// Only tell the bus that the relay still runs, and what is in its way
     /// now. The saved state stays, so this also shows a time behind it.
     #[cfg(any(test, feature = "live"))]
-    fn beat(&self, session: &Session, at: u64, reason: Option<Error>) -> Result<()> {
+    fn beat(
+        &self,
+        schedule: &Schedule,
+        session: &Session,
+        at: u64,
+        reason: Option<Error>,
+    ) -> Result<()> {
         let mut health = self.health.clone();
         health.state = self.condition().into();
         health.heartbeat_at = time(at)?;
+        // At a time behind the state, nothing new is known about the schedule.
+        if let Ok(due) = self.claims.scheduled(schedule, at) {
+            health.schedule_due = due;
+        }
         health.ready &= reason.is_none();
         self.show(session, &health, reason.or(self.blocked), &mut || Ok(()))
     }

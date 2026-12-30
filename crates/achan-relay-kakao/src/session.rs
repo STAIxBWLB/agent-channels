@@ -7,6 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     fs::{File, Metadata, TryLockError},
     io::{ErrorKind, Read},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -286,6 +287,9 @@ pub struct Session {
     /// The kind of root when the session began. It cannot change under it.
     live: bool,
     dir: File,
+    /// The bytes of `progress.json` that this session relies on, or that it
+    /// has none. Outside of a live command nothing is compared.
+    progress: RefCell<Option<Option<Vec<u8>>>>,
     pub(crate) locks: [Lock; 2],
 }
 
@@ -363,6 +367,7 @@ impl Session {
             ids,
             live,
             dir,
+            progress: RefCell::default(),
             locks,
         };
         match session.bind(import, |_| Ok(())) {
@@ -406,8 +411,36 @@ impl Session {
             ids,
             live,
             dir: dirs.root,
+            progress: RefCell::default(),
             locks: [Lock::acquire(dirs.local)?, Lock::acquire(dirs.bus)?],
         })
+    }
+
+    /// From now on, refuse to save over a `progress.json` that this session
+    /// did not write. Call it before the state is loaded, so that no change
+    /// falls between the two.
+    #[cfg(any(test, feature = "live"))]
+    pub(crate) fn watch_progress(&self) -> Result<()> {
+        let bytes = fetch(&self.opened()?.local, "progress.json".as_ref())?;
+        self.progress.replace(Some(bytes));
+        Ok(())
+    }
+
+    pub(crate) fn check_progress(&self) -> Result<()> {
+        let known = self.progress.borrow();
+        let Some(known) = known.as_ref() else {
+            return Ok(());
+        };
+        if fetch(&self.opened()?.local, "progress.json".as_ref())? != *known {
+            return Err(Error::Checkpoint);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn saved_progress(&self, bytes: Vec<u8>) {
+        if let Some(known) = self.progress.borrow_mut().as_mut() {
+            *known = Some(bytes);
+        }
     }
 
     fn bind<T>(&self, import: bool, ready: impl FnOnce(&Self) -> Result<T>) -> Result<T> {

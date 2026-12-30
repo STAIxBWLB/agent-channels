@@ -1,9 +1,11 @@
 //! The commands on a live root. A cycle reads the rooms of the real app one
 //! after another through the pinned helper, then pins and publishes what it
 //! read. The loop repeats it.
-use super::{Error, Health, Intent, Outcome, Pin, Progress, RelayAction, Room, Runtime};
-use crate::{Clock, RelayState, Result, Session, Target, dump, helper, messages, storage};
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use super::{Error, Health, Intent, Outcome, Pin, Progress, RelayAction, Room, Runtime, Schedule};
+use crate::{
+    Clock, RelayState, Result, Session, Target, dump, helper, messages, schedule::Claims, storage,
+};
+use std::{cell::Cell, collections::BTreeMap, path::Path, time::Duration};
 
 /// How long a partly drawn room may take before its one other read.
 const REDRAW: Duration = Duration::from_secs(2);
@@ -63,6 +65,9 @@ pub(super) struct Collector<C, S, W> {
     start: S,
     wait: W,
     last: u64,
+    /// When a pinned batch that could not be published is tried again. It is
+    /// not saved, so a new start tries at once.
+    retry: Claims,
     /// The most bytes that one saved state may have.
     limit: usize,
 }
@@ -84,6 +89,7 @@ struct Helper<'a> {
 /// What a read is compared with.
 struct Known<'a> {
     session: &'a Session,
+    schedule: &'a Schedule,
     pinned: &'a Progress,
     next: &'a Progress,
 }
@@ -100,6 +106,7 @@ where
             start,
             wait,
             last: 0,
+            retry: Claims::default(),
             limit: storage::LIMIT as usize,
         }
     }
@@ -157,17 +164,11 @@ where
         state: &mut Progress,
         mut stop: impl FnMut() -> bool,
     ) -> Result<Health> {
-        // Only this loop writes the state. Damage to it, or another one in its
-        // place, is evidence that the next save would cover.
-        let local = session.opened()?.local;
-        let saved = || storage::fetch(&local, "progress.json".as_ref());
-        let mut known = saved()?;
         while !stop() {
-            if saved()? != known {
-                return Err(Error::Checkpoint);
-            }
+            // Only this loop writes the state. Damage to it, or another one in
+            // its place, is evidence, so nothing is read or published then.
+            session.check_progress()?;
             self.turn(config, session, state)?;
-            known = saved()?;
             (self.wait)(TURN);
         }
         Ok(state.health.clone())
@@ -188,8 +189,12 @@ where
         }
         // The state only moves on once the clock has caught up with it. A clock
         // that tells no usable time leaves the heartbeat to grow stale.
-        let at = self.clock.now_ms();
-        match at.and_then(|at| state.beat(session, at, Some(Error::Clock))) {
+        let beat = self.clock.now_ms().and_then(|at| {
+            crate::schedule::kst(at)?;
+            state.begin(session)?;
+            state.beat(&config.schedule, session, at, Some(Error::Clock))
+        });
+        match beat {
             Err(Error::Clock) => Ok(()),
             result => result,
         }
@@ -208,6 +213,10 @@ where
         // A turn that was not due put no run off.
         let due = ended.claims.due(&config.schedule, at, false)?;
         ended.block(at, !due, reason)?;
+        // A pinned batch keeps the claims, so its delay is counted apart.
+        if ended.pending.is_some() && self.retry.available(at) {
+            self.retry.blocked(at)?;
+        }
         ended.heartbeat(&config.schedule, at)?;
         ended.finish(session, &mut || Ok(()))?;
         *state = ended;
@@ -261,8 +270,12 @@ where
             begun.save(session, &mut || Ok(()))?;
             *state = begun;
         }
-        let paused = state.claims.paused && !manual;
-        if paused || (state.pending.is_none() && !state.claims.due(schedule, start, manual)?) {
+        let waits = (state.claims.paused && !manual)
+            || match state.pending {
+                Some(_) => !manual && !self.retry.available(start),
+                None => !state.claims.due(schedule, start, manual)?,
+            };
+        if waits {
             return state.idle(schedule, session, start).map(Ok);
         }
         // A pinned batch is complete. It needs no helper and waits for no slot.
@@ -270,7 +283,7 @@ where
         if state.pending.is_some() {
             let mut recovered = state.clone();
             recovered.last_tick_ms = start;
-            let result = publish(config, session, &mut recovered)?;
+            let result = self.publish(config, session, &mut recovered)?;
             *state = recovered;
             return Ok(result);
         }
@@ -293,6 +306,7 @@ where
             } else {
                 let known = Known {
                     session,
+                    schedule,
                     pinned: &pinned,
                     next: &next,
                 };
@@ -371,7 +385,19 @@ where
         pinned.health.pending = true;
         pinned.save(session, &mut || Ok(()))?;
         *state = pinned;
-        publish(config, session, state)
+        self.publish(config, session, state)
+    }
+
+    /// Nothing is read again, so no source can expire while this writes.
+    fn publish(
+        &mut self,
+        config: &Runtime,
+        session: &Session,
+        state: &mut Progress,
+    ) -> Result<Result<Health>> {
+        let health = state.publish(config, session, &mut || Ok(()))?;
+        self.retry = Claims::default();
+        Ok(state.blocked.map_or(Ok(health), Err))
     }
 
     /// The outer error ends the cycle. The inner one is the failure of this
@@ -412,13 +438,13 @@ where
     ) -> Result<std::result::Result<Read, (Error, bool)>> {
         // Each call can take long, and a cycle has many of them.
         let at = self.now()?;
-        known.pinned.beat(known.session, at, None)?;
+        known.pinned.beat(known.schedule, known.session, at, None)?;
         let mut window = match cycle.open(&room.name) {
             Ok(window) => window,
             Err(reason) => return Ok(Err((reason, false))),
         };
         let at = self.now()?;
-        known.pinned.beat(known.session, at, None)?;
+        known.pinned.beat(known.schedule, known.session, at, None)?;
         let reading = match window.read() {
             Ok(reading) => reading,
             Err(reason) => return Ok(Err((reason, false))),
@@ -432,6 +458,12 @@ where
         };
         // A room that fails later must not change what is known.
         let mut dedupe = known.next.dedupe.clone();
+        // An error of the relay's own bus says nothing about the room.
+        let broken = Cell::new(None);
+        let stored = |ids: &[String; 2]| {
+            let found = known.session.stored_messages(&room.slug, ids);
+            found.inspect_err(|error| broken.set(Some(*error)))
+        };
         let foreign = dump::foreign(&target, &reading.dump);
         let converted = foreign.map_or_else(
             || {
@@ -441,21 +473,23 @@ where
                     &reading.dump,
                     &mut dedupe,
                     &known.pinned.dates,
-                    &|ids| known.session.stored_messages(&room.slug, ids),
+                    &stored,
                 )
             },
             Err,
         );
+        let closed = window.close();
+        if let Some(error) = broken.get() {
+            return Err(error);
+        }
         // Only the close confirms that this was still the same window.
-        if let Err(reason) = window.close() {
+        if let Err(reason) = closed {
             return Ok(Err((reason, false)));
         }
         match converted {
             // Without the place of each item, a row can name another sender.
             Ok(_) if dump::unplaced(&reading.dump) => Ok(Err((Error::StaleDump, true))),
             Ok((at, scan)) => Ok(Ok(Read { at, dedupe, scan })),
-            // The relay could not read its own bus.
-            Err(error @ (Error::Busy | Error::Storage)) => Err(error),
             // Any part of a row can be drawn last, so no refused view of this
             // read is known to be final.
             Err(reason) => Ok(Err((reason, foreign.is_none()))),
@@ -468,13 +502,8 @@ fn load(session: &Session) -> Result<(Runtime, Progress)> {
     if !session.is_live() {
         return Err(Error::Marker);
     }
+    session.watch_progress()?;
     session.opened()?.load()
-}
-
-/// Nothing is read again, so no source can expire while this writes.
-fn publish(config: &Runtime, session: &Session, state: &mut Progress) -> Result<Result<Health>> {
-    let health = state.publish(config, session, &mut || Ok(()))?;
-    Ok(state.blocked.map_or(Ok(health), Err))
 }
 
 #[cfg(test)]

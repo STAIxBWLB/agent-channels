@@ -534,11 +534,15 @@ reason stays until a cycle ends without one.
 - A clock behind the last recorded time starts no cycle. The heartbeat says `clock` until
   the clock has caught up. A clock that gives no usable time leaves the heartbeat to grow
   stale.
+- A batch that was read but could not be published is tried again after 1, 2, 4, 8 and then
+  every 15 minutes, and no room is read before it is published. A new start tries at once.
 - The loop ends when its root is damaged or no longer its own: `storage`, `conflict`,
   `checkpoint`, `marker`, `binding`, `binding_corrupt`, `identity_unavailable`,
   `isolation`, `non_canonical`, `missing_directory` or `incumbent`. `checkpoint` also
-  says that something else changed or removed `local/progress.json`. The loop leaves that
-  file as it is. It also ends when it cannot write its heartbeat. Any other error is named there and tried again.
+  says that something else changed or removed `local/progress.json`. The loop looks
+  at the start of each turn and again right before each save, and leaves that file as it is.
+  It also ends when it cannot write its heartbeat. Any other error is named there and
+  tried again.
 - Nothing asks the loop to stop yet. Whatever ends the process leaves a state that the
   next start goes on with, but the window of a room can stay open.
 

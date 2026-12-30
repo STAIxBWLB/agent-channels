@@ -1150,6 +1150,29 @@ fn live_loop_goes_on_after_a_clock_that_tells_no_time() {
 }
 
 #[test]
+fn live_first_heartbeat_without_a_cycle_leaves_a_root_that_starts() {
+    // Only the second question of the first turn has an answer.
+    let world = World::new();
+    let asked = Cell::new(0);
+    let clock = || {
+        asked.set(asked.get() + 1);
+        if asked.get() == 1 {
+            Err(Error::Clock)
+        } else {
+            Ok(START)
+        }
+    };
+    let turns = Cell::new(0);
+    let stop = || turns.replace(turns.get() + 1) == 1;
+    let start = |_: &Pin| panic!("no cycle is due");
+    Collector::new(clock, start, |_| {})
+        .command(&world.root, RelayAction::Run, stop)
+        .unwrap();
+    assert_eq!(world.status()["blocked"], "clock");
+    assert_eq!(world.cycle().unwrap().messages, 3);
+}
+
+#[test]
 fn live_loop_makes_up_once_for_what_it_slept_through() {
     let world = World::new();
     world.daily();
@@ -1214,6 +1237,59 @@ fn live_loop_ends_when_the_root_is_no_longer_its_own() {
         if reason == Error::Checkpoint {
             assert_eq!(fs::read(progress(&world)).ok(), changed.take());
         }
+    }
+}
+
+#[test]
+fn live_state_that_changed_during_a_cycle_is_not_replaced() {
+    // Once before the rooms are pinned, once before a failure is saved.
+    for answer in [":", &tagged("[UNKNOWN]")] {
+        for change in ["printf '{}' >", "rm"] {
+            for action in [RelayAction::Once, RelayAction::Run] {
+                let world = World::new();
+                let progress = world.root.join("local/progress.json");
+                let script = format!("{change} '{}'\n{answer}", progress.display());
+                world.script("open", 0, &script);
+                let ended = if action == RelayAction::Run {
+                    world.turns(9, |turn| panic!("{turn}"))
+                } else {
+                    world.command(action)
+                };
+                assert_eq!(ended.err(), Some(Error::Checkpoint), "{script}");
+                let left = fs::read(&progress).ok();
+                assert_eq!(left, (change != "rm").then(|| b"{}".to_vec()));
+                assert!(world.messages().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
+    // An ID that the old relay gave to a text with a pipe is looked up in the
+    // files of the room.
+    let text = "SYNTHETIC|PIPE";
+    let old = format!("Fixture A|11:40|fixture-source|{text}");
+    let old = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(old));
+    // Whether the window closes says nothing about the bus.
+    for close in [":", &tagged("[UNKNOWN]")] {
+        let world = World::new();
+        world.cycle().unwrap();
+        let (session, (_, mut state)) =
+            Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+        let ring = state.dedupe.rings.get_mut("Fixture A").unwrap();
+        ring.insert(0, old.clone());
+        state.save(&session, &mut || Ok(())).unwrap();
+        drop(session);
+        let room = world.root.join("bus/messages/alpha");
+        fs::remove_dir_all(&room).unwrap();
+        fs::write(room, "").unwrap();
+        world.now.set(START + 2 * MINUTE);
+        world.dumps(world.now.get(), &[(text, "11:40")]);
+        world.script("close", 0, close);
+        let ended = world.turns(9, |turn| panic!("{turn}"));
+        assert_eq!(ended.err(), Some(Error::Isolation), "{close}");
+        assert_eq!(world.opened().len(), 4);
     }
 }
 
@@ -1302,6 +1378,56 @@ fn live_loop_waits_for_the_place_of_a_pinned_message() {
 }
 
 #[test]
+fn live_pinned_batch_waits_longer_after_each_failed_publication() {
+    let (world, twin) = (World::new(), World::new());
+    world.pinned();
+    twin.cycle().unwrap();
+    let bus = twin.root.join("bus/messages");
+    let (path, _) = tree(&bus).remove(0);
+    let taken = world.root.join("bus/messages");
+    let path = taken.join(path.strip_prefix(&bus).unwrap());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "{}").unwrap();
+
+    let tries = Rc::new(std::cell::RefCell::new(BTreeSet::new()));
+    let (name, noted) = (path.file_name().unwrap().to_owned(), tries.clone());
+    let clock = world.now.clone();
+    let minute = |now: u64| (now - START) as f64 / MINUTE as f64;
+    WATCH.set(Some(Box::new(move |read| {
+        if read == name {
+            noted.borrow_mut().insert(clock.get());
+        }
+    })));
+    let opened = Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+    let (session, (config, mut state)) = opened;
+    let claims = state.claims.clone();
+    let mut reader = world.reader(&|| {});
+    let turn = |reader: &mut Reader, state: &mut Progress| {
+        reader.turn(&config, &session, state).unwrap();
+        world.now.set(world.now.get() + HALF);
+        shown(&world)
+    };
+    let waiting = (json!("running"), json!(false), json!("unreadable_message"));
+    for _ in 0..2 * 46 {
+        assert_eq!(turn(&mut reader, &mut state), waiting);
+    }
+    // A new start tries at once.
+    let mut reader = world.reader(&|| {});
+    assert_eq!(turn(&mut reader, &mut state), waiting);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(turn(&mut reader, &mut state), waiting);
+    assert!(state.pending.is_some() && state.claims == claims);
+    let done = (json!("running"), json!(true), Value::Null);
+    assert_eq!(turn(&mut reader, &mut state), done);
+    WATCH.set(None);
+    let tries: Vec<_> = tries.borrow().iter().copied().map(minute).collect();
+    assert_eq!(tries[..8], [0.0, 1.0, 3.0, 7.0, 15.0, 30.0, 45.0, 46.0]);
+    assert_eq!(world.messages(), twin.messages());
+    // The next batch starts with the shortest delay.
+    assert_eq!(reader.retry, Claims::default());
+}
+
+#[test]
 fn live_heartbeat_moves_on_within_a_cycle() {
     // Each call to the helper can take longer than a minute.
     let mut world = World::new();
@@ -1324,6 +1450,8 @@ fn live_heartbeat_moves_on_within_a_cycle() {
             assert_eq!(seen["heartbeat_at"], time, "{name} {action}");
             assert_eq!(seen["state"], "running");
             assert_eq!(seen["last_cycle_finished"], Value::Null);
+            // The status that the cycle began with knew of no run.
+            assert_eq!(seen["schedule_due"], true);
         }
     }
 }

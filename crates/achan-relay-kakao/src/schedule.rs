@@ -138,7 +138,7 @@ impl Claims {
     }
 
     // check() must succeed before either subtraction or indexing.
-    fn available(&self, now_ms: u64) -> bool {
+    pub fn available(&self, now_ms: u64) -> bool {
         now_ms - self.last_ms >= RETRY_MINUTES[self.blocks] * MINUTE
     }
 
