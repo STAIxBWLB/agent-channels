@@ -46,9 +46,10 @@ shasum -a 256 target/release/achan
 | `bus/`, `local/` | Empty directories, apart from the next file |
 | `local/runtime.json` | `achan-relay-runtime/v2` with `rooms`, `schedule` and the pinned `helper` in `live`. Every room has `"send_allowed": false`. Leave `read_allowed` out for now |
 
-The first `once`, `run` or `pause` ties the root to its rooms and its schedule. After that
-only `read_allowed` can change. Use a new root for another list of rooms or another
-schedule. Never copy state from the old relay into it.
+The first `once`, `run`, `pause` or `resume` ties the root to its rooms and its schedule,
+also when it is refused for a missing yes. After that only `read_allowed` can change. Use a
+new root for another list of rooms, for example when an owner says no after all, or for
+another schedule. Never copy state from the old relay into it.
 
 ## Stop at once
 
