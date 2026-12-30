@@ -1035,6 +1035,25 @@ fn rollback_accepts_a_live_root_and_never_replays_into_it() {
 }
 
 #[test]
+fn rollback_leaves_the_requests_of_a_recorded_relay_alone() {
+    // No recorded run reads one, so none can say anything about it.
+    let mut r = Rehearsal::new();
+    let files = [REQUEST, TAKEN].map(|name| r.path("relay/local").join(name));
+    for file in &files {
+        fs::write(file, r#"{"paused":true}"#).unwrap();
+    }
+    let kept = || files.iter().all(|file| file.exists());
+    takeover(&r.root, &mut r.manager).unwrap();
+    assert!(kept());
+    let found = rollback(&r.root, &mut r.manager).unwrap();
+    assert_eq!(found.phase, Phase::RolledBack);
+    assert!(kept());
+    assert_eq!(get(&r.path(CHECKPOINT))["claims"]["paused"], false);
+    takeover(&r.root, &mut r.manager).unwrap();
+    assert!(kept());
+}
+
+#[test]
 fn rollback_applies_no_request_for_another_owner() {
     const PAUSE: &str = r#"{"paused":true}"#;
     const RESUME: &str = r#"{"paused":false}"#;

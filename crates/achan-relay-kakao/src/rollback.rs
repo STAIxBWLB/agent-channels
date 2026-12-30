@@ -1624,11 +1624,14 @@ impl Gate {
         // Under the locks no operator can change this any more. It is saved
         // before the gate's pause takes its place, and counts only once. A
         // pause that still waits counts too. A resume that waits is only
-        // dropped, since no run applied it and a pause is the safe side.
-        let asked = self
-            .locks
-            .as_ref()
-            .is_some_and(|locks| pausing(&locks[0].0));
+        // dropped, since no run applied it and a pause is the safe side. Only a
+        // live relay takes requests.
+        let live = relay.config.is_live();
+        let asked = live
+            && self
+                .locks
+                .as_ref()
+                .is_some_and(|locks| pausing(&locks[0].0));
         let chosen = asked || if held { self.journal.paused } else { paused };
         if !held || chosen != self.journal.paused {
             self.journal.paused = chosen;
@@ -1638,7 +1641,7 @@ impl Gate {
             return Err(Error::Busy);
         };
         let (path, dir) = (self.root.relay_path(), &self.root.relay.root);
-        let (done, locks) = match Session::adopt(&path, dir, locks, false, relay.config.is_live()) {
+        let (done, locks) = match Session::adopt(&path, dir, locks, false, live) {
             Ok(session) => {
                 let (state, config) = (&mut relay.state, &relay.config);
                 let done = if held {
@@ -1647,7 +1650,10 @@ impl Gate {
                 } else {
                     state.set_pause(config, &session, true, true)
                 };
-                let done = done.and_then(|()| forget(&session.locks[0].0));
+                let done = done.and_then(|()| match live {
+                    true => forget(&session.locks[0].0),
+                    false => Ok(()),
+                });
                 (done, session.release())
             }
             Err((error @ (Error::Busy | Error::Storage), locks)) => (Err(error), locks),
@@ -1722,7 +1728,9 @@ impl Gate {
         let mut write = || {
             let mut guard = || Ok(());
             // What was asked of an earlier state says nothing about this one.
-            forget(&session.locks[0].0)?;
+            if config.is_live() {
+                forget(&session.locks[0].0)?;
+            }
             if let Some(claims) = &saved.file_claims {
                 files::import(&session, claims, &mut guard)?;
             }
