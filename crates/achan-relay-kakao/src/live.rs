@@ -3,10 +3,13 @@
 //! read. The loop repeats it.
 use super::{
     Error, Health, Intent, Outcome, Pin, Progress, REQUEST, RelayAction, Request, Room, Runtime,
-    Schedule, TAKEN, request,
+    Schedule, TAKEN, ends, forget, request,
 };
 use crate::{
-    Clock, RelayState, Result, Session, Target, dump, helper, messages, schedule::Claims, storage,
+    Clock, RelayState, Result, Session, Target, dump, helper, messages,
+    schedule::Claims,
+    session::{Lock, Opened},
+    storage,
 };
 #[cfg(feature = "live")]
 use signal_hook::flag;
@@ -90,26 +93,6 @@ fn nap(time: Duration, ended: &AtomicBool) {
             break;
         }
         std::thread::sleep(left.min(LOOK));
-    }
-}
-
-/// Whether an error ends the loop. The root is then damaged, or no longer
-/// belongs to this relay. Any other error can pass, so it is reported and the
-/// cycle is tried again.
-fn ends(error: Error) -> bool {
-    use Error::*;
-    // There is no wildcard, so that a new error has to be placed here.
-    match error {
-        Storage | Conflict | Checkpoint | Marker | LiveRoot | Binding | BindingCorrupt
-        | IdentityUnavailable | Isolation | NonCanonical | MissingDirectory | Incumbent
-        | Request => true,
-        Invalid | Driver | Forbidden | OperatorToken | FileConfirmation | PublicationPending
-        | StaleRevision | PortBusy | Listen | Helper | Permission | Protected | Screen
-        | Selection | Busy | UnreadableMessage | MissingCapture | MessageIdentity | StaleDump
-        | Expired | Clock | Paused | Exhausted | RetryLater | Registry | Recording | Blocked
-        | Untrusted | Service | ServiceBinding | StartTimeout | BatchFull | PauseUnconfirmed => {
-            false
-        }
     }
 }
 
@@ -205,11 +188,11 @@ where
             }
             Once | Run | Pause | Resume => {}
         }
-        // Kept open, so that no later request can look like this one.
-        let before = matches!(action, Pause | Resume)
-            .then(|| Session::look(root, true).ok())
-            .flatten()
-            .and_then(|dirs| storage::open_file(&dirs.local, REQUEST.as_ref()).ok());
+        // One operator at a time. A gate holds this too while it changes the
+        // owner, so nothing is left for the next one. The loop never takes it.
+        let _turn = matches!(action, Pause | Resume)
+            .then(|| Lock::acquire(Opened::at(root)?.root))
+            .transpose()?;
         let held = Session::acquire_after(root, load);
         if held.as_ref().err() == Some(&Error::Busy) && matches!(action, Pause | Resume) {
             let dirs = Session::look(root, true)?;
@@ -221,12 +204,19 @@ where
             Run => self.repeat(&config, &session, &mut state, stop)?,
             Once => {
                 self.obey(&config, &session, &mut state)?;
-                let result = self.attended(&config, &session, &mut state, true, stop)?;
+                let result = self.attended(&config, &session, &mut state, true, stop);
+                // Nothing more is saved in a damaged root.
+                if let Err(error) = result
+                    && ends(error)
+                {
+                    return Err(error);
+                }
                 self.obey(&config, &session, &mut state)?;
-                result.map(|_| state.health)?
+                result?.map(|_| state.health)?
             }
             _ => {
-                replace(&session.locks[0].0, before.as_ref())?;
+                // Nobody else can leave one now, so each of them is older.
+                forget(&session.locks[0].0)?;
                 let setting = |state: &Progress| (state.claims.paused, state.paused_by_gate);
                 let before = setting(&state);
                 self.set(&config, &session, &mut state, action == Pause)
@@ -416,6 +406,12 @@ where
 
         let mut pinned = state.clone();
         let mut next = pinned.draft(session)?;
+        // The heartbeat above can take long. Nothing was read yet, so the slot
+        // stays due.
+        if stop() || halts(session) {
+            let at = self.now()?;
+            return state.idle(config, session, at).map(Ok);
+        }
         let mut helper = Helper {
             pin,
             cycle: (self.start)(pin),
@@ -665,30 +661,6 @@ fn ask(dir: &File, paused: bool, sync: impl Fn(&File) -> io::Result<()>) -> Resu
     let request = storage::encode(&Request { paused })?;
     storage::put(dir, REQUEST, &request, false)?;
     sync(dir).map_err(|_| Error::PauseUnconfirmed)
-}
-
-/// Drop the requests that a direct pause or resume replaces. `before` is the
-/// one that waited when the command began. Any other one is newer and is kept
-/// for the next run.
-fn replace(dir: &File, before: Option<&File>) -> Result<()> {
-    if !storage::absent(dir, TAKEN) {
-        storage::discard(dir, TAKEN)?;
-    }
-    if storage::absent(dir, REQUEST) {
-        return Ok(());
-    }
-    // Moved aside, it cannot be mixed up with one that arrives now.
-    storage::rename(dir, REQUEST, TAKEN)?;
-    let older = match storage::open_file(dir, TAKEN.as_ref()) {
-        Ok(file) => before.map_or(Ok(false), |before| storage::same(&file, before))?,
-        // No command leaves such a file.
-        Err(Error::Isolation) => true,
-        Err(error) => return Err(error),
-    };
-    if older {
-        storage::discard(dir, TAKEN)?;
-    }
-    Ok(())
 }
 
 /// Save when a new root was first started.

@@ -2779,7 +2779,9 @@ fn live_stop_publishes_the_rooms_before_it_and_stays_due() {
         let health = world.cycle().unwrap();
         // The room that was open is read to its end and closed.
         assert_eq!(world.opened(), ["A", "B", "C"][..stop]);
-        assert_eq!((world.checks(), closed(&world)), (1, stop));
+        // Without a room to read no helper is started.
+        let checks = usize::from(stop > 0);
+        assert_eq!((world.checks(), closed(&world)), (checks, stop));
         assert_eq!(world.rooms(), ["alpha", "beta", "gamma"][..stop]);
         // All rooms were read before the last one, so nothing was cut.
         let whole = stop == 3;
@@ -2954,6 +2956,25 @@ fn live_stopped_intent_that_contradicts_itself_is_refused() {
             }),
         ],
     );
+    // It keeps an earlier block, or one that this batch can end with.
+    let (config, mut state) = Session::acquire_after(&world.root, |s| s.opened()?.load())
+        .unwrap()
+        .1;
+    let mut pending = json!(state.pending);
+    let check = |pending: &Value, state: &Progress| {
+        let intent: Intent = serde_json::from_value(pending.clone()).unwrap();
+        intent.validate(&config, state)
+    };
+    for (outer, next, expected) in [
+        (None, Error::Helper, Err(Error::Checkpoint)),
+        (Some(Error::Helper), Error::Helper, Ok(())),
+        (Some(Error::Helper), Error::Request, Err(Error::Checkpoint)),
+        (Some(Error::Helper), Error::Storage, Err(Error::Checkpoint)),
+    ] {
+        state.blocked = outer;
+        pending["next"]["blocked"] = json!(next);
+        assert_eq!(check(&pending, &state), expected, "{outer:?} {next:?}");
+    }
     let world = World::new();
     refused(
         &world,
@@ -3184,36 +3205,48 @@ fn live_pause_and_resume_drop_older_requests() {
 }
 
 #[test]
-fn live_pause_and_resume_keep_a_newer_request() {
+fn live_pause_and_resume_work_one_at_a_time() {
     use RelayAction::*;
-    for older in [None, Some(PAUSE), Some(RESUME)] {
-        for (action, newer, states) in [
-            (Pause, RESUME, ["paused", "running"]),
-            (Resume, PAUSE, ["running", "paused"]),
-        ] {
-            let world = World::new();
-            world.cycle().unwrap();
-            if let Some(older) = older {
-                leave(&world, REQUEST, older);
-                leave(&world, TAKEN, older);
+    for (first, second, state) in [(Pause, Resume, "paused"), (Resume, Pause, "running")] {
+        let world = World::new();
+        world.cycle().unwrap();
+        let files = || {
+            let names = fs::read_dir(world.root.join("local")).unwrap();
+            let mut names: Vec<_> = names.map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let before = files();
+        // The other one comes when the first holds the root already.
+        let root = world.root.clone();
+        let refused = Rc::new(Cell::new(0));
+        let count = refused.clone();
+        WATCH.set(Some(Box::new(move |name| {
+            if name == "progress.json" {
+                let mut other = Collector::new(
+                    || -> Result<u64> { panic!("clock") },
+                    |_: &Pin| -> Result<helper::Cycle> { panic!("helper") },
+                    |_| {},
+                );
+                let answer = other.command(&root, second, &mut || false);
+                assert_eq!(answer.err(), Some(Error::Busy));
+                count.set(count.get() + 1);
             }
-            // It comes when the direct command holds the root already.
-            let local = world.root.join("local");
-            let mut new = Some(());
-            WATCH.set(Some(Box::new(move |name| {
-                if name == "progress.json" && new.take().is_some() {
-                    fs::write(local.join("new"), newer).unwrap();
-                    fs::rename(local.join("new"), local.join(REQUEST)).unwrap();
-                }
-            })));
-            let health = world.command(action);
-            WATCH.set(None);
-            assert_eq!(health.unwrap().state, states[0], "{older:?}");
-            assert_eq!(requests(&world), [TAKEN]);
-            world.turns(1, |_| {}).unwrap();
-            assert_eq!(world.status()["state"], states[1], "{older:?}");
-            assert!(requests(&world).is_empty());
-        }
+        })));
+        let health = world.command(first);
+        WATCH.set(None);
+        assert_eq!(health.unwrap().state, state);
+        assert!(refused.get() > 0);
+        assert_eq!(files(), before);
+        // The same holds while a request is left for a loop.
+        let owner = Session::acquire_after(&world.root, |_| Ok(())).unwrap();
+        let other = Lock::acquire(Opened::at(&world.root).unwrap().root).unwrap();
+        assert_eq!(world.request(second).err(), Some(Error::Busy));
+        assert_eq!(files(), before);
+        drop(other);
+        assert!(world.request(second).unwrap().is_none());
+        assert_eq!(requests(&world), [REQUEST]);
+        drop(owner);
     }
 }
 
@@ -3240,6 +3273,63 @@ fn live_request_during_a_heartbeat_keeps_the_next_room_closed() {
         (world.opened(), world.rooms()),
         (vec!["A".into()], vec!["alpha".into()])
     );
+}
+
+#[test]
+fn live_request_during_the_first_heartbeat_starts_no_helper() {
+    let world = World::new();
+    let health = world.watched(false, || leave(&world, REQUEST, PAUSE));
+    let health = health.unwrap();
+    assert!(health.schedule_due && !health.ready);
+    assert!(world.fake.calls().is_empty() && world.rooms().is_empty());
+    assert_eq!(world.state()["pending"], Value::Null);
+    fs::remove_file(world.root.join("local").join(REQUEST)).unwrap();
+    assert!(world.cycle().unwrap().ready);
+    assert_eq!(world.rooms(), ["alpha", "beta", "gamma"]);
+}
+
+#[test]
+fn live_once_applies_a_request_when_it_cannot_publish() {
+    let twin = World::new();
+    twin.cycle().unwrap();
+    let (first, _) = tree(&twin.root.join("bus/messages")).remove(0);
+    let first = first.strip_prefix(&twin.root).unwrap();
+    // Something else has the place of the first message.
+    let once = |link: bool| {
+        let world = World::new();
+        let path = world.root.join(first);
+        let mut asked = false;
+        let ended = world
+            .reader(&|| {})
+            .command(&world.root, RelayAction::Once, &mut || {
+                if world.opened().len() == 1 && !asked {
+                    asked = true;
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    if link {
+                        symlink("other.json", &path).unwrap();
+                    } else {
+                        fs::write(&path, "{}").unwrap();
+                    }
+                    leave(&world, REQUEST, PAUSE);
+                }
+                false
+            });
+        let state = world.state();
+        assert_eq!(state["pending"]["cut"], true);
+        (ended.err(), state["claims"]["paused"] == true, world, path)
+    };
+    let (error, paused, world, path) = once(false);
+    assert_eq!((error, paused), (Some(Error::UnreadableMessage), true));
+    assert!(requests(&world).is_empty());
+    // Nothing that was read is lost.
+    fs::remove_file(&path).unwrap();
+    world.command(RelayAction::Once).unwrap();
+    assert_eq!(world.rooms(), ["alpha"]);
+
+    // Nothing more is saved in a damaged root, so the request still waits.
+    let (error, paused, world, _) = once(true);
+    assert_eq!((error, paused), (Some(Error::Isolation), false));
+    assert_eq!(requests(&world).len(), 1);
 }
 
 #[test]

@@ -563,15 +563,17 @@ stays until a cycle ends without one.
 
 #### Pause, resume and stop a live run
 
-`pause` and `resume` answer `requested` when another command holds the root. That says only
-that the request was saved, so check the result with `status`. The newest request counts. In a
-cycle, `run` applies it when the cycle ends, and a request to pause ends the cycle after the open
-room. While `run` waits, it applies it within 30 seconds. `doctor` applies none, and a `run` can
-end before it does. Then the next `run` or `once` applies it first. A direct `pause` or `resume`
-drops any request that waited when it began, also a damaged one. One that comes while it works
-is newer, and the next `run` or `once` applies it. A request is also applied while a cycle
-cannot be finished or published. If a request answers `pause_unconfirmed`, it was left but may
-not outlast a loss of power.
+`pause` and `resume` answer `requested` when `run`, `once` or `doctor` holds the root.
+That says only that the request was saved, so check the result with `status`. The newest
+request counts. In a cycle, `run` applies it when the cycle ends, and a request to pause
+ends the cycle after the open room. While `run` waits, it applies it within 30 seconds.
+`doctor` applies none, and a `run` can end before it does. Then the next `run` or `once`
+applies it first. A `pause` or `resume` that finds the root free takes effect at once and
+drops every request that waits, also a damaged one. Only one `pause` or `resume` works at
+a time. While another one works, or a takeover or rollback changes the owner, the answer
+is `busy` and no request is left, so repeat the command. A request is also applied while a
+cycle cannot be finished or published. If a request answers `pause_unconfirmed`, it was
+left but may not outlast a loss of power.
 
 `TERM`, `INT` or `QUIT` asks `run` to stop. It exits with 0 and answers with its health, like
 `status`. A stop and a request to pause end a cycle in the same way:

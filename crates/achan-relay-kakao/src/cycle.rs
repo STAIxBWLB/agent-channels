@@ -437,6 +437,36 @@ struct Intent {
     next: Box<Progress>,
 }
 
+/// Whether an error ends the loop. The root is then damaged, or no longer
+/// belongs to this relay. Any other error can pass, so it is reported and the
+/// cycle is tried again.
+fn ends(error: Error) -> bool {
+    use Error::*;
+    // There is no wildcard, so that a new error has to be placed here.
+    match error {
+        Storage | Conflict | Checkpoint | Marker | LiveRoot | Binding | BindingCorrupt
+        | IdentityUnavailable | Isolation | NonCanonical | MissingDirectory | Incumbent
+        | Request => true,
+        Invalid | Driver | Forbidden | OperatorToken | FileConfirmation | PublicationPending
+        | StaleRevision | PortBusy | Listen | Helper | Permission | Protected | Screen
+        | Selection | Busy | UnreadableMessage | MissingCapture | MessageIdentity | StaleDump
+        | Expired | Clock | Paused | Exhausted | RetryLater | Registry | Recording | Blocked
+        | Untrusted | Service | ServiceBinding | StartTimeout | BatchFull | PauseUnconfirmed => {
+            false
+        }
+    }
+}
+
+/// Drop every request, so that none is applied later or for another owner.
+fn forget(dir: &File) -> Result<()> {
+    for name in [REQUEST, TAKEN] {
+        if !crate::storage::absent(dir, name) {
+            crate::storage::discard(dir, name)?;
+        }
+    }
+    Ok(())
+}
+
 impl Intent {
     // A checksum detects damage, not authority. Reconstruct every allowed
     // relative destination from the pinned identity and the bound registry.
@@ -609,7 +639,10 @@ impl Intent {
             // It keeps what blocked an earlier cycle and adds nothing. That
             // stays in `outer` until this batch is published.
             _ if self.cut => {
-                next.resume == outer.resume && (next.blocked.is_none() || outer.blocked.is_some())
+                next.resume == outer.resume
+                    && next
+                        .blocked
+                        .is_none_or(|reason| outer.blocked.is_some() && !ends(reason))
             }
             None => next.resume.is_none(),
             Some(Error::BatchFull) => last.is_some() && next.resume.as_ref() == last,

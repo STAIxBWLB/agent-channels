@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     messages::HISTORY,
     session::{Lock, Opened},
-    storage::{absent, descend, discard, empty, fetch, listing, names, place, relocate, same},
+    storage::{descend, discard, empty, fetch, listing, names, place, relocate, same},
 };
 use achan_core::delivery::queue::{QUEUE, Status as Sent, completion, valid_id};
 use serde_json::Map;
@@ -1193,6 +1193,9 @@ struct Gate {
     pair: String,
     /// The relay's own locks. While they are held no session can start.
     locks: Option<[Lock; 2]>,
+    /// Held with them, so that no `pause` or `resume` leaves a request for the
+    /// next owner. It is released after them.
+    turn: Option<Lock>,
     _lock: Option<Lock>,
 }
 
@@ -1235,6 +1238,7 @@ impl Gate {
             journal,
             pair,
             locks: None,
+            turn: None,
             _lock: lock,
         })
     }
@@ -1602,7 +1606,9 @@ impl Gate {
     // achan under the same locks that every session needs, and keep them.
     fn own(&mut self) -> Result<()> {
         if self.locks.is_none() {
+            let turn = Lock::acquire(self.root.relay.root.try_clone()?)?;
             self.locks = Some(self.root.relay_locks()?);
+            self.turn = Some(turn);
         }
         let seen = self.take()?;
         let mut relay = match self.relay_ready(&seen) {
@@ -1778,6 +1784,7 @@ impl Gate {
             // Achan takes the same locks itself. The check after its start
             // reads the evidence again without them.
             self.locks = None;
+            self.turn = None;
         }
         let started = manager.start(role).map_err(Stop::from).and_then(|()| {
             let seen = self.take()?;
@@ -2054,16 +2061,6 @@ fn pausing(dir: &File) -> bool {
         .into_iter()
         .find_map(|name| request(dir, name).unwrap_or(Some(true)))
         .unwrap_or(false)
-}
-
-/// Drop every request, so that none is applied for another owner.
-fn forget(dir: &File) -> Result<()> {
-    for name in [REQUEST, TAKEN] {
-        if !absent(dir, name) {
-            discard(dir, name)?;
-        }
-    }
-    Ok(())
 }
 
 fn halt(manager: &mut impl ServiceManager, role: Role) -> Result<()> {

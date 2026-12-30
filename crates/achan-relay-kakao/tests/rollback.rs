@@ -1085,6 +1085,46 @@ fn rollback_applies_no_request_for_another_owner() {
     }
 }
 
+/// Neither owner may find a request that came while the other one was stopped.
+#[test]
+fn no_request_is_left_while_a_gate_changes_the_owner() {
+    let mut r = Rehearsal::new();
+    r.live();
+    let relay = r.path("relay");
+    let taken = |path: &Path| Lock::acquire(File::open(path).unwrap()).is_err();
+    let mut free = Vec::new();
+    let mut watch = |step: &str| {
+        let owned = taken(&relay.join("local"));
+        // Whoever cannot get the root could only leave a request.
+        assert_eq!(taken(&relay), owned, "{step}");
+        if !owned {
+            free.push(step.to_owned());
+        } else {
+            for action in [RelayAction::Pause, RelayAction::Resume] {
+                let mut other = super::live::Collector::new(
+                    || -> Result<u64> { panic!("clock") },
+                    |_: &Pin| -> Result<crate::helper::Cycle> { panic!("helper") },
+                    |_| {},
+                );
+                let answer = other.command(&relay, action, &mut || false);
+                assert_eq!(answer.err(), Some(Error::Busy), "{step}");
+            }
+        }
+        for name in [REQUEST, TAKEN] {
+            assert!(!relay.join("local").join(name).exists(), "{step}");
+        }
+        Ok(())
+    };
+    takeover_checked(&r.root, &mut r.manager, &mut watch).unwrap();
+    rollback_checked(&r.root, &mut r.manager, &mut watch).unwrap();
+    // The old relay may still write at first, and Achan runs in the end.
+    assert_eq!(
+        free,
+        ["previewed", "journal", "achan_started", "active", "journal"]
+    );
+    assert!(!taken(&relay));
+}
+
 #[test]
 fn a_live_root_paused_before_its_first_read_reports_never() {
     let dir = tempfile::tempdir().unwrap();

@@ -281,6 +281,22 @@ mod macos {
         assert_eq!(action(&root, "once", 1)["error"], "helper");
     }
 
+    #[cfg(feature = "live")]
+    #[test]
+    fn a_live_root_names_what_to_do_after_its_settings_changed() {
+        let (_tmp, root) = live();
+        action(&root, "pause", 0);
+        let file = root.join("local/runtime.json");
+        let mut data: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        data["schedule"] = serde_json::json!({"mode":"daily", "at":"11:00"});
+        fs::write(file, data.to_string()).unwrap();
+        let refused = action(&root, "once", 1);
+        assert_eq!(refused["error"], "conflict");
+        let advice = refused["advice"].as_str().unwrap();
+        assert!(advice.contains("local/progress.json"), "{advice}");
+        assert!(!refused.to_string().contains(root.to_str().unwrap()));
+    }
+
     /// The recording stays usable in a build that can also read the real app.
     #[cfg(feature = "live")]
     #[test]
