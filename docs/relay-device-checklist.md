@@ -1,0 +1,173 @@
+# Device checklist of the live Kakao reader
+
+Status: **written, never run.** The live reader has only met the fake helper of the
+tests. This list is the device part of stage 1 of the
+[takeover runbook](relay-takeover.md#stages). That stage stays unverified until a person
+has recorded the results below.
+
+This list approves nothing. Building, installing or granting something, touching the
+device, opening a room and stopping a relay each need their own approval. A passed list
+does not start stage 2 or 3 either.
+
+## Before the first step
+
+Do not begin while one of these is missing. Assign each role to a person and record that
+privately.
+
+| Needed | From | Record |
+| --- | --- | --- |
+| A signed release of the helper from its own repository. achan never builds or signs one | Helper maintainer | Release version, SHA-256 and code requirement |
+| Both sides agreed on the protocol. The reviewed commit of achan speaks it, and no longer the draft | Both maintainers | Protocol name, commit |
+| Approval for part A, and another one for part B, each with a date and an end | Device operator | Yes or no, for each part |
+| The rooms of the test. The owner of each one agreed that it is opened, which can mark its messages as read | Provider account owner | Number of rooms, and one yes for each |
+| Accessibility and Automation, granted by the owner beforehand in the system settings | Device operator | Granted or not, for each |
+| For part B: no other program drives the app. If the old relay runs on this device, use another one, or get a separate approval to stop it and a time to start it again | Relay operator | Which of the two, exit codes before and after |
+
+Use a room made for the test, with members who know about it. Do not begin with a room that
+people need. Keep names, accounts, hosts, paths and message content out of the record. Write
+down counts, digests, exit codes and error names only.
+
+### The program and the root
+
+No release contains the live reader. Build it from the reviewed commit, and note the commit
+and the digest. Keep the file out of the search path, so that no other command finds it.
+
+```sh
+cargo build --locked --release -p achan-cli --features live
+shasum -a 256 target/release/achan
+```
+
+`$achan` is the absolute path of that file and `$root` that of a new, private directory
+(mode 0700) without links. No other tool reads or writes it. It holds exactly this:
+
+| Path in `$root` | Content |
+| --- | --- |
+| `.achan-relay` | One line, `achan-relay-live/v1`, with its line break |
+| `bus/`, `local/` | Empty directories, apart from the next file |
+| `local/runtime.json` | `achan-relay-runtime/v2` with `rooms`, `schedule` and the pinned `helper` in `live`. Every room has `"send_allowed": false`. Leave `read_allowed` out for now |
+
+The first `once`, `run` or `pause` ties the root to its rooms and its schedule. After that
+only `read_allowed` can change. Use a new root for another list of rooms or another
+schedule. Never copy state from the old relay into it.
+
+## Stop at once
+
+Stop, keep the root as it is and record the step when one of these happens:
+
+- A digest, version, signature or exit code differs from the recorded one.
+- The system asks for a permission, or one would have to change.
+- The app shows a dialog, or something is typed, sent, saved, expanded or pressed that the
+  step does not name.
+- A room is opened that is not on the list, or whose owner did not agree.
+- A message is missing, doubled, in the wrong room, or under a wrong sender or time.
+- Another program drives the app, or the old relay behaves differently.
+
+Do not repair or repeat a stopped step under the same approval. An error that a step
+expects is no reason to stop.
+
+## Part A: no room is opened
+
+The old relay can stay in service. `<helper>` and `<requirement>` are the pinned values.
+
+| Step | Do | Expect |
+| --- | --- | --- |
+| A1 | `codesign --verify --strict -R="<requirement>" "<helper>"` and `shasum -a 256 "<helper>"` | Exit code 0 and the digest of the release |
+| A2 | `"$achan" --workspace "$root" relay kakao doctor --json`, with the app open and the screen unlocked | `registry`, because no owner's answer is in the settings yet. The helper was checked before that |
+| A3 | Write `"read_allowed": true` for each room whose owner agreed. Then `doctor` | `"ok": true` |
+| A4 | `doctor` with a changed digit in the pinned digest, and then with another `version`. Restore the settings after each | `helper` both times |
+| A5 | `doctor` with the app closed, and with the screen locked | `screen` both times |
+| A6 | List the files in `$root` with their digests | Only the marker and the settings. `doctor` wrote nothing |
+| A7 | Note how many unread messages the app shows for each test room. Take `read_allowed` out of one room, run `once`, and put it back | `registry`. No window opened, the unread counts are the same and `bus/` has no message. From now on the root is bound to its place and to its settings |
+
+To run a command behind a locked screen, start it with a delay, such as
+`sleep 30; "$achan" ...`, and then lock the screen.
+
+## Part B: rooms are opened
+
+Begin only after part A passed and with the approval of part B. Watch the screen during
+every step. Compare with what the app shows, not with another tool.
+
+### One cycle
+
+Have a person send the messages of a step by hand, from another account.
+
+| Step | Do | Expect |
+| --- | --- | --- |
+| B1 | Three short texts in one room, then `once` | Exit code 0. The room's window opens and closes once. Each visible message is on the bus once, with its sender and minute |
+| B2 | `once` again without a new message | No new message on the bus. The digests of the stored messages are the same |
+| B3 | Two new texts, one of them twice in the same minute, then `once` | Exactly the new ones, the repeated text twice |
+| B4 | A long text that the app shortens, then `once` | The visible part, with `text_truncated: true` and `expanded: false`. Nothing was expanded |
+| B5 | A file, then `once` | One record with the file name and no path. Nothing new in the download directory |
+| B6 | A photo without text, then `once` | The room counts as failed and nothing of this read is published. This kind of row is not supported yet |
+| B7 | A room with too few messages to fill the window, and one with many, then `once` | The same rows as in the app. An empty or partly drawn table is never a success |
+| B8 | In a room that was read before, more new messages than one view holds, then `once` | The visible ones, and the room counts as truncated |
+| B9 | Two rooms, one of which has a title that two test chats share, then `once` | The ambiguous room fails and is not opened. The other one is published |
+
+B6 and B9 each need a new root with rooms of their own. A room with a photo stays unreadable
+until the photo has left the view, and the ambiguous one fails in every cycle.
+
+### Interruptions of a cycle
+
+Use at least two rooms. Repeat a step up to three times if the moment was missed, and record
+how often. The next `once` or `run` must publish every message once.
+
+| Step | Do | Expect |
+| --- | --- | --- |
+| B10 | Bring another app to the front while a room is open | The room is opened once more, or the cycle ends with `screen` and opens no other room |
+| B11 | Lock the screen while a room is open | `screen`, or a failed read. No other room is opened. After unlocking, the next cycle publishes what is missing |
+| B12 | Open the window of a test room by hand, then `once` | The room is read. Record whether its window was closed afterwards |
+| B13 | End `achan` with `KILL` while a room is open, by its process ID. Then `once` | The window that stayed open is taken over and closed. No window is left |
+
+### The loop
+
+Use an interval schedule. Start `run` in a terminal and note its process ID. The commands
+come from a second one.
+
+| Step | Do | Expect |
+| --- | --- | --- |
+| B14 | `run` for at least three cycles, with new messages between them | Each message once. `status` works meanwhile and the heartbeat moves on |
+| B15 | `pause` while `run` waits, then `resume` | `requested`. `status` shows the change within 30 seconds. While paused, no room is opened |
+| B16 | `pause` while a room is open, then `resume` | The open room is read and closed, and no other one is opened. After the resume the rest follows |
+| B17 | `doctor`, `once` and a second `run` while the first one lives | `busy` each time |
+| B18 | `kill -TERM <pid>` while a room is open | The room is read to its end and closed. Exit code 0. Record how many seconds it took |
+| B19 | A second `kill -TERM <pid>` while the first one waits for the room | The process ends at once. The next start publishes each message once |
+| B20 | Let the device sleep for longer than one interval, then wake and unlock it | One cycle makes up for it, not one for each missed run |
+
+A new root with a daily schedule a few minutes ahead repeats B20 for a daily run: sleep
+through its time, then wake the device before midnight KST. One cycle makes up for the run.
+
+### Readers of the bus
+
+| Step | Do | Expect |
+| --- | --- | --- |
+| B21 | Stop `run`. Copy `$root/bus` and read the copy with each tool that will use the bus | Each accepts it, with the count of B14 and the same IDs |
+| B22 | Add up the size of the messages of a busy day in the real rooms, from the old relay's records and with its owner's approval | Less than 8 MiB in the `window_days` of the portable reader. Otherwise settle that before stage 3 |
+
+## Not covered here
+
+These stay unverified on a device, also after a passed list:
+
+- A dialog of the system or the app during a cycle, and a helper that does not answer. Do
+  not provoke either. The tests cover both with the fake helper.
+- A wrong clock. Never change the clock of the device for a test.
+- A full disk and a loss of power.
+- Sending, saving files and expanding long messages. The reader has no command for them.
+- Rows that the converter refuses, such as date separators and join notices. A room that
+  shows one fails until it has left the view. Record how often that happens in part B.
+- The service that starts the relay, and its exit timeout. Those belong to stage 3.
+
+## Afterwards
+
+1. End `run` with `TERM` and check that no window of a test room is open.
+2. Set `read_allowed` to `false` for every room.
+3. Start the old relay again if it was stopped, and compare its exit code with the one from
+   before. Check that it finished a cycle.
+4. Remove only what this list added: the build, the root and the copy of the bus. They hold
+   message content, so agree with the owner on when. A permission that was granted for the
+   test is taken back by the owner, if it is not needed any more.
+
+Record for each step its number, `passed`, `failed` or `not run`, the exit code, the error
+name, the counts and the digests, together with the commit, the digests of both programs,
+the helper's version and the version of the system and of the app. A step that was not run
+stays unverified. If a step failed, stage 1 has failed: the old relay stays in service, and
+the list begins again from A1 with a new root after the fix.

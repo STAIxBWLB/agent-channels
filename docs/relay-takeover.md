@@ -65,6 +65,11 @@ set -- --binding "<binding.json>" --tool /bin/launchctl
 | 4 | None. No command of this build sends through a live relay | | Always, until such a command exists and has its own approval |
 | 5 | None. A takeover already disabled the old service. Keep its files | Written acceptance | Any stage above is unverified |
 
+### Stage 1
+
+The live reader has a [device checklist](relay-device-checklist.md) of its own, with the
+approvals that it needs. It was written but never run, so this stage stays unverified.
+
 ### Stage 2
 
 `$copy` is a separate directory with the marker `.achan-read`, its own configuration and
