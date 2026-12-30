@@ -437,23 +437,52 @@ struct Intent {
     next: Box<Progress>,
 }
 
-/// Whether an error ends the loop. The root is then damaged, or no longer
-/// belongs to this relay. Any other error can pass, so it is reported and the
-/// cycle is tried again.
-fn ends(error: Error) -> bool {
+/// What an error says when a live cycle ends with it.
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    /// The root is damaged, or no longer belongs to this relay.
+    Root,
+    /// The helper or the app cannot go on. Only reading a room finds that.
+    Reading,
+    /// A room, or something else that can pass.
+    Cycle,
+    /// No live cycle ends with it.
+    Elsewhere,
+}
+
+fn origin(error: Error) -> Origin {
     use Error::*;
     // There is no wildcard, so that a new error has to be placed here.
     match error {
-        Storage | Conflict | Checkpoint | Marker | LiveRoot | Binding | BindingCorrupt
+        Storage | Checkpoint | Marker | LiveRoot | Binding | BindingCorrupt
         | IdentityUnavailable | Isolation | NonCanonical | MissingDirectory | Incumbent
-        | Request => true,
-        Invalid | Driver | Forbidden | OperatorToken | FileConfirmation | PublicationPending
-        | StaleRevision | PortBusy | Listen | Helper | Permission | Protected | Screen
-        | Selection | Busy | UnreadableMessage | MissingCapture | MessageIdentity | StaleDump
-        | Expired | Clock | Paused | Exhausted | RetryLater | Registry | Recording | Blocked
-        | Untrusted | Service | ServiceBinding | StartTimeout | BatchFull | PauseUnconfirmed => {
-            false
-        }
+        | Request => Origin::Root,
+        Helper | Permission | Protected | Screen | BatchFull => Origin::Reading,
+        // Two rows of one view can be in conflict too, which fails only its room.
+        Conflict | Invalid | Driver | Selection | Busy | UnreadableMessage | MissingCapture
+        | MessageIdentity | StaleDump | Expired | Clock | Exhausted | Registry => Origin::Cycle,
+        Forbidden | OperatorToken | FileConfirmation | PublicationPending | StaleRevision
+        | PortBusy | Listen | Paused | RetryLater | Recording | Blocked | Untrusted | Service
+        | ServiceBinding | StartTimeout | PauseUnconfirmed => Origin::Elsewhere,
+    }
+}
+
+/// Whether an error ends the loop. Any other error can pass, so it is reported
+/// and the cycle is tried again. A conflict that reaches the loop is one with
+/// what the bus or the root holds.
+#[cfg(any(test, feature = "live"))]
+fn ends(error: Error) -> bool {
+    error == Error::Conflict || origin(error) == Origin::Root
+}
+
+/// Whether a state that was blocked by `then` when its cycle was cut can say
+/// `now` while the batch of that cycle waits. Only a publication that failed
+/// changes it, and that never ends with what only reading finds.
+fn keeps(then: Error, now: Error) -> bool {
+    match origin(then) {
+        Origin::Root => false,
+        Origin::Elsewhere => then == now,
+        Origin::Reading | Origin::Cycle => then == now || origin(now) == Origin::Cycle,
     }
 }
 
@@ -643,12 +672,12 @@ impl Intent {
                 next.resume == outer.resume
                     && next
                         .blocked
-                        .is_none_or(|reason| outer.blocked.is_some() && !ends(reason))
+                        .is_none_or(|then| outer.blocked.is_some_and(|now| keeps(then, now)))
             }
             None => next.resume.is_none(),
             Some(Error::BatchFull) => last.is_some() && next.resume.as_ref() == last,
             // What the helper or the app can end a cycle with.
-            Some(Error::Helper | Error::Permission | Error::Protected | Error::Screen) => {
+            Some(reason) if origin(reason) == Origin::Reading => {
                 last.is_some() && next.resume == outer.resume
             }
             Some(_) => false,

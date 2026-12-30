@@ -16,6 +16,7 @@ use signal_hook::flag;
 use std::{cell::Cell, collections::BTreeMap, fs::File, io, path::Path, time::Duration};
 #[cfg(feature = "live")]
 use std::{
+    cell::OnceCell,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
@@ -39,7 +40,8 @@ const LOOK: Duration = Duration::from_millis(250);
 /// other root is refused. Doctor, Once and Run start the pinned helper, and
 /// Once and Run open rooms of the real app. Run goes on until a signal asks
 /// it to end. Such a signal asks the whole process, so a later Run ends at once
-/// too. From the first Run on, the process handles the first signal itself.
+/// too. The process handles a signal itself only while a Run holds the root,
+/// and then only the first one. Use one Run at a time in a process.
 ///
 /// `None` means that another process holds the root, and that a pause or a
 /// resume was only left for it as a request.
@@ -53,41 +55,100 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Option<Health>> {
             .try_into()
             .map_err(|_| Error::Clock)
     };
-    // Any other command is short, and ends as every program does.
-    let ended = if action == RelayAction::Run {
-        signals()?
-    } else {
-        Arc::default()
-    };
-    let wait = |time| nap(time, &ended);
-    Collector::new(clock, helper::Cycle::start, wait)
-        .command(root, action, &mut || ended.load(Ordering::Relaxed))
+    until_signal(root, action, clock, helper::Cycle::start)
 }
 
-/// Set by the first signal that asks the process to end. The second one ends
-/// it at once, as if nothing handled it.
+/// Run a command. A Run ends when a signal asks for it. Any other command is
+/// short, and ends as every program does. So does a Run that is not admitted.
 #[cfg(feature = "live")]
-fn signals() -> Result<Arc<AtomicBool>> {
-    // Handlers add up. Those of an earlier run would end the process at the
-    // first signal of a later one, so every run of a process shares them.
-    static ENDED: LazyLock<Result<Arc<AtomicBool>>> = LazyLock::new(|| {
-        let ended = Arc::<AtomicBool>::default();
-        for &signal in signal_hook::consts::TERM_SIGNALS {
-            // They run in this order, so the first signal finds the flag unset.
-            flag::register_conditional_default(signal, Arc::clone(&ended))
-                .and_then(|_| flag::register(signal, Arc::clone(&ended)))
-                .map_err(|_| Error::Storage)?;
+fn until_signal(
+    root: &Path,
+    action: RelayAction,
+    clock: impl Clock,
+    start: impl FnMut(&Pin, Stop) -> Result<Option<helper::Cycle>>,
+) -> Result<Option<Health>> {
+    let heard = OnceCell::new();
+    // Without the handlers no signal could end the loop, so it does not begin.
+    let ended = || match heard.get() {
+        Some(Ok(signals)) => Listening::ended(signals),
+        Some(Err(_)) => true,
+        None => false,
+    };
+    // The loop asks this first when it holds the root.
+    let mut stop = || {
+        if action == RelayAction::Run {
+            heard.get_or_init(listen);
         }
-        Ok(ended)
-    });
-    ENDED.clone()
+        ended()
+    };
+    let wait = |time| nap(time, &ended);
+    let health = Collector::new(clock, start, wait).command(root, action, &mut stop);
+    match heard.into_inner() {
+        Some(Err(error)) => Err(error),
+        _ => health,
+    }
+}
+
+/// What the handlers share. Handlers add up, so every Run of a process uses
+/// the same ones.
+#[cfg(feature = "live")]
+struct Signals {
+    /// The next signal ends the process, as if nothing handled it. This holds
+    /// unless a Run waits for its first signal.
+    last: Arc<AtomicBool>,
+    /// A signal came during a Run.
+    ended: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "live")]
+static SIGNALS: LazyLock<Result<Signals>> = LazyLock::new(|| {
+    let last = Arc::new(AtomicBool::new(true));
+    let ended = Arc::<AtomicBool>::default();
+    for &signal in signal_hook::consts::TERM_SIGNALS {
+        // They run in this order, so the first signal of a Run finds `last`
+        // unset. Until all of them are there, a signal ends the process.
+        flag::register_conditional_default(signal, Arc::clone(&last))
+            .and_then(|_| flag::register(signal, Arc::clone(&last)))
+            .and_then(|_| flag::register(signal, Arc::clone(&ended)))
+            .map_err(|_| Error::Storage)?;
+    }
+    Ok(Signals { last, ended })
+});
+
+/// While this lives, the first signal only asks the process to end.
+// ponytail: one for all runs of a process. The end of one of two runs at a time
+// makes the next signal end the other at once. Count them if that is needed.
+#[cfg(feature = "live")]
+struct Listening(&'static Signals);
+
+#[cfg(feature = "live")]
+fn listen() -> Result<Listening> {
+    let signals = SIGNALS.as_ref().map_err(Clone::clone)?;
+    // One that came during an earlier Run was the first.
+    let ended = signals.ended.load(Ordering::SeqCst);
+    signals.last.store(ended, Ordering::SeqCst);
+    Ok(Listening(signals))
+}
+
+#[cfg(feature = "live")]
+impl Listening {
+    fn ended(&self) -> bool {
+        self.0.ended.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(feature = "live")]
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.0.last.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Sleep, but not on after a signal.
 #[cfg(feature = "live")]
-fn nap(time: Duration, ended: &AtomicBool) {
+fn nap(time: Duration, ended: &dyn Fn() -> bool) {
     let end = Instant::now() + time;
-    while !ended.load(Ordering::Relaxed) {
+    while !ended() {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
@@ -277,6 +338,11 @@ where
         if result != Err(Error::Clock) {
             return result;
         }
+        // A request needs no clock, unless it has to tell the first time.
+        match self.obey(config, session, state) {
+            Ok(()) | Err(Error::Clock) => {}
+            error => return error,
+        }
         // The state only moves on once the clock has caught up with it. A clock
         // that tells no usable time leaves the heartbeat to grow stale.
         let beat = self.clock.now_ms().and_then(|at| {
@@ -347,6 +413,8 @@ where
         if !paused && state.latest(config).is_none() {
             state.last_tick_ms = self.now()?;
         }
+        // The heartbeats of a cycle that ended early are not in the state.
+        state.last_tick_ms = state.last_tick_ms.max(self.last);
         state.set_pause(config, session, paused, false)
     }
 
@@ -431,7 +499,7 @@ where
         let mut next = pinned.draft(session)?;
         // The heartbeat above can take long. Nothing was read yet, so the slot
         // stays due.
-        let Some(cycle) = self.begin(pin, session, stop) else {
+        let Some(cycle) = self.begin(pin, session, stop)? else {
             let at = self.now()?;
             return state.idle(config, session, at).map(Ok);
         };
@@ -557,13 +625,27 @@ where
 
     /// Start a helper. `None` means that the cycle was asked to end before the
     /// start or during it. A failure of that start is then no reason to block.
-    fn begin(&mut self, pin: &Pin, session: &Session, stop: Stop) -> Option<Result<helper::Cycle>> {
-        let mut ended = || stop() || halts(session);
+    fn begin(
+        &mut self,
+        pin: &Pin,
+        session: &Session,
+        stop: Stop,
+    ) -> Result<Option<Result<helper::Cycle>>> {
+        // The start only takes a yes or a no.
+        let broken = Cell::new(None);
+        let mut ended = || {
+            stop()
+                || halts(session).unwrap_or_else(|error| {
+                    broken.set(Some(error));
+                    true
+                })
+        };
         let started = (self.start)(pin, &mut ended);
-        if ended() {
-            return None;
+        let ended = ended();
+        if let Some(error) = broken.get() {
+            return Err(error);
         }
-        started.transpose()
+        Ok(if ended { None } else { started.transpose() })
     }
 
     /// The outer error ends the cycle. The inner one is the failure of this
@@ -587,7 +669,7 @@ where
             match (cycle.blocked(), result) {
                 // Someone used the machine. Check everything again, once.
                 (Some(_), _) if cycle.lost() && !helper.restarted => {
-                    let Some(new) = self.begin(helper.pin, known.session, helper.stop) else {
+                    let Some(new) = self.begin(helper.pin, known.session, helper.stop)? else {
                         return Ok(None);
                     };
                     helper.restarted = true;
@@ -607,7 +689,8 @@ where
     }
 
     /// The inner error also tells whether another read can help. `None` means
-    /// that the cycle was asked to end, and the room was not opened.
+    /// that the cycle was asked to end before the room was opened, or before the
+    /// call that then failed.
     fn attempt(
         &mut self,
         room: &Room,
@@ -619,7 +702,7 @@ where
         let at = self.now()?;
         known.pinned.beat(known.schedule, known.session, at, None)?;
         // Right before the room opens. The heartbeat can take long too.
-        if stop() || halts(known.session) {
+        if stop() || halts(known.session)? {
             return Ok(None);
         }
         let mut window = match cycle.open(&room.name) {
@@ -628,8 +711,11 @@ where
         };
         let at = self.now()?;
         known.pinned.beat(known.schedule, known.session, at, None)?;
+        let mut asked = || -> Result<bool> { Ok(stop() || halts(known.session)?) };
+        let ended = asked()?;
         let reading = match window.read() {
             Ok(reading) => reading,
+            Err(_) if ended => return Ok(None),
             Err(reason) => return Ok(Some(Err((reason, false)))),
         };
         let target = Target {
@@ -661,32 +747,34 @@ where
             },
             Err,
         );
+        let late = ended || asked()?;
         let closed = window.close();
         if let Some(error) = broken.get() {
             return Err(error);
         }
         // Only the close confirms that this was still the same window.
         if let Err(reason) = closed {
-            return Ok(Some(Err((reason, false))));
+            return Ok((!late).then_some(Err((reason, false))));
         }
-        Ok(Some(match converted {
+        let result = match converted {
             // Without the place of each item, a row can name another sender.
             Ok(_) if dump::unplaced(&reading.dump) => Err((Error::StaleDump, true)),
             Ok((at, scan)) => Ok(Read { at, dedupe, scan }),
             // Any part of a row can be drawn last, so no refused view of this
             // read is known to be final.
             Err(reason) => Err((reason, foreign.is_none())),
-        }))
+        };
+        Ok((result.is_ok() || !ended).then_some(result))
     }
 }
 
 /// Whether a request waits that ends a cycle. One that cannot be read does so
-/// too, and is then refused by `obey`.
-fn halts(session: &Session) -> bool {
-    !matches!(
-        request(&session.locks[0].0, REQUEST),
-        Ok(None | Some(false))
-    )
+/// too, and is then refused by `obey`. Any other error is one of the root.
+fn halts(session: &Session) -> Result<bool> {
+    match request(&session.locks[0].0, REQUEST) {
+        Err(Error::Request) => Ok(true),
+        asked => Ok(asked? == Some(true)),
+    }
 }
 
 /// The setting that the next start works with, and whether a gate made it. A

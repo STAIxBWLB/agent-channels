@@ -2769,6 +2769,23 @@ fn leave(world: &World, name: &str, text: &str) {
     fs::write(world.root.join("local").join(name), text).unwrap();
 }
 
+/// Run a cycle and ask for a pause right after `file` was written, once `ready`
+/// holds for the calls of the helper. A file that would not change is not
+/// written, so the clock has to move between two heartbeats.
+fn paused_at(world: &World, file: &'static str, ready: fn(&[String]) -> bool) -> Result<Health> {
+    let request = world.root.join("local").join(REQUEST);
+    let fake = Fake::at(world.fake.root.clone());
+    CHANGED.set(Some(Box::new(move |name| {
+        if name == file && ready(&fake.calls()) {
+            fs::write(&request, PAUSE).unwrap();
+        }
+    })));
+    let health = world.cycle();
+    CHANGED.set(None);
+    assert_eq!(requests(world), [REQUEST]);
+    health
+}
+
 const PAUSE: &str = r#"{"paused":true}"#;
 const RESUME: &str = r#"{"paused":false}"#;
 
@@ -2858,6 +2875,58 @@ fn live_stop_counts_only_what_failed_before_it() {
         assert_eq!(state[key], before[key], "{key}");
     }
     assert_eq!(world.status()["blocked"], "helper");
+}
+
+#[test]
+fn live_stop_excuses_what_fails_after_it() {
+    // The stop comes while the room opens, or while it is read. What began
+    // after it can fail, and says nothing about a run that goes on.
+    let late = "touch \"$dir/asked\"";
+    for (action, failure) in [
+        ("read", tagged("[UNKNOWN]")),
+        ("read", tagged("[NOT_FOUND]")),
+        ("close", tagged("[UNKNOWN]")),
+        ("dump", "ready".into()),
+        ("dump", "chat".into()),
+    ] {
+        for (earlier, asked) in [(0, true), (0, false), (1, true), (1, false)] {
+            let world = World::new();
+            world.daily();
+            let before = world.state();
+            if action == "close" {
+                world.script("read", earlier, late);
+            }
+            if action == "dump" {
+                world.dump(earlier, START, &[("SYNTHETIC_BODY", "11:40")], |dump| {
+                    let ready = failure == "ready";
+                    dump[&failure] = if ready { json!(false) } else { json!("Other") };
+                });
+            } else {
+                world.script(action, earlier, &failure);
+            }
+            let stop = || {
+                let now = if action == "close" {
+                    world.fake.root.join("asked").exists()
+                } else {
+                    world.opened().len() > earlier
+                };
+                if now && !asked {
+                    leave(&world, REQUEST, PAUSE);
+                }
+                now && asked
+            };
+            let case = format!("{action} {failure} {earlier} {asked}");
+            let health = world.stopping(&stop).unwrap();
+            assert_eq!(world.opened().len(), earlier + 1, "{case}");
+            assert_eq!(health.cycles, earlier as u64, "{case}");
+            assert!(health.schedule_due && health.failed_rooms == 0, "{case}");
+            assert_eq!(world.rooms(), ["alpha"][..earlier], "{case}");
+            let state = world.state();
+            for key in ["claims", "failures", "blocked", "pending", "resume"] {
+                assert_eq!(state[key], before[key], "{case} {key}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -2973,6 +3042,32 @@ fn live_stopped_intent_that_contradicts_itself_is_refused() {
         (Some(Error::Helper), Error::Helper, Ok(())),
         (Some(Error::Helper), Error::Request, Err(Error::Checkpoint)),
         (Some(Error::Helper), Error::Storage, Err(Error::Checkpoint)),
+        // Only a failed publication can change what the outer state says.
+        (Some(Error::Helper), Error::Screen, Err(Error::Checkpoint)),
+        (
+            Some(Error::BatchFull),
+            Error::Helper,
+            Err(Error::Checkpoint),
+        ),
+        (Some(Error::Helper), Error::PortBusy, Err(Error::Checkpoint)),
+        (Some(Error::UnreadableMessage), Error::Helper, Ok(())),
+        (Some(Error::UnreadableMessage), Error::BatchFull, Ok(())),
+        (Some(Error::UnreadableMessage), Error::StaleDump, Ok(())),
+        // No live cycle can end with it.
+        (
+            Some(Error::UnreadableMessage),
+            Error::PortBusy,
+            Err(Error::Checkpoint),
+        ),
+        (
+            Some(Error::UnreadableMessage),
+            Error::Storage,
+            Err(Error::Checkpoint),
+        ),
+        (Some(Error::Storage), Error::Storage, Err(Error::Checkpoint)),
+        // Two rows of one view can do so, and that is a failure of the room.
+        (Some(Error::Conflict), Error::Conflict, Ok(())),
+        (Some(Error::UnreadableMessage), Error::Conflict, Ok(())),
     ] {
         state.blocked = outer;
         pending["next"]["blocked"] = json!(next);
@@ -3141,6 +3236,74 @@ fn live_request_survives_a_process_that_dies_while_it_applies_one() {
         seen.contains(&vec![REQUEST]) && seen.contains(&vec![TAKEN]),
         "{seen:?}"
     );
+}
+
+#[test]
+fn live_request_that_is_no_file_of_the_relay_ends_the_cycle_at_once() {
+    // The root is damaged then, so nothing more is published or written.
+    for opened in [0, 1] {
+        let world = World::new();
+        let place = world.root.join("local").join(REQUEST);
+        let status = || fs::read(world.root.join("bus/status/relay.json")).ok();
+        let (asked, before) = (Cell::new(0), Cell::new(None));
+        let ended = world.run(&mut || {
+            asked.set(asked.get() + 1);
+            // The first question is the one before the turn.
+            if asked.get() > 1 && world.opened().len() == opened && !place.is_symlink() {
+                symlink(world.root.join("local/runtime.json"), &place).unwrap();
+                before.set(status());
+            }
+            false
+        });
+        assert_eq!(ended.err(), Some(Error::Isolation), "{opened}");
+        assert!(world.rooms().is_empty(), "{opened}");
+        assert_eq!(status(), before.take(), "{opened}");
+        assert_eq!((world.opened().len(), closed(&world)), (opened, opened));
+    }
+}
+
+#[test]
+fn live_request_never_moves_the_heartbeat_back() {
+    let world = World::new();
+    world.cycle().unwrap();
+    world.now.set(START + HALF);
+    let before = Cell::new(Value::Null);
+    let ended = world
+        .reader(&|| {})
+        .command(&world.root, RelayAction::Once, &mut || {
+            if world.opened().len() == 4 {
+                leave(&world, REQUEST, PAUSE);
+                before.set(world.status()["heartbeat_at"].clone());
+                world.now.set(START);
+            }
+            false
+        });
+    assert_eq!(ended.err(), Some(Error::Clock));
+    let status = world.status();
+    assert_eq!(status["state"], "paused");
+    assert_eq!(status["heartbeat_at"], before.take());
+}
+
+#[test]
+fn live_request_is_applied_in_the_turn_that_the_clock_ends() {
+    for (request, state) in [(PAUSE, "paused"), (RESUME, "running")] {
+        let world = World::new();
+        let ended = world.run(&mut || {
+            if world.opened().len() == 1 && world.turned.get() == 0 {
+                leave(&world, REQUEST, request);
+                world.now.set(START - 1);
+            }
+            world.turned.get() == 1
+        });
+        assert_eq!(ended.unwrap().state, state);
+        assert!(requests(&world).is_empty(), "{state}");
+        let status = world.status();
+        assert_eq!(
+            (&status["state"], &status["blocked"]),
+            (&json!(state), &json!("clock"))
+        );
+        assert!(world.rooms().is_empty());
+    }
 }
 
 #[test]
@@ -3376,11 +3539,10 @@ fn live_request_that_may_not_last_is_not_confirmed() {
 
 #[test]
 fn live_request_during_a_heartbeat_keeps_the_next_room_closed() {
-    let world = World::new();
-    let health = world.watched(false, || {
-        if closed(&world) == 1 {
-            leave(&world, REQUEST, PAUSE);
-        }
+    let mut world = World::new();
+    world.step = 1000;
+    let health = paused_at(&world, "relay.json", |calls| {
+        calls.last().is_some_and(|call| call.starts_with("close|"))
     });
     assert!(health.unwrap().schedule_due);
     assert_eq!(
@@ -3390,9 +3552,9 @@ fn live_request_during_a_heartbeat_keeps_the_next_room_closed() {
 }
 
 #[test]
-fn live_request_during_the_first_heartbeat_starts_no_helper() {
+fn live_request_during_the_first_save_starts_no_helper() {
     let world = World::new();
-    let health = world.watched(false, || leave(&world, REQUEST, PAUSE));
+    let health = paused_at(&world, "progress.json", |_| true);
     let health = health.unwrap();
     assert!(health.schedule_due && !health.ready);
     assert!(world.fake.calls().is_empty() && world.rooms().is_empty());
@@ -3463,7 +3625,7 @@ fn live_once_applies_a_request_when_it_cannot_publish() {
         let ended = world
             .reader(&|| {})
             .command(&world.root, RelayAction::Once, &mut || {
-                if world.opened().len() == 1 && !asked {
+                if closed(&world) == 1 && !asked {
                     asked = true;
                     fs::create_dir_all(path.parent().unwrap()).unwrap();
                     if link {
@@ -3503,7 +3665,7 @@ fn live_request_is_applied_in_the_turn_that_cannot_publish() {
     let path = world.root.join(path.strip_prefix(&twin.root).unwrap());
     let mut asked = false;
     let ended = world.run(&mut || {
-        if world.opened().len() == 1 && !asked {
+        if closed(&world) == 1 && !asked {
             asked = true;
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, "{}").unwrap();
@@ -3530,29 +3692,72 @@ fn live_request_is_applied_in_the_turn_that_cannot_publish() {
 mod process {
     use super::*;
 
-    #[test]
-    #[ignore = "the process that the next tests send signals to"]
-    fn live_loop_to_signal() {
-        let [Some(root), Some(helper)] = CHILD.map(env::var_os) else {
-            return;
-        };
-        let fake = Fake::at(helper.into());
-        let ended = signals().unwrap();
-        // A later run of the same process adds no handlers.
-        assert!(Arc::ptr_eq(&ended, &signals().unwrap()));
+    /// The loop on the root that the parent names, over its fake helper.
+    fn run(root: &Path) -> Result<Option<Health>> {
         let start = |pin: &Pin, ended: Stop| {
+            let fake = Fake::at(env::var_os(CHILD[1]).unwrap().into());
             assert_eq!(pin.path, fake.pin().path);
             Fake::begin(pin, ended)
         };
-        let mut reader = Collector::new(|| Ok(START), start, |time| nap(time, &ended));
-        let stop = &mut || ended.load(Ordering::Relaxed);
-        let health = reader.command(&PathBuf::from(root), RelayAction::Run, stop);
-        assert!(health.unwrap().is_some());
+        until_signal(root, RelayAction::Run, || Ok(START), start)
+    }
+
+    /// A run that another holder of the root refuses.
+    fn refused(root: &Path) {
+        let _held = Session::held(root).unwrap();
+        assert_eq!(run(root).err(), Some(Error::Busy));
+    }
+
+    #[test]
+    #[ignore = "the process that the next tests send signals to"]
+    fn live_loop_to_signal() {
+        let Some(root) = env::var_os(CHILD[0]).map(PathBuf::from) else {
+            return;
+        };
+        // What an earlier run of the process left changes nothing.
+        refused(&root);
+        assert!(run(&root).unwrap().is_some());
+        // The signal asked the process, so a later run ends at once.
+        assert!(run(&root).unwrap().is_some());
+    }
+
+    #[test]
+    #[ignore = "the process that signals itself while no run is active"]
+    fn live_no_loop_to_signal() {
+        let Some(root) = env::var_os(CHILD[0]).map(PathBuf::from) else {
+            return;
+        };
+        if root.join("local").join(REQUEST).exists() {
+            assert_eq!(run(&root).err(), Some(Error::Request));
+        } else {
+            refused(&root);
+        }
+        signalled();
+    }
+
+    #[test]
+    #[ignore = "the process that signals itself before a run listens"]
+    fn live_handlers_alone_to_signal() {
+        if env::var_os(CHILD[0]).is_some() {
+            assert!(SIGNALS.is_ok());
+            signalled();
+        }
+    }
+
+    fn signalled() {
+        let me = std::process::id().to_string();
+        let sent = Command::new("/bin/kill").arg(me).status();
+        assert!(sent.unwrap().success());
+        std::thread::sleep(Duration::from_secs(1));
     }
 
     fn looping(world: &World) -> std::process::Child {
+        child(world, "live_loop_to_signal")
+    }
+
+    fn child(world: &World, test: &str) -> std::process::Child {
         Command::new(env::current_exe().unwrap())
-            .args(["--ignored", "live_loop_to_signal"])
+            .args(["--ignored", test])
             .envs(CHILD.into_iter().zip([&world.root, &world.fake.root]))
             .stdout(Stdio::null())
             .spawn()
@@ -3610,6 +3815,22 @@ mod process {
             .status();
         assert!(sent.unwrap().success() && end(child).success());
         assert_eq!(world.rooms(), ["alpha", "beta", "gamma"]);
+    }
+
+    /// Neither a run that was refused nor one that failed keeps the first
+    /// signal from ending the process.
+    #[test]
+    fn live_process_without_a_run_ends_at_the_first_signal() {
+        for request in [None, Some("{")] {
+            let world = World::new();
+            if let Some(request) = request {
+                leave(&world, REQUEST, request);
+            }
+            let status = end(child(&world, "live_no_loop_to_signal"));
+            assert_eq!(status.signal(), Some(15), "{request:?} {status}");
+        }
+        let status = end(child(&World::new(), "live_handlers_alone_to_signal"));
+        assert_eq!(status.signal(), Some(15), "{status}");
     }
 
     #[test]
