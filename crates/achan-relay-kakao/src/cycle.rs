@@ -528,7 +528,7 @@ impl Intent {
         let mut claims = outer.claims.clone();
         // A pause that came later does not undo the claim.
         claims.paused = false;
-        // The slot is the one in which the cycle began.
+        // It counts for the entry that had passed when the cycle began.
         let claimed = self.manual
             || if next.blocked.is_some() {
                 claims.due(&config.schedule, start, false) == Ok(true)
@@ -681,6 +681,7 @@ impl Progress {
         if version != "achan-relay-progress/v2"
             || digest(&state)? != checksum
             || state.health.send_enabled
+            || (state.claims.is_started() && !config.is_live())
             || !state.counted(config)
             || state.health.truncated > config.rooms.len()
             || state
@@ -695,7 +696,8 @@ impl Progress {
             return Err(Error::Conflict);
         }
         if let Some(intent) = &state.pending {
-            if intent.next.file_ledger != state.file_ledger
+            if state.claims.is_started() != config.is_live()
+                || intent.next.file_ledger != state.file_ledger
                 || (!intent.files.is_empty() && !state.file_ledger)
                 || intent.next.overrides != state.overrides
                 || intent
@@ -760,8 +762,8 @@ impl Progress {
         session.put(&session.local().join("progress.json"), &bytes, false, guard)
     }
 
-    /// Count one failure per room and cycle. A room that was not `observed`
-    /// keeps its count.
+    /// Count one failure per room and cycle, or per daily run. A room that was
+    /// not `observed` keeps its count.
     fn update_failures(
         &mut self,
         config: &Runtime,
@@ -769,8 +771,13 @@ impl Progress {
         observed: impl Fn(&str) -> bool,
         failed: &[String],
     ) -> Result<()> {
-        let cycle = match config.schedule {
-            Schedule::Daily { .. } => crate::schedule::kst(at)?.date().to_string(),
+        let cycle = match &config.schedule {
+            Schedule::Daily { .. } => {
+                // A live run counts for the day of its entry.
+                let entry = config.schedule.entry(at)?.filter(|_| config.is_live());
+                let day = crate::schedule::kst(entry.unwrap_or(at))?;
+                day.date().to_string()
+            }
             Schedule::Interval { .. } => at.to_string(),
         };
         self.failures.retain(|slug, _| {

@@ -104,9 +104,15 @@ where
         self.last = self.last.max(state.last_tick_ms);
         let start = self.now()?;
         state.admit(manual)?;
+        // This comes before anything can be due, so that a run that is cut off
+        // later is known to be owed.
+        let mut begun = state.clone();
+        if begun.claims.started(start) {
+            begun.save(session, &mut || Ok(()))?;
+            *state = begun;
+        }
         let paused = state.claims.paused && !manual;
         if paused || (state.pending.is_none() && !state.claims.due(schedule, start, manual)?) {
-            state.begin(session)?;
             return state.idle(schedule, session, start);
         }
         // A pinned batch is complete. It needs no helper and waits for no slot.
@@ -119,7 +125,6 @@ where
             .and_then(|live| live.0.helper.as_ref())
             .ok_or(Error::Helper)?
             .0;
-        state.begin(session)?;
 
         let mut pinned = state.clone();
         let mut next = pinned.draft(session)?;
@@ -178,8 +183,8 @@ where
 
         let blocked = helper.cycle.err();
         let at = self.now()?;
-        // The failures count for the slot in which the cycle began, even if
-        // midnight passed since.
+        // The claim and the failures count for the entry that had passed when
+        // the cycle began.
         let observed = |slug: &str| rooms.get(slug) != Some(&Outcome::NotOpened);
         if gaps.is_empty() {
             let reason = blocked.or(first).ok_or(Error::Checkpoint)?;

@@ -316,7 +316,14 @@ fn daily_retries_count_once_per_kst_day() {
         tick["scans"][0]["observation"]["protected_dialog"] = json!(true);
     }
     let mut tick = data["ticks"].as_array_mut().unwrap().pop().unwrap();
-    for (offset, expected) in [(0, 1), (60_000, 1), (86_400_000, 2)] {
+    // A manual attempt past midnight counts for the new day, also before its slot.
+    let night = 745 * 60_000;
+    for (offset, action, expected) in [
+        (0, Run, 1),
+        (60_000, Run, 1),
+        (night, Once, 2),
+        (86_400_000, Run, 2),
+    ] {
         if offset > 0 {
             let at = data["ticks"][0]["at_ms"].as_u64().unwrap() + offset;
             tick["at_ms"] = json!(at);
@@ -324,7 +331,7 @@ fn daily_retries_count_once_per_kst_day() {
             data["ticks"].as_array_mut().unwrap().push(tick.clone());
         }
         recording(&root, &data);
-        assert_eq!(run(&root, Run).unwrap_err(), Error::Protected);
+        assert_eq!(run(&root, action).unwrap_err(), Error::Protected);
         assert_eq!(
             read(&root, "bus/status/relay.json")["rooms_failing"],
             json!([{"slug":"alpha","count":expected}])
@@ -1457,34 +1464,92 @@ fn files(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     all
 }
 
+/// Every byte that a replay left on the bus and in its saved state. The
+/// expected hashes come from the code before a live root could change the same
+/// path. A new value means that a replay no longer writes the same bytes.
+fn replayed(root: &Path) -> String {
+    let mut hash = Sha256::new();
+    for (path, bytes) in files(&root.join("bus")) {
+        let path = path.strip_prefix(root).unwrap().display().to_string();
+        hash.update(format!("{path} {}\n", bytes.len()));
+        hash.update(bytes);
+    }
+    hash.update(fs::read(root.join("local/progress.json")).unwrap());
+    format!("{:x}", hash.finalize())
+}
+
 #[test]
 fn a_recording_replays_the_same_under_both_versions() {
-    let publish = |settings: &[u8]| {
+    for settings in [RUNTIME, &form(2, Some(json!("same")), None)] {
         let (_tmp, root) = setup();
         fs::write(root.join(INPUT), settings).unwrap();
         run(&root, Run).unwrap();
-        let mut all = files(&root.join("bus"));
-        for (path, _) in &mut all {
-            *path = path.strip_prefix(&root).unwrap().to_owned();
-        }
-        assert!(all.iter().any(|(path, _)| path == Path::new(MESSAGE)));
-        (all, fs::read(root.join("local/progress.json")).unwrap())
-    };
-    let first = publish(RUNTIME);
-    // Taken from the code before the second version existed. A new value here
-    // means that a replay no longer writes the same bytes.
-    let mut hash = Sha256::new();
-    for (path, bytes) in &first.0 {
-        hash.update(format!("{} {}\n", path.display(), bytes.len()));
-        hash.update(bytes);
+        assert!(root.join(MESSAGE).exists());
+        assert_eq!(
+            replayed(&root),
+            "841c44352059df493acf847433f70a104de2e2504ea57b54fb3299d8745f6e3f"
+        );
     }
-    hash.update(&first.1);
+}
+
+#[test]
+fn a_daily_recording_blocked_before_midnight_keeps_its_results() {
+    let (_tmp, root) = setup();
+    let mut data = read(&root, INPUT);
+    data["schedule"] = json!({"mode":"daily","at":"11:40"});
+    let template = data["ticks"][0].clone();
+    data["ticks"] = json!([]);
+    let mut seen = Vec::new();
+    // 23:59 KST, then ten minutes past midnight and 11:45 on the next day.
+    for (at, protected) in [
+        (1_768_057_140_000_u64, true),
+        (1_768_057_800_000, false),
+        (1_768_099_500_000, false),
+    ] {
+        let mut tick = template.clone();
+        tick["at_ms"] = json!(at);
+        let observation = &mut tick["scans"][0]["observation"];
+        observation["observed_ms"] = json!(at - 100);
+        observation["protected_dialog"] = json!(protected);
+        data["ticks"].as_array_mut().unwrap().push(tick);
+        recording(&root, &data);
+        let result = run(&root, Run).map(|health| (health.cycles, health.schedule_due));
+        seen.push((result, replayed(&root)));
+    }
+    let hash = |text: &str| text.to_owned();
     assert_eq!(
-        format!("{:x}", hash.finalize()),
-        "841c44352059df493acf847433f70a104de2e2504ea57b54fb3299d8745f6e3f"
+        seen,
+        [
+            (
+                Err(Error::Protected),
+                hash("5a7f815510540bca649f3e6cef5007b63b1ab6a74e9b124ed641f308cd1bf5e3")
+            ),
+            (
+                Err(Error::Protected),
+                hash("bacc63e1806b2a61ee61e4d72ee28270cda746330c4fd6942a88f3de689a2aa6")
+            ),
+            (
+                Ok((1, false)),
+                hash("4b886bcb608dfe407dfeb3e2af2923264f40e1f971d0bd0b4932fa38c1575191")
+            ),
+        ]
     );
-    let second = form(2, Some(json!("same")), None);
-    assert!(first == publish(&second));
+}
+
+#[test]
+fn a_recording_has_no_first_start() {
+    let (_tmp, root) = setup();
+    run(&root, Run).unwrap();
+    progress(&root, |state| {
+        let changed = state.replace(r#""blocks":0"#, r#""blocks":0,"since_ms":1"#);
+        assert_ne!(changed, state);
+        changed
+    });
+    let before = files(&root);
+    for action in [Run, Once, Status, Pause] {
+        assert_eq!(run(&root, action).unwrap_err(), Error::Checkpoint);
+    }
+    assert!(files(&root) == before);
 }
 
 #[test]

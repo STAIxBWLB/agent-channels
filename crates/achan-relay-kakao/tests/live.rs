@@ -17,6 +17,9 @@ use std::{
 /// 2026-01-10T11:45:01+09:00.
 const START: u64 = 1_768_013_101_000;
 const MINUTE: u64 = 60_000;
+const DAY: u64 = 24 * 60 * MINUTE;
+/// 11:00 on the day of `START`.
+const ENTRY: u64 = START - 45 * MINUTE - 1000;
 const ROOMS: [(&str, &str); 3] = [
     ("Fixture A", "alpha"),
     ("Fixture B", "beta"),
@@ -103,6 +106,15 @@ impl World {
         });
         change(&mut settings);
         fs::write(self.root.join("local/runtime.json"), settings.to_string()).unwrap();
+    }
+
+    /// A daily run at 11:00, on a relay that was first started before it.
+    fn daily(&self) {
+        self.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
+        let now = self.now.replace(START - 60 * MINUTE);
+        assert_eq!(self.cycle().unwrap().cycles, 0);
+        assert!(self.fake.calls().is_empty());
+        self.now.set(now);
     }
 
     /// What the helper runs for one action of one room.
@@ -586,7 +598,7 @@ fn live_environment_failure_publishes_what_was_read_and_stays_due() {
     ];
     for (action, script, reason) in cases {
         let world = World::new();
-        world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
+        world.daily();
         world.script(action, 1, &script);
         assert_eq!(world.cycle().err(), Some(reason), "{action}");
         assert_eq!(world.opened(), ["A", "B"], "{action}");
@@ -615,7 +627,7 @@ fn live_environment_failure_publishes_what_was_read_and_stays_due() {
         let health = world.cycle().unwrap();
         assert!(health.ready && !health.schedule_due);
         assert_eq!((health.messages, health.failed_rooms), (3, 0), "{action}");
-        assert_eq!(world.state()["claims"]["daily_ms"], json!(START + MINUTE));
+        assert_eq!(world.state()["claims"]["daily_ms"], json!(ENTRY));
     }
 }
 
@@ -733,6 +745,7 @@ fn live_refusal_before_the_first_room_claims_no_slot() {
         let world = World::new();
         let answer = world.fake.root.join(part);
         let pin = !matches!(part, "check" | "status");
+        world.daily();
         world.settings(|s| {
             s["schedule"] = json!({"mode":"daily", "at":"11:00"});
             if pin {
@@ -763,7 +776,7 @@ fn live_refusal_before_the_first_room_claims_no_slot() {
         world.now.set(START + MINUTE);
         world.dumps(START + MINUTE, &[("SYNTHETIC_BODY", "11:40")]);
         assert_eq!(world.cycle().unwrap().messages, 3, "{part} {value}");
-        assert_eq!(world.state()["claims"]["daily_ms"], json!(START + MINUTE));
+        assert_eq!(world.state()["claims"]["daily_ms"], json!(ENTRY));
     }
 }
 
@@ -804,7 +817,13 @@ fn live_cycle_needs_its_helper_and_a_clock_that_moves_on() {
     assert_eq!(world.cycle().err(), Some(Error::Helper));
     assert!(world.fake.calls().is_empty());
     assert!(tree(&world.root.join("bus")) == before);
-    assert!(!world.root.join("local/progress.json").exists());
+    // Only the first start is known.
+    let state = world.state();
+    assert_eq!(state["claims"]["since_ms"], json!(START));
+    assert_eq!(
+        (&state["last_tick_ms"], &state["blocked"]),
+        (&json!(0), &Value::Null)
+    );
 
     // A time that the offset moves out of range is refused as well.
     let last = chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_millis();
@@ -836,6 +855,7 @@ fn live_entry_refuses_a_recording_and_a_root_without_a_helper() {
     let world = World::new();
     world.settings(|s| s["live"] = json!({}));
     assert_eq!(live(&world.root, true).err(), Some(Error::Helper));
+    fs::remove_file(world.root.join("local/progress.json")).unwrap();
     world.settings(|s| {
         let s = s.as_object_mut().unwrap();
         s.remove("live");
@@ -855,8 +875,9 @@ fn live_cycle_over_midnight_counts_for_the_day_it_began() {
     // 2026-01-10T23:59:58+09:00. Each question moves the clock by 1 s.
     let start = 1_768_057_198_000;
     let mut world = World::new();
+    world.step = 0;
+    world.daily();
     world.step = 1000;
-    world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
     world.now.set(start);
     world.dump(0, start + 1000, &[("SYNTHETIC_BODY", "11:40")], |_| {});
     world.script("open", 1, &tagged("[NOT_FOUND]"));
@@ -864,13 +885,195 @@ fn live_cycle_over_midnight_counts_for_the_day_it_began() {
     let health = world.cycle().unwrap();
     assert_eq!((health.messages, health.failed_rooms), (2, 1));
     let state = world.state();
-    assert_eq!(state["claims"]["daily_ms"], json!(start));
+    assert_eq!(state["claims"]["daily_ms"], json!(ENTRY));
     assert_eq!(state["last_tick_ms"], json!(start + 3000));
     assert!(
         state["failure_cycles"]["beta"]
             .to_string()
             .contains("2026-01-10")
     );
+}
+
+/// A cycle that ends without an answer as soon as it starts its helper.
+fn cut_off(world: &World) {
+    let calls = Cell::new(0);
+    let each = || {
+        calls.set(calls.get() + 1);
+        // The clock comes first.
+        if calls.get() == 2 {
+            resume_unwind(Box::new(()));
+        }
+    };
+    let ended = catch_unwind(AssertUnwindSafe(|| world.watched(false, each)));
+    assert!(ended.is_err());
+}
+
+fn pause(world: &World, paused: bool) {
+    let (session, (config, mut state)) =
+        Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+    state.set_pause(&config, &session, paused, false).unwrap();
+}
+
+#[test]
+fn live_daily_run_that_midnight_overtook_is_made_up_for_once() {
+    // 23:59 KST, and ten minutes past midnight.
+    let (before, after) = (ENTRY + 779 * MINUTE, ENTRY + 790 * MINUTE);
+    type Ending = fn(&World);
+    let endings: [(&str, Ending); 4] = [
+        ("blocked", |world| {
+            world.script("open", 0, &tagged("[UNKNOWN]"));
+            assert_eq!(world.cycle().err(), Some(Error::Helper));
+            assert_eq!(world.state()["claims"]["blocks"], 1);
+            world.unscript();
+        }),
+        ("cut off", |world| {
+            let saved = world.state();
+            cut_off(world);
+            // Nothing says that a run began.
+            assert_eq!(world.state(), saved);
+        }),
+        ("missed", |_| {}),
+        ("paused", |world| {
+            pause(world, true);
+            assert!(world.cycle().unwrap().paused);
+            pause(world, false);
+        }),
+    ];
+    for (name, ending) in endings {
+        // The next start comes in the night, after days, or when the run of
+        // that day is due as well.
+        for (next, entry) in [
+            (after, ENTRY),
+            (after + 4 * DAY, ENTRY + 4 * DAY),
+            (ENTRY + DAY, ENTRY + DAY),
+        ] {
+            let name = format!("{name} {}", next - ENTRY);
+            let world = World::new();
+            world.daily();
+            world.now.set(before);
+            ending(&world);
+            assert!(world.messages().is_empty(), "{name}");
+
+            let run = |at, cycles, due| {
+                world.now.set(at);
+                world.dumps(at, &[("SYNTHETIC_BODY", "11:40")]);
+                world.forget_calls();
+                let health = world.cycle().unwrap();
+                assert_eq!((health.cycles, health.messages), (cycles, 3), "{name}");
+                assert!(!health.schedule_due, "{name}");
+                assert_eq!(world.opened().len(), if due { 3 } else { 0 }, "{name}");
+            };
+            run(next, 1, true);
+            assert_eq!(world.state()["claims"]["daily_ms"], json!(entry), "{name}");
+            // The run of the new day still takes place, at its own time.
+            run(entry + DAY - 1, 1, false);
+            run(entry + DAY, 2, true);
+            assert_eq!(world.state()["claims"]["daily_ms"], json!(entry + DAY));
+            run(entry + DAY + MINUTE, 2, false);
+        }
+    }
+}
+
+#[test]
+fn live_daily_run_from_before_the_first_start_is_not_owed() {
+    let world = World::new();
+    world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
+    for at in [START, ENTRY + DAY - 1] {
+        world.now.set(at);
+        let health = world.cycle().unwrap();
+        assert_eq!((health.cycles, health.schedule_due), (0, false));
+    }
+    assert_eq!(world.state()["claims"]["since_ms"], json!(START));
+    assert!(world.fake.calls().is_empty());
+    world.now.set(ENTRY + DAY);
+    world.dumps(ENTRY + DAY, &[("SYNTHETIC_BODY", "11:40")]);
+    assert_eq!(world.cycle().unwrap().messages, 3);
+    assert_eq!(world.state()["claims"]["since_ms"], json!(START));
+}
+
+#[test]
+fn live_first_start_cut_off_at_any_file_step_owes_what_it_noted() {
+    let mut seen = BTreeSet::new();
+    for last in 1.. {
+        let world = World::new();
+        world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
+        world.now.set(ENTRY);
+        world.dumps(ENTRY, &[("SYNTHETIC_BODY", "10:40")]);
+        let left = Cell::new(last);
+        WATCH.set(Some(Box::new(move |_| {
+            left.set(left.get() - 1);
+            if left.get() == 0 {
+                resume_unwind(Box::new(()));
+            }
+        })));
+        let ended = catch_unwind(AssertUnwindSafe(|| world.cycle()));
+        WATCH.set(None);
+        if let Ok(result) = ended {
+            assert_eq!(result.unwrap().messages, 3);
+            break;
+        }
+        let state = world.state();
+        let noted = state["claims"].get("since_ms").is_some();
+        let done = state["health"]["cycles"] == 1 || state["pending"] != Value::Null;
+        seen.insert((noted, done));
+        // The bus says nothing before the start was noted.
+        assert!(noted || bus(&world).is_empty(), "step {last}");
+        world.now.set(ENTRY + 790 * MINUTE);
+        world.dumps(ENTRY + 790 * MINUTE, &[("SYNTHETIC_BODY", "10:40")]);
+        let health = world.cycle().unwrap();
+        let expected = if noted { (1, 3) } else { (0, 0) };
+        assert_eq!((health.cycles, health.messages), expected, "step {last}");
+    }
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        [(false, false), (true, false), (true, true)]
+    );
+}
+
+#[test]
+fn live_room_failure_counts_once_for_each_daily_entry() {
+    let world = World::new();
+    world.daily();
+    // One room fails for itself, and the next one ends the run.
+    world.script("open", 1, &tagged("[NOT_FOUND]"));
+    world.script("open", 2, &tagged("[UNKNOWN]"));
+    let counts = |at, manual, expected: Value| {
+        world.now.set(at);
+        world.dumps(at, &[("SYNTHETIC_BODY", "11:40")]);
+        let ended = world.watched(manual, || {});
+        assert_eq!(world.state()["failures"], expected, "{at}");
+        ended
+    };
+    let ended = counts(ENTRY + 779 * MINUTE, false, json!({"beta":1, "gamma":1}));
+    assert_eq!(ended.err(), Some(Error::Helper));
+    world.script("open", 2, ":");
+    // Midnight passed, but the same run is still owed.
+    let manual = counts(ENTRY + 785 * MINUTE, true, json!({"beta":1})).unwrap();
+    assert!(manual.schedule_due);
+    let caught = counts(ENTRY + 790 * MINUTE, false, json!({"beta":1})).unwrap();
+    assert!(!caught.schedule_due);
+    counts(ENTRY + DAY, false, json!({"beta":2})).unwrap();
+}
+
+#[test]
+fn live_pin_without_a_first_start_is_refused() {
+    for (outer, next) in [(true, true), (true, false), (false, true)] {
+        let world = World::new();
+        world.pinned();
+        let (session, (_, mut state)) =
+            Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+        if outer {
+            state.claims = state.claims.legacy(false);
+        }
+        if next {
+            let next = &mut state.pending.as_mut().unwrap().next;
+            next.claims = next.claims.legacy(false);
+        }
+        state.save(&session, &mut || Ok(())).unwrap();
+        drop(session);
+        let result = world.cycle();
+        assert_eq!(result.err(), Some(Error::Checkpoint), "{outer} {next}");
+    }
 }
 
 /// The files of the bus.
@@ -1006,7 +1209,7 @@ fn live_cycle_cut_off_at_any_file_step_is_published_once() {
 #[test]
 fn live_batch_that_would_outgrow_the_saved_state_is_split() {
     let mut world = World::new();
-    world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
+    world.daily();
     let body = "x".repeat(100_000);
     world.dumps(START, &[(&body, "11:40")]);
     // Room for one body, but not for two.
@@ -1301,7 +1504,7 @@ fn live_intent_that_contradicts_itself_is_refused() {
 
     // The next try of a blocked run waits for its time.
     let world = World::new();
-    world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:00"}));
+    world.daily();
     world.script("open", 1, &tagged("[UNKNOWN]"));
     assert_eq!(world.cycle().err(), Some(Error::Helper));
     world.now.set(START + MINUTE);
