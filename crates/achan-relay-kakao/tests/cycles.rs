@@ -1514,7 +1514,16 @@ fn replayed(root: &Path) -> String {
 
 #[test]
 fn a_recording_replays_the_same_under_both_versions() {
-    for settings in [RUNTIME, &form(2, Some(json!("same")), None)] {
+    // The answer for a room decides about live reading only.
+    let answered = |answer: bool| {
+        let mut config: Value = serde_json::from_slice(RUNTIME).unwrap();
+        for room in config["rooms"].as_array_mut().unwrap() {
+            room["read_allowed"] = json!(answer);
+        }
+        serde_json::to_vec(&config).unwrap()
+    };
+    let (yes, no) = (answered(true), answered(false));
+    for settings in [RUNTIME, &form(2, Some(json!("same")), None), &yes, &no] {
         let (_tmp, root) = setup();
         fs::write(root.join(INPUT), settings).unwrap();
         run(&root, Run).unwrap();
