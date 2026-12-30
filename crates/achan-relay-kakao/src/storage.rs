@@ -310,6 +310,9 @@ thread_local! {
     pub(crate) static WATCH: std::cell::RefCell<Option<Watch>> = const { std::cell::RefCell::new(None) };
     /// Called between the look at the size of a file and its read.
     pub(crate) static SIZED: std::cell::RefCell<Option<Watch>> = const { std::cell::RefCell::new(None) };
+    /// Called after a file was put, installed, renamed or discarded under its
+    /// name, so that a test can see what a crash between two changes leaves.
+    pub(crate) static CHANGED: std::cell::RefCell<Option<Watch>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -355,7 +358,7 @@ fn settle(
     })
 }
 
-fn put(dir: &File, name: &str, bytes: &[u8], immutable: bool) -> Result<File> {
+pub(crate) fn put(dir: &File, name: &str, bytes: &[u8], immutable: bool) -> Result<File> {
     let (temp, mut file) = stage(dir)?;
     let result = (|| {
         file.write_all(bytes)?;
@@ -374,6 +377,8 @@ fn put(dir: &File, name: &str, bytes: &[u8], immutable: bool) -> Result<File> {
         let _ = fs::unlinkat(dir, temp.as_str(), AtFlags::empty());
     }
     result?;
+    #[cfg(test)]
+    watched(&CHANGED, name.as_ref());
     Ok(file)
 }
 
@@ -385,9 +390,21 @@ pub(crate) fn relocate(from: &File, to: &File, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Move a file to another name in its directory, over what has that name.
+#[cfg(any(test, feature = "live"))]
+pub(crate) fn rename(dir: &File, name: &str, to: &str) -> Result<()> {
+    fs::renameat(dir, name, dir, to).map_err(isolation)?;
+    dir.sync_all()?;
+    #[cfg(test)]
+    watched(&CHANGED, name.as_ref());
+    Ok(())
+}
+
 pub(crate) fn discard(dir: &File, name: &str) -> Result<()> {
     fs::unlinkat(dir, name, AtFlags::empty()).map_err(isolation)?;
     dir.sync_all()?;
+    #[cfg(test)]
+    watched(&CHANGED, name.as_ref());
     Ok(())
 }
 
@@ -584,6 +601,8 @@ impl Session {
         }
         result?;
         dir.sync_all()?;
+        #[cfg(test)]
+        watched(&CHANGED, name);
         Ok(())
     }
 }

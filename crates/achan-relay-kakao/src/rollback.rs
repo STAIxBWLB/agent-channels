@@ -11,7 +11,7 @@ use crate::{
 use achan_core::delivery::queue::{QUEUE, Status as Sent, completion, valid_id};
 use serde_json::Map;
 use sha2::{Digest, Sha256};
-use std::{fs::File, path::PathBuf};
+use std::path::PathBuf;
 
 #[path = "export.rs"]
 mod export;
@@ -1193,6 +1193,9 @@ struct Gate {
     pair: String,
     /// The relay's own locks. While they are held no session can start.
     locks: Option<[Lock; 2]>,
+    /// Held with them, so that no `pause` or `resume` leaves a request for the
+    /// next owner. It is released after them.
+    turn: Option<Lock>,
     _lock: Option<Lock>,
 }
 
@@ -1235,6 +1238,7 @@ impl Gate {
             journal,
             pair,
             locks: None,
+            turn: None,
             _lock: lock,
         })
     }
@@ -1601,6 +1605,9 @@ impl Gate {
     // A stopped service does not prove that its last writer finished. Pause
     // achan under the same locks that every session needs, and keep them.
     fn own(&mut self) -> Result<()> {
+        if self.turn.is_none() {
+            self.turn = Some(Lock::acquire(self.root.relay.root.try_clone()?)?);
+        }
         if self.locks.is_none() {
             self.locks = Some(self.root.relay_locks()?);
         }
@@ -1614,10 +1621,17 @@ impl Gate {
         };
         let paused = relay.state.claims.paused;
         let held = paused && relay.state.paused_by_gate;
-        if !held {
-            // Under the locks no operator can change this any more. It is saved
-            // before the gate's pause takes its place, and counts only once.
-            self.journal.paused = paused;
+        // Under the locks no operator can change this any more. It is saved
+        // before the gate's pause takes its place, and counts only once. A
+        // pause that still waits counts too. A resume that waits is only
+        // dropped, since no run applied it and a pause is the safe side.
+        let asked = self
+            .locks
+            .as_ref()
+            .is_some_and(|locks| pausing(&locks[0].0));
+        let chosen = asked || if held { self.journal.paused } else { paused };
+        if !held || chosen != self.journal.paused {
+            self.journal.paused = chosen;
             self.save()?;
         }
         let Some(locks) = self.locks.take() else {
@@ -1633,6 +1647,7 @@ impl Gate {
                 } else {
                     state.set_pause(config, &session, true, true)
                 };
+                let done = done.and_then(|()| forget(&session.locks[0].0));
                 (done, session.release())
             }
             Err((error @ (Error::Busy | Error::Storage), locks)) => (Err(error), locks),
@@ -1706,6 +1721,8 @@ impl Gate {
         };
         let mut write = || {
             let mut guard = || Ok(());
+            // What was asked of an earlier state says nothing about this one.
+            forget(&session.locks[0].0)?;
             if let Some(claims) = &saved.file_claims {
                 files::import(&session, claims, &mut guard)?;
             }
@@ -1766,13 +1783,17 @@ impl Gate {
         }
         if role == Role::Achan {
             // Achan takes the same locks itself. The check after its start
-            // reads the evidence again without them.
+            // reads the evidence again without them. An operator still waits,
+            // since a start that fails can change the owner again.
             self.locks = None;
         }
         let started = manager.start(role).map_err(Stop::from).and_then(|()| {
             let seen = self.take()?;
             self.confirm(manager, role, &seen)
         });
+        if role == Role::Achan && started.is_ok() {
+            self.turn = None;
+        }
         self.guarded(manager, started)
     }
 
@@ -2035,6 +2056,15 @@ impl Gate {
         result.blockers = blockers;
         Ok(result)
     }
+}
+
+/// Whether the newest request that no run applied asks for a pause. One that
+/// cannot be read counts as a pause, which is the safe choice.
+fn pausing(dir: &File) -> bool {
+    [REQUEST, TAKEN]
+        .into_iter()
+        .find_map(|name| request(dir, name).unwrap_or(Some(true)))
+        .unwrap_or(false)
 }
 
 fn halt(manager: &mut impl ServiceManager, role: Role) -> Result<()> {

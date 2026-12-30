@@ -56,17 +56,18 @@ impl Fake {
     }
 
     pub(crate) fn start(&self) -> Result<Cycle> {
-        Self::begin(&self.pin())
+        Self::begin(&self.pin(), &mut || false).map(|cycle| cycle.expect("nobody ends it"))
     }
 
     /// Everything but the signature is checked as usual. Its requirement
     /// stands for it.
-    pub(crate) fn begin(pin: &Pin) -> Result<Cycle> {
-        Cycle::begin(pin, |_, requirement| {
+    pub(crate) fn begin(pin: &Pin, ended: &mut dyn FnMut() -> bool) -> Result<Option<Cycle>> {
+        let signed = |_: &Path, requirement: &str| {
             (requirement == "synthetic")
                 .then_some(())
                 .ok_or(Error::Helper)
-        })
+        };
+        Cycle::begin(pin, signed, ended)
     }
 
     pub(crate) fn calls(&self) -> Vec<String> {
@@ -134,23 +135,28 @@ fn helper_is_not_run_before_its_file_and_signature_are_verified() {
     for (case, change) in change.into_iter().enumerate() {
         let mut pin = fake.pin();
         change(&mut pin, &link);
-        let refused = Cycle::begin(&pin, |_, _| panic!("went on to the signature"));
+        let refused = Cycle::begin(&pin, |_, _| panic!("went on to the signature"), &mut || {
+            false
+        });
         assert_eq!(refused.err(), Some(Error::Helper), "{case}");
     }
-    let unsigned = Cycle::begin(&fake.pin(), |_, _| Err(Error::Helper));
+    let unsigned = Cycle::begin(&fake.pin(), |_, _| Err(Error::Helper), &mut || false);
     assert_eq!(unsigned.err(), Some(Error::Helper));
     // The public way in uses the system's check, which this file cannot pass.
-    assert_eq!(Cycle::start(&fake.pin()).err(), Some(Error::Helper));
+    assert_eq!(
+        Cycle::start(&fake.pin(), &mut || false).err(),
+        Some(Error::Helper)
+    );
     assert!(fake.calls().is_empty());
 
     // A cycle that was fine says nothing about the next one.
     let pin = fake.pin();
-    Cycle::begin(&pin, |_, _| Ok(())).unwrap();
+    Cycle::begin(&pin, |_, _| Ok(()), &mut || false).unwrap();
     let called = fake.calls().len();
     let mut bytes = fs::read(&pin.path).unwrap();
     bytes.push(b'\n');
     fs::write(&pin.path, bytes).unwrap();
-    let changed = Cycle::begin(&pin, |_, _| Ok(()));
+    let changed = Cycle::begin(&pin, |_, _| Ok(()), &mut || false);
     assert_eq!(changed.err(), Some(Error::Helper));
     assert_eq!(fake.calls().len(), called);
 }

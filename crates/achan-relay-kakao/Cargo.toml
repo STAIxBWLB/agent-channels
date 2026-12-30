@@ -11,7 +11,7 @@ autotests = false
 default = []
 fixture = []
 # Reading the real app. Off by default, and nothing that is released turns it on.
-live = []
+live = ["dep:signal-hook"]
 
 [target.'cfg(unix)'.dependencies]
 achan-core = { path = "../achan-core" }
@@ -22,6 +22,7 @@ serde_norway = "0.9"
 sha2 = "0.10"
 roxmltree = "0.21"
 rustix = { version = "1", features = ["fs", "process"] }
+signal-hook = { version = "0.4", default-features = false, optional = true }
 unicode-normalization = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]

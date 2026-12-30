@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
     path::{Path, PathBuf},
 };
 
@@ -38,6 +39,32 @@ pub enum RelayAction {
     Pause,
     Resume,
     Panel(u16),
+}
+
+/// What `pause` and `resume` leave for the process that holds a live root.
+const REQUEST: &str = "control.json";
+/// A request while it is applied. A newer one can then arrive next to it.
+const TAKEN: &str = "control.taken";
+
+/// A pause or a resume for that process.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    paused: bool,
+}
+
+/// The setting that a request asks for. A file that is too large to be one
+/// cannot be read either.
+fn request(dir: &File, name: &str) -> Result<Option<bool>> {
+    let bytes = match fetch(dir, name.as_ref()) {
+        Err(Error::Invalid) => return Err(Error::Request),
+        bytes => bytes?,
+    };
+    let read = |bytes: Vec<u8>| serde_json::from_slice::<Object<Request>>(&bytes);
+    bytes
+        .map(|bytes| read(bytes).map(|request| request.0.paused))
+        .transpose()
+        .map_err(|_| Error::Request)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -382,7 +409,7 @@ enum Outcome {
     /// With the time at which the helper made the dump.
     Read(u64),
     Failed,
-    /// An earlier failure ended the cycle before this room.
+    /// An earlier failure, a stop or a pause ended the cycle before this room.
     NotOpened,
 }
 
@@ -403,7 +430,42 @@ struct Intent {
     /// is only planned when each room was read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     rooms: BTreeMap<String, Outcome>,
+    /// A stop or a pause ended the live cycle before its last room. Its run
+    /// stays due, and nothing is said about the environment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cut: bool,
     next: Box<Progress>,
+}
+
+/// Whether an error ends the loop. The root is then damaged, or no longer
+/// belongs to this relay. Any other error can pass, so it is reported and the
+/// cycle is tried again.
+fn ends(error: Error) -> bool {
+    use Error::*;
+    // There is no wildcard, so that a new error has to be placed here.
+    match error {
+        Storage | Conflict | Checkpoint | Marker | LiveRoot | Binding | BindingCorrupt
+        | IdentityUnavailable | Isolation | NonCanonical | MissingDirectory | Incumbent
+        | Request => true,
+        Invalid | Driver | Forbidden | OperatorToken | FileConfirmation | PublicationPending
+        | StaleRevision | PortBusy | Listen | Helper | Permission | Protected | Screen
+        | Selection | Busy | UnreadableMessage | MissingCapture | MessageIdentity | StaleDump
+        | Expired | Clock | Paused | Exhausted | RetryLater | Registry | Recording | Blocked
+        | Untrusted | Service | ServiceBinding | StartTimeout | BatchFull | PauseUnconfirmed => {
+            false
+        }
+    }
+}
+
+/// Drop every request, so that none is applied later or for another owner. The
+/// newest one goes last, so a crash never leaves only an older one.
+fn forget(dir: &File) -> Result<()> {
+    for name in [TAKEN, REQUEST] {
+        if !crate::storage::absent(dir, name) {
+            crate::storage::discard(dir, name)?;
+        }
+    }
+    Ok(())
 }
 
 impl Intent {
@@ -421,7 +483,7 @@ impl Intent {
                 Some(Outcome::Read(self.at_ms))
             }
         };
-        let (mut read, mut failed) = (0, 0);
+        let (mut read, mut failed, mut left) = (0, 0, 0);
         for room in &managed {
             let (gap, failing) = (
                 self.gaps.contains_key(&room.slug),
@@ -436,7 +498,10 @@ impl Intent {
                     failed += 1;
                     !gap && failing
                 }
-                Some(Outcome::NotOpened) => !gap && self.next.blocked.is_some(),
+                Some(Outcome::NotOpened) => {
+                    left += 1;
+                    !gap && (self.cut || self.next.blocked.is_some())
+                }
                 None => false,
             };
             // Nothing is learned about a room that was not read.
@@ -459,7 +524,11 @@ impl Intent {
             // A cycle that read nothing pins nothing.
             || read == 0
             || self.gaps.len() != read
-            || (self.next.blocked.is_some() && failed == 0)
+            || if self.cut {
+                left == 0
+            } else {
+                self.next.blocked.is_some() && failed == 0
+            }
             || !self.next.counted(config)
             || self.start_ms.is_some() != live
             || self
@@ -523,8 +592,9 @@ impl Intent {
 
     /// Whether the claim, the order of the rooms, the failures and the health
     /// of a live cycle agree. A blocked one only moves the time of the next
-    /// try. A pause and its heartbeats can change `outer` while the batch
-    /// waits, and publishing takes the pause from there.
+    /// try, and one that was cut moves nothing. A pause and its heartbeats can
+    /// change `outer` while the batch waits, and publishing takes the pause
+    /// from there.
     fn settled(&self, config: &Runtime, outer: &Progress, start: u64) -> bool {
         let next = &self.next;
         let mut claims = outer.claims.clone();
@@ -532,7 +602,9 @@ impl Intent {
         claims.paused = false;
         // It counts for the entry that had passed when the cycle began.
         let claimed = self.manual
-            || if next.blocked.is_some() {
+            || if self.cut {
+                claims.due(&config.schedule, start, false) == Ok(true)
+            } else if next.blocked.is_some() {
                 claims.due(&config.schedule, start, false) == Ok(true)
                     && claims.blocked(self.at_ms).is_ok()
             } else {
@@ -565,6 +637,14 @@ impl Intent {
             .map(|room| &room.slug)
             .filter(|slug| self.rooms.get(*slug) == Some(&Outcome::Failed));
         let resumed = match next.blocked {
+            // It keeps what blocked an earlier cycle and adds nothing. That
+            // stays in `outer` until this batch is published.
+            _ if self.cut => {
+                next.resume == outer.resume
+                    && next
+                        .blocked
+                        .is_none_or(|reason| outer.blocked.is_some() && !ends(reason))
+            }
             None => next.resume.is_none(),
             Some(Error::BatchFull) => last.is_some() && next.resume.as_ref() == last,
             // What the helper or the app can end a cycle with.
@@ -600,7 +680,10 @@ impl Intent {
                 .is_ok()
             && counts.failures == next.failures
             && counts.failure_cycles == next.failure_cycles
-            && next.health.ready == next.blocked.is_none()
+            // One that was cut keeps what was known before it. That may be
+            // nothing, and the outer state can have been blocked since then.
+            && (next.health.ready == next.blocked.is_none()
+                || (self.cut && !next.health.ready))
             && next.health.failed_rooms == next.failures.len()
     }
 }
@@ -1244,6 +1327,7 @@ impl Progress {
             files,
             gaps,
             rooms: BTreeMap::new(),
+            cut: false,
             next: Box::new(next),
         };
         intent.validate(config, self)?;

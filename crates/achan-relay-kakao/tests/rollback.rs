@@ -1035,6 +1035,121 @@ fn rollback_accepts_a_live_root_and_never_replays_into_it() {
 }
 
 #[test]
+fn rollback_applies_no_request_for_another_owner() {
+    const PAUSE: &str = r#"{"paused":true}"#;
+    const RESUME: &str = r#"{"paused":false}"#;
+    // The older of two requests does not count.
+    for (requests, pauses) in [
+        (vec![(REQUEST, RESUME)], false),
+        (vec![(TAKEN, RESUME)], false),
+        (vec![(REQUEST, RESUME), (TAKEN, PAUSE)], false),
+        (vec![(REQUEST, PAUSE)], true),
+        (vec![(TAKEN, PAUSE)], true),
+        (vec![(REQUEST, PAUSE), (TAKEN, RESUME)], true),
+        (vec![(REQUEST, "{")], true),
+    ] {
+        for resumed in [false, true] {
+            let mut r = Rehearsal::new();
+            r.live();
+            let local = r.path("relay/local");
+            let leave = || {
+                for (name, text) in &requests {
+                    fs::write(local.join(name), text).unwrap();
+                }
+            };
+            let none = || {
+                [REQUEST, TAKEN]
+                    .iter()
+                    .all(|name| !local.join(name).exists())
+            };
+            let relay = r.path("relay");
+            // From before the first takeover.
+            leave();
+            takeover(&r.root, &mut r.manager).unwrap();
+            assert!(none() && loaded(&relay).1.claims.paused, "{requests:?}");
+            if resumed {
+                let (session, ()) = Session::acquire_after(&relay, |_| Ok(())).unwrap();
+                let (config, mut state) = loaded(&relay);
+                state.set_pause(&config, &session, false, false).unwrap();
+            }
+            leave();
+            let found = rollback(&r.root, &mut r.manager).unwrap();
+            assert_eq!(found.phase, Phase::RolledBack, "{requests:?}");
+            assert!(none(), "{requests:?}");
+            let old = get(&r.path(CHECKPOINT));
+            assert_eq!(old["claims"]["paused"], pauses, "{requests:?} {resumed}");
+            leave();
+            takeover(&r.root, &mut r.manager).unwrap();
+            assert!(none() && loaded(&relay).1.claims.paused, "{requests:?}");
+        }
+    }
+}
+
+/// A `pause` or `resume` that comes while a gate has the root.
+fn refused(relay: &Path, action: RelayAction) {
+    let mut other = super::live::Collector::new(
+        || -> Result<u64> { panic!("clock") },
+        |_: &Pin, _: &mut dyn FnMut() -> bool| panic!("helper"),
+        |_| {},
+    );
+    let answer = other.command(relay, action, &mut || false);
+    assert_eq!(answer.err(), Some(Error::Busy), "{action:?}");
+    for name in [REQUEST, TAKEN] {
+        assert!(!relay.join("local").join(name).exists(), "{action:?}");
+    }
+}
+
+/// Neither owner may find a request that came while the other one was stopped.
+#[test]
+fn no_request_is_left_while_a_gate_changes_the_owner() {
+    let mut r = Rehearsal::new();
+    r.live();
+    let relay = r.path("relay");
+    let taken = |path: &Path| Lock::acquire(File::open(path).unwrap()).is_err();
+    let mut free = Vec::new();
+    let mut watch = |step: &str| {
+        let owned = taken(&relay.join("local"));
+        // Whoever cannot get the root could only leave a request.
+        assert_eq!(taken(&relay), owned, "{step}");
+        if !owned {
+            free.push(step.to_owned());
+        } else {
+            refused(&relay, RelayAction::Pause);
+            refused(&relay, RelayAction::Resume);
+        }
+        for name in [REQUEST, TAKEN] {
+            assert!(!relay.join("local").join(name).exists(), "{step}");
+        }
+        Ok(())
+    };
+    takeover_checked(&r.root, &mut r.manager, &mut watch).unwrap();
+    rollback_checked(&r.root, &mut r.manager, &mut watch).unwrap();
+    // The old relay may still write at first, and Achan runs in the end.
+    assert_eq!(
+        free,
+        ["previewed", "journal", "achan_started", "active", "journal"]
+    );
+    assert!(!taken(&relay));
+}
+
+/// The start of Achan can still fail and give the root back to the old relay.
+#[test]
+fn no_request_is_left_while_a_gate_starts_achan() {
+    let r = Rehearsal::new();
+    r.live();
+    let mut manager = Failing {
+        inner: manage(&r.root).unwrap(),
+        at: "asked",
+        role: Role::Achan,
+        started: false,
+    };
+    takeover(&r.root, &mut manager).unwrap();
+    assert!(manager.started);
+    // Then the root is free again.
+    drop(Lock::acquire(File::open(r.path("relay")).unwrap()).unwrap());
+}
+
+#[test]
 fn a_live_root_paused_before_its_first_read_reports_never() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -2049,6 +2164,11 @@ impl ServiceManager for Failing {
             // The completion that was there before the start is gone again.
             "undone" => fs::remove_file(root.join(DONE).join("maybe.json")).unwrap(),
             "moved" => fs::rename(&root, root.with_extension("away")).unwrap(),
+            "asked" => {
+                for action in [RelayAction::Pause, RelayAction::Resume] {
+                    refused(&root.join("relay"), action);
+                }
+            }
             "older" => drop(fs::copy(root.join("older.json"), root.join(CHECKPOINT)).unwrap()),
             _ => {}
         }

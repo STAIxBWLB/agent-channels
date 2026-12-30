@@ -107,11 +107,18 @@ impl Cycle {
     // ponytail: a file replaced after this check is not detected. Running the
     // verified bytes themselves would need a private copy of the helper, which
     // would lose the permissions that the system ties to its path.
-    pub fn start(pin: &Pin) -> Result<Self> {
-        Self::begin(pin, signed)
+    ///
+    /// `ended` is asked before each call of the helper, since one can take
+    /// long. `None` means that it said so, and that the next call was not made.
+    pub fn start(pin: &Pin, ended: &mut dyn FnMut() -> bool) -> Result<Option<Self>> {
+        Self::begin(pin, signed, ended)
     }
 
-    fn begin(pin: &Pin, signed: fn(&Path, &str) -> Result<()>) -> Result<Self> {
+    fn begin(
+        pin: &Pin,
+        signed: fn(&Path, &str) -> Result<()>,
+        ended: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Self>> {
         let real = pin.path.canonicalize().map_err(|_| Error::Helper)?;
         // Paths compare by component, which hides a second spelling of one.
         if real.as_os_str() != pin.path.as_os_str()
@@ -127,12 +134,18 @@ impl Cycle {
             blocked: None,
             lost: false,
         };
+        if ended() {
+            return Ok(None);
+        }
         let check: Check = cycle.ask("check", None, SHORT, LINE)?;
         if check.version != pin.version {
             return Err(Error::Helper);
         }
         if !check.accessibility || !check.automation {
             return Err(Error::Permission);
+        }
+        if ended() {
+            return Ok(None);
         }
         let status: Status = cycle.ask("status", None, SHORT, LINE)?;
         if status.protected_dialog {
@@ -141,7 +154,7 @@ impl Cycle {
         if !status.running || status.locked {
             return Err(Error::Screen);
         }
-        Ok(cycle)
+        Ok(Some(cycle))
     }
 
     /// The failure after which this cycle opens no other room.
