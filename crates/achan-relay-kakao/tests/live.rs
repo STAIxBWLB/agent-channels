@@ -1326,6 +1326,24 @@ fn live_pinned_block_stays_blocked_after_a_restart() {
     assert_eq!(state["claims"]["blocks"], 1);
 }
 
+#[test]
+fn live_state_with_two_outcomes_for_one_room_is_refused() {
+    let world = World::new();
+    world.script("open", 1, &tagged("[UNKNOWN]"));
+    world.pinned();
+    let path = world.root.join("local/progress.json");
+    let saved = fs::read_to_string(&path).unwrap();
+    let load = || Session::acquire_after(&world.root, |s| s.opened()?.load().map(|_| ()));
+    let outcome = r#""alpha":{"read":"#;
+    assert_eq!(saved.matches(outcome).count(), 1);
+    // The checksum covers the outcome that counts, so it still fits.
+    let twice = saved.replace(outcome, &format!(r#""alpha":"failed",{outcome}"#));
+    fs::write(&path, twice).unwrap();
+    assert_eq!(load().err(), Some(Error::Checkpoint));
+    fs::write(&path, saved).unwrap();
+    assert!(load().is_ok());
+}
+
 type Change = fn(&mut Value);
 
 #[test]

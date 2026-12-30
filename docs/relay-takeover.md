@@ -247,6 +247,12 @@ journal without it is refused.
   relay's state. An ordinary pause or resume removes that marker, so the last one the
   operator chose is known at every step. Without the marker the state is written as
   before. Releases up to 0.1.2 refuse state that holds it.
+- After a full batch the new relay notes the room that its next cycle begins with. The
+  old checkpoint has no place for it, so a rollback keeps it in the takeover journal,
+  and the next takeover gives it back. Without a full batch there is no such entry.
+- The new relay's state is read only in the exact form it is saved in, with a checksum.
+  That finds damage. It does not vouch for a state that someone edited and sealed
+  again: such a state can hide messages that were never published.
 - An in-flight attempt of the verified queue is recorded with its fingerprint. Its
   marker may leave only after a matching result was seen.
 - One list of conditions decides whether a relay may start or collect: both services
