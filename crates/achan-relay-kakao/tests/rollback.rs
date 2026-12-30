@@ -901,9 +901,21 @@ fn rollback_before_the_import_creates_no_binding() {
 fn rollback_keeps_the_room_that_the_next_live_cycle_begins_with() {
     let mut r = Rehearsal::new();
     r.live();
+    let mut rooms = get(&r.path(SETTINGS))["rooms"].clone();
+    let mut beta = rooms[0].clone();
+    beta["name"] = json!("Fixture B");
+    beta["chat_id"] = json!("fixture-beta");
+    beta["slug"] = json!("beta");
+    rooms.as_array_mut().unwrap().push(beta);
+    r.edit(SETTINGS, "/rooms", rooms.clone());
+    r.edit(CHECKPOINT, "/rooms", rooms);
     takeover(&r.root, &mut r.manager).unwrap();
     // The first batch was full. The one after the next takeover was not.
-    for (resume, cycles) in [(Some("beta"), 9), (None, 20)] {
+    let cases = [
+        (Some("beta"), 9, ["beta", "alpha"]),
+        (None, 20, ["alpha", "beta"]),
+    ];
+    for (resume, cycles, order) in cases {
         r.reseal(|state| {
             state.health.cycles += 1;
             state.resume = resume.map(String::from);
@@ -916,8 +928,10 @@ fn rollback_keeps_the_room_that_the_next_live_cycle_begins_with() {
             assert_eq!(stopped.err(), Some(Error::Storage), "{step}");
         }
         takeover(&r.root, &mut r.manager).unwrap();
-        let state = loaded(&r.path("relay")).1;
+        let (config, state) = loaded(&r.path("relay"));
         assert_eq!(state.resume.as_deref(), resume);
+        let rooms = config.rooms_from(state.resume.as_deref());
+        assert_eq!(rooms.iter().map(|r| &*r.slug).collect::<Vec<_>>(), order);
     }
 }
 

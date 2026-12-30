@@ -74,6 +74,7 @@ pub(crate) struct Claims {
 
 impl Claims {
     /// Note the first start of a live root. A later one changes nothing.
+    #[cfg(any(test, feature = "live"))]
     pub fn started(&mut self, now_ms: u64) -> bool {
         let first = self.since_ms.is_none();
         self.since_ms.get_or_insert(now_ms);

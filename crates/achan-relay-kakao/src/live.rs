@@ -1,26 +1,22 @@
-//! One cycle over the real app. It reads the rooms one after another through
-//! the pinned helper, then pins and publishes what it read. No command uses it.
-use super::{Error, Health, Intent, Outcome, Pin, Progress, Room, Runtime};
+//! The commands on a live root. A cycle reads the rooms of the real app one
+//! after another through the pinned helper, then pins and publishes what it
+//! read. The loop repeats it.
+use super::{Error, Health, Intent, Opened, Outcome, Pin, Progress, RelayAction, Room, Runtime};
 use crate::{Clock, RelayState, Result, Session, Target, dump, helper, messages, storage};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 /// How long a partly drawn room may take before its one other read.
 const REDRAW: Duration = Duration::from_secs(2);
 /// Kept free for what is added to a batch after its last room, which is the
 /// time and a few short entries for each room.
 const MARGIN: usize = 64 * 1024;
+/// Between two turns of the loop. A due run waits at most this long, and the
+/// reader calls a heartbeat stale after three minutes.
+const TURN: Duration = Duration::from_secs(30);
 
-/// Run one cycle that nothing else drives. `manual` ignores the schedule and
-/// a pause.
-#[cfg(any(test, feature = "live"))]
-pub fn live(root: &std::path::Path, manual: bool) -> Result<Health> {
-    let (session, (config, mut state)) = Session::acquire_after(root, |session| {
-        let (config, state) = session.opened()?.load()?;
-        if !config.is_live() {
-            return Err(Error::Marker);
-        }
-        Ok((config, state))
-    })?;
+/// Run a command with the real clock, helper and sleep.
+#[cfg(all(feature = "live", not(test)))]
+pub(super) fn run(root: &Path, action: RelayAction) -> Result<Health> {
     let clock = || {
         std::time::UNIX_EPOCH
             .elapsed()
@@ -29,8 +25,33 @@ pub fn live(root: &std::path::Path, manual: bool) -> Result<Health> {
             .try_into()
             .map_err(|_| Error::Clock)
     };
-    Collector::new(clock, helper::Cycle::start, std::thread::sleep)
-        .cycle(&config, &session, &mut state, manual)
+    // Nothing asks this loop to stop yet. Whatever ends the process leaves a
+    // state that the next start goes on with.
+    Collector::new(clock, helper::Cycle::start, std::thread::sleep).command(root, action, || false)
+}
+
+/// Whether an error ends the loop. The root is then damaged, or no longer
+/// belongs to this relay. Any other error can pass, so it is reported and the
+/// cycle is tried again.
+fn ends(error: Error) -> bool {
+    use Error::*;
+    // There is no wildcard, so that a new error has to be placed here.
+    match error {
+        Storage | Conflict | Checkpoint | Marker | LiveRoot | Binding | BindingCorrupt
+        | IdentityUnavailable | Isolation | NonCanonical | MissingDirectory | Incumbent => true,
+        Invalid | Driver | Forbidden | OperatorToken | FileConfirmation | PublicationPending
+        | StaleRevision | PortBusy | Listen | Helper | Permission | Protected | Screen
+        | Selection | Busy | UnreadableMessage | MissingCapture | MessageIdentity | StaleDump
+        | Expired | Clock | Paused | Exhausted | RetryLater | Registry | Recording | Blocked
+        | Untrusted | Service | ServiceBinding | StartTimeout | BatchFull => false,
+    }
+}
+
+impl Runtime {
+    fn helper(&self) -> Result<&Pin> {
+        let live = self.live.as_ref().and_then(|live| live.0.helper.as_ref());
+        live.map(|pin| &pin.0).ok_or(Error::Helper)
+    }
 }
 
 /// The world outside of a cycle, which the tests replace.
@@ -80,6 +101,100 @@ where
         }
     }
 
+    pub(super) fn command(
+        &mut self,
+        root: &Path,
+        action: RelayAction,
+        stop: impl FnMut() -> bool,
+    ) -> Result<Health> {
+        use RelayAction::*;
+        match action {
+            // The panel works on a recording.
+            Panel(_) => return Err(Error::LiveRoot),
+            // It only looks, so it also works while a loop runs.
+            Status => {
+                let (_, mut state) = Opened::at(root)?.load()?;
+                state.presence();
+                return Ok(state.health);
+            }
+            Doctor | Once | Run | Pause | Resume => {}
+        }
+        let (session, (config, mut state)) =
+            Session::acquire_after(root, |session| session.opened()?.load())?;
+        match action {
+            Run => self.repeat(&config, &session, &mut state, stop),
+            Once => self.cycle(&config, &session, &mut state, true),
+            // The start of a helper asks it for its state and opens no room.
+            // The lock keeps it apart from the helper of a loop.
+            Doctor => {
+                (self.start)(config.helper()?)?;
+                state.presence();
+                state.health.ready = true;
+                Ok(state.health)
+            }
+            _ => {
+                state.set_pause(&config, &session, action == Pause, false)?;
+                Ok(state.health)
+            }
+        }
+    }
+
+    /// Hold the root until `stop`, with a heartbeat in every turn.
+    fn repeat(
+        &mut self,
+        config: &Runtime,
+        session: &Session,
+        state: &mut Progress,
+        mut stop: impl FnMut() -> bool,
+    ) -> Result<Health> {
+        while !stop() {
+            self.turn(config, session, state)?;
+            (self.wait)(TURN);
+        }
+        Ok(state.health.clone())
+    }
+
+    /// One cycle, if it is due. An error that is returned ends the loop. That
+    /// is also one that the heartbeat could not be written with.
+    fn turn(&mut self, config: &Runtime, session: &Session, state: &mut Progress) -> Result<()> {
+        let mut result = self.attended(config, session, state, false).map(drop);
+        if let Err(reason) = result
+            && reason != Error::Clock
+            && !ends(reason)
+        {
+            result = self.refuse(config, session, state, reason);
+        }
+        if result != Err(Error::Clock) {
+            return result;
+        }
+        // The state only moves on once the clock has caught up with it. A clock
+        // that tells no usable time leaves the heartbeat to grow stale.
+        let at = self.clock.now_ms();
+        match at.and_then(|at| state.beat(session, at, Some(Error::Clock))) {
+            Err(Error::Clock) => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Save why a cycle ended before it could say so itself.
+    fn refuse(
+        &mut self,
+        config: &Runtime,
+        session: &Session,
+        state: &mut Progress,
+        reason: Error,
+    ) -> Result<()> {
+        let at = self.now()?;
+        let mut ended = state.clone();
+        // A turn that was not due put no run off.
+        let due = ended.claims.due(&config.schedule, at, false)?;
+        ended.block(at, !due, reason)?;
+        ended.heartbeat(&config.schedule, at)?;
+        ended.finish(session, &mut || Ok(()))?;
+        *state = ended;
+        Ok(())
+    }
+
     /// The clock never goes back, neither here nor behind the saved state.
     fn now(&mut self) -> Result<u64> {
         let now = self.clock.now_ms()?;
@@ -90,16 +205,29 @@ where
         Ok(now)
     }
 
-    /// An error of the relay itself, such as its clock or its storage, leaves
-    /// nothing pinned. A blocked cycle returns its reason after it published
-    /// the rooms that it did read.
-    pub(super) fn cycle(
+    /// One cycle that nothing else drives. `manual` ignores the schedule and a
+    /// pause.
+    fn cycle(
         &mut self,
         config: &Runtime,
         session: &Session,
         state: &mut Progress,
         manual: bool,
     ) -> Result<Health> {
+        self.attended(config, session, state, manual)?
+    }
+
+    /// The outer error is one of the relay itself, such as its clock or its
+    /// storage. It leaves nothing pinned. The inner one is the reason of a
+    /// blocked cycle, which is saved after the rooms that it did read were
+    /// published.
+    fn attended(
+        &mut self,
+        config: &Runtime,
+        session: &Session,
+        state: &mut Progress,
+        manual: bool,
+    ) -> Result<Result<Health>> {
         let schedule = &config.schedule;
         self.last = self.last.max(state.last_tick_ms);
         let start = self.now()?;
@@ -113,18 +241,13 @@ where
         }
         let paused = state.claims.paused && !manual;
         if paused || (state.pending.is_none() && !state.claims.due(schedule, start, manual)?) {
-            return state.idle(schedule, session, start);
+            return state.idle(schedule, session, start).map(Ok);
         }
         // A pinned batch is complete. It needs no helper and waits for no slot.
         if state.pending.is_some() {
             return publish(config, session, state);
         }
-        let pin = &config
-            .live
-            .as_ref()
-            .and_then(|live| live.0.helper.as_ref())
-            .ok_or(Error::Helper)?
-            .0;
+        let pin = config.helper()?;
 
         let mut pinned = state.clone();
         let mut next = pinned.draft(session)?;
@@ -194,7 +317,7 @@ where
             ended.heartbeat(schedule, at)?;
             ended.finish(session, &mut || Ok(()))?;
             *state = ended;
-            return Err(reason);
+            return Ok(Err(reason));
         }
         if let Some(reason) = blocked {
             next.block(at, manual, reason)?;
@@ -260,10 +383,15 @@ where
         cycle: &mut helper::Cycle,
         known: &Known,
     ) -> Result<std::result::Result<Read, (Error, bool)>> {
+        // Each call can take long, and a cycle has many of them.
+        let at = self.now()?;
+        known.pinned.beat(known.session, at, None)?;
         let mut window = match cycle.open(&room.name) {
             Ok(window) => window,
             Err(reason) => return Ok(Err((reason, false))),
         };
+        let at = self.now()?;
+        known.pinned.beat(known.session, at, None)?;
         let reading = match window.read() {
             Ok(reading) => reading,
             Err(reason) => return Ok(Err((reason, false))),
@@ -309,9 +437,9 @@ where
 }
 
 /// Nothing is read again, so no source can expire while this writes.
-fn publish(config: &Runtime, session: &Session, state: &mut Progress) -> Result<Health> {
+fn publish(config: &Runtime, session: &Session, state: &mut Progress) -> Result<Result<Health>> {
     let health = state.publish(config, session, &mut || Ok(()))?;
-    state.blocked.map_or(Ok(health), Err)
+    Ok(state.blocked.map_or(Ok(health), Err))
 }
 
 #[cfg(test)]

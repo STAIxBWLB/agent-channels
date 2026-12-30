@@ -819,13 +819,16 @@ impl Progress {
 
     fn presence(&mut self) {
         self.health.paused = self.claims.paused;
-        self.health.state = if self.claims.paused {
+        self.health.state = self.condition().into();
+        self.health.pending = self.pending.is_some();
+    }
+
+    fn condition(&self) -> &'static str {
+        if self.claims.paused {
             "paused"
         } else {
             "running"
         }
-        .into();
-        self.health.pending = self.pending.is_some();
     }
 
     fn heartbeat(&mut self, schedule: &Schedule, at: u64) -> Result<()> {
@@ -834,13 +837,35 @@ impl Progress {
         self.health.schedule_due = self.claims.scheduled(schedule, at)?;
         Ok(())
     }
+
+    /// Only tell the bus that the relay still runs, and what is in its way
+    /// now. The saved state stays, so this also shows a time behind it.
+    #[cfg(any(test, feature = "live"))]
+    fn beat(&self, session: &Session, at: u64, reason: Option<Error>) -> Result<()> {
+        let mut health = self.health.clone();
+        health.state = self.condition().into();
+        health.heartbeat_at = time(at)?;
+        health.ready &= reason.is_none();
+        self.show(session, &health, reason.or(self.blocked), &mut || Ok(()))
+    }
+
     /// The status goes first. The state is what the next start relies on.
     pub(crate) fn finish(
         &self,
         session: &Session,
         guard: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        let h = &self.health;
+        self.show(session, &self.health, self.blocked, guard)?;
+        self.save(session, guard)
+    }
+
+    fn show(
+        &self,
+        session: &Session,
+        h: &Health,
+        blocked: Option<Error>,
+        guard: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         let failing: Vec<_> = self
             .failures
             .iter()
@@ -848,18 +873,21 @@ impl Progress {
             .collect();
         // A live root that was paused before its first read has no time yet.
         let heartbeat = Some(&h.heartbeat_at).filter(|at| !at.is_empty());
-        let status = json!({"state":h.state,"heartbeat_at":heartbeat,
+        let mut status = json!({"state":h.state,"heartbeat_at":heartbeat,
             "last_cycle_finished":h.last_cycle_finished, "schedule_due":h.schedule_due,
             "kakao":{"ready":h.ready},"send_enabled":false,
             "rooms_failing":failing,
             "truncated_last_cycle":h.truncated});
+        // A replay has the exact status of the old relay.
+        if session.is_live() {
+            status["blocked"] = json!(blocked.map(Error::code));
+        }
         session.put(
             &session.bus().join("status/relay.json"),
             &encode(&status)?,
             false,
             guard,
-        )?;
-        self.save(session, guard)
+        )
     }
 }
 
@@ -1193,10 +1221,21 @@ impl Progress {
     }
 }
 
-/// Only the marked synthetic recording is accepted. Run is finite and
-/// consumes remaining ticks. Once consumes a single manual tick.
+/// Whether the marker names a live root. It says nothing else about it.
+pub fn is_live(root: &Path) -> bool {
+    Opened::at(root).and_then(|opened| opened.marked()) == Ok(true)
+}
+
+/// Without the feature `live`, only the marked synthetic recording is
+/// accepted. Run is finite there and consumes remaining ticks. Once consumes a
+/// single manual tick. On a live root, Run goes on until its process ends.
 pub fn run(root: &Path, action: RelayAction) -> Result<Health> {
     use RelayAction::*;
+    // A test never reaches a real helper or a loop without an end.
+    #[cfg(all(feature = "live", not(test)))]
+    if is_live(root) {
+        return live::run(root, action);
+    }
     Session::inspect_only(root)?;
     if let Panel(port) = action {
         return operator::serve(root, port);

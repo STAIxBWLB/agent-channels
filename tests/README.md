@@ -1322,7 +1322,8 @@ publication and check that no bytes reach the replacement directory.
 The [cycle tests](../crates/achan-relay-kakao/tests/cycles.rs) use the
 unchanged portable reader and cover lock contention, backoff, pause,
 restart, expired observations and interrupted writes. On macOS also run
-`cargo test --locked --offline -p achan-cli --features relay --test cli relay:: -- --test-threads=2`.
+`cargo test --locked --offline -p achan-cli --features relay --test cli relay:: -- --test-threads=2`,
+and once more with `--features live`.
 The [live cycle tests](../crates/achan-relay-kakao/tests/live.rs) drive
 whole cycles over three rooms with the fake helper in
 `fixtures/relay/helper.sh`, synthetic transcripts and a clock that only the
@@ -1335,9 +1336,12 @@ that check a write, but not those of the binding. No cut falls between the renam
 of its directory. Both tests then run the next cycle
 and compare the bus with an uninterrupted run. The daily tests end a run
 blocked, cut off, missed or paused before midnight, and start again in the
-night, days later and at the time of the next run. The entry that the `live`
-feature exports uses the system clock. Its tests only cover what it refuses
-before a helper starts, never a cycle.
+night, days later and at the time of the next run. The loop tests drive the
+commands of a live root turn by turn. They cover a clock that goes back or tells
+no time, a long sleep, a pause, a second instance, an error that passes and one
+that ends the loop. The commands that the `live` feature adds to the CLI use the
+system clock. Their tests only cover what is refused before a helper starts,
+never a cycle, and never `run`, which would not end.
 Physical remounts, a real helper and the dedicated Mac still need
 separate operational verification.
 

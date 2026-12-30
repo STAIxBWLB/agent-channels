@@ -319,6 +319,10 @@ impl Session {
         Self::acquire_after(root, Self::recorded).map(|(session, ())| session)
     }
 
+    pub(crate) fn is_live(&self) -> bool {
+        self.live
+    }
+
     pub(crate) fn recorded(&self) -> Result<()> {
         if self.live {
             return Err(Error::LiveRoot);

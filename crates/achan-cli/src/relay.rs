@@ -1,4 +1,5 @@
-//! Explicit macOS fixture role. Keep startup separate from workspace discovery.
+//! Explicit macOS relay role, on a fixture unless the build has `live`. Keep
+//! startup separate from workspace discovery.
 use achan_relay_kakao::{
     BoundManager, Error, Health, Host, Phase, Preview, RelayAction, Role as ServiceRole,
     ServiceManager, collect_noted, rollback, takeover,
@@ -75,7 +76,12 @@ pub fn run(root: &Path, action: &Action, json: bool, report: &mut Report) -> (Va
             return change(root, Change::Rollback, services, json, report);
         }
     };
-    report.header("achan", "Kakao relay", Some("fixture"));
+    let kind = if achan_relay_kakao::is_live(root) {
+        "live"
+    } else {
+        "fixture"
+    };
+    report.header("achan", "Kakao relay", Some(kind));
     match achan_relay_kakao::run(root, action) {
         Ok(health) => (healthy(health, report), false),
         Err(error) => refused(error, report),

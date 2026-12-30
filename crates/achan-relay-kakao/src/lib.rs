@@ -3,12 +3,16 @@
 //! [`run`] and [`collect`] replay a finite, synthetic recording into a fixture
 //! root. They start no helper and open no room.
 //!
-//! With the feature `live`, `live` starts the pinned screen helper that the
-//! settings of a live root name. It can open and read the rooms managed there.
-//! No released build has that feature.
+//! With the feature `live`, [`run`] also accepts a live root. There it starts
+//! the pinned screen helper that the settings name. It can open and read the
+//! rooms managed there, once or in a loop that does not end by itself. No
+//! released build has that feature.
 //!
-//! [`takeover`], [`collect`] and [`rollback`] stop and start both relay
-//! services through the given [`ServiceManager`].
+//! [`takeover`] and [`rollback`] stop both relay services through the given
+//! [`ServiceManager`] and start the one that owns the bus afterwards. After a
+//! failure both can stay stopped. [`collect`] needs a running new relay and
+//! starts none. It stops both only when it finds that the takeover cannot be
+//! trusted any more.
 #![cfg(all(unix, any(test, feature = "fixture", feature = "live")))]
 
 mod bus;
@@ -29,15 +33,13 @@ pub use cycle::queue::{QueueStatus, dispatch, legacy_evidence};
 #[cfg(test)]
 #[path = "../tests/queue.rs"]
 mod queue_tests;
-#[cfg(any(test, feature = "live"))]
-pub use cycle::live::live;
 #[cfg(target_os = "macos")]
 pub use cycle::rollback::Host;
 pub use cycle::rollback::{
     BoundManager, Export, FakeManager, Machine, Phase, Preview, Process, Role, ServiceManager,
     Status, collect, collect_noted, export, preview, preview_collection, rollback, takeover,
 };
-pub use cycle::{Health, RelayAction, run};
+pub use cycle::{Health, RelayAction, is_live, run};
 pub use driver::{Driver, FakeDriver, Observation, Target};
 pub use session::Session;
 
@@ -169,7 +171,7 @@ impl Error {
             ),
             Busy => (
                 "busy",
-                "Another session holds a lock. Wait for it to finish.",
+                "Another session holds a lock. Wait for it to finish. A live run holds it until its process is stopped.",
             ),
             Binding => (
                 "binding",
@@ -205,7 +207,7 @@ impl Error {
             ),
             LiveRoot => (
                 "marker",
-                "This is a live relay root. A replay needs a recording. Use an isolated fixture root and keep the live marker in place.",
+                "This is a live relay root. This command of this build only works on a recording. Use an isolated fixture root for it and keep the live marker in place.",
             ),
             StaleDump => (
                 "stale_dump",
@@ -229,7 +231,7 @@ impl Error {
             ),
             Clock => (
                 "clock",
-                "Invalid clock sequence. Check the recorded ticks and observation times.",
+                "Invalid clock sequence. Check the recorded ticks and observation times. On a live root, the system clock is behind the last recorded time. Correct the clock, or wait until it has caught up.",
             ),
             Paused => (
                 "paused",

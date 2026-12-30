@@ -280,7 +280,11 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         #[cfg(all(feature = "relay", target_os = "macos"))]
         (
             "relay kakao",
-            "Control a synthetic Kakao relay in an isolated copy.",
+            if cfg!(feature = "live") {
+                "Control a Kakao relay, synthetic or live, in its own directory."
+            } else {
+                "Control a synthetic Kakao relay in an isolated copy."
+            },
         ),
         (
             "request",
@@ -464,7 +468,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         #[cfg(all(feature = "relay", target_os = "macos"))]
         if topic == "relay kakao" {
             flags.extend([
-                "  Set --workspace to the canonical path of a marked relay fixture.",
+                "  Set --workspace to the canonical path of a marked relay directory.",
                 "  doctor, status              Inspect local relay health",
                 "  once, run                   Collect once or replay the recorded schedule",
                 "  pause, resume               Change collection state",
@@ -480,7 +484,14 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 "    --binding <file>          Both services with the SHA-256 of their files",
                 "    --tool <file>             Service tool. It has no default",
                 "    --apply                   Make the change. Without it only the plan is shown",
-                "  The fixture driver cannot send messages or control a device.",
+            ]);
+            #[cfg(not(feature = "live"))]
+            flags.push("  The fixture driver cannot send messages or control a device.");
+            #[cfg(feature = "live")]
+            flags.extend([
+                "  In a live directory, once and run open rooms of the real app, and doctor asks",
+                "  its helper. Get approval first. run repeats until its process ends, and only",
+                "  status works meanwhile. There is no panel, and nothing is sent.",
             ]);
         }
         if topic == "item" {
