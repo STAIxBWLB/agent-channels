@@ -221,7 +221,7 @@ where
         if ended.pending.is_some() && self.retry.available(at) {
             self.retry.blocked(at)?;
         }
-        ended.heartbeat(&config.schedule, at)?;
+        ended.heartbeat(config, at)?;
         ended.finish(session, &mut || Ok(()))?;
         *state = ended;
         Ok(())
@@ -276,7 +276,7 @@ where
                 None => !state.claims.due(schedule, start, manual)?,
             };
         if waits {
-            return state.idle(schedule, session, start).map(Ok);
+            return state.idle(config, session, start).map(Ok);
         }
         // A pinned batch is complete. It needs no helper and waits for no slot.
         // Only the heartbeat is of now.
@@ -355,7 +355,7 @@ where
             let mut ended = state.clone();
             ended.block(at, manual, reason)?;
             ended.update_failures(config, start, observed, &failed)?;
-            ended.heartbeat(schedule, at)?;
+            ended.heartbeat(config, at)?;
             ended.finish(session, &mut || Ok(()))?;
             *state = ended;
             return Ok(Err(reason));
@@ -461,7 +461,7 @@ where
         // An error of the relay's own bus says nothing about the room.
         let broken = Cell::new(None);
         let stored = |ids: &[String; 2]| {
-            let found = known.session.stored_messages(&room.slug, ids, true);
+            let found = known.session.stored_messages(&room.slug, ids);
             found.inspect_err(|error| broken.set(Some(*error)))
         };
         let foreign = dump::foreign(&target, &reading.dump);

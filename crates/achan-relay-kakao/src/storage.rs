@@ -81,11 +81,14 @@ fn isolation(err: Errno) -> Error {
 
 /// A file without any link is one that a new file replaced during the call. It
 /// had this name alone, and whoever opens the name checks what is there then.
+fn plain(stat: &fs::Stat) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && stat.st_nlink <= 1
+}
+
+/// Whether a plain file has this name. Anything else there is refused.
 pub(crate) fn regular(dir: &File, name: &OsStr) -> Result<bool> {
     match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(m) if FileType::from_raw_mode(m.st_mode) == FileType::RegularFile && m.st_nlink <= 1 => {
-            Ok(true)
-        }
+        Ok(stat) if plain(&stat) => Ok(true),
         Ok(_) => Err(Error::Isolation),
         Err(Errno::NOENT) => Ok(false),
         Err(e) => Err(isolation(e)),
@@ -410,6 +413,8 @@ impl Session {
         fetch(&dir, path.file_name().ok_or(Error::Isolation)?)
     }
 
+    /// The message at this place, if there is one. In a live root an error of
+    /// the bus stays what it is, so it does not pass for a bad message.
     pub(crate) fn existing_message(
         &self,
         path: &Path,
@@ -417,6 +422,7 @@ impl Session {
     ) -> Result<Option<serde_json::Value>> {
         let unreadable = |err| match err {
             Error::Isolation => err,
+            Error::Storage if self.is_live() => err,
             _ => Error::UnreadableMessage,
         };
         let Some(bytes) = self.output(path).map_err(unreadable)? else {
@@ -436,20 +442,19 @@ impl Session {
     }
 
     /// The `message` of every readable file in the room that has one of these
-    /// IDs, on any day. Anything else in the folders is no evidence. A live
-    /// root is `strict`: a visible entry that is no day folder, or a matching
-    /// name that is no plain file, ends the lookup.
+    /// IDs, on any day. Anything else in the folders is no evidence. But in a
+    /// live root a visible entry that is no day folder, or a matching name that
+    /// is no plain file, ends the lookup.
     // ponytail: lists every day folder again for each message with a pipe whose
     // old ID is remembered. Index them once per scan if that gets slow.
     pub(crate) fn stored_messages(
         &self,
         slug: &str,
         ids: &[String],
-        strict: bool,
     ) -> Result<Vec<serde_json::Value>> {
         let fatal = |err: &Error| match err {
             Error::Busy | Error::Storage => true,
-            Error::Isolation => strict,
+            Error::Isolation => self.is_live(),
             _ => false,
         };
         let room = self.bus().join("messages").join(slug).join("day");
@@ -641,32 +646,28 @@ fn a_new_file_that_cannot_be_kept_is_taken_back() {
 }
 
 #[test]
-fn a_file_that_is_being_replaced_stays_a_regular_file() {
-    use std::{fs, sync::atomic};
+fn a_file_that_was_just_replaced_stays_a_regular_file() {
+    use std::fs;
     let fixture = tempfile::tempdir().unwrap();
-    let (path, new) = (
-        fixture.path().join("state.json"),
-        fixture.path().join("new"),
-    );
+    let path = fixture.path().join("state.json");
     fs::write(&path, "").unwrap();
     let dir = File::open(fixture.path()).unwrap();
-    let done = atomic::AtomicBool::new(false);
-    let seen: Vec<_> = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !done.load(atomic::Ordering::Relaxed) {
-                fs::write(&new, "").unwrap();
-                fs::rename(&new, &path).unwrap();
-            }
-        });
-        let seen = (0..20_000).map(|_| regular(&dir, "state.json".as_ref()));
-        let odd = seen.filter(|seen| *seen != Ok(true)).collect();
-        done.store(true, atomic::Ordering::Relaxed);
-        odd
-    });
-    assert_eq!(seen, []);
-    // A second name for it is no replacement.
+    let stat = |name: &str| rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+    // No link is what the call can see right when another file takes the name.
+    for (links, expected) in [(0, true), (1, true), (2, false)] {
+        let mut seen = stat("state.json");
+        seen.st_nlink = links;
+        assert_eq!(plain(&seen), expected, "{links}");
+        let mut folder = stat(".");
+        folder.st_nlink = links;
+        assert!(!plain(&folder), "{links}");
+    }
+    let seen = || regular(&dir, "state.json".as_ref());
+    assert_eq!(seen(), Ok(true));
     fs::hard_link(&path, fixture.path().join("link")).unwrap();
-    assert_eq!(regular(&dir, "state.json".as_ref()), Err(Error::Isolation));
+    assert_eq!(seen(), Err(Error::Isolation));
+    fs::remove_file(&path).unwrap();
+    assert_eq!(seen(), Ok(false));
 }
 
 #[test]

@@ -545,7 +545,9 @@ stays until a cycle ends without one.
   at the start of each turn and again right before each save, and leaves that file as it is.
   It also ends when it cannot write its heartbeat. Any other error is named there and
   tried again. A lookup of older messages ends it with `isolation` when the folder of a
-  room has a visible entry that is no day folder, such as a link.
+  room has a visible entry that is no day folder, such as a link. The place of a
+  message ends it with `storage` when it cannot be read, and with `isolation` when it is a
+  link or below one.
 - Nothing asks the loop to stop yet. Whatever ends the process leaves a state that the
   next start goes on with, but the window of a room can stay open.
 

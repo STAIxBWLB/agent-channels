@@ -81,6 +81,14 @@ impl Claims {
         first
     }
 
+    /// The claims of a live root that starts now, if it never did before.
+    pub fn begun(&self, now_ms: u64) -> Self {
+        Self {
+            since_ms: self.since_ms.or(Some(now_ms)),
+            ..self.clone()
+        }
+    }
+
     pub fn is_started(&self) -> bool {
         self.since_ms.is_some()
     }

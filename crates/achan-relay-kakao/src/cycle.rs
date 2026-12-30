@@ -655,15 +655,19 @@ impl Progress {
         if file("snapshot.sha256")?.is_some() {
             return Err(Error::Conflict);
         }
-        let Some(bytes) = file("progress.json")? else {
-            if !vacant()? || file("dedupe.json")?.is_some() {
-                return Err(Error::Checkpoint);
+        let mut saved = file("progress.json")?;
+        if saved.is_none() {
+            if vacant()? && file("dedupe.json")?.is_none() {
+                return Ok(Self {
+                    config: key,
+                    ..Self::default()
+                });
             }
-            return Ok(Self {
-                config: key,
-                ..Self::default()
-            });
-        };
+            // A reader without the lock can ask right before the first save.
+            // Nothing else is written before it, so the state is there by now.
+            saved = file("progress.json")?;
+        }
+        let bytes = saved.ok_or(Error::Checkpoint)?;
         let (_, _, state): (String, String, Self) =
             serde_json::from_slice(&bytes).map_err(|_| Error::Checkpoint)?;
         if state.file_ledger && file("file-claims.json")?.is_none() {
@@ -746,7 +750,7 @@ impl Progress {
         self.claims.paused = paused;
         self.paused_by_gate = by_gate;
         match self.latest(config) {
-            Some(at) => self.heartbeat(&config.schedule, at)?,
+            Some(at) => self.heartbeat(config, at)?,
             None => self.presence(),
         }
         self.save(session, &mut || Ok(()))?;
@@ -841,10 +845,15 @@ impl Progress {
         }
     }
 
-    fn heartbeat(&mut self, schedule: &Schedule, at: u64) -> Result<()> {
+    fn heartbeat(&mut self, config: &Runtime, at: u64) -> Result<()> {
         self.presence();
         self.health.heartbeat_at = time(at)?;
-        self.health.schedule_due = self.claims.scheduled(schedule, at)?;
+        // A live root owes nothing from before its first start.
+        self.health.schedule_due = if config.is_live() {
+            self.claims.begun(at).scheduled(&config.schedule, at)?
+        } else {
+            self.claims.scheduled(&config.schedule, at)?
+        };
         Ok(())
     }
 
@@ -862,7 +871,7 @@ impl Progress {
         health.state = self.condition().into();
         health.heartbeat_at = time(at)?;
         // At a time behind the state, nothing new is known about the schedule.
-        if let Ok(due) = self.claims.scheduled(schedule, at) {
+        if let Ok(due) = self.claims.begun(at).scheduled(schedule, at) {
             health.schedule_due = due;
         }
         health.ready &= reason.is_none();
@@ -929,7 +938,7 @@ impl Relay<'_> {
         let manual = state.pending.as_ref().map_or(self.manual, |p| p.manual);
         // A paused run only emits heartbeats, even with a manual intent on disk.
         if (!self.manual && state.claims.paused) || !state.claims.due(schedule, at, manual)? {
-            return state.idle(schedule, session, at);
+            return state.idle(self.config, session, at);
         }
 
         let selection = match preflight(self.config, tick, clock, driver) {
@@ -938,7 +947,7 @@ impl Relay<'_> {
                 let mut blocked = state.clone();
                 blocked.block(at, manual, reason)?;
                 blocked.update_failures(self.config, at, tick.observed(manual), &failed)?;
-                blocked.heartbeat(schedule, blocked.last_tick_ms)?;
+                blocked.heartbeat(self.config, blocked.last_tick_ms)?;
                 blocked.finish(session, &mut || Ok(()))?;
                 *state = blocked;
                 return Err(reason);
@@ -966,9 +975,9 @@ impl Relay<'_> {
 
 impl Progress {
     /// Only report. Nothing is due, or the relay is paused.
-    fn idle(&mut self, schedule: &Schedule, session: &Session, at: u64) -> Result<Health> {
+    fn idle(&mut self, config: &Runtime, session: &Session, at: u64) -> Result<Health> {
         self.last_tick_ms = at;
-        self.heartbeat(schedule, at)?;
+        self.heartbeat(config, at)?;
         self.finish(session, &mut || Ok(()))?;
         Ok(self.health.clone())
     }
@@ -1076,7 +1085,7 @@ impl Progress {
         next.claims.paused = self.claims.paused;
         next.paused_by_gate = self.paused_by_gate;
         next.last_tick_ms = next.last_tick_ms.max(self.last_tick_ms);
-        next.heartbeat(&config.schedule, next.last_tick_ms)?;
+        next.heartbeat(config, next.last_tick_ms)?;
         next.finish(session, guard)?;
         *self = next;
         Ok(self.health.clone())
@@ -1113,12 +1122,11 @@ impl Progress {
             {
                 // This row is comparison-only. An unavailable or foreign
                 // record provides no evidence and is never written.
-                Ok(None)
-                | Err(Error::UnreadableMessage | Error::MessageIdentity | Error::Isolation)
-                    if suppressed =>
-                {
+                Ok(None) | Err(Error::UnreadableMessage | Error::MessageIdentity) if suppressed => {
                     continue;
                 }
+                // A link in the bus of a live root is no matter of this row.
+                Err(Error::Isolation) if suppressed && !session.is_live() => continue,
                 result => result?,
             };
             let different = prior.as_ref().is_some_and(|p| differs(p, &event.envelope));
@@ -1186,7 +1194,7 @@ impl Progress {
         self.health.truncated = gaps.values().filter(|v| **v).count();
         self.health.last_cycle_finished = Some(time(at)?);
         self.health.cycles = self.health.cycles.checked_add(1).ok_or(Error::Checkpoint)?;
-        self.heartbeat(&config.schedule, at)
+        self.heartbeat(config, at)
     }
 
     fn plan(
@@ -1216,7 +1224,7 @@ impl Progress {
                 &input.rows,
                 &mut next.dedupe,
                 self.dates.get(&room.name),
-                &|ids| session.stored_messages(&room.slug, ids, false),
+                &|ids| session.stored_messages(&room.slug, ids),
             )?;
             gaps.insert(room.slug.clone(), scan.gap);
             self.collect(&mut next, session, room, scan, &mut messages)?;
@@ -1317,7 +1325,7 @@ fn apply(
         })
         .transpose()?;
     let latest = state.latest(config).ok_or(Error::Recording)?;
-    state.heartbeat(&config.schedule, latest)?;
+    state.heartbeat(config, latest)?;
     let Some(session) = session else {
         if action == Doctor {
             let tick = pending

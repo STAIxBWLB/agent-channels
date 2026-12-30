@@ -788,7 +788,7 @@ impl Checkpoint {
             .scheduled(&config.schedule, self.last_tick_ms)
             .map_err(|_| Error::Checkpoint)?;
         if self.last_tick_ms > 0 {
-            state.heartbeat(&config.schedule, self.last_tick_ms)?;
+            state.heartbeat(config, self.last_tick_ms)?;
         }
         Ok(state)
     }

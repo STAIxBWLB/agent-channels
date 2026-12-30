@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 
@@ -1139,6 +1139,10 @@ fn obstruction_before_and_after_intent_never_overwrites_foreign_bytes() {
             assert!(fs::read_to_string(&dest).unwrap() == bytes);
             fs::remove_file(&dest).unwrap();
         }
+        fs::write(&dest, "").unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(run(&root, Once).unwrap_err(), Error::UnreadableMessage);
+        fs::remove_file(&dest).unwrap();
         symlink(root.join(INPUT), &dest).unwrap();
         assert_eq!(run(&root, Once).unwrap_err(), Error::Isolation);
         assert_eq!(run(&root, Status).unwrap().pending, pending);
