@@ -1341,9 +1341,10 @@ blocked, cut off, missed or paused before midnight, and start again in the
 night, days later and at the time of the next run. The loop tests drive the
 commands of a live root turn by turn. They cover a clock that goes back or tells
 no time, a long sleep, a pause, a second instance, an error that passes, one
-that ends the loop, a batch that cannot be published for a while, and a saved state
-that something else changed between two turns or within a cycle. The commands that the `live` feature adds to the CLI use the
-system clock. Their tests only cover what is refused before a helper starts,
+that ends the loop, a batch that cannot be published for a while, a message file that
+changes under a read, and a saved state that something else changed between two turns
+or within a cycle. The commands that the `live` feature adds to the CLI use the system
+clock. Their tests only cover what is refused before a helper starts,
 never a cycle, and never `run`, which would not end.
 Physical remounts, a real helper and the dedicated Mac still need
 separate operational verification.

@@ -1005,6 +1005,7 @@ fn live_commands_do_what_they_say() {
 #[test]
 fn live_pause_says_when_it_was_saved_but_not_shown() {
     use RelayAction::*;
+    assert_eq!(Error::PauseUnconfirmed.code(), "pause_unconfirmed");
     let world = World::new();
     world.cycle().unwrap();
     let paused = || world.state()["claims"]["paused"].clone();
@@ -1357,7 +1358,8 @@ fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
     let old = format!("Fixture A|11:40|fixture-source|{text}");
     let old = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(old));
     let name = format!("x-{}.json", &old[..8]);
-    let damages: &[(Error, &dyn Fn(&Path))] = &[
+    type Damage<'a> = &'a dyn Fn(&Path);
+    let damages: &[(Error, Damage)] = &[
         (Error::Isolation, &|room| {
             fs::remove_dir_all(room).unwrap();
             fs::write(room, "").unwrap();
@@ -1553,7 +1555,15 @@ fn live_loop_ends_on_the_errors_of_its_root() {
     ] {
         assert!(ends(error), "{error:?}");
     }
-    for error in [Busy, Clock, Helper, Screen, UnreadableMessage, BatchFull] {
+    for error in [
+        Busy,
+        Clock,
+        Helper,
+        Screen,
+        UnreadableMessage,
+        BatchFull,
+        PauseUnconfirmed,
+    ] {
         assert!(!ends(error), "{error:?}");
     }
 }

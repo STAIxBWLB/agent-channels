@@ -407,6 +407,28 @@ fn unusable_older_records_do_not_block_collection() {
     }
 }
 
+/// A live root ends on such a folder. A replay reads it, as it always did.
+#[test]
+fn a_replay_looks_for_older_messages_in_every_visible_folder() {
+    let (_tmp, root) = setup();
+    run(&root, Once).unwrap();
+    let id = read(&root, MESSAGE)["message"]["id"].clone();
+    let id = id.as_str().unwrap().replace("sha256:", "");
+    let day = root.join(MESSAGE).parent().unwrap().to_owned();
+    let notes = day.with_file_name("notes");
+    fs::rename(&day, &notes).unwrap();
+    // One that is no UTF-8 was never read. Other systems refuse such a name.
+    #[cfg(target_os = "linux")]
+    {
+        let name = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff");
+        fs::create_dir(day.with_file_name(name)).unwrap();
+        let file = Path::new(MESSAGE).file_name().unwrap();
+        fs::copy(notes.join(file), day.with_file_name(name).join(file)).unwrap();
+    }
+    let session = Session::acquire(&root).unwrap();
+    assert_eq!(session.stored_messages("alpha", &[id]).unwrap().len(), 1);
+}
+
 fn check_recapture(case: Recapture) {
     replay_recapture(case, false);
 }
