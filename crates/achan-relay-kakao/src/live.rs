@@ -277,6 +277,11 @@ where
         if result != Err(Error::Clock) {
             return result;
         }
+        // A request needs no clock, unless it has to tell the first time.
+        match self.obey(config, session, state) {
+            Ok(()) | Err(Error::Clock) => {}
+            error => return error,
+        }
         // The state only moves on once the clock has caught up with it. A clock
         // that tells no usable time leaves the heartbeat to grow stale.
         let beat = self.clock.now_ms().and_then(|at| {

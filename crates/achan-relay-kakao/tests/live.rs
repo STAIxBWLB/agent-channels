@@ -3268,6 +3268,28 @@ fn live_request_never_moves_the_heartbeat_back() {
 }
 
 #[test]
+fn live_request_is_applied_in_the_turn_that_the_clock_ends() {
+    for (request, state) in [(PAUSE, "paused"), (RESUME, "running")] {
+        let world = World::new();
+        let ended = world.run(&mut || {
+            if world.opened().len() == 1 && world.turned.get() == 0 {
+                leave(&world, REQUEST, request);
+                world.now.set(START - 1);
+            }
+            world.turned.get() == 1
+        });
+        assert_eq!(ended.unwrap().state, state);
+        assert!(requests(&world).is_empty(), "{state}");
+        let status = world.status();
+        assert_eq!(
+            (&status["state"], &status["blocked"]),
+            (&json!(state), &json!("clock"))
+        );
+        assert!(world.rooms().is_empty());
+    }
+}
+
+#[test]
 fn live_request_that_cannot_be_read_ends_the_loop_until_a_new_one() {
     use RelayAction::*;
     for name in [REQUEST, TAKEN] {
