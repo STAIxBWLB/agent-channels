@@ -298,16 +298,24 @@ impl Session {
     /// taking ownership, creating a binding, or upgrading a v1 binding. The
     /// caller works on one kind of root, so the other one is refused.
     pub(crate) fn look(root: &Path, live: bool) -> Result<Opened> {
-        let (dirs, ids, marked) = inspect(&absolute(root)?)?;
-        if marked != live {
-            return Err(if marked {
-                Error::LiveRoot
-            } else {
-                Error::Marker
-            });
+        let seen = || {
+            let (dirs, ids, marked) = inspect(&absolute(root)?)?;
+            if marked != live {
+                return Err(if marked {
+                    Error::LiveRoot
+                } else {
+                    Error::Marker
+                });
+            }
+            existing(&dirs, &ids)?;
+            Ok(dirs)
+        };
+        // A first run can bind the root between two of these reads. The binding
+        // is there before anything else, so a second look finds it.
+        match seen() {
+            Err(Error::Binding) => seen(),
+            seen => seen,
         }
-        existing(&dirs, &ids)?;
-        Ok(dirs)
     }
 
     /// Read-only prerequisites of an import. The old relay may still run. The

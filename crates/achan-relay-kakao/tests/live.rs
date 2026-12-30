@@ -1002,6 +1002,48 @@ fn live_commands_do_what_they_say() {
     assert_eq!((health.cycles, health.messages), (2, 3));
 }
 
+#[test]
+fn live_pause_says_when_it_was_saved_but_not_shown() {
+    use RelayAction::*;
+    let world = World::new();
+    world.cycle().unwrap();
+    let paused = || world.state()["claims"]["paused"].clone();
+    let status = world.root.join("bus/status/relay.json");
+    for (action, value) in [(Pause, true), (Resume, false)] {
+        fs::remove_file(&status).unwrap();
+        symlink("other.json", &status).unwrap();
+        assert_eq!(world.command(action).err(), Some(Error::PauseUnconfirmed));
+        assert_eq!(paused(), value);
+        assert_eq!(world.command(Status).unwrap().paused, value);
+        // Nothing changes any more, so the cause is named.
+        assert_eq!(world.command(action).err(), Some(Error::Isolation));
+        fs::remove_file(&status).unwrap();
+        assert_eq!(world.command(action).unwrap().paused, value);
+    }
+}
+
+#[test]
+fn live_status_can_come_while_the_first_run_binds_the_root() {
+    use RelayAction::*;
+    let world = World::new();
+    world.cycle().unwrap();
+    let binding = world.root.join("local/binding.json");
+    let moved = world.root.join("moved");
+    fs::rename(&binding, &moved).unwrap();
+    // Without a binding the state belongs to another place.
+    assert_eq!(world.command(Status).err(), Some(Error::Binding));
+    let mut looks = 0;
+    WATCH.set(Some(Box::new(move |name| {
+        looks += usize::from(name == ".achan-relay");
+        if looks == 2 && moved.exists() {
+            fs::rename(&moved, &binding).unwrap();
+        }
+    })));
+    let health = world.command(Status);
+    WATCH.set(None);
+    assert_eq!(health.unwrap().cycles, 1);
+}
+
 /// What the loop shows after each turn.
 fn shown(world: &World) -> (Value, Value, Value) {
     let status = world.status();

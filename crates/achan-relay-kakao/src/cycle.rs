@@ -1120,8 +1120,10 @@ impl Progress {
             let prior = match session
                 .existing_message(&session.bus().join(&destination), &event.envelope)
             {
-                // This row is comparison-only. An unavailable or foreign
-                // record provides no evidence and is never written.
+                // This row is comparison-only. An unavailable, oversized,
+                // malformed or foreign record provides no evidence and is
+                // never written. An error would keep the room blocked until
+                // someone repairs an old file.
                 Ok(None) | Err(Error::UnreadableMessage | Error::MessageIdentity) if suppressed => {
                     continue;
                 }

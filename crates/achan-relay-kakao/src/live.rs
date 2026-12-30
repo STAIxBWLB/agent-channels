@@ -48,7 +48,9 @@ fn ends(error: Error) -> bool {
         | StaleRevision | PortBusy | Listen | Helper | Permission | Protected | Screen
         | Selection | Busy | UnreadableMessage | MissingCapture | MessageIdentity | StaleDump
         | Expired | Clock | Paused | Exhausted | RetryLater | Registry | Recording | Blocked
-        | Untrusted | Service | ServiceBinding | StartTimeout | BatchFull => false,
+        | Untrusted | Service | ServiceBinding | StartTimeout | BatchFull | PauseUnconfirmed => {
+            false
+        }
     }
 }
 
@@ -150,7 +152,15 @@ where
                 if action == Resume && state.latest(&config).is_none() {
                     state.last_tick_ms = self.now()?;
                 }
-                state.set_pause(&config, &session, action == Pause, false)?;
+                let setting = |state: &Progress| (state.claims.paused, state.paused_by_gate);
+                let before = setting(&state);
+                state
+                    .set_pause(&config, &session, action == Pause, false)
+                    .map_err(|error| match load(&session) {
+                        // It is saved before the status file is written.
+                        Ok((_, saved)) if setting(&saved) != before => Error::PauseUnconfirmed,
+                        _ => error,
+                    })?;
                 Ok(state.health)
             }
         }
