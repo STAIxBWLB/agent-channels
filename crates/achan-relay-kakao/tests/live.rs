@@ -1229,13 +1229,14 @@ fn live_loop_ends_when_the_root_is_no_longer_its_own() {
             turns.set(turn + 1);
             if turn == 1 {
                 change(&world);
-                changed.set(fs::read(progress(&world)).ok());
+                changed.set(Some((fs::read(progress(&world)).ok(), bus(&world))));
             }
         });
         assert_eq!((ended.err(), turns.get()), (Some(reason), 2));
-        // The next start finds the damage as it was.
+        // The next start finds the damage as it was, and no newer status.
         if reason == Error::Checkpoint {
-            assert_eq!(fs::read(progress(&world)).ok(), changed.take());
+            let left = (fs::read(progress(&world)).ok(), bus(&world));
+            assert_eq!(Some(left), changed.take());
         }
     }
 }

@@ -190,7 +190,6 @@ where
         // The state only moves on once the clock has caught up with it. A clock
         // that tells no usable time leaves the heartbeat to grow stale.
         let beat = self.clock.now_ms().and_then(|at| {
-            crate::schedule::kst(at)?;
             state.begin(session)?;
             state.beat(&config.schedule, session, at, Some(Error::Clock))
         });
