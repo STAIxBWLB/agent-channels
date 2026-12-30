@@ -39,7 +39,11 @@ pub(crate) fn read_once(
     Ok(bytes)
 }
 
-fn read_bounded(path: &Path, limit: u64, error: RequestError) -> Result<Vec<u8>, RequestError> {
+pub(crate) fn read_bounded(
+    path: &Path,
+    limit: u64,
+    error: RequestError,
+) -> Result<Vec<u8>, RequestError> {
     let mut bytes = Vec::new();
     regular(path, error)?
         .take(limit + 1)

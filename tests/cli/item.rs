@@ -175,3 +175,28 @@ fn occupied_name_requires_approval_of_the_new_fingerprint() {
         assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), "keep");
     }
 }
+
+#[test]
+fn scan_reports_terminal_gaps_without_writing_or_suppressing_new_drops() {
+    let root = fixture();
+    let dir = root.path();
+    staged(dir);
+    let old = dir.join("inbox/items/done").join(SECRET);
+    fs::create_dir_all(&old).unwrap();
+    fs::write(dir.join("inbox/drop/cloud/new.txt"), "new data").unwrap();
+    let before = snapshot(dir);
+    let scan = invoke(dir, &["drop", "scan"], 0);
+    assert_eq!(scan["unavailable"], 0);
+    assert_eq!(scan["channels"][0]["channel"], "cloud");
+    assert_eq!(scan["channels"][0]["count"], 1);
+    assert_eq!(scan["channels"][1]["count"], 0);
+    assert_eq!(scan["evidence"]["missing_manifests"], 1);
+    assert!(scan["next"].as_str().unwrap().contains("duplicates"));
+    assert_eq!(before, snapshot(dir));
+
+    fs::write(old.join("manifest.yaml"), "[").unwrap();
+    let broken = invoke(dir, &["drop", "scan"], 1);
+    assert_eq!(broken["reason"], "scan_incomplete");
+    assert_eq!(broken["unavailable"], 2);
+    assert!(broken["evidence"].is_null());
+}
