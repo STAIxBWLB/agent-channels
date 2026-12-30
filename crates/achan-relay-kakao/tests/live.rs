@@ -1177,6 +1177,26 @@ fn live_first_heartbeat_without_a_cycle_leaves_a_root_that_starts() {
 }
 
 #[test]
+fn live_first_start_is_not_before_what_the_state_knows() {
+    // A state that was taken over has cycles, but no first start.
+    let world = World::new();
+    world.cycle().unwrap();
+    let (session, (_, mut state)) =
+        Session::acquire_after(&world.root, |session| session.opened()?.load()).unwrap();
+    state.claims = state.claims.legacy(false);
+    state.save(&session, &mut || Ok(())).unwrap();
+    drop(session);
+    let before = world.state();
+    world.now.set(START - 1);
+    world.turns(1, |_| {}).unwrap();
+    assert_eq!(world.state(), before);
+    assert_eq!(world.status()["blocked"], "clock");
+    world.now.set(START + 1);
+    world.turns(1, |_| {}).unwrap();
+    assert_eq!(world.state()["claims"]["since_ms"], json!(START + 1));
+}
+
+#[test]
 fn live_loop_makes_up_once_for_what_it_slept_through() {
     let world = World::new();
     world.daily();
