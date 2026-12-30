@@ -421,9 +421,17 @@ impl Session {
     /// falls between the two.
     #[cfg(any(test, feature = "live"))]
     pub(crate) fn watch_progress(&self) -> Result<()> {
-        let bytes = fetch(&self.opened()?.local, "progress.json".as_ref())?;
+        let bytes = self.progress_bytes()?;
         self.progress.replace(Some(bytes));
         Ok(())
+    }
+
+    /// A file that is too large is no state that a relay saved.
+    fn progress_bytes(&self) -> Result<Option<Vec<u8>>> {
+        fetch(&self.opened()?.local, "progress.json".as_ref()).map_err(|error| match error {
+            Error::Invalid => Error::Checkpoint,
+            other => other,
+        })
     }
 
     pub(crate) fn check_progress(&self) -> Result<()> {
@@ -431,7 +439,7 @@ impl Session {
         let Some(known) = known.as_ref() else {
             return Ok(());
         };
-        if fetch(&self.opened()?.local, "progress.json".as_ref())? != *known {
+        if self.progress_bytes()? != *known {
             return Err(Error::Checkpoint);
         }
         Ok(())

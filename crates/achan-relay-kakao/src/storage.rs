@@ -91,20 +91,26 @@ pub(crate) fn regular(dir: &File, name: &OsStr) -> Result<bool> {
 }
 
 pub(crate) fn open_file(dir: &File, name: &OsStr) -> Result<File> {
-    let file = File::from(
-        fs::openat(
-            dir,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-        )
-        .map_err(isolation)?,
-    );
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 {
-        return Err(Error::Isolation);
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    unlinked(|| {
+        let file = fs::openat(dir, name, flags, Mode::empty()).map_err(isolation)?;
+        Ok(File::from(file))
+    })
+}
+
+/// A reader without the lock can open a file right before a new one takes its
+/// name. The old one then has no link at all, so the name is opened again.
+fn unlinked(mut open: impl FnMut() -> Result<File>) -> Result<File> {
+    for _ in 0..8 {
+        let file = open()?;
+        let meta = file.metadata()?;
+        match meta.nlink() {
+            1 if meta.is_file() => return Ok(file),
+            0 if meta.is_file() => {}
+            _ => break,
+        }
     }
-    Ok(file)
+    Err(Error::Isolation)
 }
 
 pub(crate) fn same(a: &File, b: &File) -> Result<bool> {
@@ -428,20 +434,21 @@ impl Session {
     }
 
     /// The `message` of every readable file in the room that has one of these
-    /// IDs, on any day. Anything else in the folders is no evidence.
+    /// IDs, on any day. Anything else in the folders is no evidence. A live
+    /// root is `strict`: a link among them ends the lookup.
     // ponytail: lists every day folder again for each message with a pipe whose
     // old ID is remembered. Index them once per scan if that gets slow.
     pub(crate) fn stored_messages(
         &self,
         slug: &str,
         ids: &[String],
+        strict: bool,
     ) -> Result<Vec<serde_json::Value>> {
-        fn evidence<T>(err: Error) -> Result<Option<T>> {
-            match err {
-                Error::Busy | Error::Storage => Err(err),
-                _ => Ok(None),
-            }
-        }
+        let fatal = |err: &Error| match err {
+            Error::Busy | Error::Storage => true,
+            Error::Isolation => strict,
+            _ => false,
+        };
         let room = self.bus().join("messages").join(slug).join("day");
         let Some(room) = self.parent(&room, false)? else {
             return Ok(Vec::new());
@@ -451,9 +458,10 @@ impl Session {
             if day.starts_with('.') {
                 continue;
             }
-            let Some(dir) = descend(room.try_clone()?, day.as_ref(), false).or_else(evidence)?
-            else {
-                continue;
+            let dir = match descend(room.try_clone()?, day.as_ref(), false) {
+                Ok(Some(dir)) => dir,
+                Err(err) if fatal(&err) => return Err(err),
+                _ => continue,
             };
             for name in entries(&dir)? {
                 if !ids
@@ -462,8 +470,11 @@ impl Session {
                 {
                     continue;
                 }
-                let Some(mut file) = fetch(&dir, name.as_ref())
-                    .or_else(evidence)?
+                let bytes = match fetch(&dir, name.as_ref()) {
+                    Err(err) if fatal(&err) => return Err(err),
+                    bytes => bytes.unwrap_or_default(),
+                };
+                let Some(mut file) = bytes
                     .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
                     .filter(readable)
                 else {
@@ -624,4 +635,33 @@ fn a_new_file_that_cannot_be_kept_is_taken_back() {
     // Root ignores the mode, so there the file is gone.
     assert_eq!(result == Err(Error::Conflict), path.exists());
     assert!(result.is_err());
+}
+
+#[test]
+fn a_file_that_was_replaced_while_it_was_opened_is_opened_again() {
+    use std::fs;
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("state.json");
+    let replace = |left: &mut u32| {
+        let file = File::open(&path)?;
+        if *left > 0 {
+            *left -= 1;
+            fs::write(fixture.path().join("new"), left.to_string())?;
+            fs::rename(fixture.path().join("new"), &path)?;
+        }
+        Ok(file)
+    };
+    fs::write(&path, "old").unwrap();
+    let mut left = 2;
+    let file = unlinked(|| replace(&mut left)).unwrap();
+    assert_eq!(read_bytes(file, 1), Ok(Some(b"0".to_vec())));
+    // One that never keeps its name is refused.
+    let mut left = 99;
+    let refused = unlinked(|| replace(&mut left));
+    assert_eq!((refused.err(), left), (Some(Error::Isolation), 91));
+    // So is a second name for the file, at once.
+    fs::hard_link(&path, fixture.path().join("link")).unwrap();
+    let mut left = 0;
+    let refused = unlinked(|| replace(&mut left));
+    assert_eq!(refused.err(), Some(Error::Isolation));
 }

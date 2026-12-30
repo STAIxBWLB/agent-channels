@@ -525,9 +525,10 @@ that is paused before its first start has no heartbeat yet. Its first `resume` g
 
 `run` holds the lock of the root as long as it lives. Until it ends, `doctor`, `once`,
 `pause`, `resume` and a second `run` answer `busy`. It reads `runtime.json` once, so a change of the
-settings needs a new start. Every 30 seconds it looks whether a run is due and writes the
-heartbeat to `bus/status/relay.json`, also while it is paused, blocked or waiting. In that
-file `blocked` names what keeps the relay from reading or publishing, or is null. The
+settings needs a new start. It waits 30 seconds after each turn. A turn looks whether a
+run is due and writes the heartbeat to `bus/status/relay.json`, also while the relay is
+paused, blocked or waiting. Within a cycle the heartbeat is written before a room is opened
+and before it is read, so a slow call of the helper makes the gap longer. In that file `blocked` names what keeps the relay from reading or publishing, or is null. The
 reason stays until a cycle ends without one.
 
 - After sleep or downtime one cycle makes up for what was missed.

@@ -1216,7 +1216,7 @@ impl Progress {
                 &input.rows,
                 &mut next.dedupe,
                 self.dates.get(&room.name),
-                &|ids| session.stored_messages(&room.slug, ids),
+                &|ids| session.stored_messages(&room.slug, ids, false),
             )?;
             gaps.insert(room.slug.clone(), scan.gap);
             self.collect(&mut next, session, room, scan, &mut messages)?;

@@ -3,6 +3,7 @@
 use super::*;
 use crate::{helper::tests::Fake, storage::WATCH};
 use serde_json::{Value, json};
+use std::os::unix::fs::symlink;
 use std::{
     cell::Cell,
     collections::BTreeSet,
@@ -1151,15 +1152,17 @@ fn live_loop_goes_on_after_a_clock_that_tells_no_time() {
 
 #[test]
 fn live_first_heartbeat_without_a_cycle_leaves_a_root_that_starts() {
-    // Only the second question of the first turn has an answer.
+    // Only the second question of the first turn has an answer, ten seconds
+    // before the daily run.
     let world = World::new();
+    world.settings(|s| s["schedule"] = json!({"mode":"daily", "at":"11:45"}));
     let asked = Cell::new(0);
     let clock = || {
         asked.set(asked.get() + 1);
         if asked.get() == 1 {
             Err(Error::Clock)
         } else {
-            Ok(START)
+            Ok(START - 11_000)
         }
     };
     let turns = Cell::new(0);
@@ -1169,6 +1172,7 @@ fn live_first_heartbeat_without_a_cycle_leaves_a_root_that_starts() {
         .command(&world.root, RelayAction::Run, stop)
         .unwrap();
     assert_eq!(world.status()["blocked"], "clock");
+    // The run came due before the next usable time.
     assert_eq!(world.cycle().unwrap().messages, 3);
 }
 
@@ -1191,7 +1195,11 @@ fn live_loop_makes_up_once_for_what_it_slept_through() {
 fn live_loop_ends_when_the_root_is_no_longer_its_own() {
     type Case = (Error, fn(&World));
     let progress = |world: &World| world.root.join("local/progress.json");
-    let cases: [Case; 7] = [
+    let cases: [Case; 8] = [
+        (Error::Checkpoint, |world| {
+            let size = usize::try_from(storage::LIMIT).unwrap() + 1;
+            fs::write(world.root.join("local/progress.json"), vec![b' '; size]).unwrap();
+        }),
         (Error::Checkpoint, |world| {
             fs::write(world.root.join("local/progress.json"), "{}").unwrap();
         }),
@@ -1272,8 +1280,23 @@ fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
     let text = "SYNTHETIC|PIPE";
     let old = format!("Fixture A|11:40|fixture-source|{text}");
     let old = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(old));
+    let name = format!("x-{}.json", &old[..8]);
+    let damages: [&dyn Fn(&Path); 3] = [
+        &|room| {
+            fs::remove_dir_all(room).unwrap();
+            fs::write(room, "").unwrap();
+        },
+        &|room| {
+            let (day, moved) = (room.join("2026-01-10"), room.join("../moved"));
+            fs::rename(&day, &moved).unwrap();
+            symlink(moved, day).unwrap();
+        },
+        &|room| symlink("other.json", room.join("2026-01-10").join(&name)).unwrap(),
+    ];
     // Whether the window closes says nothing about the bus.
-    for close in [":", &tagged("[UNKNOWN]")] {
+    let unknown = tagged("[UNKNOWN]");
+    let cases = damages.iter().flat_map(|d| [(d, ":"), (d, &*unknown)]);
+    for (damage, close) in cases {
         let world = World::new();
         world.cycle().unwrap();
         let (session, (_, mut state)) =
@@ -1282,9 +1305,7 @@ fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
         ring.insert(0, old.clone());
         state.save(&session, &mut || Ok(())).unwrap();
         drop(session);
-        let room = world.root.join("bus/messages/alpha");
-        fs::remove_dir_all(&room).unwrap();
-        fs::write(room, "").unwrap();
+        damage(&world.root.join("bus/messages/alpha"));
         world.now.set(START + 2 * MINUTE);
         world.dumps(world.now.get(), &[(text, "11:40")]);
         world.script("close", 0, close);

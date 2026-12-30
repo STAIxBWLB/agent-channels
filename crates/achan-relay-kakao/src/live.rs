@@ -190,7 +190,12 @@ where
         // The state only moves on once the clock has caught up with it. A clock
         // that tells no usable time leaves the heartbeat to grow stale.
         let beat = self.clock.now_ms().and_then(|at| {
-            state.begin(session)?;
+            crate::schedule::kst(at)?;
+            // This can be the first time that the root knows. A run that comes
+            // due before the next turn is owed since then.
+            if at >= self.last {
+                started(state, session, at)?;
+            }
             state.beat(&config.schedule, session, at, Some(Error::Clock))
         });
         match beat {
@@ -264,11 +269,7 @@ where
         state.admit(manual)?;
         // This comes before anything can be due, so that a run that is cut off
         // later is known to be owed.
-        let mut begun = state.clone();
-        if begun.claims.started(start) {
-            begun.save(session, &mut || Ok(()))?;
-            *state = begun;
-        }
+        started(state, session, start)?;
         let waits = (state.claims.paused && !manual)
             || match state.pending {
                 Some(_) => !manual && !self.retry.available(start),
@@ -460,7 +461,7 @@ where
         // An error of the relay's own bus says nothing about the room.
         let broken = Cell::new(None);
         let stored = |ids: &[String; 2]| {
-            let found = known.session.stored_messages(&room.slug, ids);
+            let found = known.session.stored_messages(&room.slug, ids, true);
             found.inspect_err(|error| broken.set(Some(*error)))
         };
         let foreign = dump::foreign(&target, &reading.dump);
@@ -494,6 +495,16 @@ where
             Err(reason) => Ok(Err((reason, foreign.is_none()))),
         }
     }
+}
+
+/// Save when a new root was first started.
+fn started(state: &mut Progress, session: &Session, at: u64) -> Result<()> {
+    let mut begun = state.clone();
+    if begun.claims.started(at) {
+        begun.save(session, &mut || Ok(()))?;
+        *state = begun;
+    }
+    Ok(())
 }
 
 /// The marker may have changed since the caller chose this reader.
