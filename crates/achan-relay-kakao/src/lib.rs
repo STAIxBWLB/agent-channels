@@ -101,6 +101,7 @@ pub enum Error {
     Service,
     ServiceBinding,
     StartTimeout,
+    PauseUnconfirmed,
     BatchFull,
 }
 
@@ -275,6 +276,10 @@ impl Error {
             ServiceBinding => (
                 "service_binding",
                 "Unusable service binding. As the relay's own user and never as root, check its schema, the two service names, and an absolute path and SHA-256 for each of six different files. After a takeover, keep using its service names and paths.",
+            ),
+            PauseUnconfirmed => (
+                "pause_unconfirmed",
+                "The pause setting may already have changed, but the command did not finish. Check it with `status` before a restart. Then repeat the command, which names what is wrong.",
             ),
             BatchFull => (
                 "batch_full",

@@ -517,11 +517,14 @@ tests use only the fake helper.
 | `doctor` | Checks the helper and asks it for its state. It opens no room and writes nothing in the root |
 | `once` | One cycle now, also while the relay is paused. It claims no scheduled run |
 | `run` | Repeats the cycle when it is due, until its process ends |
-| `pause`, `resume` | Change the saved setting |
+| `pause`, `resume` | Change the saved setting, then the status file |
 | `panel` | Refused with `marker` |
 
 The first `once`, `run`, `pause` or `resume` also binds a new root to its place. A relay
 that is paused before its first start has no heartbeat yet. Its first `resume` gives it one.
+When `pause` or `resume` answers `pause_unconfirmed`, the command did not finish, but the
+setting may already be saved. Check it with `status` before a restart. Repeating the command
+names the cause.
 
 `run` holds the lock of the root as long as it lives. Until it ends, `doctor`, `once`,
 `pause`, `resume` and a second `run` answer `busy`. It reads `runtime.json` once, so a change of the
@@ -545,9 +548,14 @@ stays until a cycle ends without one.
   at the start of each turn and again right before each save, and leaves that file as it is.
   It also ends when it cannot write its heartbeat. Any other error is named there and
   tried again. A lookup of older messages ends it with `isolation` when the folder of a
-  room has a visible entry that is no day folder, such as a link. The place of a
-  message ends it with `storage` when it cannot be read, and with `isolation` when it is a
-  link or below one.
+  room has a visible entry that is no day folder, such as a link or a folder whose name is
+  no date. The place of a message ends it with `storage` when it cannot be read, and with
+  `isolation` when it is a link or below one. A message file whose size changes while it is
+  read ends it with `conflict`.
+- Some rows are not published but only compared with their stored message, such as most rows
+  older than the last known one of their room. If that message is damaged or too large, the
+  row is skipped and the file stays as it is. A row to be published that has such a file in
+  its place is reported as `unreadable_message` and tried again.
 - Nothing asks the loop to stop yet. Whatever ends the process leaves a state that the
   next start goes on with, but the window of a room can stay open.
 

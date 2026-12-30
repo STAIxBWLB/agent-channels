@@ -832,9 +832,9 @@ fn nanos(text: &str) -> Option<i64> {
 /// beside it say nothing.
 fn claimed(state: &File, blockers: &mut Blockers) -> Result<Option<chrono::NaiveDate>> {
     let mut newest = None;
-    for name in entries(state)? {
+    for name in entries(state)?.iter().filter_map(|name| name.to_str()) {
         let day = if name == CLAIMED_LAST {
-            let text = blockers.bytes(state, &name, "claim_unreadable")?;
+            let text = blockers.bytes(state, name, "claim_unreadable")?;
             let text = text.unwrap_or_default();
             let day = str::from_utf8(&text).ok().and_then(|s| date(s.trim()));
             blockers.when(day.is_none(), "claim_unreadable");
@@ -844,7 +844,7 @@ fn claimed(state: &File, blockers: &mut Blockers) -> Result<Option<chrono::Naive
             if day.is_some() {
                 // The name is the claim, and an empty file is one too. Only a
                 // plain file counts, and damage in it is not passed over.
-                let text = blockers.bytes(state, &name, "claim_unreadable")?;
+                let text = blockers.bytes(state, name, "claim_unreadable")?;
                 let text = text.unwrap_or_default();
                 blockers.when(str::from_utf8(&text).is_err(), "claim_unreadable");
             }

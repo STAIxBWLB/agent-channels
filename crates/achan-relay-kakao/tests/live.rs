@@ -184,9 +184,11 @@ impl World {
             assert_eq!(pin.path, self.fake.pin().path);
             Fake::begin(pin)
         };
-        // Only the time between two turns passes for the clock.
-        let wait = |time| match time {
-            TURN => self.now.set(self.now.get() + HALF),
+        // Only the time between two turns passes for the clock. It is written
+        // down here again, so that another one does not go unnoticed.
+        let turn = Duration::from_millis(HALF);
+        let wait = move |time| match time {
+            time if time == turn => self.now.set(self.now.get() + HALF),
             REDRAW => self.waits.set(self.waits.get() + 1),
             _ => panic!("{time:?}"),
         };
@@ -1000,6 +1002,92 @@ fn live_commands_do_what_they_say() {
     assert_eq!((health.cycles, health.messages), (2, 3));
 }
 
+#[test]
+fn live_pause_says_when_it_was_saved_but_not_shown() {
+    use RelayAction::*;
+    assert_eq!(Error::PauseUnconfirmed.code(), "pause_unconfirmed");
+    let world = World::new();
+    world.cycle().unwrap();
+    let paused = || world.state()["claims"]["paused"].clone();
+    let status = world.root.join("bus/status/relay.json");
+    for (action, value) in [(Pause, true), (Resume, false)] {
+        fs::remove_file(&status).unwrap();
+        symlink("other.json", &status).unwrap();
+        assert_eq!(world.command(action).err(), Some(Error::PauseUnconfirmed));
+        assert_eq!(paused(), value);
+        assert_eq!(world.command(Status).unwrap().paused, value);
+        // Nothing changes any more, so the cause is named.
+        assert_eq!(world.command(action).err(), Some(Error::Isolation));
+        fs::remove_file(&status).unwrap();
+        assert_eq!(world.command(action).unwrap().paused, value);
+    }
+}
+
+#[test]
+fn live_pause_names_a_change_that_nobody_can_look_up() {
+    use RelayAction::*;
+    let world = World::new();
+    world.cycle().unwrap();
+    let advice = Error::PauseUnconfirmed.advice();
+    assert!(advice.contains("`status` before a restart"), "{advice}");
+    let (marker, moved) = (world.root.join(".achan-relay"), world.root.join("moved"));
+    // The marker goes after each read in turn, so nothing can be read later.
+    let command = |action, last: usize| {
+        let (from, to, mut reads) = (marker.clone(), moved.clone(), 0);
+        WATCH.set(Some(Box::new(move |_| {
+            reads += 1;
+            if reads == last {
+                fs::rename(&from, &to).unwrap();
+            }
+        })));
+        let result = world.command(action);
+        WATCH.set(None);
+        if moved.exists() {
+            fs::rename(&moved, &marker).unwrap();
+        }
+        result.map(|health| health.paused)
+    };
+    let mut unconfirmed = 0;
+    for last in 1.. {
+        assert!(!world.command(Resume).unwrap().paused);
+        let result = command(Pause, last);
+        if saved(&world)["claims"]["paused"] == true {
+            assert!(matches!(result, Ok(true) | Err(Error::PauseUnconfirmed)));
+            unconfirmed += usize::from(result.is_err());
+        }
+        // Nothing changes any more, so the cause is named.
+        assert!(world.command(Pause).unwrap().paused);
+        let again = command(Pause, last);
+        assert_ne!(again.err(), Some(Error::PauseUnconfirmed));
+        if result.is_ok() && again.is_ok() {
+            break;
+        }
+    }
+    assert!(unconfirmed > 0);
+}
+
+#[test]
+fn live_status_can_come_while_the_first_run_binds_the_root() {
+    use RelayAction::*;
+    let world = World::new();
+    world.cycle().unwrap();
+    let binding = world.root.join("local/binding.json");
+    let moved = world.root.join("moved");
+    fs::rename(&binding, &moved).unwrap();
+    // Without a binding the state belongs to another place.
+    assert_eq!(world.command(Status).err(), Some(Error::Binding));
+    let mut looks = 0;
+    WATCH.set(Some(Box::new(move |name| {
+        looks += usize::from(name == ".achan-relay");
+        if looks == 2 && moved.exists() {
+            fs::rename(&moved, &binding).unwrap();
+        }
+    })));
+    let health = world.command(Status);
+    WATCH.set(None);
+    assert_eq!(health.unwrap().cycles, 1);
+}
+
 /// What the loop shows after each turn.
 fn shown(world: &World) -> (Value, Value, Value) {
     let status = world.status();
@@ -1293,6 +1381,18 @@ fn live_state_that_changed_during_a_cycle_is_not_replaced() {
     }
 }
 
+/// A file that is longer when it is read than when it was looked at.
+fn growing(file: &Path) {
+    fs::write(file, "{}").unwrap();
+    let file = file.to_owned();
+    storage::SIZED.set(Some(Box::new(move |name| {
+        if Some(name) == file.file_name() {
+            let bytes = fs::read(&file).unwrap();
+            fs::write(&file, [bytes, b" ".to_vec()].concat()).unwrap();
+        }
+    })));
+}
+
 #[test]
 fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
     // An ID that the old relay gave to a text with a pipe is looked up in the
@@ -1301,22 +1401,53 @@ fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
     let old = format!("Fixture A|11:40|fixture-source|{text}");
     let old = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(old));
     let name = format!("x-{}.json", &old[..8]);
-    let damages: [&dyn Fn(&Path); 3] = [
-        &|room| {
+    type Damage<'a> = &'a dyn Fn(&Path);
+    let damages: &[(Error, Damage)] = &[
+        (Error::Isolation, &|room| {
             fs::remove_dir_all(room).unwrap();
             fs::write(room, "").unwrap();
-        },
-        &|room| {
+        }),
+        (Error::Isolation, &|room| {
             let (day, moved) = (room.join("2026-01-10"), room.join("../moved"));
             fs::rename(&day, &moved).unwrap();
             symlink(moved, day).unwrap();
-        },
-        &|room| symlink("other.json", room.join("2026-01-10").join(&name)).unwrap(),
+        }),
+        (Error::Isolation, &|room| {
+            symlink("other.json", room.join("2026-01-10").join(&name)).unwrap()
+        }),
+        // Only a folder with a date as its name is one for a day.
+        (Error::Isolation, &|room| {
+            fs::create_dir(room.join("notes")).unwrap()
+        }),
+        (Error::Isolation, &|room| {
+            fs::create_dir(room.join("2026-1-09")).unwrap()
+        }),
+        (Error::Isolation, &|room| {
+            fs::create_dir(room.join("+10000-01-01")).unwrap()
+        }),
+        (Error::Isolation, &|room| {
+            fs::create_dir(room.join("2026- 1-09")).unwrap()
+        }),
+        (Error::Isolation, &|room| {
+            fs::create_dir(room.join("-0001-01-01")).unwrap()
+        }),
+        (Error::Isolation, &|room| {
+            fs::write(room.join("2026-01-09"), "").unwrap()
+        }),
+        (Error::Conflict, &|room| {
+            growing(&room.join("2026-01-10").join(&name))
+        }),
+        // Other systems refuse such a name.
+        #[cfg(target_os = "linux")]
+        (Error::Isolation, &|room| {
+            let name = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff");
+            fs::create_dir(room.join(name)).unwrap();
+        }),
     ];
     // Whether the window closes says nothing about the bus.
     let unknown = tagged("[UNKNOWN]");
     let cases = damages.iter().flat_map(|d| [(d, ":"), (d, &*unknown)]);
-    for (damage, close) in cases {
+    for ((reason, damage), close) in cases {
         let world = World::new();
         world.cycle().unwrap();
         let (session, (_, mut state)) =
@@ -1330,7 +1461,8 @@ fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
         world.dumps(world.now.get(), &[(text, "11:40")]);
         world.script("close", 0, close);
         let ended = world.turns(9, |turn| panic!("{turn}"));
-        assert_eq!(ended.err(), Some(Error::Isolation), "{close}");
+        storage::SIZED.set(None);
+        assert_eq!(ended.err(), Some(*reason), "{close}");
         assert_eq!(world.opened().len(), 4);
     }
 }
@@ -1338,7 +1470,8 @@ fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
 #[test]
 fn live_loop_ends_when_it_cannot_look_at_the_place_of_a_message() {
     type Damage = fn(&World, &Path);
-    let damages: [(Error, Damage); 3] = [
+    let damages: [(Error, Damage); 4] = [
+        (Error::Conflict, |_, place| growing(place)),
         (Error::Storage, |_, place| {
             let closed = fs::Permissions::from_mode(0o000);
             fs::set_permissions(place.parent().unwrap(), closed).unwrap();
@@ -1374,6 +1507,7 @@ fn live_loop_ends_when_it_cannot_look_at_the_place_of_a_message() {
             rows.sort_by_key(|(_, clock)| *clock);
             world.dumps(world.now.get(), &rows);
             let ended = world.turns(9, |turn| panic!("{turn}"));
+            storage::SIZED.set(None);
             assert_eq!(ended.err(), Some(reason), "{row:?} {case}");
             assert_eq!(world.status()["blocked"], Value::Null);
             if reason == Error::Storage {
@@ -1381,6 +1515,56 @@ fn live_loop_ends_when_it_cannot_look_at_the_place_of_a_message() {
                 fs::set_permissions(place.parent().unwrap(), open).unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn live_row_that_is_only_compared_needs_no_readable_message() {
+    // The stored message can be damaged or too large to be read. It is never
+    // written. Only a row to publish waits until its place is free.
+    let large = vec![b' '; usize::try_from(storage::LIMIT).unwrap() + 1];
+    let (old, next) = (("SYNTHETIC_OLD", "11:39"), ("SYNTHETIC_NEXT", "11:41"));
+    for (row, foreign) in [old, next]
+        .into_iter()
+        .flat_map(|row| [b"{".to_vec(), b"{}".to_vec(), large.clone()].map(|bytes| (row, bytes)))
+    {
+        let twin = World::new();
+        twin.dumps(START, &[row]);
+        twin.cycle().unwrap();
+        let (place, _) = tree(&twin.root.join("bus/messages/alpha")).remove(0);
+        let world = World::new();
+        world.cycle().unwrap();
+        let place = world.root.join(place.strip_prefix(&twin.root).unwrap());
+        fs::write(&place, &foreign).unwrap();
+
+        world.now.set(START + 2 * MINUTE);
+        let rows = [old, ("SYNTHETIC_BODY", "11:40"), next];
+        world.dumps(world.now.get(), &rows);
+        world.turns(1, |_| {}).unwrap();
+        assert_eq!(fs::read(&place).unwrap(), foreign);
+        if row == next {
+            assert_eq!(world.status()["blocked"], "unreadable_message");
+            fs::remove_file(&place).unwrap();
+            world.now.set(START + 4 * MINUTE);
+            world.dumps(world.now.get(), &rows);
+            world.turns(1, |_| {}).unwrap();
+        } else {
+            // It must not pass for a filed message either.
+            let name = place.file_stem().unwrap().to_str().unwrap();
+            let known = |world: &World| {
+                let dates = world.state()["dates"].clone();
+                let rooms = dates.as_object().unwrap().values();
+                let mut ids = rooms.flat_map(|room| room.as_object().unwrap().keys());
+                ids.any(|id| name.ends_with(&id[..8]))
+            };
+            assert!(known(&twin) && !known(&world));
+            fs::remove_file(&place).unwrap();
+        }
+        assert_eq!(world.status()["blocked"], Value::Null);
+        let published = world.messages();
+        let texts = published.iter().map(|(_, text, _)| text.as_str());
+        let expected = ["SYNTHETIC_BODY", "SYNTHETIC_NEXT"].repeat(3);
+        assert_eq!(texts.collect::<Vec<_>>(), expected);
     }
 }
 
@@ -1432,7 +1616,15 @@ fn live_loop_ends_on_the_errors_of_its_root() {
     ] {
         assert!(ends(error), "{error:?}");
     }
-    for error in [Busy, Clock, Helper, Screen, UnreadableMessage, BatchFull] {
+    for error in [
+        Busy,
+        Clock,
+        Helper,
+        Screen,
+        UnreadableMessage,
+        BatchFull,
+        PauseUnconfirmed,
+    ] {
         assert!(!ends(error), "{error:?}");
     }
 }
