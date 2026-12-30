@@ -16,6 +16,8 @@ use std::{
 };
 use unicode_normalization::UnicodeNormalization;
 
+mod evidence;
+
 const LIMIT: usize = 100;
 const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
 
@@ -48,7 +50,7 @@ fn root_message(file: &Path, channel: &Channel) -> Result<bool> {
 
 #[derive(Default)]
 struct Inventory {
-    carried: HashSet<String>,
+    evidence: evidence::Evidence,
     held: HashSet<String>,
     retained: BTreeMap<String, PathBuf>,
 }
@@ -91,6 +93,12 @@ impl Workspace {
                 if !kind.is_dir() {
                     continue;
                 }
+                if !cleanup {
+                    index
+                        .evidence
+                        .record(self, &entry.path(), self.terminal.contains(&dir))?;
+                    continue;
+                }
                 let item = Manifest::parse(&document(&entry.path().join(&self.manifest))?)?;
                 if !item_id_matches(&entry.path(), item.field("id")) {
                     return Err(Error::Manifest);
@@ -114,10 +122,6 @@ impl Workspace {
                     let rel = Path::new(file["path"].as_str().ok_or(Error::Manifest)?);
                     if rel.parent() != Some(Path::new(&self.raw)) || !relative(rel) {
                         return Err(Error::Manifest);
-                    }
-                    index.carried.insert(hash.clone());
-                    if !cleanup {
-                        continue;
                     }
                     let raw = entry.path().join(rel);
                     check_path(&raw)?;
@@ -246,7 +250,7 @@ impl Workspace {
                 Some(
                     files
                         .values()
-                        .filter(|hash| !index.carried.contains(*hash))
+                        .filter(|hash| !index.evidence.carried.contains(*hash))
                         .count(),
                 )
             });
@@ -255,9 +259,13 @@ impl Workspace {
             }
             rows.push(json!({"channel":name, "count":count, "available":count.is_some()}));
         }
-        Ok(
-            json!({"channels":rows, "truncated":channels.len()>LIMIT, "total":channels.len(), "unavailable":unavailable}),
-        )
+        Ok(json!({
+            "channels": rows,
+            "truncated": channels.len() > LIMIT,
+            "total": channels.len(),
+            "unavailable": unavailable,
+            "evidence": index.as_ref().ok().map(|i| &i.evidence),
+        }))
     }
 
     /// A preview never acquires a writer lock or creates a directory. Applying
@@ -366,6 +374,8 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod history;
     use crate::{Drop, Outcome};
 
     fn fixture() -> (tempfile::TempDir, Workspace, PathBuf) {

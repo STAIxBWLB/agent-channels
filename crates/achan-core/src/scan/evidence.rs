@@ -1,0 +1,141 @@
+//! Evidence for the read-only residual count. Never authorize cleanup from this view.
+use super::{DOCUMENT_LIMIT, check_path, item_id_matches, relative};
+use crate::{Error, Manifest, RequestError, Result, Workspace, signature::read_bounded};
+use serde::Serialize;
+use serde_norway::Value;
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, path::Path};
+
+#[derive(Default, Serialize)]
+pub(super) struct Evidence {
+    #[serde(skip)]
+    pub(super) carried: HashSet<String>,
+    missing_manifests: usize,
+    empty_manifests: usize,
+    partial_manifests: usize,
+    hashed_raw_files: usize,
+    unverified_files: usize,
+}
+
+impl Evidence {
+    pub(super) fn record(&mut self, ws: &Workspace, dir: &Path, terminal: bool) -> Result<()> {
+        let path = dir.join(&ws.manifest);
+        check_path(&path)?;
+        if terminal && !path.try_exists()? {
+            self.missing_manifests += 1;
+            return Ok(());
+        }
+        let bytes =
+            read_bounded(&path, DOCUMENT_LIMIT, RequestError::Io).map_err(|_| Error::Input)?;
+        if terminal && bytes.is_empty() {
+            self.empty_manifests += 1;
+            return Ok(());
+        }
+
+        let manifest = Manifest::parse(&bytes);
+        let old;
+        let data = match &manifest {
+            Ok(item) => item.data(),
+            Err(_) if terminal => {
+                old = historical(&bytes)?;
+                self.partial_manifests += 1;
+                &old
+            }
+            Err(_) => return Err(Error::Manifest),
+        };
+        if let Some(id) = data.get("id")
+            && !item_id_matches(dir, id.as_str().ok_or(Error::Manifest)?)
+        {
+            return Err(Error::Manifest);
+        }
+        let raw = Path::new(&ws.raw);
+        for file in data["files"].as_sequence().ok_or(Error::Manifest)? {
+            let hash = self.file(dir, raw, file, terminal, data["kind"] == "bundle")?;
+            match hash {
+                Some(hash) => {
+                    self.carried.insert(hash);
+                }
+                None => self.unverified_files += 1,
+            }
+        }
+        Ok(())
+    }
+
+    fn file(
+        &mut self,
+        dir: &Path,
+        raw: &Path,
+        file: &Value,
+        terminal: bool,
+        bundle: bool,
+    ) -> Result<Option<String>> {
+        // Some terminal entries use a string, a workspace-relative destination,
+        // or just a name. These are labels only, never paths to open.
+        let label = match file.get("path") {
+            Some(path) => path,
+            None if terminal => file
+                .get("filed")
+                .or_else(|| file.get("name"))
+                .unwrap_or(file),
+            None => return Err(Error::Manifest),
+        };
+        let location = label.as_str().ok_or(Error::Manifest)?;
+        let rel = Path::new(location);
+        if !relative(rel) || location.contains(['\\', char::MIN]) {
+            return Err(Error::Manifest);
+        }
+        let local = rel.starts_with(raw) && rel != raw && file.get("path").is_some();
+        if local {
+            check_path(&dir.join(rel))?;
+        }
+        if !terminal && (!local || location.ends_with('/')) {
+            return Err(Error::Manifest);
+        }
+        let hash = match file.get("sha256") {
+            None => "",
+            Some(v) => v.as_str().ok_or(Error::Manifest)?,
+        };
+        let hex = hash.bytes().all(|b| b.is_ascii_hexdigit());
+        if hex && hash.len() == 64 {
+            return Ok(Some(hash.to_ascii_lowercase()));
+        }
+        // Old active chat producers wrote a dash for the growing message log.
+        let growing_log =
+            bundle && file["role"] == "primary" && hash == "-" && rel == raw.join("messages.jsonl");
+        if !(terminal || growing_log) {
+            return Err(Error::Manifest);
+        }
+        if !(matches!(hash, "" | "-") || hex && matches!(hash.len(), 16 | 20)) {
+            return Err(Error::Manifest);
+        }
+        if !local || location.ends_with('/') {
+            return Ok(None);
+        }
+        let path = dir.join(rel);
+        if terminal && !path.try_exists()? {
+            return Ok(None);
+        }
+        let bytes =
+            read_bounded(&path, DOCUMENT_LIMIT, RequestError::Io).map_err(|_| Error::Input)?;
+        self.hashed_raw_files += 1;
+        Ok(Some(format!("{:x}", Sha256::digest(bytes))))
+    }
+}
+
+// Only the two pre-dedupe terminal layouts may omit required fields.
+// An explicitly empty field on a modern item is still a broken record.
+fn historical(bytes: &[u8]) -> Result<Value> {
+    let data: Value = serde_norway::from_slice(bytes).map_err(|_| Error::Manifest)?;
+    let present = |key: &str| data[key].as_str().is_some_and(|s| !s.trim().is_empty());
+    let identified = ["id", "status", "provider", "received_at"];
+    if data["schema"] != "inbox-item/v1"
+        || data.get("dedupe_key").is_some()
+        || !present("kind")
+        || !present("channel")
+        || !(identified.iter().all(|k| present(k))
+            || (identified.iter().all(|k| data.get(*k).is_none()) && present("received")))
+    {
+        return Err(Error::Manifest);
+    }
+    Ok(data)
+}

@@ -115,6 +115,17 @@ pub(super) fn scan(result: Result<Value>) -> Value {
             );
             report
         }
+        Ok(report)
+            if ["missing_manifests", "empty_manifests", "unverified_files"]
+                .iter()
+                .any(|key| report["evidence"][*key].as_u64().unwrap_or_default() > 0) =>
+        {
+            success(
+                report,
+                "Counted residual files with gaps in historical evidence.",
+                "Review unverified history and check duplicates before importing any residual.",
+            )
+        }
         Ok(report) => success(
             report,
             "Counted residual files.",

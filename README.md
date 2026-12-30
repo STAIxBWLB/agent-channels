@@ -246,6 +246,16 @@ Each supporting file uses a separate `--file ROLE=PATH`. The maximum is 63.
 A scan reports unavailable counts as null and exits unsuccessfully. A list
 returns `truncated` and `next_offset` for the next page with `--offset`.
 
+A residual is a candidate without a matching full SHA-256. Check duplicates
+before import. The scan uses recorded hashes, including nested attachments.
+For older entries without a full hash, it can hash an available item-local raw
+file up to 8 MiB. It never opens a filed destination. The `evidence` object
+reports counts of missing, empty and partial terminal manifests, files hashed
+from raw bytes and files without verifiable hashes. Gaps can leave an old copy
+in the residual count. They never grant permission to remove a file.
+Invalid active records, malformed YAML, mismatched IDs and unsafe paths
+keep the shared count unavailable. Scan writes nothing.
+
 `plan` writes nothing. Show its source, destination and exact names to the
 person. If a target exists, `rename_proposed` lists the occupied names and
 the first available alternatives, for example `note-copy.txt` or
