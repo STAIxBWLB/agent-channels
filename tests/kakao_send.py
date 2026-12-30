@@ -63,19 +63,39 @@ class RelayRoot(unittest.TestCase):
             'relay_root: "example\n        #1/relay"',
             'relay_root: "example\\tone"',
             "relay_root: example\n        folder",
+            "relay_root: '   '",
+            "notes: 'Owner''s\n        note\n      relay_root: example\n        '",
+            "notes: ['a]',\n      relay_root: example\n      ]",
+            "notes: [a, # ]\n      relay_root: example\n      ]",
+            "\"notes\": 'a\n      relay_root: example\n      '",
+            "rooms:\n        - 'a\n      relay_root: example\n      '",
+            "rooms:\n      - name: a\n        note: 'a\n      relay_root: example\n      '",
+            "notes: 'a\n        # it'\n      relay_root: relay\n    \"other\":\n      relay_root: example",
         ]:
             with self.subTest(root=root), tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp).resolve()
                 # Home is inside the folder too, so that no "~" can leave it unseen.
                 result = self.queue(base, f"io:\n  providers:\n    kakao: # c\n      {root}\n")
-                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
                 self.assertIn("relay_root_not_configured", result.stderr)
                 self.assertEqual([path.name for path in base.iterdir()], ["workspace.config.yaml"])
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp).resolve()
-            result = self.queue(base, "io: # a\n  providers: # b\n    kakao: # c\n      notes: |\n        text\n      relay_root: relay\n")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(len(list((base / "relay/outbox/pending").glob("*.json"))), 1)
+
+    def test_other_settings_before_the_root(self):
+        for before in [
+            "notes: |\n        it's [text",
+            "notes: it's\n        \"text",
+            "notes: [a, {b: 'c]'}] # it's",
+            "\"notes\": 'Owner''s'",
+            "rooms:\n      - name: a\n        relay_root: example",
+            "rooms:\n        - note: >-\n            it's [text",
+            "-backup: disabled",
+        ]:
+            with self.subTest(before=before), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                result = self.queue(base, f"io: # a\n  providers: # b\n    kakao: # c\n      {before}\n      relay_root: relay\n")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                queued = [path.parent.relative_to(base).as_posix() for path in base.rglob("*.json")]
+                self.assertEqual(queued, ["relay/outbox/pending"])
 
 
 if __name__ == "__main__":

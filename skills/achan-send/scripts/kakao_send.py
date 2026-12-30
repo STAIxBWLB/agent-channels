@@ -33,56 +33,87 @@ from pathlib import Path
 SCHEMA = "kakao-send/v1"
 
 
+# What may stand before the value of a line: a list, key or value mark, or a key.
+# An anchor or a tag belongs to what follows it.
+_MARK = re.compile(r"""[-?:](?=[ \t]|$)|(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s"'\[\]{}&!|>%@`#](?:(?![ \t]\#|:[ \t]).)*?)[ \t]*:(?=[ \t]|$)""")
+_PROPERTY = re.compile(r"[&!][^ \t]*(?=[ \t]|$)")
+_QUOTED = r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')"""
+
+
+def _ends_on_its_line(value: str) -> bool:
+    """Whether a quoted or bracketed value is closed again, with only a comment after it."""
+    if value[:1] in ("[", "{"):
+        # Replace the innermost brackets until none is left.
+        flow = r"[\[{](?:" + _QUOTED + r"""|(?<![ \t])\#|[^\[\]{}"'#])*[\]}]"""
+        count = 1
+        while count:
+            value, count = re.subn(flow, "x", value)
+        return re.fullmatch(r"x(?:[ \t]+#.*)?", value) is not None
+    return value[:1] not in ('"', "'") or re.fullmatch(_QUOTED + r"(?:[ \t]+#.*)?", value) is not None
+
+
 def _section_chain_value(text: str, chain: list[str], key: str) -> str | None:
     """Indentation-aware scan for a nested YAML value (e.g. io.providers.kakao.relay_root).
 
-    Only a plain `key:` line, maybe with a comment, opens a section. Any other
-    line hides the deeper lines below it, so block text, list items and quoted
-    keys cannot pass for the wanted key. A section that starts with anything but
-    a key is hidden as a whole, and an open quote or bracket hides the lines up
-    to its end. A value stands complete on the line of
-    its key; a null, an anchor, a tag, block text or a backslash in double quotes
-    counts as not configured.
+    Only a plain `key:` line, maybe with a comment, opens a section of the
+    chain. Lines below any other line cannot hold the wanted key. The value
+    stands complete on the line of its key; a null, an anchor, a tag, block text
+    or a backslash in double quotes counts as not configured.
+
+    ponytail: a quote or bracket that stays open at the end of its line stops the
+    scan with an error, because the lines after it cannot be told from keys.
+    Reading such a file needs a YAML parser.
     """
     path: list[tuple[int, str]] = []  # (indent, section) stack
-    hidden: int | None = None  # lines deeper than this belong to an earlier line
+    hidden = text_below = sys.maxsize  # deeper lines are no keys of the chain, or plain text
+    opener: int | None = None  # indent of the key or list mark that the line before left empty
     found: str | None = None
-    opened = False  # the line before opened a section
-    closer = ""  # ends a quote or bracket that an earlier line left open
-    for raw in text.split("\n"):
-        stripped = raw.strip(" \t")
-        if not stripped or stripped.startswith("#"):
-            continue
-        if closer:
-            if closer in stripped:
-                closer = ""
+    for number, raw in enumerate(text.split("\n"), 1):
+        line = raw.strip(" \t\r")
+        if not line or line.startswith("#"):
             continue
         depth = len(raw) - len(raw.lstrip(" "))
-        if hidden is not None and depth > hidden:
+        if depth > text_below:
             if found:
                 return None  # the value goes on below its line
             continue
         if found:
             return found
-        hidden = None
+        # Split the line into its marks and the value after them.
+        rest, column, marks = line, None, []
+        while True:
+            mark = _MARK.match(rest)
+            token = mark or _PROPERTY.match(rest)
+            if not token:
+                break
+            if mark:
+                column = depth + len(line) - len(rest)
+                marks.append(mark.group())
+            rest = rest[token.end():].lstrip(" \t")
+        if rest.startswith("#"):
+            rest = ""
+        if not _ends_on_its_line(rest) or re.match(r"---[ \t]+[^#]", line):
+            raise SystemExit(f"relay_root_not_configured: cannot read line {number} of the configuration:"
+                             " a quote or bracket must end on its line; or pass --relay-root")
+        parent, opener = opener, None
+        if column is None:
+            column = depth if parent is None else parent
+        if rest:
+            text_below = column
+        else:
+            text_below, opener = sys.maxsize, column
+        if depth > hidden:
+            continue
+        hidden = sys.maxsize
         while path and path[-1][0] >= depth:
             path.pop()
-            opened = False
-        first, opened = opened, False
-        m = re.fullmatch(r"([A-Za-z0-9_-]+):(?:[ \t]+(.*))?", stripped)
+        m = re.fullmatch(r"([A-Za-z0-9_-]+):(?:[ \t]+(.*))?", line)
         value = m.group(2) or "" if m else ""
         if m and (not value or value.startswith("#")):
             path.append((depth, m.group(1)))
-            opened = True
             continue
-        if first and (stripped[0] in "&*!|>[{-" or not re.search(r":(?:[ \t]|$)", stripped)):
-            hidden = path[-1][0]  # the section holds text or a list, not keys
-            continue
-        hidden = depth
-        # ponytail: finds the first closing character only; nested brackets need a YAML parser.
-        end = {'"': '"', "'": "'", "[": "]", "{": "}"}.get(value[:1], "")
-        if end not in value[1:]:
-            closer = end
+        # A section that starts with text or a list has no keys.
+        hidden = depth if parent is None or (marks and marks[0] != "-") else min(parent, depth)
         if not m or m.group(1) != key or [section for _, section in path] != chain:
             continue
         # A " #" inside quotes is part of the value, not a comment.
@@ -104,7 +135,7 @@ def resolve_relay_root(work: Path, override: str | None) -> Path:
         raise SystemExit(f"relay_root_not_configured: {config} not found")
     text = config.read_text(encoding="utf-8")
     value = _section_chain_value(text, ["io", "providers", "kakao"], "relay_root")
-    if not value:
+    if not value or not value.strip():
         raise SystemExit("relay_root_not_configured: io.providers.kakao.relay_root missing")
     return Path(os.path.expanduser(value))
 
