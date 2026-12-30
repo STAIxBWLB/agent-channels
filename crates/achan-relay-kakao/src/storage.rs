@@ -664,6 +664,9 @@ fn a_file_that_is_being_replaced_stays_a_regular_file() {
         odd
     });
     assert_eq!(seen, []);
+    // A second name for it is no replacement.
+    fs::hard_link(&path, fixture.path().join("link")).unwrap();
+    assert_eq!(regular(&dir, "state.json".as_ref()), Err(Error::Isolation));
 }
 
 #[test]
