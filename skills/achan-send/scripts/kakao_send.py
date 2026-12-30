@@ -35,16 +35,23 @@ def _section_chain_value(text: str, chain: list[str], key: str) -> str | None:
     """Indentation-aware scan for a nested YAML value (e.g. io.providers.kakao.relay_root).
 
     Tracks the section path by indent depth; ignores comments and quoted
-    values are unwrapped. No cross-section leaks.
+    values are unwrapped. No cross-section leaks. A value stands on the line of
+    its key: one on the next line, like a plain null, counts as not configured.
     """
 
     def indent_of(line: str) -> int:
         return len(line) - len(line.lstrip(" "))
 
     path: list[tuple[int, str]] = []  # (indent, section) stack
+    block: int | None = None  # indent of the key whose block text is being skipped
     for raw in text.splitlines():
         stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
+            continue
+        if block is not None and indent_of(raw) > block:
+            continue
+        block = None
+        if stripped.startswith("#"):
             continue
         m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
         if not m:
@@ -58,13 +65,19 @@ def _section_chain_value(text: str, chain: list[str], key: str) -> str | None:
             # Section header, maybe with a comment — push and continue.
             path.append((depth, name))
             continue
+        if re.match(r"[|>][-+0-9]*(\s+#.*)?$", value):
+            block = depth
+            continue
         # Leaf value. A " #" inside quotes is part of the value, not a comment.
         # ponytail: no YAML escapes inside quotes; use a YAML parser if a path needs one.
         quoted = re.match(r"""(["'])(.*?)\1(?:\s+#.*)?$""", value)
         if quoted:
             value = quoted.group(2).strip()
         else:
-            value = value.split(" #", 1)[0].strip().strip("\"'").strip()
+            value = re.split(r"\s#", value, maxsplit=1)[0].strip()
+            if value in ("~", "null", "Null", "NULL"):
+                continue
+            value = value.strip("\"'").strip()
         if current == chain and name == key and value:
             return value
         # A leaf at this level still counts as a node on the stack path only

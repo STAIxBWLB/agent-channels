@@ -946,7 +946,8 @@ for v2 requests. The examples below describe v1 requests and simulations.
 Run `python3 -IB tests/kakao_send.py`. It runs the packaged script on
 synthetic workspaces and checks the folder that receives the request for
 quoted and unquoted `relay_root` values, with and without a comment. A comment
-right after a key counts as no value.
+right after a key counts as no value, and so do a plain null and a value on the
+next line. Text in a block scalar is never read as a key.
 
 ## Signed approval and simulated delivery
 
