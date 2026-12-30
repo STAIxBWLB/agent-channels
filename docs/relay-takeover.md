@@ -336,7 +336,9 @@ An unreadable relay marker is such an error. Only a missing or wrong one is
 
 The old relay gets the last pause or resume that the operator chose, also after a hold.
 The new relay's choice is read under its own locks and saved before the gate sets its own
-pause. If the old checkpoint changed since the last agreement, its own setting is the
+pause. A request to pause that still waits in a live root counts as a pause, also one that
+cannot be read. One to resume is dropped. So is every request that waits when an old state
+is imported. If the old checkpoint changed since the last agreement, its own setting is the
 newest choice. A collection resumes the new relay, which counts as a resume. If the new
 relay's state cannot be read, the rollback returns the error. If it is damaged, the
 rollback holds.
@@ -566,7 +568,10 @@ that the request was saved, so check the result with `status`. The newest reques
 cycle, `run` applies it when the cycle ends, and a request to pause ends the cycle after the open
 room. While `run` waits, it applies it within 30 seconds. `doctor` applies none, and a `run` can
 end before it does. Then the next `run` or `once` applies it first. A direct `pause` or `resume`
-drops any request that still waits, also a damaged one.
+drops any request that waited when it began, also a damaged one. One that comes while it works
+is newer, and the next `run` or `once` applies it. A request is also applied while a cycle
+cannot be finished or published. If a request answers `pause_unconfirmed`, it was left but may
+not outlast a loss of power.
 
 `TERM`, `INT` or `QUIT` asks `run` to stop. It exits with 0 and answers with its health, like
 `status`. A stop and a request to pause end a cycle in the same way:

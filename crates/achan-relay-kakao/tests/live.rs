@@ -2937,6 +2937,9 @@ fn live_stopped_intent_that_contradicts_itself_is_refused() {
             ("another first room", |p| {
                 p["next"]["resume"] = json!("gamma")
             }),
+            ("a block that no cycle found", |p| {
+                p["next"]["blocked"] = json!("Request")
+            }),
             ("a room opened after the stop", |p| {
                 p["rooms"]["alpha"] = json!("not_opened");
                 p["next"].as_object_mut().unwrap().remove("failures");
@@ -3120,11 +3123,23 @@ fn live_request_survives_a_process_that_dies_while_it_applies_one() {
 fn live_request_that_cannot_be_read_ends_the_loop_until_a_new_one() {
     use RelayAction::*;
     for name in [REQUEST, TAKEN] {
-        for text in ["", "{}", r#"{"paused":1}"#, r#"{"paused":true,"by":"x"}"#] {
+        let large = " ".repeat(storage::LIMIT as usize + 1);
+        for (n, text) in [
+            "",
+            "{}",
+            r#"{"paused":1}"#,
+            r#"{"paused":true,"by":"x"}"#,
+            "[true]",
+            "[false]",
+            &large,
+        ]
+        .iter()
+        .enumerate()
+        {
             let world = World::new();
             leave(&world, name, text);
-            assert_eq!(world.command(Run).err(), Some(Error::Request), "{text}");
-            assert_eq!(world.command(Once).err(), Some(Error::Request), "{text}");
+            assert_eq!(world.command(Run).err(), Some(Error::Request), "{n}");
+            assert_eq!(world.command(Once).err(), Some(Error::Request), "{n}");
             assert!(world.fake.calls().is_empty() && !requests(&world).is_empty());
             assert_eq!(world.command(Pause).unwrap().state, "paused");
             assert!(requests(&world).is_empty());
@@ -3168,6 +3183,97 @@ fn live_pause_and_resume_drop_older_requests() {
     }
 }
 
+#[test]
+fn live_pause_and_resume_keep_a_newer_request() {
+    use RelayAction::*;
+    for older in [None, Some(PAUSE), Some(RESUME)] {
+        for (action, newer, states) in [
+            (Pause, RESUME, ["paused", "running"]),
+            (Resume, PAUSE, ["running", "paused"]),
+        ] {
+            let world = World::new();
+            world.cycle().unwrap();
+            if let Some(older) = older {
+                leave(&world, REQUEST, older);
+                leave(&world, TAKEN, older);
+            }
+            // It comes when the direct command holds the root already.
+            let local = world.root.join("local");
+            let mut new = Some(());
+            WATCH.set(Some(Box::new(move |name| {
+                if name == "progress.json" && new.take().is_some() {
+                    fs::write(local.join("new"), newer).unwrap();
+                    fs::rename(local.join("new"), local.join(REQUEST)).unwrap();
+                }
+            })));
+            let health = world.command(action);
+            WATCH.set(None);
+            assert_eq!(health.unwrap().state, states[0], "{older:?}");
+            assert_eq!(requests(&world), [TAKEN]);
+            world.turns(1, |_| {}).unwrap();
+            assert_eq!(world.status()["state"], states[1], "{older:?}");
+            assert!(requests(&world).is_empty());
+        }
+    }
+}
+
+#[test]
+fn live_request_that_may_not_last_is_not_confirmed() {
+    let world = World::new();
+    let dir = File::open(world.root.join("local")).unwrap();
+    let fails = |_: &File| Err(io::Error::other("synthetic"));
+    assert_eq!(ask(&dir, true, fails), Err(Error::PauseUnconfirmed));
+    // The holder can apply it all the same.
+    assert_eq!(request(&dir, REQUEST), Ok(Some(true)));
+}
+
+#[test]
+fn live_request_during_a_heartbeat_keeps_the_next_room_closed() {
+    let world = World::new();
+    let health = world.watched(false, || {
+        if closed(&world) == 1 {
+            leave(&world, REQUEST, PAUSE);
+        }
+    });
+    assert!(health.unwrap().schedule_due);
+    assert_eq!(
+        (world.opened(), world.rooms()),
+        (vec!["A".into()], vec!["alpha".into()])
+    );
+}
+
+#[test]
+fn live_request_is_applied_in_the_turn_that_cannot_publish() {
+    let world = World::new();
+    let twin = World::new();
+    twin.cycle().unwrap();
+    // Another file has the place of the first message.
+    let (path, _) = tree(&twin.root.join("bus/messages")).remove(0);
+    let path = world.root.join(path.strip_prefix(&twin.root).unwrap());
+    let mut asked = false;
+    let ended = world.run(&mut || {
+        if world.opened().len() == 1 && !asked {
+            asked = true;
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "{}").unwrap();
+            leave(&world, REQUEST, PAUSE);
+        }
+        world.turned.get() == 1
+    });
+    ended.unwrap();
+    assert!(requests(&world).is_empty());
+    assert_eq!(world.status()["state"], "paused");
+    assert_eq!(world.status()["blocked"], "unreadable_message");
+    let state = world.state();
+    assert_eq!(state["claims"]["paused"], true);
+    assert_eq!(state["pending"]["cut"], true);
+    // Nothing that was read is lost.
+    fs::remove_file(&path).unwrap();
+    world.command(RelayAction::Resume).unwrap();
+    world.cycle().unwrap();
+    assert_eq!(world.rooms(), ["alpha"]);
+}
+
 /// Only this feature brings the signals.
 #[cfg(feature = "live")]
 mod process {
@@ -3181,6 +3287,8 @@ mod process {
         };
         let fake = Fake::at(helper.into());
         let ended = signals().unwrap();
+        // A later run of the same process adds no handlers.
+        assert!(Arc::ptr_eq(&ended, &signals().unwrap()));
         let start = |pin: &Pin| {
             assert_eq!(pin.path, fake.pin().path);
             Fake::begin(pin)

@@ -355,7 +355,7 @@ fn settle(
     })
 }
 
-fn put(dir: &File, name: &str, bytes: &[u8], immutable: bool) -> Result<File> {
+pub(crate) fn put(dir: &File, name: &str, bytes: &[u8], immutable: bool) -> Result<File> {
     let (temp, mut file) = stage(dir)?;
     let result = (|| {
         file.write_all(bytes)?;

@@ -1,18 +1,20 @@
 //! The commands on a live root. A cycle reads the rooms of the real app one
 //! after another through the pinned helper, then pins and publishes what it
 //! read. The loop repeats it.
-use super::{Error, Health, Intent, Outcome, Pin, Progress, RelayAction, Room, Runtime, Schedule};
+use super::{
+    Error, Health, Intent, Outcome, Pin, Progress, REQUEST, RelayAction, Request, Room, Runtime,
+    Schedule, TAKEN, request,
+};
 use crate::{
     Clock, RelayState, Result, Session, Target, dump, helper, messages, schedule::Claims, storage,
 };
-use serde::{Deserialize, Serialize};
 #[cfg(feature = "live")]
 use signal_hook::flag;
-use std::{cell::Cell, collections::BTreeMap, ffi::OsStr, fs::File, path::Path, time::Duration};
+use std::{cell::Cell, collections::BTreeMap, fs::File, io, path::Path, time::Duration};
 #[cfg(feature = "live")]
 use std::{
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -29,15 +31,12 @@ const TURN: Duration = Duration::from_secs(30);
 /// How long a sleeping loop may take to see a signal.
 #[cfg(feature = "live")]
 const LOOK: Duration = Duration::from_millis(250);
-/// What `pause` and `resume` leave for the process that holds the root.
-const REQUEST: &str = "control.json";
-/// A request while it is applied. A newer one can then arrive next to it.
-const TAKEN: &str = "control.taken";
 
 /// Run a command on a live root with the real clock, helper and sleep. Any
 /// other root is refused. Doctor, Once and Run start the pinned helper, and
 /// Once and Run open rooms of the real app. Run goes on until a signal asks
-/// it to end.
+/// it to end. Such a signal asks the whole process, so a later Run ends at once
+/// too. From the first Run on, the process handles the first signal itself.
 ///
 /// `None` means that another process holds the root, and that a pause or a
 /// resume was only left for it as a request.
@@ -66,14 +65,19 @@ pub fn run(root: &Path, action: RelayAction) -> Result<Option<Health>> {
 /// it at once, as if nothing handled it.
 #[cfg(feature = "live")]
 fn signals() -> Result<Arc<AtomicBool>> {
-    let ended = Arc::<AtomicBool>::default();
-    for &signal in signal_hook::consts::TERM_SIGNALS {
-        // They run in this order, so the first signal finds the flag unset.
-        flag::register_conditional_default(signal, Arc::clone(&ended))
-            .and_then(|_| flag::register(signal, Arc::clone(&ended)))
-            .map_err(|_| Error::Storage)?;
-    }
-    Ok(ended)
+    // Handlers add up. Those of an earlier run would end the process at the
+    // first signal of a later one, so every run of a process shares them.
+    static ENDED: LazyLock<Result<Arc<AtomicBool>>> = LazyLock::new(|| {
+        let ended = Arc::<AtomicBool>::default();
+        for &signal in signal_hook::consts::TERM_SIGNALS {
+            // They run in this order, so the first signal finds the flag unset.
+            flag::register_conditional_default(signal, Arc::clone(&ended))
+                .and_then(|_| flag::register(signal, Arc::clone(&ended)))
+                .map_err(|_| Error::Storage)?;
+        }
+        Ok(ended)
+    });
+    ENDED.clone()
 }
 
 /// Sleep, but not on after a signal.
@@ -147,13 +151,6 @@ struct Helper<'a> {
 /// Whether the process was asked to end.
 type Stop<'a> = &'a mut dyn FnMut() -> bool;
 
-/// A pause or a resume for the process that holds the root.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    paused: bool,
-}
-
 /// What a read is compared with.
 struct Known<'a> {
     session: &'a Session,
@@ -208,13 +205,15 @@ where
             }
             Once | Run | Pause | Resume => {}
         }
+        // Kept open, so that no later request can look like this one.
+        let before = matches!(action, Pause | Resume)
+            .then(|| Session::look(root, true).ok())
+            .flatten()
+            .and_then(|dirs| storage::open_file(&dirs.local, REQUEST.as_ref()).ok());
         let held = Session::acquire_after(root, load);
         if held.as_ref().err() == Some(&Error::Busy) && matches!(action, Pause | Resume) {
-            let request = Request {
-                paused: action == Pause,
-            };
             let dirs = Session::look(root, true)?;
-            storage::place(&dirs.local, REQUEST, &storage::encode(&request)?)?;
+            ask(&dirs.local, action == Pause, File::sync_all)?;
             return Ok(None);
         }
         let (session, (config, mut state)) = held?;
@@ -227,13 +226,7 @@ where
                 result.map(|_| state.health)?
             }
             _ => {
-                // This command is newer than any request.
-                let dir = &session.locks[0].0;
-                for name in [REQUEST, TAKEN] {
-                    if !storage::absent(dir, name) {
-                        storage::discard(dir, name)?;
-                    }
-                }
+                replace(&session.locks[0].0, before.as_ref())?;
                 let setting = |state: &Progress| (state.claims.paused, state.paused_by_gate);
                 let before = setting(&state);
                 self.set(&config, &session, &mut state, action == Pause)
@@ -286,7 +279,10 @@ where
             && reason != Error::Clock
             && !ends(reason)
         {
-            result = self.refuse(config, session, state, reason);
+            // What failed can last, and a request does not wait for its end.
+            result = self
+                .refuse(config, session, state, reason)
+                .and_then(|()| self.obey(config, session, state));
         }
         if result != Err(Error::Clock) {
             return result;
@@ -555,10 +551,9 @@ where
                 Ok(cycle) => cycle,
                 Err(reason) => return Ok(Some(Err(*reason))),
             };
-            if (helper.stop)() || halts(known.session) {
+            let Some(result) = self.attempt(room, cycle, known, helper.stop)? else {
                 return Ok(None);
-            }
-            let result = self.attempt(room, cycle, known)?;
+            };
             match (cycle.blocked(), result) {
                 // Someone used the machine. Check everything again, once.
                 (Some(_), _) if cycle.lost() && !helper.restarted => {
@@ -581,25 +576,31 @@ where
         }
     }
 
-    /// The inner error also tells whether another read can help.
+    /// The inner error also tells whether another read can help. `None` means
+    /// that the cycle was asked to end, and the room was not opened.
     fn attempt(
         &mut self,
         room: &Room,
         cycle: &mut helper::Cycle,
         known: &Known,
-    ) -> Result<std::result::Result<Read, (Error, bool)>> {
+        stop: Stop,
+    ) -> Result<Option<std::result::Result<Read, (Error, bool)>>> {
         // Each call can take long, and a cycle has many of them.
         let at = self.now()?;
         known.pinned.beat(known.schedule, known.session, at, None)?;
+        // Right before the room opens. The heartbeat can take long too.
+        if stop() || halts(known.session) {
+            return Ok(None);
+        }
         let mut window = match cycle.open(&room.name) {
             Ok(window) => window,
-            Err(reason) => return Ok(Err((reason, false))),
+            Err(reason) => return Ok(Some(Err((reason, false)))),
         };
         let at = self.now()?;
         known.pinned.beat(known.schedule, known.session, at, None)?;
         let reading = match window.read() {
             Ok(reading) => reading,
-            Err(reason) => return Ok(Err((reason, false))),
+            Err(reason) => return Ok(Some(Err((reason, false)))),
         };
         let target = Target {
             title: room.name.clone(),
@@ -636,16 +637,16 @@ where
         }
         // Only the close confirms that this was still the same window.
         if let Err(reason) = closed {
-            return Ok(Err((reason, false)));
+            return Ok(Some(Err((reason, false))));
         }
-        match converted {
+        Ok(Some(match converted {
             // Without the place of each item, a row can name another sender.
-            Ok(_) if dump::unplaced(&reading.dump) => Ok(Err((Error::StaleDump, true))),
-            Ok((at, scan)) => Ok(Ok(Read { at, dedupe, scan })),
+            Ok(_) if dump::unplaced(&reading.dump) => Err((Error::StaleDump, true)),
+            Ok((at, scan)) => Ok(Read { at, dedupe, scan }),
             // Any part of a row can be drawn last, so no refused view of this
             // read is known to be final.
-            Err(reason) => Ok(Err((reason, foreign.is_none()))),
-        }
+            Err(reason) => Err((reason, foreign.is_none())),
+        }))
     }
 }
 
@@ -658,13 +659,36 @@ fn halts(session: &Session) -> bool {
     )
 }
 
-/// The setting that a request asks for.
-fn request(dir: &File, name: &str) -> Result<Option<bool>> {
-    let Some(bytes) = storage::fetch(dir, OsStr::new(name))? else {
-        return Ok(None);
+/// Leave a request. Once it has its name the holder can apply it, so a failure
+/// after that does not say that nothing changed.
+fn ask(dir: &File, paused: bool, sync: impl Fn(&File) -> io::Result<()>) -> Result<()> {
+    let request = storage::encode(&Request { paused })?;
+    storage::put(dir, REQUEST, &request, false)?;
+    sync(dir).map_err(|_| Error::PauseUnconfirmed)
+}
+
+/// Drop the requests that a direct pause or resume replaces. `before` is the
+/// one that waited when the command began. Any other one is newer and is kept
+/// for the next run.
+fn replace(dir: &File, before: Option<&File>) -> Result<()> {
+    if !storage::absent(dir, TAKEN) {
+        storage::discard(dir, TAKEN)?;
+    }
+    if storage::absent(dir, REQUEST) {
+        return Ok(());
+    }
+    // Moved aside, it cannot be mixed up with one that arrives now.
+    storage::rename(dir, REQUEST, TAKEN)?;
+    let older = match storage::open_file(dir, TAKEN.as_ref()) {
+        Ok(file) => before.map_or(Ok(false), |before| storage::same(&file, before))?,
+        // No command leaves such a file.
+        Err(Error::Isolation) => true,
+        Err(error) => return Err(error),
     };
-    let request: Request = serde_json::from_slice(&bytes).map_err(|_| Error::Request)?;
-    Ok(Some(request.paused))
+    if older {
+        storage::discard(dir, TAKEN)?;
+    }
+    Ok(())
 }
 
 /// Save when a new root was first started.

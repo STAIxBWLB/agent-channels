@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
     path::{Path, PathBuf},
 };
 
@@ -38,6 +39,32 @@ pub enum RelayAction {
     Pause,
     Resume,
     Panel(u16),
+}
+
+/// What `pause` and `resume` leave for the process that holds a live root.
+const REQUEST: &str = "control.json";
+/// A request while it is applied. A newer one can then arrive next to it.
+const TAKEN: &str = "control.taken";
+
+/// A pause or a resume for that process.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    paused: bool,
+}
+
+/// The setting that a request asks for. A file that is too large to be one
+/// cannot be read either.
+fn request(dir: &File, name: &str) -> Result<Option<bool>> {
+    let bytes = match fetch(dir, name.as_ref()) {
+        Err(Error::Invalid) => return Err(Error::Request),
+        bytes => bytes?,
+    };
+    let read = |bytes: Vec<u8>| serde_json::from_slice::<Object<Request>>(&bytes);
+    bytes
+        .map(|bytes| read(bytes).map(|request| request.0.paused))
+        .transpose()
+        .map_err(|_| Error::Request)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -579,7 +606,11 @@ impl Intent {
             .map(|room| &room.slug)
             .filter(|slug| self.rooms.get(*slug) == Some(&Outcome::Failed));
         let resumed = match next.blocked {
-            _ if self.cut => next.resume == outer.resume,
+            // It keeps what blocked an earlier cycle and adds nothing. That
+            // stays in `outer` until this batch is published.
+            _ if self.cut => {
+                next.resume == outer.resume && (next.blocked.is_none() || outer.blocked.is_some())
+            }
             None => next.resume.is_none(),
             Some(Error::BatchFull) => last.is_some() && next.resume.as_ref() == last,
             // What the helper or the app can end a cycle with.

@@ -1035,6 +1035,57 @@ fn rollback_accepts_a_live_root_and_never_replays_into_it() {
 }
 
 #[test]
+fn rollback_applies_no_request_for_another_owner() {
+    const PAUSE: &str = r#"{"paused":true}"#;
+    const RESUME: &str = r#"{"paused":false}"#;
+    // The older of two requests does not count.
+    for (requests, pauses) in [
+        (vec![(REQUEST, RESUME)], false),
+        (vec![(TAKEN, RESUME)], false),
+        (vec![(REQUEST, RESUME), (TAKEN, PAUSE)], false),
+        (vec![(REQUEST, PAUSE)], true),
+        (vec![(TAKEN, PAUSE)], true),
+        (vec![(REQUEST, PAUSE), (TAKEN, RESUME)], true),
+        (vec![(REQUEST, "{")], true),
+    ] {
+        for resumed in [false, true] {
+            let mut r = Rehearsal::new();
+            r.live();
+            let local = r.path("relay/local");
+            let leave = || {
+                for (name, text) in &requests {
+                    fs::write(local.join(name), text).unwrap();
+                }
+            };
+            let none = || {
+                [REQUEST, TAKEN]
+                    .iter()
+                    .all(|name| !local.join(name).exists())
+            };
+            let relay = r.path("relay");
+            // From before the first takeover.
+            leave();
+            takeover(&r.root, &mut r.manager).unwrap();
+            assert!(none() && loaded(&relay).1.claims.paused, "{requests:?}");
+            if resumed {
+                let (session, ()) = Session::acquire_after(&relay, |_| Ok(())).unwrap();
+                let (config, mut state) = loaded(&relay);
+                state.set_pause(&config, &session, false, false).unwrap();
+            }
+            leave();
+            let found = rollback(&r.root, &mut r.manager).unwrap();
+            assert_eq!(found.phase, Phase::RolledBack, "{requests:?}");
+            assert!(none(), "{requests:?}");
+            let old = get(&r.path(CHECKPOINT));
+            assert_eq!(old["claims"]["paused"], pauses, "{requests:?} {resumed}");
+            leave();
+            takeover(&r.root, &mut r.manager).unwrap();
+            assert!(none() && loaded(&relay).1.claims.paused, "{requests:?}");
+        }
+    }
+}
+
+#[test]
 fn a_live_root_paused_before_its_first_read_reports_never() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
