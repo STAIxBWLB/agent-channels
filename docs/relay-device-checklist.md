@@ -153,10 +153,15 @@ Record which of these applied.
 Use at least two rooms. Repeat a step up to three times if the moment was missed, and record
 how often.
 
-Before each of B10 to B13, and of B18 and B19, send a new text that no other message repeats
-to the room that will be open. After the interruption, note whether it is on the bus. After
-the next cycle it must be there exactly once. B13 and B19 only count as a recovery if the
-text was not on the bus before that cycle. Otherwise the moment was missed.
+Before every try of B10 to B13, B16, B18 and B19, send a new text that no other message
+repeats to the room that will be open. After the interruption, count it on the bus. After the
+next cycle it must be there exactly once.
+
+- B16 and B18 let the open room finish, so the text must be there exactly once already while
+  `status` says `paused`, or when `run` has ended, and before you resume or start again. If it
+  is missing, the step has failed, even if the next cycle publishes it.
+- B13 and B19 only count as a recovery if the text was not on the bus before the next cycle.
+  Otherwise the moment was missed.
 
 Except in B10 and B11, nothing may take the focus from the app while a room is open. Start the
 commands of B13, B16, B18 and B19 with a delay before the cycle begins, then bring the app to
@@ -192,11 +197,16 @@ a second one. After a step that ends `run`, start it again and note the new proc
 | --- | --- | --- |
 | B14 | `run` for at least three cycles, with new messages between them | Each message once. `status` works meanwhile and the heartbeat moves on |
 | B15 | `pause` while `run` waits. Go on when `status` says `paused`, and wait for longer than one interval. Then `resume` | `requested` both times. `status` says `paused` within 30 seconds and no room is opened. After the resume it says `running` within 30 seconds |
-| B16 | `pause` while the first room is open. Go on when its window is closed and `status` says `paused`. Then `resume` | The open room is read and closed, and no other one is opened. After the resume `status` says `running` and the next cycle reads the rest |
+| B16 | `pause` while the first room is open. Go on when its window is closed and `status` says `paused`. Then `resume` | The open room is read and closed, and no other one is opened. Its new text is on the bus once while the relay is paused. After the resume `status` says `running`, and the next cycle reads the rest and adds no second copy |
 | B17 | `doctor`, `once` and a second `run` while the first one lives | `busy` each time |
-| B18 | `kill -TERM <pid>` while a room is open | The room is read to its end and closed. Exit code 0. Record how many seconds it took |
+| B18 | `kill -TERM <pid>` while a room is open | The room is read to its end and closed. Exit code 0. Its new text is on the bus once before the next start, and the next cycle adds no second copy. Record how many seconds it took |
 | B19 | In a new `run`: `kill -TERM <pid>` while a room is open, and the same again before that room is closed | The process is ended by the signal, at once. The next start publishes each message once. A window that stayed open is handled as in B13 |
-| B20 | With `run` started again, let the device sleep for longer than one interval, then wake and unlock it | One cycle makes up for it, not one for each missed run |
+| B20 | With `run` started again, wait until a cycle has ended. Note `cycles` and `last_cycle_finished` of `status --json`, then let the device sleep for longer than three intervals. Wake and unlock it, and look again as described below | `cycles` is higher by exactly one, not by one for each missed run |
+
+For B20 choose an interval of at least 5 minutes when you set up the main root, so that a
+second cycle would be seen. After the wake, wait until `last_cycle_finished` has changed. Then
+look at `cycles` for two more minutes, and stop before the next run is due, one interval after
+that cycle began. If `cycles` had already changed during the sleep, the try does not count.
 
 Then repeat B20 for a daily run. End `run` of the main root. Prepare a new root whose daily
 time is far enough ahead to finish its A2 and A3, and start `run` there. Check with `status`
@@ -209,7 +219,7 @@ makes up for the run.
 | Step | Do | Expect |
 | --- | --- | --- |
 | B21 | End every `run`. Count the messages in `bus/` of the main root. Copy that `bus/` and read the copy with each tool that will use the bus, the portable reader as described below | Each accepts it, with that count and the same IDs. The portable reader reports none as incomplete |
-| B22 | From the old relay's bus, with its owner's approval, add up the sizes of the whole message files of all rooms that the portable reader will scan, over all KST date directories from `window_days` days ago through today. Do it for the busiest such stretch. Also count the entries of the fullest directory that the reader lists, whatever they are, and note the size of `media/captured.jsonl`. Then, if the owner approves a private copy of that bus, read it as described below | At most 8 MiB for all rooms and days together, 4,096 entries in each directory and 8 MiB for that file. The copy is accepted, no selected room is missing, and the number of messages is the counted one and not zero. The sums alone are not enough, because the reader also limits its saved state. Without the copy, record the capacity as unverified. Settle either before stage 3 |
+| B22 | From the old relay's bus, with its owner's approval, add up the sizes of the whole message files of all rooms that the portable reader will scan, over all KST date directories from `window_days` days ago through today. Do it for the busiest such stretch. Also count the entries of the fullest directory that the reader lists, whatever they are, and note the size of `media/captured.jsonl`. Then, if the owner approves a private copy of that bus, read it as described below | At most 8 MiB for all rooms and days together, 4,096 entries in each directory and 8 MiB for that file. The reader accepts every day of the copy in turn. At the end no selected room is missing, and the number of messages is the counted one and not zero. The sums alone are not enough, because the reader also limits its saved state, which grows from day to day. Without the copy, record the capacity as unverified. Settle either before stage 3 |
 
 The reader takes only a marked, private workspace, never the root itself. Make a new private
 directory with this content, then run `achan --workspace <directory> io kakao collect --json`
@@ -228,15 +238,24 @@ It writes only below `inbox/` of that directory. The IDs are in `inbox/auto/kaka
 For B22 make another such directory with the copy of the old bus. Its `kakao.json` differs:
 
 - `registry` is the one of the later service, not the test rooms of the main root.
-- `window_days` is the one of the later service. `now` is the end of the last day of the
-  busiest stretch in KST, such as `2026-01-10T23:59:59+09:00`.
+- `window_days` is the one of the later service.
+- `now` changes with each run. It is the end of one day in KST, such as
+  `2026-01-10T23:59:59+09:00`.
 
-Before the run, count for each selected room the messages in the directories of that stretch
-whose `sent_at` is not earlier than `now` minus `window_days` days, or is missing. The index
-must show the same `message_count` for each room in `surfaces`, where a room without such a
-message does not appear, and their sum for all rooms. `missing_surfaces` and
-`ambiguous_surfaces` must be empty, and the reader reports none as incomplete. A result
-without messages, or with other rooms, proves no capacity.
+Run the command once for every calendar day, in order, from the first date directory of the
+copy to the last. Change only `now` between the runs, and keep the directory with its
+`inbox/`. A service that reads all the time keeps what it saw on the first day of its window,
+also after those messages have left the index. One run in a new directory does not have that
+state, so it can pass where the service would stop with `checkpoint_limit`. Every run must end
+with exit code 0 and report none as incomplete.
+
+Check the index after the last day of the busiest stretch, and again after the last run.
+Before that, count for each selected room the messages in the directories of that window whose
+`sent_at` is not earlier than `now` minus `window_days` days, or is missing. The index must
+show the same `message_count` for each room in `surfaces`, where a room without such a message
+does not appear, and their sum for all rooms. `missing_surfaces` and `ambiguous_surfaces` must
+be empty. A result without messages, or with other rooms, proves no capacity. Record the size
+of `inbox/_state/kakao.json` after each run and report the largest.
 
 B22 counts `window_days` + 1 directories. The reader adds up each file there before it looks
 at the time of a message, so neither one day nor the messages in the window alone are enough.
