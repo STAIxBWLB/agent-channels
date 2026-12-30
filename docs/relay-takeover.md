@@ -65,6 +65,11 @@ set -- --binding "<binding.json>" --tool /bin/launchctl
 | 4 | None. No command of this build sends through a live relay | | Always, until such a command exists and has its own approval |
 | 5 | None. A takeover already disabled the old service. Keep its files | Written acceptance | Any stage above is unverified |
 
+### Stage 1
+
+The live reader has a [device checklist](relay-device-checklist.md) of its own, with the
+approvals that it needs. It was written but never run, so this stage stays unverified.
+
 ### Stage 2
 
 `$copy` is a separate directory with the marker `.achan-read`, its own configuration and
@@ -529,14 +534,15 @@ stands in for it. While a managed room lacks it, `once` and `run` read nothing a
 `registry` before the helper starts, so the run stays due. `doctor` checks the helper first and
 then says the same. A batch that was already read is still published. The answer is written
 neither to the bus, the saved state nor an exported checkpoint, so it can change without a new
-root, and it takes effect at the next start. No export or takeover sets it, and an old relay
-that has a room field of that name blocks the export with `room_difference`. After a refusal
-`run` still waits for its next try, at most 15 minutes, while `once` reads at once.
+root, and it takes effect at the next start. No export or takeover sets it. If the old relay
+has a field of that name for a room that the new list names, the export is blocked with
+`room_difference`. After a refusal `run` still waits for its next try, at most 15 minutes,
+while `once` reads at once.
 
 Settle the room list before the first start. The first `once`, `run`, `pause` or `resume` saves
 it, also when it is refused for a missing yes, and a later change of `managed` is refused,
-usually with `conflict`. If an owner says no after that, the relay reads no room at all. Set
-up a new root without that room to go on.
+usually with `conflict`, and with `registry` when no managed room is left. If an owner says no
+after that, the relay reads no room at all. Set up a new root without that room to go on.
 
 The first `once`, `run`, `pause` or `resume` also binds a new root to its place. A relay
 that is paused before its first start has no heartbeat yet. Its first `resume` gives it one.
@@ -661,7 +667,7 @@ reports `settings_unreadable`.
 | `cycle_manual` | With a number of seconds between cycles, only a scheduled cycle shows when the next one is due. The last one was started by hand. Wait for a scheduled cycle, then copy again |
 | `file_saving_on` | The old relay keeps no record of confirmed files that can be carried over. Decide on file saving in the old relay first. File claims are never made up |
 | `room_renamed` | The history belongs to a room with another name. Settle the rename in the old relay |
-| `room_difference`, `room_missing`, `room_unlisted`, `room_ambiguous`, `schedule_difference` | Align the new relay's rooms and schedule with the old relay. A field `read_allowed` in the old relay's room files is never taken over: remove it there |
+| `room_difference`, `room_missing`, `room_unlisted`, `room_ambiguous`, `schedule_difference` | Align the new relay's rooms and schedule with the old relay. A field `read_allowed` in the old relay's room files is never taken over: remove it there for each room that the new list names |
 | `settings_unreadable`, `files_unreadable`, `cycle_unreadable`, `claim_unreadable`, `rooms_unreadable`, `history_unreadable`, `failures_unreadable`, `request_unreadable` | Evidence is missing, damaged, too large, has an unknown form or may not be read by you. Each file is checked as a whole, also the parts that the export does not use. Copy again. If it stays, keep the old relay in service and settle the cause |
 
 What the export leaves out, or cannot know:

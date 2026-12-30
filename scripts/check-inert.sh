@@ -60,7 +60,7 @@ run 1 doctor --provider gws --json
 run 1 collect all --json
 # The macOS relay role is an opt-in build. A package must not contain it.
 # Complete arguments, so that only the missing role can refuse them.
-for action in status run preview; do
+for action in status run preview doctor once pause resume; do
   run 2 relay kakao "$action" --json
 done
 run 2 relay kakao export --copy /synthetic/copy --rooms /synthetic/rooms.json \

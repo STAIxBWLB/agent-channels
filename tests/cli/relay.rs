@@ -328,6 +328,12 @@ mod macos {
         data["rooms"][1]["managed"] = Value::from(false);
         fs::write(&file, data.to_string()).unwrap();
         assert_eq!(action(&root, "once", 1)["error"], "conflict");
+        data["rooms"][0]["managed"] = Value::from(false);
+        fs::write(&file, data.to_string()).unwrap();
+        let refused = action(&root, "once", 1);
+        assert_eq!(refused["error"], "registry");
+        let advice = refused["advice"].as_str().unwrap();
+        assert!(advice.contains("At least one room must be managed"));
         fs::write(&file, settings).unwrap();
         assert_eq!(action(&root, "once", 1)["error"], "helper");
     }
