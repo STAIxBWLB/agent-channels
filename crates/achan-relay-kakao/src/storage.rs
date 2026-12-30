@@ -251,12 +251,13 @@ pub(crate) fn empty(dir: &File) -> Result<bool> {
     Ok(true)
 }
 
-/// Every name in an open directory, whatever it belongs to.
+/// Every name in an open directory, whatever it belongs to. One that is no
+/// UTF-8 is changed, so nothing is found under it.
 pub(crate) fn entries(dir: &File) -> Result<Vec<String>> {
     let mut all = Vec::new();
     for entry in fs::Dir::read_from(dir).map_err(isolation)? {
         let entry = entry.map_err(isolation)?;
-        all.extend(entry.file_name().to_str().ok().map(str::to_owned));
+        all.push(entry.file_name().to_string_lossy().into_owned());
     }
     Ok(all)
 }
@@ -291,9 +292,11 @@ pub(crate) fn fetch(dir: &File, name: &OsStr) -> Result<Option<Vec<u8>>> {
     }
     let file = open_file(dir, name)?;
     let len = file.metadata()?.len();
+    #[cfg(test)]
+    watched(&SIZED, name);
     let bytes = read_bytes(file, len)?;
     #[cfg(test)]
-    watched(name);
+    watched(&WATCH, name);
     Ok(bytes)
 }
 
@@ -305,15 +308,17 @@ thread_local! {
     /// Called after every read of a file, so that a test can count the reads
     /// or change a file between two of them.
     pub(crate) static WATCH: std::cell::RefCell<Option<Watch>> = const { std::cell::RefCell::new(None) };
+    /// Called between the look at the size of a file and its read.
+    pub(crate) static SIZED: std::cell::RefCell<Option<Watch>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-fn watched(name: &OsStr) {
-    let Some(mut watch) = WATCH.take() else {
+fn watched(key: &'static std::thread::LocalKey<std::cell::RefCell<Option<Watch>>>, name: &OsStr) {
+    let Some(mut watch) = key.take() else {
         return;
     };
     watch(name);
-    WATCH.set(Some(watch));
+    key.set(Some(watch));
 }
 
 /// Replace one file in an open directory through an exclusive staging file.
@@ -414,7 +419,8 @@ impl Session {
     }
 
     /// The message at this place, if there is one. In a live root an error of
-    /// the bus stays what it is, so it does not pass for a bad message.
+    /// the bus, or a file that changes under the read, stays what it is, so it
+    /// does not pass for a bad message.
     pub(crate) fn existing_message(
         &self,
         path: &Path,
@@ -422,7 +428,7 @@ impl Session {
     ) -> Result<Option<serde_json::Value>> {
         let unreadable = |err| match err {
             Error::Isolation => err,
-            Error::Storage if self.is_live() => err,
+            Error::Storage | Error::Conflict if self.is_live() => err,
             _ => Error::UnreadableMessage,
         };
         let Some(bytes) = self.output(path).map_err(unreadable)? else {
@@ -443,8 +449,9 @@ impl Session {
 
     /// The `message` of every readable file in the room that has one of these
     /// IDs, on any day. Anything else in the folders is no evidence. But in a
-    /// live root a visible entry that is no day folder, or a matching name that
-    /// is no plain file, ends the lookup.
+    /// live root a visible entry that is no folder with a date as its name, or a
+    /// matching name that is no plain file or changes under the read, ends the
+    /// lookup.
     // ponytail: lists every day folder again for each message with a pipe whose
     // old ID is remembered. Index them once per scan if that gets slow.
     pub(crate) fn stored_messages(
@@ -454,17 +461,24 @@ impl Session {
     ) -> Result<Vec<serde_json::Value>> {
         let fatal = |err: &Error| match err {
             Error::Busy | Error::Storage => true,
-            Error::Isolation => self.is_live(),
+            Error::Isolation | Error::Conflict => self.is_live(),
             _ => false,
         };
         let room = self.bus().join("messages").join(slug).join("day");
         let Some(room) = self.parent(&room, false)? else {
             return Ok(Vec::new());
         };
+        let dated = |day: &str| {
+            let date = day.parse::<chrono::NaiveDate>();
+            date.is_ok_and(|date| date.to_string() == day)
+        };
         let mut found = Vec::new();
         for day in entries(&room)? {
             if day.starts_with('.') {
                 continue;
+            }
+            if self.is_live() && !dated(&day) {
+                return Err(Error::Isolation);
             }
             let dir = match descend(room.try_clone()?, day.as_ref(), false) {
                 Ok(Some(dir)) => dir,

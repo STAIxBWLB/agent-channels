@@ -1295,6 +1295,18 @@ fn live_state_that_changed_during_a_cycle_is_not_replaced() {
     }
 }
 
+/// A file that is longer when it is read than when it was looked at.
+fn growing(file: &Path) {
+    fs::write(file, "{}").unwrap();
+    let file = file.to_owned();
+    storage::SIZED.set(Some(Box::new(move |name| {
+        if Some(name) == file.file_name() {
+            let bytes = fs::read(&file).unwrap();
+            fs::write(&file, [bytes, b" ".to_vec()].concat()).unwrap();
+        }
+    })));
+}
+
 #[test]
 fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
     // An ID that the old relay gave to a text with a pipe is looked up in the
@@ -1303,22 +1315,43 @@ fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
     let old = format!("Fixture A|11:40|fixture-source|{text}");
     let old = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(old));
     let name = format!("x-{}.json", &old[..8]);
-    let damages: [&dyn Fn(&Path); 3] = [
-        &|room| {
+    let damages: &[(Error, &dyn Fn(&Path))] = &[
+        (Error::Isolation, &|room| {
             fs::remove_dir_all(room).unwrap();
             fs::write(room, "").unwrap();
-        },
-        &|room| {
+        }),
+        (Error::Isolation, &|room| {
             let (day, moved) = (room.join("2026-01-10"), room.join("../moved"));
             fs::rename(&day, &moved).unwrap();
             symlink(moved, day).unwrap();
-        },
-        &|room| symlink("other.json", room.join("2026-01-10").join(&name)).unwrap(),
+        }),
+        (Error::Isolation, &|room| {
+            symlink("other.json", room.join("2026-01-10").join(&name)).unwrap()
+        }),
+        // Only a folder with a date as its name is one for a day.
+        (Error::Isolation, &|room| {
+            fs::create_dir(room.join("notes")).unwrap()
+        }),
+        (Error::Isolation, &|room| {
+            fs::create_dir(room.join("2026-1-09")).unwrap()
+        }),
+        (Error::Isolation, &|room| {
+            fs::write(room.join("2026-01-09"), "").unwrap()
+        }),
+        (Error::Conflict, &|room| {
+            growing(&room.join("2026-01-10").join(&name))
+        }),
+        // Other systems refuse such a name.
+        #[cfg(target_os = "linux")]
+        (Error::Isolation, &|room| {
+            let name = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff");
+            fs::create_dir(room.join(name)).unwrap();
+        }),
     ];
     // Whether the window closes says nothing about the bus.
     let unknown = tagged("[UNKNOWN]");
     let cases = damages.iter().flat_map(|d| [(d, ":"), (d, &*unknown)]);
-    for (damage, close) in cases {
+    for ((reason, damage), close) in cases {
         let world = World::new();
         world.cycle().unwrap();
         let (session, (_, mut state)) =
@@ -1332,7 +1365,8 @@ fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
         world.dumps(world.now.get(), &[(text, "11:40")]);
         world.script("close", 0, close);
         let ended = world.turns(9, |turn| panic!("{turn}"));
-        assert_eq!(ended.err(), Some(Error::Isolation), "{close}");
+        storage::SIZED.set(None);
+        assert_eq!(ended.err(), Some(*reason), "{close}");
         assert_eq!(world.opened().len(), 4);
     }
 }
@@ -1340,7 +1374,8 @@ fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
 #[test]
 fn live_loop_ends_when_it_cannot_look_at_the_place_of_a_message() {
     type Damage = fn(&World, &Path);
-    let damages: [(Error, Damage); 3] = [
+    let damages: [(Error, Damage); 4] = [
+        (Error::Conflict, |_, place| growing(place)),
         (Error::Storage, |_, place| {
             let closed = fs::Permissions::from_mode(0o000);
             fs::set_permissions(place.parent().unwrap(), closed).unwrap();
@@ -1376,6 +1411,7 @@ fn live_loop_ends_when_it_cannot_look_at_the_place_of_a_message() {
             rows.sort_by_key(|(_, clock)| *clock);
             world.dumps(world.now.get(), &rows);
             let ended = world.turns(9, |turn| panic!("{turn}"));
+            storage::SIZED.set(None);
             assert_eq!(ended.err(), Some(reason), "{row:?} {case}");
             assert_eq!(world.status()["blocked"], Value::Null);
             if reason == Error::Storage {
