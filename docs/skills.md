@@ -192,8 +192,9 @@ The listing digest covers each skill-relative path, NUL, its file bytes and
 NUL in that order. The native smoke step compares a fresh export to the
 verified archive. Python, Bash and Telethon remain external dependencies.
 The interpreter launcher is carried over from the catalog without modifying
-its bytes. The legacy Kakao queue helper was too, until #155 and #160 changed
-how it reads `relay_root`. The tests run the bundled copy. The Telegram login
+its bytes. The legacy Kakao queue helper was too. Since then #138 and #140
+corrected its description and help, and #155 and #160 changed how it reads
+`relay_root`. The tests run the bundled copy. The Telegram login
 and scan helpers were carried over as well, until #126 changed them. They now
 refuse a total limit below 1 before any access and report a failure as an error class, a cause and
 a next step, without names, chat IDs, paths or provider text. The output of a

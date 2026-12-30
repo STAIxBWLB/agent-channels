@@ -27,6 +27,7 @@ class RelayRoot(unittest.TestCase):
             ("relay\t# note", "relay"),
             ("'null'", "null"),
             ("relay#1", "relay#1"),
+            ("Project #1/relay", "Project #1/relay"),
             ("relay", "relay"),
         ]:
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
@@ -44,6 +45,12 @@ class RelayRoot(unittest.TestCase):
             "relay_root: # on the next line\n        relay",
             "relay_root: # configure later\n      notes: |\n        relay_root: example",
             "relay_root:\n      notes: >- # text\n\n        relay_root: example",
+            "relay_root: # configure later\n      notes: &sample |\n        relay_root: example",
+            "relay_root: # configure later\n    \"other\":\n      relay_root: example",
+            "rooms:\n      - name: a\n    # c\n        relay_root: example",
+            "relay_root: |\n        example",
+            "relay_root: &root example",
+            "relay_root: example\n        folder",
         ]:
             with self.subTest(root=root), tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp).resolve()

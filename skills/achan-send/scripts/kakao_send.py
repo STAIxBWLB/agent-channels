@@ -17,6 +17,8 @@ Exit codes: 0 queued, 1 configuration, missing attachment file or queue
 write error, 2 invalid arguments.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -34,56 +36,46 @@ SCHEMA = "kakao-send/v1"
 def _section_chain_value(text: str, chain: list[str], key: str) -> str | None:
     """Indentation-aware scan for a nested YAML value (e.g. io.providers.kakao.relay_root).
 
-    Tracks the section path by indent depth; ignores comments and quoted
-    values are unwrapped. No cross-section leaks. A value stands on the line of
-    its key: one on the next line, like a plain null, counts as not configured.
+    Only a plain `key:` line, maybe with a comment, opens a section. Any other
+    line hides the deeper lines below it, so block text, list items and quoted
+    keys cannot pass for the wanted key. A value stands complete on the line of
+    its key; a null, an anchor, a tag or block text counts as not configured.
     """
-
-    def indent_of(line: str) -> int:
-        return len(line) - len(line.lstrip(" "))
-
     path: list[tuple[int, str]] = []  # (indent, section) stack
-    block: int | None = None  # indent of the key whose block text is being skipped
+    hidden: int | None = None  # lines deeper than this belong to an earlier line
+    found: str | None = None
     for raw in text.splitlines():
         stripped = raw.strip()
-        if not stripped:
+        if not stripped or stripped.startswith("#"):
             continue
-        if block is not None and indent_of(raw) > block:
+        depth = len(raw) - len(raw.lstrip(" "))
+        if hidden is not None and depth > hidden:
+            if found:
+                return None  # the value goes on below its line
             continue
-        block = None
-        if stripped.startswith("#"):
-            continue
-        m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
-        if not m:
-            continue
-        name, value = m.group(1), m.group(2)
-        depth = indent_of(raw)
+        if found:
+            return found
+        hidden = None
         while path and path[-1][0] >= depth:
             path.pop()
-        current = [section for _, section in path]
-        if not value or value.startswith("#"):
-            # Section header, maybe with a comment — push and continue.
-            path.append((depth, name))
+        m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
+        if m and (not m.group(2) or m.group(2).startswith("#")):
+            path.append((depth, m.group(1)))
             continue
-        if re.match(r"[|>][-+0-9]*(\s+#.*)?$", value):
-            block = depth
+        hidden = depth
+        if not m or m.group(1) != key or [section for _, section in path] != chain:
             continue
-        # Leaf value. A " #" inside quotes is part of the value, not a comment.
+        value = m.group(2)
+        # A " #" inside quotes is part of the value, not a comment.
         # ponytail: no YAML escapes inside quotes; use a YAML parser if a path needs one.
-        quoted = re.match(r"""(["'])(.*?)\1(?:\s+#.*)?$""", value)
+        quoted = re.match(r"""(["'])(.*?)\1(?:[ \t]+#.*)?$""", value)
         if quoted:
-            value = quoted.group(2).strip()
-        else:
-            value = re.split(r"\s#", value, maxsplit=1)[0].strip()
-            if value in ("~", "null", "Null", "NULL"):
-                continue
-            value = value.strip("\"'").strip()
-        if current == chain and name == key and value:
-            return value
-        # A leaf at this level still counts as a node on the stack path only
-        # when it is itself one of the chain parents handled above; leaves
-        # are never pushed.
-    return None
+            found = quoted.group(2).strip()
+        elif value[0] not in "&*!|>[{%@`":
+            value = re.split(r"[ \t]#", value, maxsplit=1)[0].strip()
+            if value not in ("~", "null", "Null", "NULL"):
+                found = value.strip("\"'").strip()
+    return found or None
 
 
 def resolve_relay_root(work: Path, override: str | None) -> Path:
