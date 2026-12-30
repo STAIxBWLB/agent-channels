@@ -38,15 +38,24 @@ def _section_chain_value(text: str, chain: list[str], key: str) -> str | None:
 
     Only a plain `key:` line, maybe with a comment, opens a section. Any other
     line hides the deeper lines below it, so block text, list items and quoted
-    keys cannot pass for the wanted key. A value stands complete on the line of
-    its key; a null, an anchor, a tag or block text counts as not configured.
+    keys cannot pass for the wanted key. A section that starts with anything but
+    a key is hidden as a whole, and an open quote or bracket hides the lines up
+    to its end. A value stands complete on the line of
+    its key; a null, an anchor, a tag, block text or a backslash in double quotes
+    counts as not configured.
     """
     path: list[tuple[int, str]] = []  # (indent, section) stack
     hidden: int | None = None  # lines deeper than this belong to an earlier line
     found: str | None = None
-    for raw in text.splitlines():
-        stripped = raw.strip()
+    opened = False  # the line before opened a section
+    closer = ""  # ends a quote or bracket that an earlier line left open
+    for raw in text.split("\n"):
+        stripped = raw.strip(" \t")
         if not stripped or stripped.startswith("#"):
+            continue
+        if closer:
+            if closer in stripped:
+                closer = ""
             continue
         depth = len(raw) - len(raw.lstrip(" "))
         if hidden is not None and depth > hidden:
@@ -58,24 +67,33 @@ def _section_chain_value(text: str, chain: list[str], key: str) -> str | None:
         hidden = None
         while path and path[-1][0] >= depth:
             path.pop()
-        m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
-        if m and (not m.group(2) or m.group(2).startswith("#")):
+            opened = False
+        first, opened = opened, False
+        m = re.fullmatch(r"([A-Za-z0-9_-]+):(?:[ \t]+(.*))?", stripped)
+        value = m.group(2) or "" if m else ""
+        if m and (not value or value.startswith("#")):
             path.append((depth, m.group(1)))
+            opened = True
+            continue
+        if first and (stripped[0] in "&*!|>[{-" or not re.search(r":(?:[ \t]|$)", stripped)):
+            hidden = path[-1][0]  # the section holds text or a list, not keys
             continue
         hidden = depth
+        # ponytail: finds the first closing character only; nested brackets need a YAML parser.
+        end = {'"': '"', "'": "'", "[": "]", "{": "}"}.get(value[:1], "")
+        if end not in value[1:]:
+            closer = end
         if not m or m.group(1) != key or [section for _, section in path] != chain:
             continue
-        value = m.group(2)
         # A " #" inside quotes is part of the value, not a comment.
-        # ponytail: no YAML escapes inside quotes; use a YAML parser if a path needs one.
-        quoted = re.match(r"""(["'])(.*?)\1(?:[ \t]+#.*)?$""", value)
+        quoted = re.fullmatch(r"""(?:"([^"\\]*)"|'((?:[^']|'')*)')(?:[ \t]+#.*)?""", value)
         if quoted:
-            found = quoted.group(2).strip()
-        elif value[0] not in "&*!|>[{%@`":
-            value = re.split(r"[ \t]#", value, maxsplit=1)[0].strip()
+            found = quoted.group(1) or (quoted.group(2) or "").replace("''", "'")
+        elif value[0] not in "\"'&*!|>[{%@`":
+            value = re.split(r"[ \t]+#", value, maxsplit=1)[0]
             if value not in ("~", "null", "Null", "NULL"):
-                found = value.strip("\"'").strip()
-    return found or None
+                found = value
+    return found
 
 
 def resolve_relay_root(work: Path, override: str | None) -> Path:

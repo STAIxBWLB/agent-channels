@@ -14,7 +14,7 @@ class RelayRoot(unittest.TestCase):
     def queue(self, base, config):
         (base / "workspace.config.yaml").write_text(config, encoding="utf-8")
         return subprocess.run([sys.executable, "-IB", SCRIPT, "--work", base, "--chat", "room", "--text", "hi"],
-                              cwd=base, env={**os.environ, "HOME": str(base)}, capture_output=True, text=True, timeout=20)
+                              cwd=base, env={**os.environ, "HOME": str(base), "USERPROFILE": str(base)}, capture_output=True, text=True, timeout=20)
 
     def test_hash_is_a_comment_only_outside_quotes(self):
         # Relative roots keep the temporary path, which may itself contain " #", out of the YAML.
@@ -28,6 +28,10 @@ class RelayRoot(unittest.TestCase):
             ("'null'", "null"),
             ("relay#1", "relay#1"),
             ("Project #1/relay", "Project #1/relay"),
+            (" #1/relay", " #1/relay"),
+            ("Project 'A'", "Project 'A'"),
+            ("Project 'A' # note", "Project 'A'"),
+            ("'Owner''s #1/relay' # it's", "Owner's #1/relay"),
             ("relay", "relay"),
         ]:
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
@@ -49,7 +53,15 @@ class RelayRoot(unittest.TestCase):
             "relay_root: # configure later\n    \"other\":\n      relay_root: example",
             "rooms:\n      - name: a\n    # c\n        relay_root: example",
             "relay_root: |\n        example",
+            "relay_root: # configure later\n    text:\n        |\n      relay_root: example",
+            'relay_root: # configure later\n      notes: "sample\n      relay_root: example\n      "',
+            "relay_root: # configure later\n      rooms: [\n      relay_root: example\n      ]",
             "relay_root: &root example",
+            "relay_root: !!str example",
+            "relay_root:example",
+            "relay_root: 'example\n        #1/relay'",
+            'relay_root: "example\n        #1/relay"',
+            'relay_root: "example\\tone"',
             "relay_root: example\n        folder",
         ]:
             with self.subTest(root=root), tempfile.TemporaryDirectory() as tmp:

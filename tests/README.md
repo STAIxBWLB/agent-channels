@@ -947,9 +947,10 @@ Run `python3 -IB tests/kakao_send.py`. It runs the packaged script on
 synthetic workspaces and checks the folder that receives the request for
 quoted and unquoted `relay_root` values, with and without a comment. A comment
 right after a key counts as no value. So do a plain null, a value with an
-anchor or a tag and a value that is not complete on the line of its key. Block
-text, list items and sections with a quoted name are never read as the Kakao
-section.
+anchor or a tag, a backslash in double quotes and a value that is not complete
+on the line of its key. Block
+text, list items, quoted text over several lines and sections with a quoted name
+are never read as the Kakao section.
 
 ## Signed approval and simulated delivery
 
