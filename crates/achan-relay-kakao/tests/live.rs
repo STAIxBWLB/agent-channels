@@ -3025,6 +3025,32 @@ fn live_stopped_intent_that_contradicts_itself_is_refused() {
         (Some(Error::Helper), Error::Helper, Ok(())),
         (Some(Error::Helper), Error::Request, Err(Error::Checkpoint)),
         (Some(Error::Helper), Error::Storage, Err(Error::Checkpoint)),
+        // Only a failed publication can change what the outer state says.
+        (Some(Error::Helper), Error::Screen, Err(Error::Checkpoint)),
+        (
+            Some(Error::BatchFull),
+            Error::Helper,
+            Err(Error::Checkpoint),
+        ),
+        (Some(Error::Helper), Error::PortBusy, Err(Error::Checkpoint)),
+        (Some(Error::UnreadableMessage), Error::Helper, Ok(())),
+        (Some(Error::UnreadableMessage), Error::BatchFull, Ok(())),
+        (Some(Error::UnreadableMessage), Error::StaleDump, Ok(())),
+        // No live cycle can end with it.
+        (
+            Some(Error::UnreadableMessage),
+            Error::PortBusy,
+            Err(Error::Checkpoint),
+        ),
+        (
+            Some(Error::UnreadableMessage),
+            Error::Storage,
+            Err(Error::Checkpoint),
+        ),
+        (Some(Error::Storage), Error::Storage, Err(Error::Checkpoint)),
+        // Two rows of one view can do so, and that is a failure of the room.
+        (Some(Error::Conflict), Error::Conflict, Ok(())),
+        (Some(Error::UnreadableMessage), Error::Conflict, Ok(())),
     ] {
         state.blocked = outer;
         pending["next"]["blocked"] = json!(next);
