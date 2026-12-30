@@ -79,9 +79,11 @@ fn isolation(err: Errno) -> Error {
     }
 }
 
+/// A file without any link is one that a new file replaced during the call. It
+/// had this name alone, and whoever opens the name checks what is there then.
 pub(crate) fn regular(dir: &File, name: &OsStr) -> Result<bool> {
     match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(m) if FileType::from_raw_mode(m.st_mode) == FileType::RegularFile && m.st_nlink == 1 => {
+        Ok(m) if FileType::from_raw_mode(m.st_mode) == FileType::RegularFile && m.st_nlink <= 1 => {
             Ok(true)
         }
         Ok(_) => Err(Error::Isolation),
@@ -435,7 +437,8 @@ impl Session {
 
     /// The `message` of every readable file in the room that has one of these
     /// IDs, on any day. Anything else in the folders is no evidence. A live
-    /// root is `strict`: a link among them ends the lookup.
+    /// root is `strict`: a visible entry that is no day folder, or a matching
+    /// name that is no plain file, ends the lookup.
     // ponytail: lists every day folder again for each message with a pipe whose
     // old ID is remembered. Index them once per scan if that gets slow.
     pub(crate) fn stored_messages(
@@ -635,6 +638,32 @@ fn a_new_file_that_cannot_be_kept_is_taken_back() {
     // Root ignores the mode, so there the file is gone.
     assert_eq!(result == Err(Error::Conflict), path.exists());
     assert!(result.is_err());
+}
+
+#[test]
+fn a_file_that_is_being_replaced_stays_a_regular_file() {
+    use std::{fs, sync::atomic};
+    let fixture = tempfile::tempdir().unwrap();
+    let (path, new) = (
+        fixture.path().join("state.json"),
+        fixture.path().join("new"),
+    );
+    fs::write(&path, "").unwrap();
+    let dir = File::open(fixture.path()).unwrap();
+    let done = atomic::AtomicBool::new(false);
+    let seen: Vec<_> = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(atomic::Ordering::Relaxed) {
+                fs::write(&new, "").unwrap();
+                fs::rename(&new, &path).unwrap();
+            }
+        });
+        let seen = (0..20_000).map(|_| regular(&dir, "state.json".as_ref()));
+        let odd = seen.filter(|seen| *seen != Ok(true)).collect();
+        done.store(true, atomic::Ordering::Relaxed);
+        odd
+    });
+    assert_eq!(seen, []);
 }
 
 #[test]

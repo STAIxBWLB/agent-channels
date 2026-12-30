@@ -528,8 +528,9 @@ that is paused before its first start has no heartbeat yet. Its first `resume` g
 settings needs a new start. It waits 30 seconds after each turn. A turn looks whether a
 run is due and writes the heartbeat to `bus/status/relay.json`, also while the relay is
 paused, blocked or waiting. Within a cycle the heartbeat is written before a room is opened
-and before it is read, so a slow call of the helper makes the gap longer. In that file `blocked` names what keeps the relay from reading or publishing, or is null. The
-reason stays until a cycle ends without one.
+and before it is read, so a slow call of the helper makes the gap longer. In that file
+`blocked` names what keeps the relay from reading or publishing, or is null. The reason
+stays until a cycle ends without one.
 
 - After sleep or downtime one cycle makes up for what was missed.
 - A clock behind the last recorded time starts no cycle. The heartbeat says `clock` until
@@ -543,7 +544,8 @@ reason stays until a cycle ends without one.
   says that something else changed or removed `local/progress.json`. The loop looks
   at the start of each turn and again right before each save, and leaves that file as it is.
   It also ends when it cannot write its heartbeat. Any other error is named there and
-  tried again.
+  tried again. A lookup of older messages ends it with `isolation` when the folder of a
+  room has a visible entry that is no day folder, such as a link.
 - Nothing asks the loop to stop yet. Whatever ends the process leaves a state that the
   next start goes on with, but the window of a room can stay open.
 
