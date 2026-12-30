@@ -162,6 +162,16 @@ impl Runtime {
         let live = self.live.as_ref().and_then(|live| live.0.helper.as_ref());
         live.map(|pin| &pin.0).ok_or(Error::Helper)
     }
+
+    /// Opening a room can mark its messages as read, so its owner has to agree.
+    /// A room that only an override manages needs it as well.
+    fn allowed(&self) -> Result<()> {
+        let mut rooms = self.managed_rooms().into_iter();
+        rooms
+            .all(|room| room.read_allowed)
+            .then_some(())
+            .ok_or(Error::Registry)
+    }
 }
 
 /// The world outside of a cycle, which the tests replace.
@@ -243,6 +253,7 @@ where
                 let session = Session::held(root)?;
                 let (config, mut state) = load(&session)?;
                 (self.start)(config.helper()?, &mut || false)?;
+                config.allowed()?;
                 state.presence();
                 state.health.ready = true;
                 return Ok(Some(state.health));
@@ -493,6 +504,7 @@ where
             *state = recovered;
             return Ok(result);
         }
+        config.allowed()?;
         let pin = config.helper()?;
 
         let mut pinned = state.clone();

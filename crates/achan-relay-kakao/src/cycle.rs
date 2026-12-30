@@ -97,6 +97,12 @@ struct Room {
     managed: bool,
     send_allowed: bool,
     priority: String,
+    /// The owner agreed that a live cycle opens this room, which can mark its
+    /// messages as read. It is written nowhere, so a changed answer keeps the
+    /// saved state.
+    #[serde(default, skip_serializing)]
+    #[cfg_attr(not(any(test, feature = "live")), allow(dead_code))]
+    read_allowed: bool,
 }
 
 #[derive(Deserialize)]
