@@ -2769,6 +2769,23 @@ fn leave(world: &World, name: &str, text: &str) {
     fs::write(world.root.join("local").join(name), text).unwrap();
 }
 
+/// Run a cycle and ask for a pause right after `file` was written, once `ready`
+/// holds for the calls of the helper. A file that would not change is not
+/// written, so the clock has to move between two heartbeats.
+fn paused_at(world: &World, file: &'static str, ready: fn(&[String]) -> bool) -> Result<Health> {
+    let request = world.root.join("local").join(REQUEST);
+    let fake = Fake::at(world.fake.root.clone());
+    CHANGED.set(Some(Box::new(move |name| {
+        if name == file && ready(&fake.calls()) {
+            fs::write(&request, PAUSE).unwrap();
+        }
+    })));
+    let health = world.cycle();
+    CHANGED.set(None);
+    assert_eq!(requests(world), [REQUEST]);
+    health
+}
+
 const PAUSE: &str = r#"{"paused":true}"#;
 const RESUME: &str = r#"{"paused":false}"#;
 
@@ -3522,11 +3539,10 @@ fn live_request_that_may_not_last_is_not_confirmed() {
 
 #[test]
 fn live_request_during_a_heartbeat_keeps_the_next_room_closed() {
-    let world = World::new();
-    let health = world.watched(false, || {
-        if closed(&world) == 1 {
-            leave(&world, REQUEST, PAUSE);
-        }
+    let mut world = World::new();
+    world.step = 1000;
+    let health = paused_at(&world, "relay.json", |calls| {
+        calls.last().is_some_and(|call| call.starts_with("close|"))
     });
     assert!(health.unwrap().schedule_due);
     assert_eq!(
@@ -3536,9 +3552,9 @@ fn live_request_during_a_heartbeat_keeps_the_next_room_closed() {
 }
 
 #[test]
-fn live_request_during_the_first_heartbeat_starts_no_helper() {
+fn live_request_during_the_first_save_starts_no_helper() {
     let world = World::new();
-    let health = world.watched(false, || leave(&world, REQUEST, PAUSE));
+    let health = paused_at(&world, "progress.json", |_| true);
     let health = health.unwrap();
     assert!(health.schedule_due && !health.ready);
     assert!(world.fake.calls().is_empty() && world.rooms().is_empty());
