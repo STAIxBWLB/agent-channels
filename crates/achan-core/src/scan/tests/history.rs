@@ -146,13 +146,14 @@ fn terminal_strings_are_raw_paths_but_directories_and_labels_are_gaps() {
         item.join(&ws.manifest),
         record(
             "old",
-            "[raw/carried, {filed: raw/label}, {path: raw/attachments}, {path: raw/attachments/}]",
+            "[raw/carried, {filed: raw/label}, {path: raw/attachments}, {path: raw/attachments/},
+         {path: null, filed: raw/label}, {filed: null, name: raw/label}]",
         ),
     )
     .unwrap();
     let report = ws.scan_drops(None).unwrap();
     assert_eq!(report["channels"][0]["count"], 1);
-    assert_eq!(report["evidence"]["unverified_files"], 3);
+    assert_eq!(report["evidence"]["unverified_files"], 5);
     assert_eq!(report["evidence"]["hashed_raw_files"], 1);
     assert!(ws.cleanup(None).is_err());
 }

@@ -72,12 +72,11 @@ impl Evidence {
     ) -> Result<Option<String>> {
         // A terminal string may itself be a raw path. Filed destinations
         // and original names are labels only, never paths to open.
-        let label = match file.get("path") {
+        let field = |key: &str| file.get(key).filter(|value| !value.is_null());
+        let raw_label = field("path");
+        let label = match raw_label {
             Some(path) => path,
-            None if terminal => file
-                .get("filed")
-                .or_else(|| file.get("name"))
-                .unwrap_or(file),
+            None if terminal => field("filed").or_else(|| field("name")).unwrap_or(file),
             None => return Err(Error::Manifest),
         };
         let location = label.as_str().ok_or(Error::Manifest)?;
@@ -85,8 +84,7 @@ impl Evidence {
         if !relative(rel) || location.contains(['\\', char::MIN]) {
             return Err(Error::Manifest);
         }
-        let local =
-            rel.starts_with(raw) && rel != raw && (file.is_string() || file.get("path").is_some());
+        let local = rel.starts_with(raw) && rel != raw && (file.is_string() || raw_label.is_some());
         if local {
             check_path(&dir.join(rel))?;
         }
