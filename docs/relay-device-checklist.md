@@ -97,13 +97,19 @@ To run a command behind a locked screen, start it with a delay, such as
 Begin only after part A passed and with the approval of part B. Watch the screen during
 every step. Compare with what the app shows, not with another tool.
 
+Before each step, check that no window of a test room is open, unless the step says otherwise.
+Close a leftover one by hand while no cycle runs and no helper process is left. The reader
+never closes a window that was open before, so a leftover one changes the result of every
+later step in that room.
+
 ### One cycle
 
 Have a person send the messages of a step by hand, from another account.
 
-Before B1, prepare each managed room of the main root and close its window. Its view must be
-filled with short known texts, without a date line, a join notice, a photo or a file, because
-one such row makes the whole room unreadable. Do the same again when a new day has begun.
+Before B1, prepare each managed room of the main root and close its window. Do the same for
+every room of a new root that a step expects to be read. The view must be filled with short
+known texts, without a date line, a join notice, a photo or a file, because one such row makes
+the whole room unreadable. Do the same again when a new day has begun.
 
 After each `once`, note `failed_rooms` and `truncated` of `status --json` too. A cycle in
 which a room failed can still end with exit code 0. The helper cannot tell yet whether the
@@ -124,14 +130,16 @@ limit and no reason to stop. Count these copies apart from the other results.
 | B6 | A photo without text, then `once` | The room counts as failed and nothing of this read is published. This kind of row is not supported yet |
 | B7 | A room with too few messages to fill the window, and one with many, then `once` | The room with many: the same rows as in the app. The small one: the same, or it counts as failed if its view shows a date line or a notice. An empty or partly drawn table is never a success |
 | B8 | In a room that was read before, more new messages than one view holds, then `once` | The visible ones once each, and the room counts as truncated |
-| B9 | Two rooms, one of which has a title that two test chats share, then `once` | The ambiguous room fails and is not opened. The other one is published |
+| B9 | Two rooms, one of which has a title that two test chats share, then `once` | `failed_rooms` 1. The ambiguous room is not opened. The known texts of the other one are published |
 
 B5, B6, the small room of B7 and B9 each use a [new root](#the-program-and-the-root) with
 rooms of their own. A room with a file, a photo or a date line stays unreadable until that row
 has left the view, and the ambiguous one fails in every cycle.
 
-If the pinned release does name the label of a file name, B5 expects one record with that
-name and without a path instead. Record which of the two applied.
+If the pinned release names the labels of both the file name and the sender, and the rest of
+the view is readable, B5 expects one record with that name and without a path instead. With
+the file name alone the read is still refused, because the file came from another person.
+Record which of these applied.
 
 ### Interruptions of a cycle
 
@@ -142,6 +150,19 @@ Before each of B10 to B13, and of B18 and B19, send a new text that no other mes
 to the room that will be open. After the interruption, note whether it is on the bus. After
 the next cycle it must be there exactly once. B13 and B19 only count as a recovery if the
 text was not on the bus before that cycle. Otherwise the moment was missed.
+
+Except in B10 and B11, nothing may take the focus from the app while a room is open. Start the
+commands of B13, B16, B18 and B19 with a delay before the cycle begins, then bring the app to
+the front. For a `run` that is `sleep 5; kill -TERM <pid>` in the second terminal. For the
+`once` of B13 it is one line, `"$achan" ... once & pid=$!; sleep 5; kill -KILL "$pid"`. Choose
+the delay so that it ends while the room is open. Do not click or type until the room is
+closed. If the app lost the focus, or the command came before or after the room was open, the
+try does not count.
+
+After B13 and B19, wait until the helper process of that cycle has ended too, before you start
+`achan` again. It runs in a process group of its own and can still open or close the room. If
+no window is left then, the try does not count for the reuse of a window, even if the text is
+not on the bus.
 
 | Step | Do | Expect |
 | --- | --- | --- |
@@ -176,7 +197,7 @@ makes up for the run.
 | Step | Do | Expect |
 | --- | --- | --- |
 | B21 | End every `run`. Count the messages in `bus/` of the main root. Copy that `bus/` and read the copy with each tool that will use the bus, the portable reader as described below | Each accepts it, with that count and the same IDs. The portable reader reports none as incomplete |
-| B22 | From the old relay's bus, with its owner's approval, add up the sizes of the whole message files of all rooms that the portable reader will scan, over all KST date directories from `window_days` days ago through today. Do it for the busiest such stretch. Also count the entries of the fullest directory that the reader lists, whatever they are | At most 8 MiB for all rooms and days together, and at most 4,096 entries in each directory. Otherwise settle that before stage 3 |
+| B22 | From the old relay's bus, with its owner's approval, add up the sizes of the whole message files of all rooms that the portable reader will scan, over all KST date directories from `window_days` days ago through today. Do it for the busiest such stretch. Also count the entries of the fullest directory that the reader lists, whatever they are, and note the size of `media/captured.jsonl`. Then, if the owner approves a private copy of that bus, read it like the one of B21 with the `window_days` of the later service | At most 8 MiB for all rooms and days together, 4,096 entries in each directory and 8 MiB for that file. The copy is accepted. The sums alone are not enough, because the reader also limits its saved state. Without the copy, record the capacity as unverified. Settle either before stage 3 |
 
 The reader takes only a marked, private workspace, never the root itself. Make a new private
 directory with this content, then run `achan --workspace <directory> io kakao collect --json`
@@ -215,8 +236,8 @@ These stay unverified on a device, also after a passed list:
 2. Set `read_allowed` to `false` for every room.
 3. Start the old relay again if it was stopped, and compare its exit code with the one from
    before. Check that it finished a cycle.
-4. Remove only what this list added: the build, every root and the directory of B21. They hold
-   message content, so agree with the owner on when. A permission that was granted for the
+4. Remove only what this list added: the build, every root and the directories of B21 and
+   B22. They hold message content, so agree with the owner on when. A permission that was granted for the
    test is taken back by the owner, if it is not needed any more.
 
 Record for each step its number, `passed`, `failed` or `not run`, the exit code, the error
