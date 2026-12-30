@@ -100,6 +100,7 @@ struct Room {
     /// The owner agreed that a live cycle opens this room, which can mark its
     /// messages as read. It is written nowhere, so a changed answer keeps the
     /// saved state.
+    #[cfg(any(test, feature = "live"))]
     #[serde(default, skip_serializing)]
     read_allowed: bool,
 }
