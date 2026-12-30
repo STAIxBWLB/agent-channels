@@ -1426,6 +1426,9 @@ fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
             fs::create_dir(room.join("+10000-01-01")).unwrap()
         }),
         (Error::Isolation, &|room| {
+            fs::create_dir(room.join("2026- 1-09")).unwrap()
+        }),
+        (Error::Isolation, &|room| {
             fs::create_dir(room.join("-0001-01-01")).unwrap()
         }),
         (Error::Isolation, &|room| {
