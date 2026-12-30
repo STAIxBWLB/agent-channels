@@ -21,7 +21,7 @@ privately.
 | Approval for part A, and another one for part B, each with a date and an end | Device operator | Yes or no, for each part |
 | The rooms of the test. The owner of each one agreed that it is opened, which can mark its messages as read | Provider account owner | Number of rooms, and one yes for each |
 | Accessibility and Automation, granted by the owner beforehand in the system settings | Device operator | Granted or not, for each |
-| For part B: no other program drives the app. If the old relay runs on this device, use another one, or get a separate approval to stop it and a time to start it again | Relay operator | Which of the two, exit codes before and after |
+| For A5, A7 and part B: no other program drives the app. If the old relay runs on this device, use another one, or get a separate approval to stop it and a time to start it again. Otherwise it can open the app or a room during these steps | Relay operator | Which of the two, exit codes before and after |
 
 Use a room made for the test, with members who know about it. Do not begin with a room that
 people need. Keep names, accounts, hosts, paths and message content out of the record. Write
@@ -44,12 +44,18 @@ shasum -a 256 target/release/achan
 | --- | --- |
 | `.achan-relay` | One line, `achan-relay-live/v1`, with its line break |
 | `bus/`, `local/` | Empty directories, apart from the next file |
-| `local/runtime.json` | `achan-relay-runtime/v2` with `rooms`, `schedule` and the pinned `helper` in `live`. Every room has `"send_allowed": false`. Leave `read_allowed` out for now |
+| `local/runtime.json` | `achan-relay-runtime/v2` with `rooms`, `schedule` and the pinned `helper` in `live`. Every room has `"send_allowed": false`, and every test room is managed. Leave `read_allowed` out for now |
 
 The first `once`, `run`, `pause` or `resume` ties the root to its rooms and its schedule,
 also when it is refused for a missing yes. After that only `read_allowed` can change. Use a
 new root for another list of rooms, for example when an owner says no after all, or for
 another schedule. Never copy state from the old relay into it.
+
+The **main root** is the one of part A and of every step that names no other. Give it all
+rooms of these steps, at least two, and an interval schedule. B6, B9 and the daily run after
+B20 each need a root of their own. Before its first `once` or `run`, every new root goes
+through A2 and A3: `doctor` answers `registry`, each owner of its rooms has agreed and
+`read_allowed` says so, then `doctor` answers `"ok": true`. Only one root is in use at a time.
 
 ## Stop at once
 
@@ -68,7 +74,8 @@ expects is no reason to stop.
 
 ## Part A: no room is opened
 
-The old relay can stay in service. `<helper>` and `<requirement>` are the pinned values.
+The old relay can stay in service, except during A5 and A7. `<helper>` and `<requirement>`
+are the pinned values.
 
 | Step | Do | Expect |
 | --- | --- | --- |
@@ -78,7 +85,7 @@ The old relay can stay in service. `<helper>` and `<requirement>` are the pinned
 | A4 | `doctor` with a changed digit in the pinned digest, and then with another `version`. Restore the settings after each | `helper` both times |
 | A5 | `doctor` with the app closed, and with the screen locked | `screen` both times |
 | A6 | List the files in `$root` with their digests | Only the marker and the settings. `doctor` wrote nothing |
-| A7 | Note how many unread messages the app shows for each test room. Take `read_allowed` out of one room, run `once`, and put it back | `registry`. No window opened, the unread counts are the same and `bus/` has no message. From now on the root is bound to its place and to its settings |
+| A7 | Note how many unread messages the app shows for each test room. Take `read_allowed` out of one managed room. Run `doctor`, and only if it answers `registry` run `once`. Then put the line back. The answer of a room that is not managed does not count: without it `once` would open the others | `registry` both times. No window opened, the unread counts are the same and `bus/` has no message. From now on the root is bound to its place and to its settings |
 
 To run a command behind a locked screen, start it with a delay, such as
 `sleep 30; "$achan" ...`, and then lock the screen.
@@ -94,7 +101,7 @@ Have a person send the messages of a step by hand, from another account.
 
 | Step | Do | Expect |
 | --- | --- | --- |
-| B1 | Three short texts in one room, then `once` | Exit code 0. The room's window opens and closes once. Each visible message is on the bus once, with its sender and minute |
+| B1 | Three short texts in one room, then `once` | Exit code 0. The window of each managed room opens and closes once. Each visible message is on the bus once, with its sender and minute |
 | B2 | `once` again without a new message | No new message on the bus. The digests of the stored messages are the same |
 | B3 | Two new texts, one of them twice in the same minute, then `once` | Exactly the new ones, the repeated text twice |
 | B4 | A long text that the app shortens, then `once` | The visible part, with `text_truncated: true` and `expanded: false`. Nothing was expanded |
@@ -104,8 +111,9 @@ Have a person send the messages of a step by hand, from another account.
 | B8 | In a room that was read before, more new messages than one view holds, then `once` | The visible ones, and the room counts as truncated |
 | B9 | Two rooms, one of which has a title that two test chats share, then `once` | The ambiguous room fails and is not opened. The other one is published |
 
-B6 and B9 each need a new root with rooms of their own. A room with a photo stays unreadable
-until the photo has left the view, and the ambiguous one fails in every cycle.
+B6 and B9 each use a [new root](#the-program-and-the-root) with rooms of their own, because
+a room with a photo stays unreadable until the photo has left the view, and the ambiguous one
+fails in every cycle.
 
 ### Interruptions of a cycle
 
@@ -121,28 +129,48 @@ how often. The next `once` or `run` must publish every message once.
 
 ### The loop
 
-Use an interval schedule. Start `run` in a terminal and note its process ID. The commands
-come from a second one.
+Use the main root. Start `run` in a terminal and note its process ID. The commands come from
+a second one. After a step that ends `run`, start it again and note the new process ID.
 
 | Step | Do | Expect |
 | --- | --- | --- |
 | B14 | `run` for at least three cycles, with new messages between them | Each message once. `status` works meanwhile and the heartbeat moves on |
-| B15 | `pause` while `run` waits, then `resume` | `requested`. `status` shows the change within 30 seconds. While paused, no room is opened |
-| B16 | `pause` while a room is open, then `resume` | The open room is read and closed, and no other one is opened. After the resume the rest follows |
+| B15 | `pause` while `run` waits. Go on when `status` says `paused`, and wait for longer than one interval. Then `resume` | `requested` both times. `status` says `paused` within 30 seconds and no room is opened. After the resume it says `running` within 30 seconds |
+| B16 | `pause` while the first room is open. Go on when its window is closed and `status` says `paused`. Then `resume` | The open room is read and closed, and no other one is opened. After the resume `status` says `running` and the next cycle reads the rest |
 | B17 | `doctor`, `once` and a second `run` while the first one lives | `busy` each time |
 | B18 | `kill -TERM <pid>` while a room is open | The room is read to its end and closed. Exit code 0. Record how many seconds it took |
-| B19 | A second `kill -TERM <pid>` while the first one waits for the room | The process ends at once. The next start publishes each message once |
-| B20 | Let the device sleep for longer than one interval, then wake and unlock it | One cycle makes up for it, not one for each missed run |
+| B19 | In a new `run`: `kill -TERM <pid>` while a room is open, and the same again before that room is closed | The process is ended by the signal, at once. The next start publishes each message once |
+| B20 | With `run` started again, let the device sleep for longer than one interval, then wake and unlock it | One cycle makes up for it, not one for each missed run |
 
-A new root with a daily schedule a few minutes ahead repeats B20 for a daily run: sleep
-through its time, then wake the device before midnight KST. One cycle makes up for the run.
+Then repeat B20 for a daily run. End `run` of the main root. Prepare a new root whose daily
+time is far enough ahead to finish its A2 and A3, and start `run` there. Check with `status`
+that it has a heartbeat before the daily time, because the relay owes no run from before its
+first start. Let the device sleep through that time and wake it before midnight KST. One cycle
+makes up for the run.
 
 ### Readers of the bus
 
 | Step | Do | Expect |
 | --- | --- | --- |
-| B21 | Stop `run`. Copy `$root/bus` and read the copy with each tool that will use the bus | Each accepts it, with the count of B14 and the same IDs |
-| B22 | Add up the size of the messages of a busy day in the real rooms, from the old relay's records and with its owner's approval | Less than 8 MiB in the `window_days` of the portable reader. Otherwise settle that before stage 3 |
+| B21 | End every `run`. Count the messages in `bus/` of the main root. Copy that `bus/` and read the copy with each tool that will use the bus, the portable reader as described below | Each accepts it, with that count and the same IDs. The portable reader reports none as incomplete |
+| B22 | From the old relay's bus, with its owner's approval, add up the sizes of the whole message files of all rooms that the portable reader will scan, over all KST date directories from `window_days` days ago through today. Do it for the busiest such stretch | At most 8 MiB for all rooms and days together. Otherwise settle that before stage 3 |
+
+The reader takes only a marked, private workspace, never the root itself. Make a new private
+directory with this content, then run `achan --workspace <directory> io kakao collect --json`
+with a normal build:
+
+- `bus/`, the copy.
+- `.achan-kakao` with the line `achan-kakao/v1`, and the fixture's `workspace.config.yaml`, as
+  in [Offline Kakao relay copy](../tests/README.md#offline-kakao-relay-copy).
+- `kakao.json` in the form of the [fixture](../tests/fixtures/io/kakao/kakao.json). `registry`
+  names each managed room of the main root exactly as in its settings. `now` is a KST time
+  after the last message, and `window_days` reaches back to the first one. `channel` stays
+  `incoming`.
+
+It writes only below `inbox/` of that directory. The IDs are in `inbox/auto/kakao/_index.json`.
+
+B22 counts `window_days` + 1 directories. The reader adds up each file there before it looks
+at the time of a message, so neither one day nor the messages in the window alone are enough.
 
 ## Not covered here
 
@@ -163,7 +191,7 @@ These stay unverified on a device, also after a passed list:
 2. Set `read_allowed` to `false` for every room.
 3. Start the old relay again if it was stopped, and compare its exit code with the one from
    before. Check that it finished a cycle.
-4. Remove only what this list added: the build, the root and the copy of the bus. They hold
+4. Remove only what this list added: the build, every root and the directory of B21. They hold
    message content, so agree with the owner on when. A permission that was granted for the
    test is taken back by the owner, if it is not needed any more.
 
