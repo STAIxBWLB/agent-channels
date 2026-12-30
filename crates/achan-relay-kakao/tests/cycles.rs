@@ -420,10 +420,13 @@ fn a_replay_looks_for_older_messages_in_every_visible_folder() {
     // One that is no UTF-8 was never read. Other systems refuse such a name.
     #[cfg(target_os = "linux")]
     {
-        let name = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff");
-        fs::create_dir(day.with_file_name(name)).unwrap();
         let file = Path::new(MESSAGE).file_name().unwrap();
-        fs::copy(notes.join(file), day.with_file_name(name).join(file)).unwrap();
+        // With a replacement character, the second one is too long to open.
+        for name in [vec![0xff], [vec![b'a'; 253], vec![0xff]].concat()] {
+            let name = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&name);
+            fs::create_dir(day.with_file_name(name)).unwrap();
+            fs::copy(notes.join(file), day.with_file_name(name).join(file)).unwrap();
+        }
     }
     let session = Session::acquire(&root).unwrap();
     assert_eq!(session.stored_messages("alpha", &[id]).unwrap().len(), 1);

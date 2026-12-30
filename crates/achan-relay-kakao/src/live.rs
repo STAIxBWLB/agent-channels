@@ -158,8 +158,10 @@ where
                     .set_pause(&config, &session, action == Pause, false)
                     .map_err(|error| match load(&session) {
                         // It is saved before the status file is written.
-                        Ok((_, saved)) if setting(&saved) != before => Error::PauseUnconfirmed,
-                        _ => error,
+                        Ok((_, saved)) if setting(&saved) == before => error,
+                        // Nobody can tell, but nothing was to change either.
+                        Err(_) if before == (action == Pause, false) => error,
+                        _ => Error::PauseUnconfirmed,
                     })?;
                 Ok(state.health)
             }

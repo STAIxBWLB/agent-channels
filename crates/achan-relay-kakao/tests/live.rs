@@ -1024,6 +1024,49 @@ fn live_pause_says_when_it_was_saved_but_not_shown() {
 }
 
 #[test]
+fn live_pause_names_a_change_that_nobody_can_look_up() {
+    use RelayAction::*;
+    let world = World::new();
+    world.cycle().unwrap();
+    let advice = Error::PauseUnconfirmed.advice();
+    assert!(advice.contains("`status` before a restart"), "{advice}");
+    let (marker, moved) = (world.root.join(".achan-relay"), world.root.join("moved"));
+    // The marker goes after each read in turn, so nothing can be read later.
+    let command = |action, last: usize| {
+        let (from, to, mut reads) = (marker.clone(), moved.clone(), 0);
+        WATCH.set(Some(Box::new(move |_| {
+            reads += 1;
+            if reads == last {
+                fs::rename(&from, &to).unwrap();
+            }
+        })));
+        let result = world.command(action);
+        WATCH.set(None);
+        if moved.exists() {
+            fs::rename(&moved, &marker).unwrap();
+        }
+        result.map(|health| health.paused)
+    };
+    let mut unconfirmed = 0;
+    for last in 1.. {
+        assert!(!world.command(Resume).unwrap().paused);
+        let result = command(Pause, last);
+        if saved(&world)["claims"]["paused"] == true {
+            assert!(matches!(result, Ok(true) | Err(Error::PauseUnconfirmed)));
+            unconfirmed += usize::from(result.is_err());
+        }
+        // Nothing changes any more, so the cause is named.
+        assert!(world.command(Pause).unwrap().paused);
+        let again = command(Pause, last);
+        assert_ne!(again.err(), Some(Error::PauseUnconfirmed));
+        if result.is_ok() && again.is_ok() {
+            break;
+        }
+    }
+    assert!(unconfirmed > 0);
+}
+
+#[test]
 fn live_status_can_come_while_the_first_run_binds_the_root() {
     use RelayAction::*;
     let world = World::new();
@@ -1380,6 +1423,12 @@ fn live_lookup_of_older_messages_ends_on_a_damaged_bus() {
             fs::create_dir(room.join("2026-1-09")).unwrap()
         }),
         (Error::Isolation, &|room| {
+            fs::create_dir(room.join("+10000-01-01")).unwrap()
+        }),
+        (Error::Isolation, &|room| {
+            fs::create_dir(room.join("-0001-01-01")).unwrap()
+        }),
+        (Error::Isolation, &|room| {
             fs::write(room.join("2026-01-09"), "").unwrap()
         }),
         (Error::Conflict, &|room| {
@@ -1497,6 +1546,15 @@ fn live_row_that_is_only_compared_needs_no_readable_message() {
             world.dumps(world.now.get(), &rows);
             world.turns(1, |_| {}).unwrap();
         } else {
+            // It must not pass for a filed message either.
+            let name = place.file_stem().unwrap().to_str().unwrap();
+            let known = |world: &World| {
+                let dates = world.state()["dates"].clone();
+                let rooms = dates.as_object().unwrap().values();
+                let mut ids = rooms.flat_map(|room| room.as_object().unwrap().keys());
+                ids.any(|id| name.ends_with(&id[..8]))
+            };
+            assert!(known(&twin) && !known(&world));
             fs::remove_file(&place).unwrap();
         }
         assert_eq!(world.status()["blocked"], Value::Null);

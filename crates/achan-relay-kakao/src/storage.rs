@@ -11,11 +11,11 @@ use serde::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::File,
     io::{Read, Write},
     marker::PhantomData,
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -251,13 +251,13 @@ pub(crate) fn empty(dir: &File) -> Result<bool> {
     Ok(true)
 }
 
-/// Every name in an open directory, whatever it belongs to. One that is no
-/// UTF-8 is changed, so nothing is found under it.
-pub(crate) fn entries(dir: &File) -> Result<Vec<String>> {
+/// Every name in an open directory, whatever it belongs to and whether or
+/// not it is UTF-8.
+pub(crate) fn entries(dir: &File) -> Result<Vec<OsString>> {
     let mut all = Vec::new();
     for entry in fs::Dir::read_from(dir).map_err(isolation)? {
         let entry = entry.map_err(isolation)?;
-        all.push(entry.file_name().to_string_lossy().into_owned());
+        all.push(OsStr::from_bytes(entry.file_name().to_bytes()).to_owned());
     }
     Ok(all)
 }
@@ -470,22 +470,26 @@ impl Session {
         };
         let dated = |day: &str| {
             let date = day.parse::<chrono::NaiveDate>();
-            date.is_ok_and(|date| date.to_string() == day)
+            // A year outside of 0 to 9999 has a sign.
+            day.len() == 10 && date.is_ok_and(|date| date.to_string() == day)
         };
         let mut found = Vec::new();
         for day in entries(&room)? {
-            if day.starts_with('.') {
+            if day.as_bytes().starts_with(b".") {
                 continue;
             }
-            if self.is_live() && !dated(&day) {
-                return Err(Error::Isolation);
-            }
+            // A replay passes over a name that is no UTF-8.
+            let day = match day.to_str() {
+                Some(day) if !self.is_live() || dated(day) => day,
+                None if !self.is_live() => continue,
+                _ => return Err(Error::Isolation),
+            };
             let dir = match descend(room.try_clone()?, day.as_ref(), false) {
                 Ok(Some(dir)) => dir,
                 Err(err) if fatal(&err) => return Err(err),
                 _ => continue,
             };
-            for name in entries(&dir)? {
+            for name in entries(&dir)?.iter().filter_map(|name| name.to_str()) {
                 if !ids
                     .iter()
                     .any(|id| name.ends_with(&format!("-{}.json", &id[..8])))

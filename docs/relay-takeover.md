@@ -522,9 +522,9 @@ tests use only the fake helper.
 
 The first `once`, `run`, `pause` or `resume` also binds a new root to its place. A relay
 that is paused before its first start has no heartbeat yet. Its first `resume` gives it one.
-When `pause` or `resume` answers `pause_unconfirmed`, the setting is saved but the command
-did not finish. Check it with `status` before a restart. Repeating the command names the
-cause.
+When `pause` or `resume` answers `pause_unconfirmed`, the command did not finish, but the
+setting may already be saved. Check it with `status` before a restart. Repeating the command
+names the cause.
 
 `run` holds the lock of the root as long as it lives. Until it ends, `doctor`, `once`,
 `pause`, `resume` and a second `run` answer `busy`. It reads `runtime.json` once, so a change of the
@@ -552,10 +552,10 @@ stays until a cycle ends without one.
   no date. The place of a message ends it with `storage` when it cannot be read, and with
   `isolation` when it is a link or below one. A message file whose size changes while it is
   read ends it with `conflict`.
-- A row that is older than the last known one of its room is only compared with its stored
-  message. If that message is damaged or too large, the row is skipped and the file stays
-  as it is. A new row with such a file in its place is reported as `unreadable_message`
-  and tried again.
+- Some rows are not published but only compared with their stored message, such as most rows
+  older than the last known one of their room. If that message is damaged or too large, the
+  row is skipped and the file stays as it is. A row to be published that has such a file in
+  its place is reported as `unreadable_message` and tried again.
 - Nothing asks the loop to stop yet. Whatever ends the process leaves a state that the
   next start goes on with, but the window of a room can stay open.
 
