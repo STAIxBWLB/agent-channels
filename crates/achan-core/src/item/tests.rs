@@ -58,6 +58,30 @@ fn setup() -> (tempfile::TempDir, Workspace, String) {
     (tmp, ws, id)
 }
 
+// One pending item with a single original, for rules that depend on its type.
+fn setup_one(name: &str, bytes: &[u8], renames: &str) -> (tempfile::TempDir, Workspace, String) {
+    let tmp = linkless_tempdir();
+    let root = tmp.path();
+    fs::write(root.join("workspace.config.yaml"), CONFIG).unwrap();
+    fs::write(root.join(".achan-filing"), b"synthetic-v1\n").unwrap();
+    fs::create_dir(root.join("projects")).unwrap();
+    let ws = Workspace::load(root).unwrap();
+    let file = root.join(name);
+    fs::write(&file, bytes).unwrap();
+    let source = Drop {
+        file: &file,
+        channel: "incoming",
+        provider_id: None,
+    };
+    ws.import_files(source, &[]).unwrap();
+    let id = ws.pending_ids().unwrap().remove(0);
+    let dir = ws.pending.join(&id);
+    fs::write(dir.join(&ws.summary), SUMMARY).unwrap();
+    let route = ROUTE.split("- filed_as").next().unwrap();
+    fs::write(dir.join(&ws.route), format!("{route}{renames}")).unwrap();
+    (tmp, ws, id)
+}
+
 fn preview(ws: &Workspace, id: &str) -> String {
     let status = ws.item_plan(id).unwrap();
     assert_eq!(status["ok"], true, "{status}");
@@ -171,6 +195,106 @@ fn refusal_reasons_do_not_contain_user_text() {
     fs::write(ws.pending.join(&id).join(&ws.summary), "").unwrap();
     let errors = ws.item_check(&id).unwrap();
     assert!(errors["problems"].as_array().unwrap().len() >= 2);
+}
+
+// The fingerprint is a hash of these bytes. A filing that an older release
+// left unfinished can resume only while a flat item still gives the same ones.
+#[test]
+fn a_flat_item_keeps_the_commitment_of_release_0_1_6() {
+    let (tmp, ws, id) = setup();
+    let plan = ws
+        .inspect_item(&id, &ws.filing_receipts().unwrap(), None)
+        .unwrap_or_else(|status| panic!("{status}"));
+    // These parts differ on every run. Everything else is a fixed literal.
+    let config = &ws.config_digest;
+    let parent = directory(&tmp.path().join("projects")).unwrap();
+    let done = digest(&plan.done);
+    let manifest = digest(plan.item.as_bytes());
+    let extra = &plan.files[1].from;
+    assert_eq!(extra.nfc().collect::<String>(), "자료.txt");
+    let expected = [
+        format!(r#"{{"config":"{config}","conflicts":[],"destination":"projects/docs","#),
+        r#""directory":{"entries":"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945","#.into(),
+        format!(r#""leaf":null,"parent":{parent}}},"done":"{done}","files":["#),
+        r#"{"from":"본문.md","sha256":"6ae8109e0d127150ed5c3a90213b1f9ca46554654871caa78ee857602184f388","#.into(),
+        format!(r#""to":"261226-note-primary.md"}},{{"from":"{extra}","#),
+        r#""sha256":"c8dee78f8c7b466c881847accc196998bad00e2b96c5ef913dfbe454d3807c96","#.into(),
+        format!(r#""to":"261226-note-extra.txt"}}],"manifest":"{manifest}","#),
+        r#""route":"52e9ef8cf217bfd3af05ddb2bfb86d2d2f73acdd33c391cb4d44cc00f5faa7d5","#.into(),
+        format!(r#""schema":"achan-filing/v1","source":"inbox/items/pending/{id}","#),
+        r#""summary":"b6b36c7ee9ab8728157dd26151f8ea883a40433193c27696b6734837a1d7007f"}"#.into(),
+    ]
+    .concat();
+    assert_eq!(plan.commitment.to_string(), expected);
+    assert_eq!(preview(&ws, &id), digest(expected));
+}
+
+#[test]
+fn any_type_can_be_renamed_with_the_same_extension() {
+    for (name, to, bytes) in [
+        ("대화 기록.jsonl", "261226-chat.jsonl", &b"{\"a\":1}\n"[..]),
+        (
+            "서식.PDF",
+            "261226-form.pdf",
+            &b"%PDF-1.7\n\x00\xff\xfe"[..],
+        ),
+        ("notes.hwpx", "261226-notes.hwpx", &b"PK\x03\x04"[..]),
+        ("LICENSE", "261226-license", &b"text"[..]),
+    ] {
+        let (tmp, ws, id) = setup_one(name, bytes, &format!("- filed_as: `{name}` -> `{to}`\n"));
+        assert_eq!(ws.item_check(&id).unwrap()["ok"], true, "{name}");
+        let plan = ws.item_plan(&id).unwrap();
+        assert_eq!(plan["reason"], "planned", "{name}");
+        assert_eq!(plan["renames"][0]["to"], to);
+        let fingerprint = plan["fingerprint"].as_str().unwrap();
+        let result = ws.item_apply(&id, fingerprint).unwrap();
+        assert_eq!(result["reason"], "applied", "{name}: {result}");
+        let target = tmp.path().join("projects/docs");
+        assert_eq!(fs::read(target.join(to)).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn only_tracked_text_must_be_renamed() {
+    for name in ["대화.jsonl", "서식.pdf", "본문"] {
+        let (_tmp, ws, id) = setup_one(name, b"data", "");
+        let plan = ws.item_plan(&id).unwrap();
+        assert_eq!(plan["reason"], "planned", "{name}");
+        assert_eq!(plan["renames"], json!([{"from":name,"to":name}]));
+    }
+    for name in ["본문.md", "자료.TXT", "그림.svg"] {
+        let (_tmp, ws, id) = setup_one(name, b"data", "");
+        let result = ws.item_check(&id).unwrap();
+        assert_eq!(result["problems"], json!(["missing_rename"]), "{name}");
+    }
+}
+
+#[test]
+fn a_rename_of_any_type_is_still_one_safe_ascii_name() {
+    for name in ["대화.jsonl", "서식.pdf"] {
+        let ext = name.rsplit_once('.').unwrap().1;
+        for to in [
+            "chat.txt".to_owned(),
+            "chat".to_owned(),
+            format!("chat log.{ext}"),
+            format!("기록.{ext}"),
+            format!("sub/chat.{ext}"),
+            format!("../chat.{ext}"),
+            format!(".chat.{ext}"),
+        ] {
+            let (_tmp, ws, id) = setup_one(name, b"data", &format!("- filed_as: {name} -> {to}\n"));
+            let result = ws.item_check(&id).unwrap();
+            assert_eq!(result["reason"], "invalid_rename", "{name} -> {to}");
+        }
+        let twice = format!("- filed_as: {name} -> a.{ext}\n- filed_as: {name} -> b.{ext}\n");
+        let (_tmp, ws, id) = setup_one(name, b"data", &twice);
+        let result = ws.item_check(&id).unwrap();
+        assert_eq!(result["reason"], "invalid_rename", "{name} twice");
+    }
+    let (_tmp, ws, id) = setup_one("본문", b"data", "- filed_as: 본문 -> body.txt\n");
+    let result = ws.item_check(&id).unwrap();
+    assert_eq!(result["reason"], "invalid_rename", "added extension");
 }
 
 #[test]
