@@ -155,7 +155,7 @@ fn import_conflicts_advise_repeating_the_same_import() {
         let run = |code| {
             let out = achan(root).args(&args).arg("--json").output().unwrap();
             assert_eq!(out.status.code(), Some(code), "{out:?}");
-            String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+            [out.stdout, out.stderr].map(|bytes| String::from_utf8(bytes).unwrap())
         };
         run(0);
         // Without its receipt, the changed pending copy raises Error::Conflict.
@@ -170,14 +170,27 @@ fn import_conflicts_advise_repeating_the_same_import() {
             .path();
         let raw = item.join("raw/a.txt");
         fs::write(&raw, "changed").unwrap();
-        let text = run(1);
-        for phrase in [
-            "nother writer",
-            "repeat the same import",
-            "the conflict returns",
-        ] {
-            assert!(text.contains(phrase), "{text}");
-        }
+        let [stdout, stderr] = run(1);
+        let advice = if extra {
+            assert!(stderr.is_empty(), "{stderr}");
+            let v: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(v["ok"], false, "{v}");
+            assert_eq!(v["reason"], "conflict", "{v}");
+            v["next"].as_str().unwrap().to_owned()
+        } else {
+            assert!(stdout.is_empty(), "{stdout}");
+            assert!(stderr.contains("import conflict"), "{stderr}");
+            stderr.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        // Stopping the other writer comes before the retry.
+        let stop = if extra {
+            "Stop the other writer"
+        } else {
+            "Stop it"
+        };
+        let retry = format!("{stop} and repeat the same import.");
+        assert!(advice.contains(&retry), "{advice}");
+        assert!(advice.contains("the conflict returns"), "{advice}");
         assert!(!ledger.exists());
         assert_eq!(fs::read(&raw).unwrap(), b"changed");
         // The advice works: once the state agrees again, repeating restores the receipt.

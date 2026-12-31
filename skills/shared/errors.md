@@ -14,8 +14,8 @@ first. Give the person the failed step, stable reason and next action. Treat
 | Restricted or frozen account | Ask the account's owner to check it in the provider's own app. Never retry or switch accounts. |
 | Partial page, truncated list, missing file or unreadable input | Report affected coverage and the last verified position. Leave the cursor unchanged. Unavailable counts stay unknown. |
 | Missing command, interpreter or package | Run `achan tools check --provider <provider> --json`. Name the gap and any unchecked packages. Leave provisioning to the operator. |
-| `item apply` returns `conflict` | Run `achan item plan` for that item. Only if it reports `unfinished_filing`, stop the other writer, keep the journal and copies, review the saved plan and retry with the same approved fingerprint. Otherwise follow the next row. |
-| `drop import` returns a conflict | Stop the other writer and repeat the same import. It restores a missing receipt or refuses again. If the conflict returns, follow the next row. |
+| `item apply` returns `conflict` | Run `achan item plan` for that item. Only if it reports `unfinished_filing`, stop the other writer, keep the journal and copies, review the saved plan and retry with the same approved fingerprint. Otherwise follow "Stale plan, changed inputs or any other conflict". |
+| `drop import` returns a conflict | Stop the other writer and repeat the same import. It restores a missing receipt or refuses again. If the conflict returns, follow "Stale plan, changed inputs or any other conflict". |
 | Stale plan, changed inputs or any other conflict | Compare the recorded state. Obtain a fresh preview, then a new human decision. Never overwrite a destination. |
 | Uncertain write or interrupted publication | Preserve the operation ID, existing copies and receipts. Inspect stored evidence with the owner before any further action. |
 
