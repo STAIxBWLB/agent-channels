@@ -240,9 +240,16 @@ impl Workspace {
             }
             Ok(())
         };
-        // After the move only published copies are left to check. A missing one
-        // stops the retry before it can create the destination again.
-        verify(plan.moved)?;
+        verify(false)?;
+        // Nothing publishes a copy again after the item has moved. The preview
+        // gives the same answer.
+        if plan.moved {
+            for file in &plan.files {
+                if !target.join(&file.to).try_exists()? {
+                    return Ok(hold(&["unfinished_filing_changed"]));
+                }
+            }
+        }
         if saved.is_none()
             && plan.commitment["directory"]["leaf"].is_null()
             && target.try_exists()?

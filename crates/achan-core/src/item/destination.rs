@@ -146,9 +146,9 @@ fn fits(dir: &Path, files: &[Copy]) -> Result<()> {
 pub(super) const STAGING: (&str, &str) = (".tmpXXXXXX", "files");
 
 /// Every later path of an item with a folder must fit as well. A filing that
-/// starts and then meets a path that is too long could never finish. `kept`
-/// holds the paths that the item has after its move.
-pub(super) fn later_paths_fit(state: &Path, kept: Vec<PathBuf>, files: &[Copy]) -> bool {
+/// starts and then meets a path that is too long could never finish. `later`
+/// holds the paths that the item and its receipt need after the copies.
+pub(super) fn later_paths_fit(state: &Path, later: Vec<PathBuf>, files: &[Copy]) -> bool {
     if !nested(files) {
         return true;
     }
@@ -156,7 +156,7 @@ pub(super) fn later_paths_fit(state: &Path, kept: Vec<PathBuf>, files: &[Copy]) 
     files
         .iter()
         .filter_map(|file| Some(build.join(file.to.split_once('/')?.1)))
-        .chain(kept)
+        .chain(later)
         .all(|path| match path.symlink_metadata() {
             Err(error) => error.kind() == io::ErrorKind::NotFound,
             Ok(_) => true,

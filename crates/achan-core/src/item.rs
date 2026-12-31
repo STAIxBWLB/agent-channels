@@ -268,6 +268,8 @@ impl Workspace {
             .map(|name| kept.join(name))
             .into_iter()
             .chain(files.iter().map(|file| raw.join(&file.from)))
+            // The receipt log is replaced through a file next to it.
+            .chain([self.receipts.with_file_name(destination::STAGING.0)])
             .collect();
         if !destination::later_paths_fit(&self.state, kept, &files) {
             return Err(hold(&["unsafe_destination"]));

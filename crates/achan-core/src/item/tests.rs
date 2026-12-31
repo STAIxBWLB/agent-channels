@@ -765,8 +765,9 @@ fn a_folder_lost_after_the_move_is_a_change_in_the_preview_too() {
     let shown = ws.item_plan(&id).unwrap();
     assert_eq!(shown["reason"], "unfinished_filing_changed", "{shown}");
     let refused = || {
-        let result = ws.item_apply(&id, &approved);
-        assert!(!result.is_ok_and(|result| result["ok"] == true));
+        let result = ws.item_apply(&id, &approved).unwrap();
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["problems"], json!(["unfinished_filing_changed"]));
         assert!(ws.filing_pin(&id).exists());
     };
     refused();
@@ -936,6 +937,16 @@ fn a_later_path_that_is_too_long_is_refused_before_any_write() {
         assert_eq!(ws.item_check(&id).unwrap()["reason"], expected, "done");
         ws.terminal[0] = done.clone();
     }
+    // The receipt log is written through a temporary file next to it.
+    let receipts = ws.receipts.clone();
+    for (missing, expected) in [(0, "valid"), (1, "unsafe_destination")] {
+        let parent = deep(tmp.path(), "/.tmpXXXXXX".len() - missing);
+        fs::create_dir_all(&parent).unwrap();
+        ws.receipts = parent.join("log.jsonl");
+        fs::copy(&receipts, &ws.receipts).unwrap();
+        assert_eq!(ws.item_check(&id).unwrap()["reason"], expected, "receipt");
+    }
+    ws.receipts = receipts;
     // The longest path can also belong to a file next to the folder.
     let dir = ws.pending.join(&id);
     let raw = dir.join(&ws.raw);
