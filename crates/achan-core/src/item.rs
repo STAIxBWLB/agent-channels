@@ -407,6 +407,10 @@ impl Workspace {
                 .filter_map(|copy| copy["to"].as_str())
                 .filter(|to| target.join(to).is_file())
                 .collect();
+            // Nothing publishes a copy again after the item has moved.
+            if moved && published.len() != files.len() {
+                return Ok(hold(&["unfinished_filing_changed"]));
+            }
             status["unfinished_step"] = json!(if moved {
                 "settle_item"
             } else if published.len() == files.len() {

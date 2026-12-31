@@ -99,7 +99,7 @@ pub(super) struct Route {
 /// Directories that other tools own. Filing never creates or enters one.
 fn protected(name: &str) -> bool {
     matches!(
-        name.to_ascii_lowercase().as_str(),
+        super::destination::folded(name).as_str(),
         "_meta" | "vault" | "node_modules"
     )
 }
@@ -297,4 +297,13 @@ impl Route {
         }
         Ok(files)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_protected_name_is_known_in_every_spelling_the_disk_opens() {
+    for name in ["_META", "Vault", "node_modules", "node_moduleſ"] {
+        assert!(protected(name), "{name}");
+    }
+    assert!(!protected("modules"));
 }

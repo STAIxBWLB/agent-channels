@@ -121,7 +121,10 @@ impl Workspace {
                         .to_ascii_lowercase();
                     let path = file["path"].as_str().ok_or(Error::Manifest)?;
                     // Path would drop an empty or `.` part that filing refuses.
-                    if path.split('/').any(|part| matches!(part, "" | ".")) {
+                    if path
+                        .split(std::path::is_separator)
+                        .any(|part| matches!(part, "" | "."))
+                    {
                         return Err(Error::Manifest);
                     }
                     let rel = Path::new(path);
@@ -769,6 +772,8 @@ mod tests {
             "../filed.txt",
             "raw/attachments//filed.txt",
             "raw/attachments/./filed.txt",
+            #[cfg(windows)]
+            "raw/attachments\\.\\filed.txt",
             "raw",
         ] {
             fs::write(&manifest, text.replace("raw/attachments/filed.txt", path)).unwrap();

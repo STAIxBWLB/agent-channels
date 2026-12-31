@@ -755,6 +755,36 @@ fn another_file_at_the_destination_does_not_hold_a_recorded_filing() {
     assert!(!ws.filing_pin(&id).exists());
 }
 
+#[test]
+fn a_folder_lost_after_the_move_is_a_change_in_the_preview_too() {
+    let (tmp, ws, id) = setup_nested("attachments", "");
+    let approved = fingerprint(&ws, &id);
+    stop_at(tmp.path(), "terminal move");
+    let folder = tmp.path().join("projects/docs/attachments");
+    fs::remove_dir_all(&folder).unwrap();
+    let shown = ws.item_plan(&id).unwrap();
+    assert_eq!(shown["reason"], "unfinished_filing_changed", "{shown}");
+    let result = ws.item_apply(&id, &approved);
+    assert!(!result.is_ok_and(|result| result["ok"] == true));
+    assert!(!folder.exists());
+    assert!(ws.filing_pin(&id).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_recorded_item_behind_a_link_is_refused_by_preview_and_retry() {
+    let (tmp, ws, id) = setup_nested("attachments", "");
+    let approved = fingerprint(&ws, &id);
+    stop_at(tmp.path(), "publish receipt");
+    let (done, away) = (ws.terminal[0].join(&id), tmp.path().join("away"));
+    fs::rename(&done, &away).unwrap();
+    std::os::unix::fs::symlink(&away, &done).unwrap();
+    assert_eq!(ws.item_plan(&id).unwrap()["reason"], "unsafe_item");
+    let result = ws.item_apply(&id, &approved);
+    assert!(!result.is_ok_and(|result| result["ok"] == true));
+    assert!(ws.filing_pin(&id).exists());
+}
+
 // Only a file system that keeps both Unicode forms apart can show this.
 #[cfg(target_os = "linux")]
 #[test]

@@ -2,34 +2,59 @@
 //! A retry recomputes the same preview, excluding only verified publications.
 use super::*;
 
-/// Names that macOS or Windows may open as one entry share a key. Lower case
-/// alone keeps the long s apart from s, and the final sigma from sigma.
-fn key(name: &str) -> String {
+/// Names that macOS may open as one entry share a key. Lower case alone keeps
+/// the long s apart from s, and the final sigma from sigma.
+pub(super) fn folded(name: &str) -> String {
     let name = name.nfd().collect::<String>().to_lowercase();
     name.to_uppercase().to_lowercase().nfc().collect()
 }
 
+/// A flat item keeps the comparison of release 0.1.6, because an approved
+/// plan must come out the same after an upgrade.
+fn key(name: &str, nested: bool) -> String {
+    if nested {
+        folded(name)
+    } else {
+        name.to_lowercase().nfc().collect()
+    }
+}
+
+fn nested(files: &[Copy]) -> bool {
+    files.iter().any(|file| file.to.contains('/'))
+}
+
 /// The names of one directory level: those the item asks for and those taken.
-struct Level {
+struct Level<'a> {
+    nested: bool,
+    /// Asks the disk. An entry may also open under a name that the listing
+    /// does not show, such as a short name on Windows.
+    taken: &'a dyn Fn(&str) -> bool,
     reserved: BTreeSet<String>,
     occupied: BTreeSet<String>,
     // A file and a folder of one name place the suffix differently.
     next: BTreeMap<(String, bool), usize>,
 }
 
-impl Level {
-    fn new<'a>(names: impl Iterator<Item = &'a str>, occupied: BTreeSet<String>) -> Self {
+impl<'a> Level<'a> {
+    fn new<'n>(
+        names: impl Iterator<Item = &'n str>,
+        occupied: &BTreeSet<String>,
+        nested: bool,
+        taken: &'a dyn Fn(&str) -> bool,
+    ) -> Self {
         Self {
-            reserved: names.map(key).collect(),
-            occupied,
+            nested,
+            taken,
+            reserved: names.map(|name| key(name, nested)).collect(),
+            occupied: occupied.iter().map(|name| key(name, nested)).collect(),
             next: BTreeMap::new(),
         }
     }
 
     /// The name itself, or the first free alternative.
     fn take(&mut self, name: &str, folder: bool) -> Result<String> {
-        let requested = key(name);
-        if self.occupied.insert(requested.clone()) {
+        let requested = key(name, self.nested);
+        if self.occupied.insert(requested.clone()) && !(self.taken)(name) {
             return Ok(name.to_owned());
         }
         let index = self.next.entry((requested, folder)).or_insert(1);
@@ -45,8 +70,11 @@ impl Level {
                 format!("{stem}-copy-{index}{ext}")
             };
             *index += 1;
-            let candidate = key(&proposed);
-            if !self.reserved.contains(&candidate) && self.occupied.insert(candidate) {
+            let candidate = key(&proposed, self.nested);
+            if !self.reserved.contains(&candidate)
+                && self.occupied.insert(candidate)
+                && !(self.taken)(&proposed)
+            {
                 return Ok(proposed);
             }
         }
@@ -55,11 +83,16 @@ impl Level {
 
 /// A folder is one name next to the top-level files. It is always new at the
 /// destination, so only the item itself can take a name inside it.
-fn propose(files: &mut [Copy], occupied: BTreeSet<String>) -> Result<Vec<String>> {
+fn propose(
+    files: &mut [Copy],
+    occupied: &BTreeSet<String>,
+    taken: &dyn Fn(&str) -> bool,
+) -> Result<Vec<String>> {
+    let nested = nested(files);
     let tops = files
         .iter()
         .map(|f| f.to.split('/').next().unwrap_or(&f.to));
-    let mut top = Level::new(tops, occupied);
+    let mut top = Level::new(tops, occupied, nested, taken);
     let mut folders = BTreeMap::new();
     let mut conflicts = Vec::new();
     for i in 0..files.len() {
@@ -83,7 +116,7 @@ fn propose(files: &mut [Copy], occupied: BTreeSet<String>) -> Result<Vec<String>
                 let (from, _) = f.from.split_once('/')?;
                 (from == source).then_some(f.to.split_once('/')?.1)
             });
-            let level = Level::new(names, BTreeSet::new());
+            let level = Level::new(names, &BTreeSet::new(), nested, &|_| false);
             folders.insert(source.clone(), (free, level));
         }
         let (target, level) = folders.get_mut(&source).ok_or(Error::Conflict)?;
@@ -165,15 +198,19 @@ pub(super) fn preview(
             }
             let meta = entry.path().symlink_metadata()?;
             let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH).ok();
-            occupied.insert(key(&name));
             other.insert(json!([name, identity(&meta), meta.len(), modified]).to_string());
+            occupied.insert(name);
         }
         if pin.is_some_and(|value| value["directory"]["leaf"].is_null()) {
             stamp = Value::Null;
         }
     }
     fits(nearest, files)?;
-    let conflicts = propose(files, occupied)?;
+    let disk = nested(files);
+    let conflicts = propose(files, &occupied, &|name| {
+        disk && dir.join(name).symlink_metadata().is_ok()
+            && !published.contains(&name.nfc().collect::<String>())
+    })?;
     fits(nearest, files).map_err(|_| Error::Conflict)?;
     for file in files {
         check_path(&dir.join(&file.to))?;
@@ -205,7 +242,7 @@ fn a_folder_is_one_name_and_its_files_have_their_own_level() {
         to: to.into(),
         sha256: String::new(),
     });
-    let conflicts = propose(&mut files, BTreeSet::new()).unwrap();
+    let conflicts = propose(&mut files, &BTreeSet::new(), &|_| false).unwrap();
     assert_eq!(conflicts, ["v1.2", "V1.2", "V1.2-copy-2/X.txt"]);
     assert_eq!(
         files.map(|file| file.to),
@@ -267,13 +304,43 @@ fn a_name_that_opens_an_existing_folder_gets_an_alternative() {
 
 #[cfg(test)]
 #[test]
+fn a_name_that_only_the_disk_knows_is_taken_too() {
+    let mut files = [Copy {
+        from: "a/x.pdf".into(),
+        to: "ATTACH~1/x.pdf".into(),
+        sha256: String::new(),
+    }];
+    let taken = |name: &str| ["ATTACH~1", "ATTACH~1-copy"].contains(&name);
+    propose(&mut files, &BTreeSet::new(), &taken).unwrap();
+    assert_eq!(files[0].to, "ATTACH~1-copy-2/x.pdf");
+}
+
+#[cfg(test)]
+#[test]
+fn a_flat_item_keeps_the_names_of_release_0_1_6() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap().join("docs");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("straße.pdf"), "theirs").unwrap();
+    let mut files = [Copy {
+        from: "x.pdf".into(),
+        to: "strasse.pdf".into(),
+        sha256: String::new(),
+    }];
+    let (_, conflicts) = preview(&dir, &mut files, None).unwrap();
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    assert_eq!(files[0].to, "strasse.pdf");
+}
+
+#[cfg(test)]
+#[test]
 fn a_file_and_a_folder_of_one_name_each_get_the_first_free_name() {
     let mut files = [("v1.2", "v1.2"), ("a/x.txt", "v1.2/x.txt")].map(|(from, to)| Copy {
         from: from.into(),
         to: to.into(),
         sha256: String::new(),
     });
-    propose(&mut files, BTreeSet::from([key("v1.2")])).unwrap();
+    propose(&mut files, &BTreeSet::from(["v1.2".into()]), &|_| false).unwrap();
     assert_eq!(files.map(|file| file.to), ["v1-copy.2", "v1.2-copy/x.txt"]);
 }
 
@@ -286,8 +353,8 @@ fn proposals_reserve_requested_names_and_match_normalized_aliases() {
         to: name.into(),
         sha256: String::new(),
     });
-    let taken = key(&"résumé.tar.gz".nfd().collect::<String>());
-    let conflicts = propose(&mut files, BTreeSet::from([taken])).unwrap();
+    let taken = "résumé.tar.gz".nfd().collect::<String>();
+    let conflicts = propose(&mut files, &BTreeSet::from([taken]), &|_| false).unwrap();
     assert_eq!(conflicts, ["Résumé.tar.gz", "notes"]);
     assert_eq!(files[0].to, "Résumé.tar-copy-2.gz");
     assert_eq!(files[1].to, names[1]);

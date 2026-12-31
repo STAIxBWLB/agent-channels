@@ -95,10 +95,14 @@ impl Workspace {
             .rows()
             .iter()
             .find(|row| row["item_id"] == id && row["event"] == "route")?;
+        let (pending, done) = (self.pending.join(id), self.terminal[0].join(id));
+        if check_path(&pending).is_err() || check_path(&done).is_err() {
+            return Some(Err("unsafe_item"));
+        }
         if row["run_id"] != format!("route:{fingerprint}")
             || row["status"] != "done"
-            || !self.terminal[0].join(id).is_dir()
-            || self.pending.join(id).try_exists().unwrap_or(true)
+            || !done.is_dir()
+            || pending.try_exists().unwrap_or(true)
         {
             return Some(Err("terminal_conflict"));
         }
