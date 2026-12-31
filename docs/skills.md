@@ -125,7 +125,13 @@ and the manifest are bounded at 2 MiB. Only action, schedule or info at high
 or medium confidence can qualify. A transcript is a handoff. At most one
 new leaf directory is allowed. A linked path, a hidden path component, a
 protected tree, unknown rename source or more than 8,192 pre-existing
-destination entries blocks the plan.
+destination entries blocks the plan. The folder of originals follows the same
+rule for protected names. A name that the file system cannot hold is refused
+in the preview.
+
+A retry after the receipt compares the published copies with the approved
+plan before it removes the recovery record. A changed, added or missing copy
+holds with `unfinished_filing_changed`. Other files at the destination do not.
 
 The route parser accepts a case-insensitive Destination heading prefix
 through the next level-two heading. It unwraps one pair of backticks,

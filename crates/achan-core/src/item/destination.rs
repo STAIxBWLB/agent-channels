@@ -10,7 +10,8 @@ fn key(name: &str) -> String {
 struct Level {
     reserved: BTreeSet<String>,
     occupied: BTreeSet<String>,
-    next: BTreeMap<String, usize>,
+    // A file and a folder of one name place the suffix differently.
+    next: BTreeMap<(String, bool), usize>,
 }
 
 impl Level {
@@ -28,7 +29,7 @@ impl Level {
         if self.occupied.insert(requested.clone()) {
             return Ok(name.to_owned());
         }
-        let index = self.next.entry(requested).or_insert(1);
+        let index = self.next.entry((requested, folder)).or_insert(1);
         let dot = if folder { None } else { name.rfind('.') };
         let (stem, ext) = dot.map_or((name, ""), |i| name.split_at(i));
         loop {
@@ -104,9 +105,12 @@ pub(super) fn preview(
     check_path(dir)?;
     let mut other = BTreeSet::new();
     let mut occupied = BTreeSet::new();
+    let mut published = BTreeSet::new();
     let mut stamp = Value::Null;
+    let mut nearest = dir.parent().ok_or(Error::Input)?;
     if dir.try_exists()? {
         stamp = directory(dir)?;
+        nearest = dir;
         // Journal strings are lookup keys only, never paths for a read.
         // Retain case here: only the exact approved publication can be ours.
         let mut expected = BTreeMap::<String, Vec<(&str, &str)>>::new();
@@ -128,15 +132,18 @@ pub(super) fn preview(
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let name = entry.file_name().into_string().map_err(|_| Error::Input)?;
-            match expected.remove(&name.nfc().collect::<String>()).as_deref() {
+            let composed = name.nfc().collect::<String>();
+            match expected.remove(&composed).as_deref() {
                 Some([("", hash)]) => {
                     if file_hash(&entry.path())? != *hash {
                         return Err(Error::Conflict);
                     }
+                    published.insert(composed);
                     continue;
                 }
                 Some(folder) => {
                     exact(&entry.path(), folder).map_err(|_| Error::Conflict)?;
+                    published.insert(composed);
                     continue;
                 }
                 None => (),
@@ -156,6 +163,19 @@ pub(super) fn preview(
     let conflicts = propose(files, occupied)?;
     for file in files {
         check_path(&dir.join(&file.to))?;
+        let top = file.to.split('/').next().unwrap_or(&file.to);
+        // A copy that now has the other Unicode form is not at the approved
+        // path. Writing that path would publish it a second time.
+        if published.contains(&top.nfc().collect::<String>()) && !dir.join(top).try_exists()? {
+            return Err(Error::Conflict);
+        }
+        // A missing parent hides a name that the file system cannot hold.
+        for name in file.to.split('/') {
+            match nearest.join(name).symlink_metadata() {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => (),
+            }
+        }
     }
     Ok((
         json!({"parent":parent,"leaf":stamp,"entries":digest(json!(other).to_string())}),
@@ -190,6 +210,18 @@ fn a_folder_is_one_name_and_its_files_have_their_own_level() {
             "x.txt"
         ]
     );
+}
+
+#[cfg(test)]
+#[test]
+fn a_file_and_a_folder_of_one_name_each_get_the_first_free_name() {
+    let mut files = [("v1.2", "v1.2"), ("a/x.txt", "v1.2/x.txt")].map(|(from, to)| Copy {
+        from: from.into(),
+        to: to.into(),
+        sha256: String::new(),
+    });
+    propose(&mut files, BTreeSet::from([key("v1.2")])).unwrap();
+    assert_eq!(files.map(|file| file.to), ["v1-copy.2", "v1.2-copy/x.txt"]);
 }
 
 #[cfg(test)]

@@ -735,6 +735,18 @@ mod tests {
             Path::new(preview["copies"][0].as_str().unwrap()),
             dir.strip_prefix(&ws.base).unwrap().join("files/filed.txt")
         );
+        // A pending item with the same bytes in its folder holds the copy.
+        let twin = ws.pending.join(&filed);
+        fs::create_dir(&twin).unwrap();
+        let text = fs::read_to_string(done.join("manifest.yaml")).unwrap();
+        fs::write(
+            twin.join("manifest.yaml"),
+            text.replace("status: done", "status: pending"),
+        )
+        .unwrap();
+        let held = ws.cleanup(None).unwrap();
+        assert_eq!((&held["count"], &held["held"]), (&json!(0), &json!(2)));
+        fs::remove_dir_all(&twin).unwrap();
         // A changed original proves nothing about the copy in the drop folder.
         let original = done.join("raw/attachments/filed.txt");
         fs::write(&original, "changed").unwrap();

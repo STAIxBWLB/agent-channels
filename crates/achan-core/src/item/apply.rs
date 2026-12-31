@@ -131,7 +131,22 @@ impl Workspace {
             {
                 return Ok(hold(&["terminal_conflict"]));
             }
-            if saved.is_some() {
+            if let Some(saved) = &saved {
+                // The receipt proves the filing, not that its copies stayed
+                // as approved. Other files at the destination do not matter.
+                let plan = match self.inspect_item(id, &receipts, Some(saved)) {
+                    Ok(plan) => plan,
+                    Err(status) => return Ok(status),
+                };
+                if ["destination", "files"]
+                    .iter()
+                    .any(|key| plan.commitment[*key] != saved[*key])
+                    || plan
+                        .complete(&self.base.join(&plan.route.destination))
+                        .is_err()
+                {
+                    return Ok(hold(&["unfinished_filing_changed"]));
+                }
                 self.finish_filing(&journal)?;
             }
             return Ok(report(
@@ -169,11 +184,7 @@ impl Workspace {
                 return Err(Error::SourceChanged);
             }
             if complete {
-                for file in &plan.files {
-                    if !target.join(&file.to).try_exists()? {
-                        return Err(Error::Conflict);
-                    }
-                }
+                plan.complete(&target)?;
             }
             Ok(())
         };

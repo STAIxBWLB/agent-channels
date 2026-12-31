@@ -678,10 +678,21 @@ fn a_nested_restart_keeps_one_folder_one_move_and_one_receipt() {
 
 #[test]
 fn a_changed_published_folder_stops_the_retry_and_stays_as_it_is() {
-    for change in ["edited", "added", "removed", "folder", "finder"] {
+    let changes = ["edited", "added", "removed", "folder", "gone", "finder"];
+    // A receipt that is already written does not end the check.
+    for (stop, change) in ["published folder", "publish receipt"]
+        .iter()
+        .flat_map(|stop| changes.map(|change| (*stop, change)))
+    {
+        // Before the receipt, a folder that is gone is simply published again.
+        if (stop, change) == ("published folder", "gone") {
+            continue;
+        }
         let (tmp, ws, id) = setup_nested("attachments", "");
         let approved = fingerprint(&ws, &id);
-        stop_at(tmp.path(), "published folder");
+        stop_at(tmp.path(), stop);
+        let pending = ws.pending_ids().unwrap();
+        let receipts = fs::read(&ws.receipts).unwrap();
         let target = tmp.path().join("projects/docs");
         let folder = target.join("attachments");
         match change {
@@ -689,6 +700,7 @@ fn a_changed_published_folder_stops_the_retry_and_stays_as_it_is() {
             "added" => fs::write(folder.join("new.txt"), "added").unwrap(),
             "removed" => fs::remove_file(folder.join("one.txt")).unwrap(),
             "folder" => fs::create_dir(folder.join("empty")).unwrap(),
+            "gone" => fs::remove_dir_all(&folder).unwrap(),
             _ => fs::write(folder.join(".DS_Store"), "finder").unwrap(),
         }
         let before = tree(&target);
@@ -698,10 +710,55 @@ fn a_changed_published_folder_stops_the_retry_and_stays_as_it_is() {
             assert_eq!(result["ok"], true, "{result}");
             continue;
         }
-        assert_eq!(result["ok"], false, "{change}");
-        assert_eq!(tree(&target), before, "{change}");
-        assert_eq!(ws.pending_ids().unwrap(), std::slice::from_ref(&id));
-        assert_eq!(ws.filing_receipts().unwrap().rows().len(), 1);
+        assert_eq!(
+            result["reason"], "unfinished_filing_changed",
+            "{stop}: {change}"
+        );
+        assert_eq!(tree(&target), before, "{stop}: {change}");
+        assert_eq!(ws.pending_ids().unwrap(), pending);
+        assert_eq!(fs::read(&ws.receipts).unwrap(), receipts);
+        assert!(ws.filing_pin(&id).exists(), "{stop}: {change}");
+    }
+}
+
+#[test]
+fn another_file_at_the_destination_does_not_hold_a_recorded_filing() {
+    let (tmp, ws, id) = setup_nested("attachments", "");
+    let approved = fingerprint(&ws, &id);
+    stop_at(tmp.path(), "publish receipt");
+    fs::write(tmp.path().join("projects/docs/other.txt"), "other").unwrap();
+    let result = ws.item_apply(&id, &approved).unwrap();
+    assert_eq!(result["reason"], "already_applied", "{result}");
+    assert!(!ws.filing_pin(&id).exists());
+}
+
+// Only a file system that keeps both Unicode forms apart can show this.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_in_the_other_unicode_form_is_not_published_twice() {
+    let (tmp, ws, id) = setup_one("자료.pdf", b"one", "");
+    let approved = fingerprint(&ws, &id);
+    stop_at(tmp.path(), "published copy");
+    let target = tmp.path().join("projects/docs");
+    let other = target.join("자료.pdf".nfd().collect::<String>());
+    fs::rename(target.join("자료.pdf"), &other).unwrap();
+    let result = ws.item_apply(&id, &approved).unwrap();
+    assert_eq!(result["reason"], "unfinished_filing_changed", "{result}");
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+}
+
+#[test]
+fn a_name_that_the_file_system_cannot_hold_is_refused_before_any_write() {
+    for exists in [false, true] {
+        for (bytes, reason) in [(256, "unsafe_destination"), (255, "valid")] {
+            let long = format!("{}.txt", "a".repeat(bytes - 4));
+            let row = format!("- filed_as: attachments/one.txt -> {long}\n");
+            let (tmp, ws, id) = setup_nested("attachments", &row);
+            if exists {
+                fs::create_dir(tmp.path().join("projects/docs")).unwrap();
+            }
+            assert_eq!(ws.item_check(&id).unwrap()["reason"], reason, "{bytes}");
+        }
     }
 }
 
@@ -807,11 +864,17 @@ fn nested_files_and_their_folder_can_be_renamed() {
         ("attachments/one.txt/x -> a.txt", "invalid_rename"),
         ("attachments/ -> files", "invalid_rename"),
         ("attachments -> ../files", "invalid_rename"),
+        ("attachments -> Vault", "unsafe_destination"),
     ] {
         let row = format!("- filed_as: {rename}\n");
         let (_tmp, ws, id) = setup_nested("attachments", &row);
         assert_eq!(ws.item_check(&id).unwrap()["reason"], reason, "{rename}");
     }
+    // An original folder can have the name of a protected directory too.
+    let (_tmp, ws, id) = setup_nested("node_modules", "");
+    assert_eq!(ws.item_check(&id).unwrap()["reason"], "unsafe_destination");
+    let (_tmp, ws, id) = setup_nested("node_modules", "- filed_as: node_modules -> files\n");
+    assert_eq!(ws.item_check(&id).unwrap()["reason"], "valid");
     // Tracked text needs an ASCII path, so its folder needs a name too.
     let (_tmp, ws, id) = setup_nested("첨부", "");
     assert_eq!(ws.item_check(&id).unwrap()["reason"], "missing_rename");

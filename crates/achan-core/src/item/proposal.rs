@@ -96,6 +96,14 @@ pub(super) struct Route {
     names: BTreeMap<String, String>,
 }
 
+/// Directories that other tools own. Filing never creates or enters one.
+fn protected(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "_meta" | "vault" | "node_modules"
+    )
+}
+
 impl Route {
     pub fn parse(bytes: &[u8], problems: &mut Vec<&'static str>) -> Self {
         let text = std::str::from_utf8(bytes).unwrap_or_default();
@@ -174,13 +182,9 @@ impl Route {
             problems.push("destination_caveat");
         } else if !destination.contains('/')
             || destination.starts_with('~')
-            || destination.split('/').any(|s| {
-                !safe_leaf(s)
-                    || matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "_meta" | "vault" | "node_modules"
-                    )
-            })
+            || destination
+                .split('/')
+                .any(|name| !safe_leaf(name) || protected(name))
         {
             problems.push("unsafe_destination");
         }
@@ -273,6 +277,9 @@ impl Route {
                 });
                 if *spelling != folder {
                     return Err(INVALID);
+                }
+                if protected(target) {
+                    problems.push("unsafe_destination");
                 }
                 to = format!("{target}/{to}");
             }
