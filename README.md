@@ -309,7 +309,7 @@ still needs the marked copy.
 
 Turn it on only when the owner has approved the start and every other tool
 that files items or writes the receipt ledger calls achan, takes
-`_state/achan.lock` or has stopped. Before that, run
+[`_state/achan.lock`](docs/filing-lock.md) or has stopped. Before that, run
 `achan doctor --json` and write down `filing.foreign_routes.total`.
 
 - **Turn it off.** Change the key to `off`. A running filing stops before its

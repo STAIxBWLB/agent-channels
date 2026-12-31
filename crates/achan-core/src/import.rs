@@ -790,6 +790,17 @@ impl Workspace {
         }
         next.as_file().sync_all()?;
         step("sync receipt")?;
+        // A writer ignoring achan.lock may have appended even a partial row.
+        // Compare raw bytes as late as possible before the rename.
+        check_path(&self.receipts)?;
+        let current = match fs::read(&self.receipts) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        if current != original {
+            return Err(Error::Conflict);
+        }
         next.persist(&self.receipts).map_err(|_| Error::Io)?;
         step("publish receipt")?;
         sync_dir(parent)?;
@@ -800,6 +811,86 @@ impl Workspace {
 #[cfg(test)]
 #[path = "../../../tests/interrupt.rs"]
 mod interrupt;
+
+#[test]
+fn ledger_conflict_checks_bytes_and_propagates_read_errors() {
+    let tmp = crate::linkless_tempdir();
+    fs::write(
+        tmp.path().join("workspace.config.yaml"),
+        include_bytes!("../../../tests/fixtures/workspace.config.yaml"),
+    )
+    .unwrap();
+    let ws = Workspace::load(tmp.path()).unwrap();
+    let _lock = ws.lock().unwrap();
+    let row = json!({"schema":"inbox-receipt/v1","event":"ingest","item_id":"old"});
+    let original = row.to_string();
+    let ledger = Ledger::parse(original.as_bytes(), crate::Log::Receipts).unwrap();
+    let attempt = |change: &dyn Fn()| {
+        fs::write(&ws.receipts, &original).unwrap();
+        ws.append_receipt(&ledger, &row, &|step| {
+            if step == "sync receipt" {
+                change();
+            }
+            Ok(())
+        })
+    };
+    // Same length, now malformed. Parsing the new bytes would hide the conflict.
+    let changed = original.replace('}', " ");
+    let result = attempt(&|| fs::write(&ws.receipts, &changed).unwrap());
+    assert_eq!(result, Err(Error::Conflict));
+    assert_eq!(fs::read_to_string(&ws.receipts).unwrap(), changed);
+
+    let result = attempt(&|| fs::remove_file(&ws.receipts).unwrap());
+    assert_eq!(result, Err(Error::Conflict));
+    assert!(!ws.receipts.exists());
+
+    let result = attempt(&|| {
+        fs::remove_file(&ws.receipts).unwrap();
+        fs::create_dir(&ws.receipts).unwrap();
+    });
+    assert_eq!(result, Err(Error::Io));
+    assert!(ws.receipts.is_dir());
+}
+
+#[test]
+fn intake_ledger_conflict_is_recoverable() {
+    let tmp = crate::linkless_tempdir();
+    let root = tmp.path();
+    fs::write(
+        root.join("workspace.config.yaml"),
+        include_bytes!("../../../tests/fixtures/workspace.config.yaml"),
+    )
+    .unwrap();
+    let ws = Workspace::load(root).unwrap();
+    let file = root.join("note.txt");
+    fs::write(&file, "synthetic original").unwrap();
+    let input = || Drop {
+        file: &file,
+        channel: "incoming",
+        provider_id: None,
+    };
+    let foreign = r#"{"schema":"inbox-receipt/v1","event":"ingest","item_id":"other"}"#;
+    let result = ws.import_checked(input(), |step| {
+        if step == "sync receipt" {
+            File::create_new(&ws.receipts)?.write_all(foreign.as_bytes())?;
+        }
+        Ok(())
+    });
+    assert_eq!(result, Err(Error::Conflict));
+    assert_eq!(fs::read_to_string(&ws.receipts).unwrap(), foreign);
+    assert_eq!(ws.import(input()).unwrap(), Outcome::Recovered);
+    assert_eq!(ws.import(input()).unwrap(), Outcome::Duplicate);
+    let (ledger, _, items) = ws.read(true).unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(
+        ledger
+            .as_bytes()
+            .starts_with(format!("{foreign}\n").as_bytes())
+    );
+    assert_eq!(ledger.rows().len(), 2);
+    assert_eq!(ledger.rows()[1]["event"], "intake");
+    assert_eq!(ledger.rows()[1]["item_id"], items[0].field("id"));
+}
 
 #[test]
 fn kakao_recorded_bytes_stay_under_the_lock_and_are_removed_on_refusal() {

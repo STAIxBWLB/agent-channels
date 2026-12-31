@@ -7,6 +7,8 @@ mod live;
 pub(crate) use apply::publish;
 pub(crate) use live::Switch;
 pub use live::{FilingReport, ForeignRoutes};
+#[cfg(test)]
+mod ledger_tests;
 mod proposal;
 #[cfg(test)]
 mod tests;
