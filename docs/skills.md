@@ -11,7 +11,7 @@ owners. It does not certify a live migration.
 | --- | --- | --- |
 | Find a message or stage its files | [achan-fetch](../skills/achan-fetch/SKILL.md) | Intake ends at pending |
 | Summarize, choose a proposed location or mine tasks | [achan-triage](../skills/achan-triage/SKILL.md) | In-item proposals only, task extraction read-only |
-| Check an approved plan or remove redundant copies | [achan-file](../skills/achan-file/SKILL.md) | Separate decisions, writes only in a marked synthetic workspace |
+| Check an approved plan or remove redundant copies | [achan-file](../skills/achan-file/SKILL.md) | Separate decisions. Files in a marked synthetic workspace or an inbox the owner opened, cleans up only in the marked one |
 | Draft, send or change a remote resource | [achan-send](../skills/achan-send/SKILL.md) | Seven tool routes require an operator binding and one signed approval |
 
 The [bundle inventory](../skills/bundle.txt) places shared sources inside
@@ -95,7 +95,7 @@ of permissions in each mode.
 | Unattended explicit-ID proposals | Kept with the same write limit as interactive review. Only the selected pending items' extraction, summary and route files can change. No receipt, move, automatic apply or follow-up invocation. |
 | Read-only extract-tasks | Kept in the [task contract](../skills/achan-triage/references/tasks.md). Pending summaries or extracts, recent meetings and the latest digest inform deduplicated Korean candidates with all origins. Feedback affects style only. The desktop registers drafts. |
 | Optional hooks | Residual counting and route validation move to commands, avoiding arbitrary process launches. The digest remains an input. Digest output, task registration, vault writes and connections stay with their owners because they change other stores. |
-| Move items into terminal states and append a route receipt | Only approved synthetic filing moves to `item apply`. Other transitions stay with their owners. Failed and ambiguous items remain pending for review. Manual moves and manual receipt edits would create another writer. |
+| Move items into terminal states and append a route receipt | Only approved filing moves to `item apply`. In a real inbox it stays off until the owner turns it on. Other transitions stay with their owners. Failed and ambiguous items remain pending for review. Manual moves and manual receipt edits would create another writer. |
 | Automatic cleanup after filing, source-directory and processed-inbox hooks | Replaced by a separate preview and approval. Only non-message drop copies with matching verified done, duplicate or rejected originals qualify. A terminal status must match its queue. Pending and failed items veto a match. External downloads, terminal raw files, records and last copies stay untouched. Each batch of up to 100 uses reversible synthetic trash. An interrupted move reports the recovery location and requires a new preview and approval. |
 
 ## Comparison with existing writers
@@ -146,9 +146,10 @@ cannot grant permission.
 
 A rehearsal workspace has a regular `.achan-filing` file containing
 `synthetic-v1` followed by a single LF. A marker does not attest approval.
-The synthetic boundary stays in place
-until parity differences have been reviewed and the other writers have
-migrated or stopped.
+A real inbox files only with `inbox.filing: live`, which is off by default.
+The owner turns it on after the other writers call achan, take the shared
+lock or have stopped. An item that another tool has claimed is refused. See
+[File in a real inbox](../README.md#file-in-a-real-inbox).
 
 ## Offline comparison
 
@@ -181,8 +182,8 @@ program execution. It measures the cost of loading instructions only.
 | Send approved Outlook mail | 12,579 | 12,175 | 2 | 3 |
 | Prepare desktop review | 26,722 | 7,737 | 5 | 3 |
 | Extract task candidates | 22,794 | 3,608 | 3 | 2 |
-| File one approved item | 24,678 | 2,990 | 4 | 1 |
-| Total | 119,127 | 52,649 | 24 | 18 |
+| File one approved item | 24,678 | 3,504 | 4 | 1 |
+| Total | 119,127 | 53,163 | 24 | 18 |
 
 Gmail and Telegram load more text because the new references include
 operation-specific access checks, limits and failure guidance. The largest

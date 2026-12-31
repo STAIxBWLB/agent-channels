@@ -3,6 +3,13 @@ use crate::import::{create_dir, sync_dir};
 use std::io::Write;
 use tempfile::{NamedTempFile, tempdir_in};
 
+/// What an approval names. Without a plan the receipt is already recorded.
+struct Approved {
+    receipts: Ledger,
+    saved: Option<Value>,
+    plan: Option<Plan>,
+}
+
 // Walk each component from an open parent. A directory that is swapped
 // for a link between a safety check and rename cannot redirect a write.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -76,10 +83,12 @@ fn stage(state: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
 }
 
 impl Workspace {
-    /// A human confirms the preview outside the CLI. This command only
-    /// rehearses the local filesystem transaction in a marked copy.
+    /// A human confirms the preview outside the CLI. This command runs the
+    /// local filesystem transaction in a marked copy or, once the owner turned
+    /// it on, in a real inbox.
     pub fn item_apply(&self, id: &str, fingerprint: &str) -> Result<Value> {
         self.apply_checked(id, fingerprint, &|_| Ok(()))
+            .or_else(|error| self.filing_refusal().ok_or(error))
     }
 
     /// The answer once a route receipt exists: None before, then whether the
@@ -95,6 +104,9 @@ impl Workspace {
             .rows()
             .iter()
             .find(|row| row["item_id"] == id && row["event"] == "route")?;
+        if let Some(problem) = self.claim_problem(id) {
+            return Some(Err(problem));
+        }
         let (pending, done) = (self.pending.join(id), self.terminal[0].join(id));
         if check_path(&pending).is_err() || check_path(&done).is_err() {
             return Some(Err("unsafe_item"));
@@ -151,25 +163,13 @@ impl Workspace {
         Ok(())
     }
 
-    pub(super) fn apply_checked(
+    /// Reads what an approval names and writes nothing. The inner error is the
+    /// refusal to show.
+    fn approved(
         &self,
         id: &str,
         fingerprint: &str,
-        step: &impl Fn(&str) -> Result<()>,
-    ) -> Result<Value> {
-        if !safe_leaf(id) {
-            return Ok(hold(&["invalid_id"]));
-        }
-        if self.require_synthetic().is_err() {
-            return Ok(report(
-                false,
-                "synthetic_required",
-                "Filing is disabled outside marked synthetic workspaces or settings changed.",
-                "Use a separate marked rehearsal copy and review a new plan.",
-            ));
-        }
-        let _lock = self.lock()?;
-        self.require_synthetic()?;
+    ) -> Result<std::result::Result<Approved, Value>> {
         let receipts = self.filing_receipts()?;
         let journal = self.filing_pin(id);
         if overlaps(&journal, &self.receipts) || overlaps(&journal, &self.cursors) {
@@ -179,21 +179,71 @@ impl Workspace {
         let saved = if journal.try_exists()? {
             let bytes = read(&journal)?;
             if digest(&bytes) != fingerprint {
-                return Ok(hold(&["unfinished_filing_changed"]));
+                return Ok(Err(hold(&["unfinished_filing_changed"])));
             }
             Some(serde_json::from_slice::<Value>(&bytes).map_err(|_| Error::Conflict)?)
         } else {
             None
         };
-        let run = format!("route:{fingerprint}");
-        let pending = self.pending.join(id);
-        let done = self.terminal[0].join(id);
-        check_path(&pending)?;
-        check_path(&done)?;
-        if let Some(answer) = self.recorded(id, &receipts, fingerprint, saved.as_ref()) {
-            if let Err(problem) = answer {
-                return Ok(hold(&[problem]));
-            }
+        check_path(&self.pending.join(id))?;
+        check_path(&self.terminal[0].join(id))?;
+        let plan = match self.recorded(id, &receipts, fingerprint, saved.as_ref()) {
+            Some(Ok(())) => None,
+            Some(Err(problem)) => return Ok(Err(hold(&[problem]))),
+            None => match self.inspect_item(id, &receipts, saved.as_ref()) {
+                Ok(plan) => Some(plan),
+                Err(refusal) => return Ok(Err(refusal)),
+            },
+        };
+        if let Some(plan) = &plan
+            && digest(plan.commitment.to_string().as_bytes()) != fingerprint
+        {
+            // The approval matched the saved plan, so the files have changed.
+            let resumed = saved.is_some() && destination::nested(&plan.files);
+            return Ok(Err(hold(&[if resumed {
+                "unfinished_filing_changed"
+            } else {
+                "plan_changed"
+            }])));
+        }
+        Ok(Ok(Approved {
+            receipts,
+            saved,
+            plan,
+        }))
+    }
+
+    pub(super) fn apply_checked(
+        &self,
+        id: &str,
+        fingerprint: &str,
+        step: &impl Fn(&str) -> Result<()>,
+    ) -> Result<Value> {
+        if !safe_leaf(id) {
+            return Ok(hold(&["invalid_id"]));
+        }
+        if let Some(refusal) = self.filing_refusal() {
+            return Ok(refusal);
+        }
+        // Without a writer lock yet, a refusal must not create one. Everything
+        // is checked again under the lock.
+        if !self.state.join("achan.lock").try_exists()?
+            && let Err(refusal) = self.approved(id, fingerprint)?
+        {
+            return Ok(refusal);
+        }
+        let _lock = self.lock()?;
+        self.require_filing()?;
+        let Approved {
+            receipts,
+            saved,
+            plan,
+        } = match self.approved(id, fingerprint)? {
+            Ok(approved) => approved,
+            Err(refusal) => return Ok(refusal),
+        };
+        let journal = self.filing_pin(id);
+        let Some(plan) = plan else {
             if saved.is_some() {
                 self.finish_filing(&journal)?;
             }
@@ -203,24 +253,15 @@ impl Workspace {
                 "The route receipt is already recorded.",
                 "Keep the published copies.",
             ));
-        }
-
-        let plan = match self.inspect_item(id, &receipts, saved.as_ref()) {
-            Ok(plan) => plan,
-            Err(status) => return Ok(status),
         };
+        let run = format!("route:{fingerprint}");
+        let pending = self.pending.join(id);
+        let done = self.terminal[0].join(id);
         let bytes = plan.commitment.to_string();
-        if digest(&bytes) != fingerprint {
-            // The approval matched the saved plan, so the files have changed.
-            let resumed = saved.is_some() && destination::nested(&plan.files);
-            return Ok(hold(&[if resumed {
-                "unfinished_filing_changed"
-            } else {
-                "plan_changed"
-            }]));
-        }
         if saved.is_none() {
             let record = stage(&self.state, bytes.as_bytes())?;
+            step("staged intent")?;
+            self.require_filing()?;
             publish(record.path(), &journal)?;
             step("intent")?;
         }
@@ -229,8 +270,8 @@ impl Workspace {
         let source = if plan.moved { &done } else { &pending };
         // Recheck after publication and before moving the only item directory.
         // On a retry an already-published file must still match the pinned hash.
+        // The switch comes last, because the other checks read every file.
         let verify = |complete: bool| -> Result<()> {
-            self.require_synthetic()?;
             let current = self
                 .inspect_item(id, &receipts, Some(&plan.commitment))
                 .map_err(|_| Error::SourceChanged)?;
@@ -244,7 +285,8 @@ impl Workspace {
                     }
                 }
             }
-            Ok(())
+            step("verified")?;
+            self.require_filing()
         };
         verify(false)?;
         // Nothing publishes a copy again after the item has moved. The preview
@@ -281,7 +323,7 @@ impl Workspace {
             Ok(copy)
         };
         let ready = || -> Result<()> {
-            self.require_synthetic()?;
+            self.require_filing()?;
             if expected_dir != directory(&target)? {
                 return Err(Error::Conflict);
             }
@@ -351,6 +393,8 @@ impl Workspace {
         verify(true)?;
         if !plan.moved {
             create_dir(&self.terminal[0])?;
+            step("done directory")?;
+            self.require_filing()?;
             publish(&pending, &done)?;
             step("terminal move")?;
         }
@@ -373,7 +417,14 @@ impl Workspace {
             "project":plan.route.project,"classification":plan.route.classification,
             "confidence":plan.route.confidence,
         });
-        self.append_receipt(&receipts, &row, step)?;
+        self.append_receipt(&receipts, &row, &|name| {
+            step(name)?;
+            // The row is written after this step.
+            if name == "sync receipt" {
+                self.require_filing()?;
+            }
+            Ok(())
+        })?;
         self.finish_filing(&journal)?;
         step("finished")?;
         let mut status = report(

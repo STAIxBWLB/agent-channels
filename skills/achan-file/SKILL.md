@@ -27,11 +27,21 @@ preview. A fingerprint binds the plan to its inputs and grants no authority.
 
 ## Apply once
 
-Only in a marked synthetic workspace with no other writer, after a person
-explicitly approves the exact preview, use
-`achan item apply <id> --fingerprint <hex> --json`. Never apply unattended,
-during desktop review, through MCP or on a live inbox. Never create a marker
-to enable a write. Keep live decisions with the desktop owner.
+After a person explicitly approves the exact preview, use
+`achan item apply <id> --fingerprint <hex> --json`, one item per approval.
+It works in a marked synthetic workspace, or in a real inbox where the owner
+set `inbox.filing: live`. Never apply unattended, during desktop review or
+through MCP. Never create a marker, change that key or remove a claim to
+enable a write.
+
+- `synthetic_required`: filing is off here. Stop and leave the item to the
+  desktop owner.
+- `switch_conflict`: stop and report that a rehearsal copy has live filing on.
+- `claimed`: another tool is working on the item. Try again later on request.
+- `claims_unreadable`: report it to the owner. No item can be filed until
+  every claim can be read.
+- `settings_changed`: filing stopped. Keep published copies and ask the owner
+  whether the settings change was intended.
 
 On drift, discard the approval and preview again. On interruption preserve
 published copies and report the unfinished step. For `unfinished_filing`,

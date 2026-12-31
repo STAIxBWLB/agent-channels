@@ -500,9 +500,10 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 "  list [--channel NAME] [--limit 1..200] [--offset N]  Default 50",
                 "  check ID                    Validate the item and proposal",
                 "  plan ID                     Preview filing and get its fingerprint",
-                "  apply ID --fingerprint HEX  Rehearse a human-approved plan",
+                "  apply ID --fingerprint HEX  File a human-approved plan",
                 "  cleanup [--fingerprint HEX] Preview or confirm a separate trash move",
-                "  Writes require a marked synthetic workspace. Never apply unattended.",
+                "  apply needs a marked synthetic workspace or inbox.filing: live in the settings.",
+                "  cleanup needs the marked one. Never apply unattended.",
             ]);
         }
         if topic == "skills" {
@@ -1208,7 +1209,9 @@ fn main() -> ExitCode {
             report.header("achan", if doctor { "Doctor" } else { "Status" }, None);
             let mut held = None;
             let mut blocked = None;
+            let mut filing = None;
             let snapshot = workspace().and_then(|ws| {
+                filing = doctor.then(|| ws.filing_report());
                 let counts = ws
                     .inspect()
                     .inspect_err(|error| held = held_pending(&ws, error));
@@ -1222,7 +1225,7 @@ fn main() -> ExitCode {
             });
             let failed = snapshot.is_err();
             let mut failures = i64::from(failed);
-            let value = match snapshot {
+            let mut value = match snapshot {
                 Ok(counts) => {
                     report.section("Inbox", None).kv(
                         &[
@@ -1261,6 +1264,24 @@ fn main() -> ExitCode {
                     value
                 }
             };
+            if let Some(filing) = filing {
+                let count = |n: Option<usize>| n.map_or("unknown".into(), |n| n.to_string());
+                let foreign = filing.foreign_routes.as_ref();
+                report.section("Filing", None).kv(
+                    &[
+                        ("Switch", filing.switch.into()),
+                        ("Unfinished", count(filing.unfinished)),
+                        ("Routed by other tools", count(foreign.map(|n| n.total))),
+                        (
+                            "After the first by achan",
+                            count(foreign.map(|n| n.after_first_achan)),
+                        ),
+                    ],
+                    2,
+                    &Default::default(),
+                );
+                value["filing"] = json!(filing);
+            }
             if doctor {
                 report.summary(&Counts {
                     failed: failures,

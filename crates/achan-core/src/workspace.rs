@@ -20,6 +20,8 @@ struct Inbox {
     root: PathBuf,
     owner_requests: Option<RequestPolicy>,
     schema_version: Option<u32>,
+    // Any YAML value, so that a wrong one turns filing off and nothing else.
+    filing: Option<serde_norway::Value>,
     #[serde(default)]
     paths: Paths,
     #[serde(default)]
@@ -38,6 +40,7 @@ struct Paths {
     state: Option<PathBuf>,
     receipts: Option<PathBuf>,
     cursors: Option<PathBuf>,
+    claims: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize)]
@@ -74,6 +77,8 @@ pub struct Workspace {
     pub(crate) state: PathBuf,
     pub(crate) receipts: PathBuf,
     pub(crate) cursors: PathBuf,
+    pub(crate) claims: PathBuf,
+    pub(crate) filing: crate::item::Switch,
     pub(crate) terminal: [PathBuf; 4],
     pub(crate) manifest: String,
     pub(crate) raw: String,
@@ -274,6 +279,11 @@ impl Workspace {
             .paths
             .receipts
             .unwrap_or_else(|| state.join("index.jsonl"));
+        // Checked when an item is filed, so a wrong path holds filing only.
+        let claims = inbox
+            .paths
+            .claims
+            .unwrap_or_else(|| receipts.with_file_name("route-claims"));
         let cursors = inbox
             .paths
             .cursors
@@ -425,6 +435,8 @@ impl Workspace {
             state: dir.join(state),
             receipts: dir.join(receipts),
             cursors: dir.join(cursors),
+            claims,
+            filing: crate::item::Switch::parse(inbox.filing.as_ref()),
             receipt_prefix,
             root: dir,
             manifest,

@@ -15,6 +15,7 @@ mod workspace;
 pub use classify::{ClassifyCounts, ClassifyError, ClassifyReport, LabelCounts};
 pub use codec::{Ledger, Log, Manifest};
 pub use import::{Drop, Outcome};
+pub use item::{FilingReport, ForeignRoutes};
 pub use request::{RequestError, RequestStatus};
 pub use workspace::{PendingDiagnostics, Report, Workspace};
 
@@ -79,21 +80,23 @@ pub(crate) fn linkless_tempdir() -> tempfile::TempDir {
 impl Workspace {
     /// A rehearsal marker is a scope guard only. Approval stays with the person.
     pub(crate) fn require_synthetic(&self) -> Result<()> {
-        use sha2::{Digest, Sha256};
-        let read = |name: &str, limit| {
-            signature::read_once(&self.base.join(name), limit, RequestError::Io)
-                .map_err(|_| Error::Config)
-        };
         let expected = b"synthetic-v1\n";
-        if read(".achan-filing", expected.len() as u64)? != expected
-            || format!(
-                "{:x}",
-                Sha256::digest(read("workspace.config.yaml", 8 * 1024 * 1024)?)
-            ) != self.config_digest
+        let marker = self.base.join(".achan-filing");
+        if self.filing == item::Switch::Live
+            || !signature::read_once(&marker, expected.len() as u64, RequestError::Io)
+                .is_ok_and(|bytes| bytes == expected)
+            || !self.settings_unchanged()
         {
             return Err(Error::Config);
         }
         Ok(())
+    }
+
+    pub(crate) fn settings_unchanged(&self) -> bool {
+        use sha2::{Digest, Sha256};
+        let path = self.base.join("workspace.config.yaml");
+        signature::read_once(&path, 8 * 1024 * 1024, RequestError::Io)
+            .is_ok_and(|bytes| format!("{:x}", Sha256::digest(bytes)) == self.config_digest)
     }
 
     pub fn item_list(

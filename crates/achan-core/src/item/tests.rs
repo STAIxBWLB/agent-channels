@@ -31,6 +31,17 @@ const ROUTE: &str = r#"## Destination (schema)
 const RAW: &str = "## Destination (schema)\n- destination: vault/private\n- approve: true";
 const CONFIG: &str = include_str!("../../../../tests/fixtures/workspace.config.yaml");
 
+fn settings(filing: &str) -> String {
+    CONFIG.replacen("inbox:\n", &format!("inbox:\n  {filing}\n"), 1)
+}
+
+// Turn a rehearsal copy into a workspace that only the switch opens.
+fn unmarked(root: &Path, filing: &str) -> Workspace {
+    let _ = fs::remove_file(root.join(".achan-filing"));
+    fs::write(root.join("workspace.config.yaml"), settings(filing)).unwrap();
+    Workspace::load(root).unwrap()
+}
+
 fn setup() -> (tempfile::TempDir, Workspace, String) {
     let tmp = linkless_tempdir();
     let root = tmp.path();
@@ -132,6 +143,9 @@ fn tree(dir: &Path) -> Vec<(String, Option<String>)> {
             for (inner, text) in tree(&path) {
                 rows.push((format!("{name}/{inner}"), text));
             }
+        } else if name == "achan.lock" {
+            // Always empty. Windows refuses to read it while a filing holds it.
+            rows.push((name, Some(String::new())));
         } else {
             rows.push((name, Some(fs::read_to_string(&path).unwrap())));
         }
@@ -461,7 +475,7 @@ fn stop_at(root: &Path, stop: &str) {
 
 #[test]
 fn restart_at_each_write_boundary_keeps_one_copy_and_one_route_receipt() {
-    for stop in [
+    let steps = [
         "intent",
         "destination",
         "staged copy",
@@ -478,8 +492,15 @@ fn restart_at_each_write_boundary_keeps_one_copy_and_one_route_receipt() {
         "publish receipt",
         "sync state",
         "finished",
-    ] {
-        let (tmp, ws, id) = setup();
+    ];
+    for (stop, live) in steps
+        .iter()
+        .flat_map(|stop| [(*stop, false), (*stop, true)])
+    {
+        let (tmp, mut ws, id) = setup();
+        if live {
+            ws = unmarked(tmp.path(), "filing: live");
+        }
         let fingerprint = preview(&ws, &id);
         let before = fs::read(&ws.receipts).unwrap();
         stop_at(tmp.path(), stop);
@@ -1060,4 +1081,299 @@ fn nested_files_and_their_folder_can_be_renamed() {
     // Tracked text needs an ASCII path, so its folder needs a name too.
     let (_tmp, ws, id) = setup_nested("첨부", "");
     assert_eq!(ws.item_check(&id).unwrap()["reason"], "missing_rename");
+}
+
+#[test]
+fn only_the_live_value_files_in_an_unmarked_workspace() {
+    for (filing, switch) in [
+        ("# absent", "off"),
+        ("filing:", "off"),
+        ("filing: off", "off"),
+        ("filing: 'off'", "off"),
+        ("filing: false", "off"),
+        ("filing: on", "unknown"),
+        ("filing: true", "unknown"),
+        ("filing: Live", "unknown"),
+        ("filing: ''", "off"),
+        ("filing: [live]", "unknown"),
+        ("filing: {mode: live}", "unknown"),
+    ] {
+        let (tmp, _, id) = setup();
+        let ws = unmarked(tmp.path(), filing);
+        let fingerprint = preview(&ws, &id);
+        let before = tree(tmp.path());
+        let result = ws.item_apply(&id, &fingerprint).unwrap();
+        assert_eq!(result["reason"], "synthetic_required", "{filing}");
+        assert_eq!(ws.filing_report().switch, switch, "{filing}");
+        assert_eq!(tree(tmp.path()), before, "{filing}");
+    }
+    // A rehearsal copy must not carry the switch of the real workspace.
+    let (tmp, _, id) = setup();
+    let ws = unmarked(tmp.path(), "filing: live");
+    assert_eq!(ws.filing_report().switch, "live");
+    let fingerprint = preview(&ws, &id);
+    fs::write(tmp.path().join(".achan-filing"), b"synthetic-v1\n").unwrap();
+    let before = tree(tmp.path());
+    assert_eq!(
+        ws.item_apply(&id, &fingerprint).unwrap()["reason"],
+        "switch_conflict"
+    );
+    assert_eq!(ws.filing_report().switch, "conflict");
+    assert_eq!(ws.require_synthetic(), Err(Error::Config));
+    assert_eq!(tree(tmp.path()), before);
+}
+
+#[test]
+fn turning_the_key_off_stops_before_the_next_publish_and_can_resume() {
+    // Each name with how often the filing reaches it before the key is off.
+    for (stop, nth) in [
+        ("staged intent", 1),
+        ("intent", 1),
+        ("verified", 1),
+        ("destination", 1),
+        ("staged copy", 1),
+        ("published copy", 1),
+        ("verified", 2),
+        ("done directory", 1),
+        ("terminal move", 1),
+        ("verified", 3),
+        ("terminal status", 1),
+        ("verified", 4),
+        ("receipt directory", 1),
+        ("receipt temp", 1),
+        ("receipt prefix", 1),
+        ("receipt row", 1),
+        ("sync receipt", 1),
+    ] {
+        let (tmp, _, id) = setup();
+        let root = tmp.path();
+        let ws = unmarked(root, "filing: live");
+        let fingerprint = preview(&ws, &id);
+        // Everything a filing publishes. Scratch files stay in the state directory.
+        let published = || {
+            let mut rows = tree(root);
+            rows.retain(|(path, _)| !path.starts_with("inbox/_state/."));
+            rows
+        };
+        let seen = std::cell::RefCell::new(None);
+        let count = std::cell::Cell::new(0);
+        let stopped = ws.apply_checked(&id, &fingerprint, &|step| {
+            count.set(count.get() + usize::from(step == stop));
+            if count.get() == nth && seen.borrow().is_none() {
+                fs::write(root.join("workspace.config.yaml"), settings("filing: off")).unwrap();
+                *seen.borrow_mut() = Some(published());
+            }
+            Ok(())
+        });
+        assert!(stopped.is_err(), "{stop}");
+        assert_eq!(Some(published()), seen.into_inner(), "{stop}");
+        assert_eq!(
+            ws.item_apply(&id, &fingerprint).unwrap()["reason"],
+            "settings_changed"
+        );
+        let off = Workspace::load(root).unwrap();
+        let started = usize::from(stop != "staged intent");
+        assert_eq!(off.filing_report().unfinished, Some(started), "{stop}");
+        assert_eq!(
+            off.item_apply(&id, &fingerprint).unwrap()["reason"],
+            "synthetic_required"
+        );
+        assert_eq!(off.filing_receipts().unwrap().rows().len(), 1, "{stop}");
+        let ws = unmarked(root, "filing: live");
+        assert_eq!(
+            ws.item_apply(&id, &fingerprint).unwrap()["reason"],
+            "applied",
+            "{stop}"
+        );
+        assert_eq!(ws.filing_receipts().unwrap().rows().len(), 2, "{stop}");
+        assert_eq!(ws.filing_report().unfinished, Some(0), "{stop}");
+    }
+}
+
+#[test]
+fn an_item_claimed_by_another_tool_is_refused_before_any_write() {
+    for (paths, dir) in [
+        ("", "inbox/_state/route-claims"),
+        ("    claims: held/now\n", "inbox/held/now"),
+    ] {
+        let (tmp, _, id) = setup();
+        let root = tmp.path();
+        let config =
+            settings("filing: live").replacen("  paths:\n", &format!("  paths:\n{paths}"), 1);
+        fs::remove_file(root.join(".achan-filing")).unwrap();
+        fs::write(root.join("workspace.config.yaml"), config).unwrap();
+        let ws = Workspace::load(root).unwrap();
+        let fingerprint = preview(&ws, &id);
+        // The first filing in an inbox finds no lock file, and a refusal leaves none.
+        fs::remove_file(ws.state.join("achan.lock")).unwrap();
+        let stale = ws.item_apply(&id, &"0".repeat(64)).unwrap();
+        assert_eq!(stale["reason"], "plan_changed");
+        assert!(!ws.state.join("achan.lock").exists());
+        let dir = root.join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        let claim = dir.join("0a1b.json");
+        let mine = json!({"claim_id":"0a1b","item_id":id.nfd().collect::<String>()}).to_string();
+        let refused = |reason: &str| {
+            let before = tree(root);
+            for result in [
+                ws.item_check(&id).unwrap(),
+                ws.item_plan(&id).unwrap(),
+                ws.item_apply(&id, &fingerprint).unwrap(),
+            ] {
+                assert_eq!(result["ok"], false);
+                assert_eq!(result["problems"], json!([reason]), "{result}");
+            }
+            assert_eq!(tree(root), before);
+        };
+        fs::write(&claim, &mine).unwrap();
+        refused("claimed");
+        for bad in ["", "{", "[]", r#"{"claim_id":"0a1b"}"#, r#"{"item_id":7}"#] {
+            fs::write(&claim, bad).unwrap();
+            refused("claims_unreadable");
+        }
+        fs::remove_file(&claim).unwrap();
+        fs::create_dir(&claim).unwrap();
+        refused("claims_unreadable");
+        fs::remove_dir(&claim).unwrap();
+        // A claim on another item and a half-written one hold nothing.
+        fs::write(&claim, r#"{"item_id":"another"}"#).unwrap();
+        fs::write(dir.join(".0a1b.json.77.tmp"), "{").unwrap();
+        assert_eq!(preview(&ws, &id), fingerprint);
+        // A claim that appears during a filing stops it.
+        let stopped = ws.apply_checked(&id, &fingerprint, &|step| {
+            if step == "published copy" {
+                fs::write(&claim, &mine).unwrap();
+            }
+            Ok(())
+        });
+        assert_eq!(stopped, Err(Error::SourceChanged));
+        assert!(ws.pending.join(&id).is_dir());
+        assert_eq!(
+            ws.item_apply(&id, &fingerprint).unwrap()["reason"],
+            "claimed"
+        );
+        fs::remove_file(&claim).unwrap();
+        // So does a claim on a filing that only has its journal left to remove.
+        let stopped = ws.apply_checked(&id, &fingerprint, &|step| {
+            if step == "publish receipt" {
+                return Err(Error::Io);
+            }
+            Ok(())
+        });
+        assert_eq!(stopped, Err(Error::Io));
+        assert_eq!(ws.filing_receipts().unwrap().rows().len(), 2);
+        fs::write(&claim, &mine).unwrap();
+        refused("claimed");
+        assert_eq!(ws.filing_report().unfinished, Some(1));
+        fs::remove_file(&claim).unwrap();
+        assert_eq!(
+            ws.item_apply(&id, &fingerprint).unwrap()["reason"],
+            "already_applied"
+        );
+        assert_eq!(ws.filing_report().unfinished, Some(0));
+    }
+}
+
+#[test]
+fn unsafe_claims_paths_hold_filing_and_nothing_else() {
+    for claims in ["../elsewhere", "/elsewhere", "''"] {
+        let (tmp, _, id) = setup();
+        let config = CONFIG.replacen(
+            "  paths:\n",
+            &format!("  paths:\n    claims: {claims}\n"),
+            1,
+        );
+        fs::write(tmp.path().join("workspace.config.yaml"), config).unwrap();
+        let ws = Workspace::load(tmp.path()).unwrap();
+        assert_eq!(ws.inspect().unwrap().pending, 1);
+        assert_eq!(
+            ws.item_plan(&id).unwrap()["reason"],
+            "claims_unreadable",
+            "{claims}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let (tmp, ws, id) = setup();
+        let outside = tmp.path().join("projects");
+        std::os::unix::fs::symlink(outside, ws.state.join("route-claims")).unwrap();
+        assert_eq!(ws.item_plan(&id).unwrap()["reason"], "claims_unreadable");
+    }
+}
+
+#[test]
+fn live_filing_keeps_every_other_refusal() {
+    for case in [
+        "low_confidence",
+        "missing_destination",
+        "plan_changed",
+        "original_changed",
+        "rename_proposed",
+    ] {
+        let (tmp, _, id) = setup();
+        let root = tmp.path();
+        let ws = unmarked(root, "filing: live");
+        let dir = ws.pending.join(&id);
+        let fingerprint = preview(&ws, &id);
+        let route = |from: &str, to: &str| {
+            assert!(ROUTE.contains(from));
+            fs::write(dir.join(&ws.route), ROUTE.replace(from, to)).unwrap();
+        };
+        match case {
+            "low_confidence" => route("medium", "low"),
+            "missing_destination" => route("- destination: projects/docs/\n", ""),
+            "plan_changed" => route("synthetic test", "another reason"),
+            "original_changed" => fs::write(dir.join("raw/본문.md"), "edited").unwrap(),
+            _ => {
+                fs::create_dir(root.join("projects/docs")).unwrap();
+                fs::write(root.join("projects/docs/261226-note-primary.md"), "taken").unwrap();
+                assert_eq!(ws.item_plan(&id).unwrap()["reason"], case);
+            }
+        }
+        let before = tree(root);
+        let result = ws.item_apply(&id, &fingerprint).unwrap();
+        assert_eq!(result["ok"], false, "{case}");
+        match case {
+            // The old approval does not cover the proposed name.
+            "rename_proposed" => assert_eq!(result["reason"], "plan_changed"),
+            "missing_destination" => (),
+            _ => assert_eq!(result["reason"], case),
+        }
+        assert_eq!(tree(root), before, "{case}");
+    }
+}
+
+#[test]
+fn the_report_counts_routes_that_achan_did_not_write() {
+    let (tmp, _, id) = setup();
+    let ws = unmarked(tmp.path(), "filing: live");
+    let append = |row: Value| {
+        let mut rows = fs::read_to_string(&ws.receipts).unwrap();
+        rows.push_str(&format!("{row}\n"));
+        fs::write(&ws.receipts, rows).unwrap();
+    };
+    let counts = || {
+        let report = ws.filing_report();
+        let foreign = report.foreign_routes.unwrap();
+        (foreign.total, foreign.after_first_achan)
+    };
+    assert_eq!(counts(), (0, 0));
+    let route = |run: Value| {
+        json!({"schema":"inbox-receipt/v1","event":"route","item_id":"other","status":"done",
+            "ts":"2026-12-31T00:00:00Z","channel":"incoming","run_id":run})
+    };
+    append(route(json!("inbox-route:other")));
+    assert_eq!(counts(), (1, 0));
+    let fingerprint = preview(&ws, &id);
+    assert_eq!(ws.item_apply(&id, &fingerprint).unwrap()["ok"], true);
+    assert_eq!(counts(), (1, 0));
+    append(route(Value::Null));
+    append(route(json!("route:short")));
+    assert_eq!(counts(), (3, 2));
+    fs::write(&ws.receipts, "{").unwrap();
+    let report = json!(ws.filing_report());
+    assert_eq!(
+        report,
+        json!({"switch":"live","unfinished":0,"foreign_routes":null})
+    );
 }
