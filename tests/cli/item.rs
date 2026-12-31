@@ -142,6 +142,65 @@ fn only_apply_conflicts_explain_how_to_resume() {
 }
 
 #[test]
+fn import_conflicts_advise_repeating_the_same_import() {
+    for extra in [false, true] {
+        let temp = fixture();
+        let root = temp.path();
+        fs::write(root.join("a.txt"), "synthetic original").unwrap();
+        fs::write(root.join("b.txt"), "synthetic companion").unwrap();
+        let mut args = vec!["drop", "import", "a.txt", "--channel", "incoming"];
+        if extra {
+            args.extend(["--file", "attachment=b.txt"]);
+        }
+        let run = |code| {
+            let out = achan(root).args(&args).arg("--json").output().unwrap();
+            assert_eq!(out.status.code(), Some(code), "{out:?}");
+            [out.stdout, out.stderr].map(|bytes| String::from_utf8(bytes).unwrap())
+        };
+        run(0);
+        // Without its receipt, the changed pending copy raises Error::Conflict.
+        let ledger = root.join("inbox/_state/index.jsonl");
+        let saved = fs::read(&ledger).unwrap();
+        fs::remove_file(&ledger).unwrap();
+        let item = fs::read_dir(root.join("inbox/items/pending"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let raw = item.join("raw/a.txt");
+        fs::write(&raw, "changed").unwrap();
+        let before = snapshot(root);
+        let [stdout, stderr] = run(1);
+        assert_eq!(snapshot(root), before);
+        let advice = if extra {
+            assert!(stderr.is_empty(), "{stderr}");
+            let v: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(v["ok"], false, "{v}");
+            assert_eq!(v["reason"], "conflict", "{v}");
+            v["next"].as_str().unwrap().to_owned()
+        } else {
+            assert!(stdout.is_empty(), "{stdout}");
+            assert!(stderr.contains("import conflict"), "{stderr}");
+            stderr.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        // Stopping the other writer comes before the retry.
+        let stop = if extra {
+            "Stop the other writer"
+        } else {
+            "Stop it"
+        };
+        let retry = format!("{stop} and repeat the same import.");
+        assert!(advice.contains(&retry), "{advice}");
+        assert!(advice.contains("the conflict returns"), "{advice}");
+        // The advice works: once the state agrees again, repeating restores the receipt.
+        fs::write(&raw, "synthetic original").unwrap();
+        assert!(run(0)[0].contains("recovered"));
+        assert_eq!(fs::read(&ledger).unwrap(), saved);
+    }
+}
+
+#[test]
 fn live_key_files_without_a_marker_and_doctor_reports_only_counts() {
     let temp = fixture();
     let root = temp.path();
