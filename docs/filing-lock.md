@@ -35,7 +35,7 @@ workspace root are `inbox/_state/achan.lock` and `inbox/_state/index.jsonl`.
 ## Compatible primitives
 
 achan uses Rust [`File::lock`](https://doc.rust-lang.org/std/fs/struct.File.html#method.lock).
-These are the [Rust 1.93 primitives](https://github.com/rust-lang/rust/blob/1.93.0/library/std/src/fs.rs#L768-L774).
+These are the [Rust 1.93 primitives](https://github.com/rust-lang/rust/blob/1.93.0/library/std/src/fs.rs#L799-L800).
 
 - **Unix, including Linux and macOS**. Use `flock(fd, LOCK_EX)` on the whole
   file and `flock(fd, LOCK_UN)` to release it. Python exposes these through
@@ -44,7 +44,7 @@ These are the [Rust 1.93 primitives](https://github.com/rust-lang/rust/blob/1.93
 - **Windows**. Use `LockFileEx` with `LOCKFILE_EXCLUSIVE_LOCK`, offset zero
   and both length words set to `0xffffffff`. Wait for acquisition to finish.
   Use `UnlockFileEx` with the same range. See the
-  [Windows implementation](https://github.com/rust-lang/rust/blob/1.93.0/library/std/src/sys/fs/windows.rs#L354-L395).
+  [Windows implementation](https://github.com/rust-lang/rust/blob/1.93.0/library/std/src/sys/fs/windows.rs#L378-L420).
 
 ## A conflict during publication
 
@@ -54,10 +54,18 @@ causes a conflict and leaves the current ledger in place. Other read errors
 also stop publication. A writer can still change the ledger between this
 check and the rename, so every writer must take the lock.
 
-Stop the competing writer and check the ledger. Keep the journal, moved item
-and published copies. If the approved plan still matches, retry `item apply`
-with the same fingerprint. For an interrupted intake, repeat the same import.
+Keep the journal, moved item and published copies. After an `item apply`
+conflict, run `achan item plan` for the same item. If it reports
+`unfinished_filing`, stop the competing writer, review the saved plan and
+retry with the same approved fingerprint. Otherwise compare the recorded
+state and obtain a fresh preview and a new human decision before filing.
+For an interrupted intake, stop the competing writer and repeat the same import.
 
-The [Python partner test](../tests/filing_lock.py) exercises this protocol on
-Unix. After building the debug CLI, run `python3 -IB tests/filing_lock.py`
-from the repository root. It creates its own temporary synthetic workspace.
+The [Python partner test](../tests/filing_lock.py) runs in Linux CI. It uses
+`/proc/locks` to identify the CLI waiting for the exact lock file, then
+exercises a partner that acquires the lock after the CLI and opens the
+replacement ledger. The strict check requires Linux with visible kernel
+lock records. It fails explicitly if they are unavailable.
+
+After building the debug CLI, run `python3 -IB tests/filing_lock.py` from
+the repository root. It creates its own temporary synthetic workspace.

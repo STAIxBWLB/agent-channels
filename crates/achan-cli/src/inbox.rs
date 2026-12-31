@@ -48,7 +48,7 @@ fn success(mut data: Value, message: &str, next: &str) -> Value {
     data
 }
 
-fn refusal(error: Error) -> Value {
+fn refusal(error: Error, action: Option<&Item>) -> Value {
     let (reason, message, next) = match error {
         Error::Channel => (
             "unknown_channel",
@@ -69,6 +69,13 @@ fn refusal(error: Error) -> Value {
             "invalid_input",
             "Invalid input.",
             "Check the item ID, file roles, path or list limit.",
+        ),
+        Error::Conflict if matches!(action, Some(Item::Apply { .. })) => (
+            "conflict",
+            "The filing conflicts with the saved state. Another writer may have changed the ledger.",
+            "Run achan item plan for this item. If it reports unfinished_filing, stop the other writer, \
+             keep the journal and copies, and retry with the same approved fingerprint. \
+             Otherwise compare the recorded state and get a fresh preview and a new human decision.",
         ),
         Error::Conflict | Error::AmbiguousIdentity => (
             "conflict",
@@ -100,7 +107,7 @@ pub(super) fn bundle(result: Result<Outcome>) -> Value {
             },
             "achan item list --json",
         ),
-        Err(e) => refusal(e),
+        Err(e) => refusal(e, None),
     }
 }
 
@@ -131,7 +138,7 @@ pub(super) fn scan(result: Result<Value>) -> Value {
             "Counted residual files.",
             "Review unlinked files before import.",
         ),
-        Err(e) => refusal(e),
+        Err(e) => refusal(e, None),
     }
 }
 
@@ -171,7 +178,7 @@ pub(super) fn run(root: &Path, action: &Item) -> Value {
                 }
             }),
         })
-        .unwrap_or_else(refusal)
+        .unwrap_or_else(|error| refusal(error, Some(action)))
 }
 
 pub(super) fn render(title: &str, value: Value, report: &mut Report) -> (Value, bool) {
