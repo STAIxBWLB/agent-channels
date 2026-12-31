@@ -170,7 +170,9 @@ fn import_conflicts_advise_repeating_the_same_import() {
             .path();
         let raw = item.join("raw/a.txt");
         fs::write(&raw, "changed").unwrap();
+        let before = snapshot(root);
         let [stdout, stderr] = run(1);
+        assert_eq!(snapshot(root), before);
         let advice = if extra {
             assert!(stderr.is_empty(), "{stderr}");
             let v: Value = serde_json::from_str(&stdout).unwrap();
@@ -191,12 +193,10 @@ fn import_conflicts_advise_repeating_the_same_import() {
         let retry = format!("{stop} and repeat the same import.");
         assert!(advice.contains(&retry), "{advice}");
         assert!(advice.contains("the conflict returns"), "{advice}");
-        assert!(!ledger.exists());
-        assert_eq!(fs::read(&raw).unwrap(), b"changed");
         // The advice works: once the state agrees again, repeating restores the receipt.
         fs::write(&raw, "synthetic original").unwrap();
-        run(0);
-        assert_eq!(fs::read(&ledger).unwrap().len(), saved.len());
+        assert!(run(0)[0].contains("recovered"));
+        assert_eq!(fs::read(&ledger).unwrap(), saved);
     }
 }
 

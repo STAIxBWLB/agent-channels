@@ -107,7 +107,7 @@ pub(super) fn bundle(result: Result<Outcome>) -> Value {
             },
             "achan item list --json",
         ),
-        // Repeating is safe: it restores a missing receipt or refuses again.
+        // Repeating is safe: it recovers, reports a duplicate or refuses again.
         Err(Error::Conflict) => json!({
             "ok": false,
             "reason": "conflict",
