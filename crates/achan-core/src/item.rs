@@ -262,8 +262,14 @@ impl Workspace {
                 Error::Conflict => hold(&["destination_conflict"]),
                 _ => hold(&["unsafe_destination"]),
             })?;
-        let done_raw = self.terminal[0].join(id).join(&self.raw);
-        if !destination::later_paths_fit(&self.state, &done_raw, &files) {
+        let kept = self.terminal[0].join(id);
+        let raw = kept.join(&self.raw);
+        let kept = [&self.manifest, &self.summary, &self.route]
+            .map(|name| kept.join(name))
+            .into_iter()
+            .chain(files.iter().map(|file| raw.join(&file.from)))
+            .collect();
+        if !destination::later_paths_fit(&self.state, kept, &files) {
             return Err(hold(&["unsafe_destination"]));
         }
         let source = self.receipt_dest(id).map_err(|_| hold(&["invalid_id"]))?;

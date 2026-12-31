@@ -764,10 +764,18 @@ fn a_folder_lost_after_the_move_is_a_change_in_the_preview_too() {
     fs::remove_dir_all(&folder).unwrap();
     let shown = ws.item_plan(&id).unwrap();
     assert_eq!(shown["reason"], "unfinished_filing_changed", "{shown}");
-    let result = ws.item_apply(&id, &approved);
-    assert!(!result.is_ok_and(|result| result["ok"] == true));
+    let refused = || {
+        let result = ws.item_apply(&id, &approved);
+        assert!(!result.is_ok_and(|result| result["ok"] == true));
+        assert!(ws.filing_pin(&id).exists());
+    };
+    refused();
     assert!(!folder.exists());
-    assert!(ws.filing_pin(&id).exists());
+    // The filing created the whole destination. The retry does not do it again.
+    let target = tmp.path().join("projects/docs");
+    fs::remove_dir_all(&target).unwrap();
+    refused();
+    assert!(!target.exists());
 }
 
 #[cfg(unix)]
@@ -927,6 +935,28 @@ fn a_later_path_that_is_too_long_is_refused_before_any_write() {
         ws.terminal[0] = deep(tmp.path(), kept - missing);
         assert_eq!(ws.item_check(&id).unwrap()["reason"], expected, "done");
         ws.terminal[0] = done.clone();
+    }
+    // The longest path can also belong to a file next to the folder.
+    let dir = ws.pending.join(&id);
+    let raw = dir.join(&ws.raw);
+    let manifest = fs::read_to_string(dir.join(&ws.manifest)).unwrap();
+    let name = fs::read_dir(&raw)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| entry.path().is_file())
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    let long = format!("{}.md", "b".repeat(200));
+    fs::rename(raw.join(&name), raw.join(&long)).unwrap();
+    assert_eq!(manifest.matches(&format!("raw/{name}")).count(), 1);
+    let text = manifest.replace(&format!("raw/{name}"), &format!("raw/{long}"));
+    fs::write(dir.join(&ws.manifest), text).unwrap();
+    let kept = format!("/{id}/{}/{long}", ws.raw).len();
+    for (missing, expected) in [(0, "valid"), (1, "unsafe_destination")] {
+        ws.terminal[0] = deep(tmp.path(), kept - missing);
+        assert_eq!(ws.item_check(&id).unwrap()["reason"], expected, "beside");
     }
 }
 

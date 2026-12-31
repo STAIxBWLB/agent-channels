@@ -240,7 +240,9 @@ impl Workspace {
             }
             Ok(())
         };
-        verify(false)?;
+        // After the move only published copies are left to check. A missing one
+        // stops the retry before it can create the destination again.
+        verify(plan.moved)?;
         if saved.is_none()
             && plan.commitment["directory"]["leaf"].is_null()
             && target.try_exists()?

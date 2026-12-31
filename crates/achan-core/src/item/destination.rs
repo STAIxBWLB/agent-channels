@@ -145,14 +145,18 @@ fn fits(dir: &Path, files: &[Copy]) -> Result<()> {
 /// spelled with a name of the length that `tempfile` gives it, then this one.
 pub(super) const STAGING: (&str, &str) = (".tmpXXXXXX", "files");
 
-/// Every later path of a nested item must fit as well. A filing that starts
-/// and then meets a path that is too long could never finish.
-pub(super) fn later_paths_fit(state: &Path, done_raw: &Path, files: &[Copy]) -> bool {
+/// Every later path of an item with a folder must fit as well. A filing that
+/// starts and then meets a path that is too long could never finish. `kept`
+/// holds the paths that the item has after its move.
+pub(super) fn later_paths_fit(state: &Path, kept: Vec<PathBuf>, files: &[Copy]) -> bool {
+    if !nested(files) {
+        return true;
+    }
     let build = state.join(STAGING.0).join(STAGING.1);
     files
         .iter()
-        .filter_map(|file| Some((file, file.to.split_once('/')?.1)))
-        .flat_map(|(file, name)| [build.join(name), done_raw.join(&file.from)])
+        .filter_map(|file| Some(build.join(file.to.split_once('/')?.1)))
+        .chain(kept)
         .all(|path| match path.symlink_metadata() {
             Err(error) => error.kind() == io::ErrorKind::NotFound,
             Ok(_) => true,
@@ -229,7 +233,11 @@ pub(super) fn preview(
         disk && dir.join(name).symlink_metadata().is_ok()
             && !published.contains(&name.nfc().collect::<String>())
     })?;
-    fits(nearest, files).map_err(|_| Error::Conflict)?;
+    // An approved plan that no longer fits has changed.
+    fits(nearest, files).map_err(|error| match pin {
+        Some(_) => Error::Conflict,
+        None => error,
+    })?;
     for file in files {
         check_path(&dir.join(&file.to))?;
         let top = file.to.split('/').next().unwrap_or(&file.to);
@@ -297,7 +305,7 @@ fn a_suffix_may_be_as_long_as_the_file_system_allows() {
                 assert_eq!(conflicts, std::slice::from_ref(&folder));
                 assert_eq!(files[0].to, format!("{folder}-copy/x.pdf"));
             }
-            Err(error) => assert!(!fits && matches!(error, Error::Conflict)),
+            Err(error) => assert!(!fits && !matches!(error, Error::Conflict)),
         }
     }
 }
