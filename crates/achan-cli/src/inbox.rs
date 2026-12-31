@@ -107,6 +107,14 @@ pub(super) fn bundle(result: Result<Outcome>) -> Value {
             },
             "achan item list --json",
         ),
+        // Repeating is safe: it restores a missing receipt or refuses again.
+        Err(Error::Conflict) => json!({
+            "ok": false,
+            "reason": "conflict",
+            "message": "The import conflicts with the saved state. Another writer may have changed the ledger.",
+            "next": "Stop the other writer and repeat the same import. If the conflict returns, \
+                     compare the originals with the recorded state.",
+        }),
         Err(e) => refusal(e, None),
     }
 }

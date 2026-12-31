@@ -142,6 +142,52 @@ fn only_apply_conflicts_explain_how_to_resume() {
 }
 
 #[test]
+fn import_conflicts_advise_repeating_the_same_import() {
+    for extra in [false, true] {
+        let temp = fixture();
+        let root = temp.path();
+        fs::write(root.join("a.txt"), "synthetic original").unwrap();
+        fs::write(root.join("b.txt"), "synthetic companion").unwrap();
+        let mut args = vec!["drop", "import", "a.txt", "--channel", "incoming"];
+        if extra {
+            args.extend(["--file", "attachment=b.txt"]);
+        }
+        let run = |code| {
+            let out = achan(root).args(&args).arg("--json").output().unwrap();
+            assert_eq!(out.status.code(), Some(code), "{out:?}");
+            String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+        };
+        run(0);
+        // Without its receipt, the changed pending copy raises Error::Conflict.
+        let ledger = root.join("inbox/_state/index.jsonl");
+        let saved = fs::read(&ledger).unwrap();
+        fs::remove_file(&ledger).unwrap();
+        let item = fs::read_dir(root.join("inbox/items/pending"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let raw = item.join("raw/a.txt");
+        fs::write(&raw, "changed").unwrap();
+        let text = run(1);
+        for phrase in [
+            "nother writer",
+            "repeat the same import",
+            "the conflict returns",
+        ] {
+            assert!(text.contains(phrase), "{text}");
+        }
+        assert!(!ledger.exists());
+        assert_eq!(fs::read(&raw).unwrap(), b"changed");
+        // The advice works: once the state agrees again, repeating restores the receipt.
+        fs::write(&raw, "synthetic original").unwrap();
+        run(0);
+        assert_eq!(fs::read(&ledger).unwrap().len(), saved.len());
+    }
+}
+
+#[test]
 fn live_key_files_without_a_marker_and_doctor_reports_only_counts() {
     let temp = fixture();
     let root = temp.path();

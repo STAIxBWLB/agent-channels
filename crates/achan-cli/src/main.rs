@@ -690,9 +690,11 @@ fn reason(error: Error) -> String {
         Error::SourceChanged => {
             "nothing was imported. The source changed during copying. Wait until the file is stable, then retry."
         }
-        Error::Conflict => {
-            "import conflict. Check receipt history. If there is a pending item, compare its manifest and files."
-        }
+        Error::Conflict => concat!(
+            "import conflict. Another writer may have changed the receipt history. ",
+            "Stop it and repeat the same import. Check receipt history if the conflict returns. ",
+            "If there is a pending item, compare its manifest and files."
+        ),
         Error::Io => "file operation failed, check file access and free space",
     }
     .to_owned()
