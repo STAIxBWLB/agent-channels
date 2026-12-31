@@ -1,8 +1,12 @@
-//! Filing is a replayable transaction in a marked synthetic workspace.
+//! Filing is a replayable transaction in a marked synthetic workspace, or in
+//! a real one after `inbox.filing: live`.
 //! The fingerprint binds the preview. It is not proof of human approval.
 mod apply;
 mod destination;
+mod live;
 pub(crate) use apply::publish;
+pub(crate) use live::Switch;
+pub use live::{FilingReport, ForeignRoutes};
 mod proposal;
 #[cfg(test)]
 mod tests;
@@ -158,6 +162,10 @@ fn hold(problems: &[&str]) -> Value {
         "low_confidence" | "noise" | "handoff" | "confirmation_required" => {
             "Leave this item pending for the person who reviews the inbox."
         }
+        "claimed" => "Another tool is working on this item. Wait until it releases its claim.",
+        "claims_unreadable" => {
+            "Check the claims directory with its owner. Filing waits until every claim can be read."
+        }
         "destination_conflict" | "terminal_conflict" => {
             "Keep existing copies. Review the conflicting names before proposing another route."
         }
@@ -189,6 +197,9 @@ impl Workspace {
     ) -> std::result::Result<Plan, Value> {
         if !safe_leaf(id) {
             return Err(hold(&["invalid_id"]));
+        }
+        if let Some(problem) = self.claim_problem(id) {
+            return Err(hold(&[problem]));
         }
         let pending = self.pending.join(id);
         let done = self.terminal[0].join(id);
@@ -406,7 +417,7 @@ impl Workspace {
                 true,
                 "planned",
                 "No files were changed.",
-                "Ask the owner to approve these exact copies before applying in a synthetic workspace.",
+                "Ask the owner to approve these exact copies before applying.",
             )
         };
         let files = plan["files"].as_array().ok_or(Error::Conflict)?;

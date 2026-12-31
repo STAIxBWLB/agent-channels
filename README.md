@@ -91,7 +91,7 @@ limits of this rehearsal. Use v0.1.5 or later for these additions.
 | --- | --- | --- |
 | Find mail, read chats, download or stage files | `achan-fetch` | Can create pending items |
 | Summarize, propose a route or extract task candidates | `achan-triage` | Proposals stay in the item. Task extraction is read-only |
-| Preview an approved filing or review leftover copies | `achan-file` | Writes only in an isolated synthetic rehearsal |
+| Preview an approved filing or review leftover copies | `achan-file` | Files in a synthetic rehearsal, or in a real inbox the owner opened. Cleanup only in the rehearsal |
 | Draft, reply, upload, share or change a remote resource | `achan-send` | Separate signed approval and an opt-in adapter for outbound messages |
 
 ```sh
@@ -269,7 +269,8 @@ destination. The folder appears complete or not at all. It is never merged
 into an existing one. An occupied name gives a proposal such as
 `attachments-copy`. A second folder level is refused with `nested_too_deep`.
 
-Only after a person approves that exact preview in a marked synthetic copy
+Only after a person approves that exact preview, in a marked synthetic copy
+or [an inbox the owner opened](#file-in-a-real-inbox),
 can `achan item apply "$id" --fingerprint "$fingerprint" --json` publish
 verified copies, move the item to done and append one route receipt.
 After interruption, inspect the saved plan. Keep published files and use
@@ -289,6 +290,43 @@ then get a fresh preview and approval for the remaining copies.
 Keep the workspace stable and use only one writer. See
 [offline checks](tests/README.md#channel-skills-and-filing) for the fixture
 marker, tests and comparison limits.
+
+### File in a real inbox
+
+Live filing is off unless `workspace.config.yaml` turns it on.
+
+```yaml
+inbox:
+  filing: live
+```
+
+An absent key, `off` or any other value leaves it off, and `item apply`
+answers `synthetic_required` without a write. A workspace that has both the
+synthetic marker and `live` is refused with `switch_conflict`. The key opens
+the workspace for filing. It never approves an item, so each plan still
+needs a person's decision on its fingerprint. `item cleanup --fingerprint`
+still needs the marked copy.
+
+Turn it on only when the owner has approved the start and every other tool
+that files items or writes the receipt ledger calls achan, takes
+`_state/achan.lock` or has stopped. Before that, run
+`achan doctor --json` and write down `filing.foreign_routes.total`.
+
+- **Turn it off.** Change the key to `off`. A running filing stops before its
+  next publish. A plan is bound to the whole settings file, so earlier
+  previews are no longer valid. An unfinished filing resumes with its approved
+  fingerprint once the settings have their earlier content again.
+- **Claims.** Another tool holds an item with a JSON file whose `item_id`
+  names it, in `inbox.paths.claims` or in `route-claims` next to the receipt
+  ledger. `item check`, `item plan` and `item apply` answer `claimed` while
+  the file exists. If a claim cannot be read safely, every filing answers
+  `claims_unreadable`.
+- **Report.** `achan doctor` shows the switch (`off`, `live`, `unknown` for an
+  unsupported value or `conflict`), the number of unfinished filings and the
+  `route` rows achan did not write, in total and after the first row by achan.
+  A growing number means that another writer is still active. Turn filing off
+  and find it. The counts do not change the exit code. A count that cannot be
+  read is null.
 
 ## Discover IO providers
 

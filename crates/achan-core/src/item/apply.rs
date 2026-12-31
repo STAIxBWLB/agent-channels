@@ -76,10 +76,12 @@ fn stage(state: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
 }
 
 impl Workspace {
-    /// A human confirms the preview outside the CLI. This command only
-    /// rehearses the local filesystem transaction in a marked copy.
+    /// A human confirms the preview outside the CLI. This command runs the
+    /// local filesystem transaction in a marked copy or, once the owner turned
+    /// it on, in a real inbox.
     pub fn item_apply(&self, id: &str, fingerprint: &str) -> Result<Value> {
         self.apply_checked(id, fingerprint, &|_| Ok(()))
+            .or_else(|error| self.filing_refusal().ok_or(error))
     }
 
     /// The answer once a route receipt exists: None before, then whether the
@@ -160,16 +162,11 @@ impl Workspace {
         if !safe_leaf(id) {
             return Ok(hold(&["invalid_id"]));
         }
-        if self.require_synthetic().is_err() {
-            return Ok(report(
-                false,
-                "synthetic_required",
-                "Filing is disabled outside marked synthetic workspaces or settings changed.",
-                "Use a separate marked rehearsal copy and review a new plan.",
-            ));
+        if let Some(refusal) = self.filing_refusal() {
+            return Ok(refusal);
         }
         let _lock = self.lock()?;
-        self.require_synthetic()?;
+        self.require_filing()?;
         let receipts = self.filing_receipts()?;
         let journal = self.filing_pin(id);
         if overlaps(&journal, &self.receipts) || overlaps(&journal, &self.cursors) {
@@ -230,7 +227,7 @@ impl Workspace {
         // Recheck after publication and before moving the only item directory.
         // On a retry an already-published file must still match the pinned hash.
         let verify = |complete: bool| -> Result<()> {
-            self.require_synthetic()?;
+            self.require_filing()?;
             let current = self
                 .inspect_item(id, &receipts, Some(&plan.commitment))
                 .map_err(|_| Error::SourceChanged)?;
@@ -281,7 +278,7 @@ impl Workspace {
             Ok(copy)
         };
         let ready = || -> Result<()> {
-            self.require_synthetic()?;
+            self.require_filing()?;
             if expected_dir != directory(&target)? {
                 return Err(Error::Conflict);
             }
@@ -373,7 +370,14 @@ impl Workspace {
             "project":plan.route.project,"classification":plan.route.classification,
             "confidence":plan.route.confidence,
         });
-        self.append_receipt(&receipts, &row, step)?;
+        self.append_receipt(&receipts, &row, &|name| {
+            step(name)?;
+            // The row is written after this step.
+            if name == "sync receipt" {
+                self.require_filing()?;
+            }
+            Ok(())
+        })?;
         self.finish_filing(&journal)?;
         step("finished")?;
         let mut status = report(

@@ -80,6 +80,11 @@ new name preview and recovery of a partially published group. The nested
 cases build a folder of originals by moving imported files, because intake
 itself creates only flat items.
 
+The live filing tests set `inbox.filing: live` in a temporary copy without a
+marker. They cover each value of the key, an interruption at every step,
+turning the key off before every publication, claims of another tool and the
+counts in `achan doctor`. Never set the key in a real workspace for a test.
+
 The delivery fixture suite checks zero program starts without approval
 and one attempt for an unknown outcome. A refused bound read has a direct
 command decoy. The seven tool routes are exercised with synthetic

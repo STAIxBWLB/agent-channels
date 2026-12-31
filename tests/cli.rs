@@ -685,7 +685,10 @@ fn refused_import(root: &Path) -> Value {
 fn failed_doctor(root: &Path) -> Value {
     let before = snapshot(root);
     let run = |args: &[&str]| check(achan(root).arg("doctor").args(args).output().unwrap(), 1);
-    let result: Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    let mut result: Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    // Only doctor reports filing, also when another check fails.
+    let filing = result.as_object_mut().unwrap().remove("filing").unwrap();
+    assert_eq!(filing["switch"], "off");
     let path = result["terminal"]["path"].as_str().unwrap();
     assert!(run(&[]).replace(char::is_whitespace, "").contains(path));
     let receipts = run(&["--receipts", "--json"]);
@@ -1107,10 +1110,12 @@ fn legacy_receipt_diagnostics() {
         assert_eq!(before, snapshot(root));
         let json = check(achan(root).args([command, "--json"]).output().unwrap(), 0);
         let result: Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            result,
-            serde_json::json!({"ok":true,"counts":{"pending":0,"receipts":mixed.len(),"cursors":3}})
-        );
+        let mut expected = serde_json::json!({"ok":true,"counts":{"pending":0,"receipts":mixed.len(),"cursors":3}});
+        if command == "doctor" {
+            expected["filing"] = serde_json::json!({"switch":"off","unfinished":0,
+                "foreign_routes":{"total":2,"after_first_achan":0}});
+        }
+        assert_eq!(result, expected);
         assert_eq!(before, snapshot(root));
     }
     for (path, bad) in [

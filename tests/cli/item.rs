@@ -110,6 +110,57 @@ fn bundle_to_filing_and_cleanup_requires_two_distinct_previews() {
 }
 
 #[test]
+fn live_key_files_without_a_marker_and_doctor_reports_only_counts() {
+    let temp = fixture();
+    let root = temp.path();
+    let id = staged(root);
+    let settings = root.join("workspace.config.yaml");
+    let text = fs::read_to_string(&settings).unwrap();
+    fs::write(
+        &settings,
+        text.replacen("inbox:\n", "inbox:\n  filing: live\n", 1),
+    )
+    .unwrap();
+    let plan = invoke(root, &["item", "plan", &id], 0);
+    let fp = plan["fingerprint"].as_str().unwrap();
+    let apply = ["item", "apply", &id, "--fingerprint", fp];
+    let claims = root.join("inbox/_state/route-claims");
+    fs::create_dir(&claims).unwrap();
+    let claim = claims.join("0a1b.json");
+    fs::write(&claim, serde_json::json!({"item_id":id}).to_string()).unwrap();
+    assert_eq!(invoke(root, &apply, 1)["reason"], "claimed");
+    fs::remove_file(&claim).unwrap();
+    assert_eq!(invoke(root, &apply, 0)["reason"], "applied");
+    // Cleanup keeps the marker boundary.
+    let cleanup = invoke(root, &["item", "cleanup"], 0);
+    let token = cleanup["fingerprint"].as_str().unwrap();
+    invoke(root, &["item", "cleanup", "--fingerprint", token], 1);
+
+    // Another tool files an item, and one filing is left unfinished.
+    let log = root.join("inbox/_state/index.jsonl");
+    let mut rows = fs::read_to_string(&log).unwrap();
+    rows.push_str(r#"{"schema":"inbox-receipt/v1","event":"route","item_id":"PRIVATE_ID","status":"done","ts":"2026-12-31T00:00:00Z","channel":"incoming","run_id":"inbox-route:PRIVATE_ID"}"#);
+    rows.push('\n');
+    fs::write(&log, rows).unwrap();
+    let journal = format!("inbox/_state/filing-{}.json", "0".repeat(64));
+    fs::write(root.join(journal), "{}").unwrap();
+    let before = snapshot(root);
+    let json = check(achan(root).args(["doctor", "--json"]).output().unwrap(), 0);
+    let result: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        result["filing"],
+        serde_json::json!({"switch":"live","unfinished":1,
+            "foreign_routes":{"total":1,"after_first_achan":1}})
+    );
+    let readable = check(achan(root).arg("doctor").output().unwrap(), 0);
+    assert!(readable.contains("Filing") && readable.contains("live"));
+    for text in [json, readable] {
+        assert!(!text.contains("PRIVATE_ID") && !text.contains(&id));
+    }
+    assert_eq!(snapshot(root), before);
+}
+
+#[test]
 fn list_pages_and_unavailable_counts_are_explicit() {
     let temp = fixture();
     let root = temp.path();
