@@ -18,7 +18,8 @@ preview. A fingerprint binds the plan to its inputs and grants no authority.
    and fingerprint privately. Do not edit the proposal or original.
 3. For `rename_proposed`, show each occupied name and its proposed
    replacement. Discard earlier approval. Get a fresh decision on those
-   exact names and the new fingerprint before applying. Never pick a name
+   exact names and the new fingerprint before applying. An occupied folder
+   gets a new folder name and is never merged. Never pick a name
    during apply or overwrite the existing file.
 4. Stop on low confidence, noise, handoff, missing rename, conditional
    destination, unresolved conflicts, failed checks or incomplete previews.

@@ -96,6 +96,14 @@ pub(super) struct Route {
     names: BTreeMap<String, String>,
 }
 
+/// Directories that other tools own. Filing never creates or enters one.
+fn protected(name: &str) -> bool {
+    matches!(
+        super::destination::folded(name).as_str(),
+        "_meta" | "vault" | "node_modules"
+    )
+}
+
 impl Route {
     pub fn parse(bytes: &[u8], problems: &mut Vec<&'static str>) -> Self {
         let text = std::str::from_utf8(bytes).unwrap_or_default();
@@ -146,7 +154,9 @@ impl Route {
                 };
                 let from = bare(from).nfc().collect::<String>();
                 let to = bare(to);
-                if !safe_leaf(&from)
+                let mut parts = from.split('/');
+                if !parts.by_ref().take(2).all(safe_leaf)
+                    || parts.next().is_some()
                     || !safe_leaf(to)
                     || !to.is_ascii()
                     || to.contains(' ')
@@ -172,13 +182,9 @@ impl Route {
             problems.push("destination_caveat");
         } else if !destination.contains('/')
             || destination.starts_with('~')
-            || destination.split('/').any(|s| {
-                !safe_leaf(s)
-                    || matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "_meta" | "vault" | "node_modules"
-                    )
-            })
+            || destination
+                .split('/')
+                .any(|name| !safe_leaf(name) || protected(name))
         {
             problems.push("unsafe_destination");
         }
@@ -217,8 +223,9 @@ impl Route {
         item: &Manifest,
         raw: &str,
         problems: &mut Vec<&'static str>,
-    ) -> Result<Vec<Copy>> {
-        let rows = item.data()["files"].as_sequence().ok_or(Error::Manifest)?;
+    ) -> std::result::Result<Vec<Copy>, &'static str> {
+        const INVALID: &str = "invalid_files";
+        let rows = item.data()["files"].as_sequence().ok_or(INVALID)?;
         if rows.is_empty()
             || rows.len() > 256
             || rows
@@ -227,32 +234,59 @@ impl Route {
                 .count()
                 != 1
         {
-            return Err(Error::Manifest);
+            return Err(INVALID);
         }
+        let earlier = problems.len();
         let mut files = Vec::new();
+        // Each folder keeps one spelling and gets one name at the destination.
+        let mut folders = BTreeMap::new();
+        let mut sources = BTreeSet::new();
+        let mut twins = false;
         for row in rows {
             let from = row["path"]
                 .as_str()
                 .and_then(|s| s.strip_prefix(raw)?.strip_prefix('/'))
-                .filter(|s| safe_leaf(s))
-                .ok_or(Error::Manifest)?;
-            let hash = row["sha256"].as_str().ok_or(Error::Manifest)?;
+                .filter(|s| s.split('/').all(safe_leaf))
+                .ok_or(INVALID)?;
+            let hash = row["sha256"].as_str().ok_or(INVALID)?;
             if !matches!(
                 row["role"].as_str(),
                 Some("primary" | "attachment" | "sidecar" | "metadata" | "preview" | "transcript")
             ) {
-                return Err(Error::Manifest);
+                return Err(INVALID);
             }
-            let to = self
+            let (folder, name) = from
+                .split_once('/')
+                .map_or((None, from), |(folder, name)| (Some(folder), name));
+            if name.contains('/') {
+                return Err("nested_too_deep");
+            }
+            let source = from.nfc().collect::<String>();
+            let mut to = self
                 .names
-                .remove(&from.nfc().collect::<String>())
-                .unwrap_or_else(|| from.to_owned());
-            let ext = from
+                .remove(&source)
+                .unwrap_or_else(|| name.to_owned());
+            twins |= !sources.insert(source);
+            let ext = name
                 .rsplit_once('.')
                 .map(|(_, ext)| ext.to_ascii_lowercase());
             let tracked = matches!(ext.as_deref(), Some("md" | "txt" | "svg"));
-            if to != from && to.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()) != ext {
+            if to != name && to.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()) != ext {
                 problems.push("invalid_rename");
+            }
+            if let Some(folder) = folder {
+                let source = folder.nfc().collect::<String>();
+                let (spelling, target) = folders.entry(source.clone()).or_insert_with(|| {
+                    let target = self.names.remove(&source);
+                    (folder, target.unwrap_or_else(|| folder.to_owned()))
+                });
+                if *spelling != folder {
+                    return Err(INVALID);
+                }
+                if protected(target) {
+                    problems.push("unsafe_destination");
+                }
+                to = format!("{target}/{to}");
             }
             if tracked && !to.is_ascii() {
                 problems.push("missing_rename");
@@ -263,9 +297,25 @@ impl Route {
                 sha256: hash.into(),
             });
         }
+        // A rename row could mean either of two names that differ only in
+        // Unicode form, so no rename row can solve the problems found above.
+        // Flat items keep the behaviour of release 0.1.6.
+        if !folders.is_empty() && (twins || folders.keys().any(|name| sources.contains(name))) {
+            problems.truncate(earlier);
+            return Err(INVALID);
+        }
         if !self.names.is_empty() {
             problems.push("unknown_rename_source");
         }
         Ok(files)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_protected_name_is_known_in_every_spelling_the_disk_opens() {
+    for name in ["_META", "Vault", "node_modules", "node_moduleſ"] {
+        assert!(protected(name), "{name}");
+    }
+    assert!(!protected("modules"));
 }

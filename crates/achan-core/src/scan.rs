@@ -119,8 +119,18 @@ impl Workspace {
                         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                         .ok_or(Error::Manifest)?
                         .to_ascii_lowercase();
-                    let rel = Path::new(file["path"].as_str().ok_or(Error::Manifest)?);
-                    if rel.parent() != Some(Path::new(&self.raw)) || !relative(rel) {
+                    let path = file["path"].as_str().ok_or(Error::Manifest)?;
+                    // Path would drop an empty or `.` part that filing refuses.
+                    if path
+                        .split(std::path::is_separator)
+                        .any(|part| matches!(part, "" | "."))
+                    {
+                        return Err(Error::Manifest);
+                    }
+                    let rel = Path::new(path);
+                    // The same depth as filing: a name, or a folder and a name.
+                    let depth = rel.strip_prefix(&self.raw).map(|p| p.components().count());
+                    if !matches!(depth, Ok(1 | 2)) || !relative(rel) {
                         return Err(Error::Manifest);
                     }
                     let raw = entry.path().join(rel);
@@ -694,6 +704,81 @@ mod tests {
             ws.cleanup(next["fingerprint"].as_str()).unwrap()["moved"],
             1
         );
+    }
+
+    #[test]
+    fn nested_originals_hold_or_release_a_drop_copy_like_flat_ones() {
+        let (_root, ws, dir) = fixture();
+        let nest = |name: &str| {
+            let copy = dir.join("files").join(name);
+            fs::write(&copy, name).unwrap();
+            ws.import(request(&copy)).unwrap();
+            let (_, _, items) = ws.read(true).unwrap();
+            let row = format!("raw/{name}");
+            let item = items
+                .iter()
+                .find(|item| item.data()["files"][0]["path"].as_str() == Some(&row))
+                .unwrap();
+            let id = item.field("id").to_owned();
+            let item = ws.pending.join(&id);
+            fs::create_dir(item.join("raw/attachments")).unwrap();
+            fs::rename(item.join(&row), item.join("raw/attachments").join(name)).unwrap();
+            let path = item.join("manifest.yaml");
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(
+                &path,
+                text.replace(&row, &format!("raw/attachments/{name}")),
+            )
+            .unwrap();
+            id
+        };
+        let filed = nest("filed.txt");
+        nest("pending.txt");
+        assert_eq!(ws.cleanup(None).unwrap()["count"], 0);
+        let done = mark_done(&ws, &filed);
+        let preview = ws.cleanup(None).unwrap();
+        assert_eq!(preview["count"], 1, "{preview}");
+        // Compared as a path, because the separator differs by platform.
+        assert_eq!(
+            Path::new(preview["copies"][0].as_str().unwrap()),
+            dir.strip_prefix(&ws.base).unwrap().join("files/filed.txt")
+        );
+        // A pending item with the same bytes in its folder holds the copy.
+        let twin = ws.pending.join(&filed);
+        fs::create_dir(&twin).unwrap();
+        let text = fs::read_to_string(done.join("manifest.yaml")).unwrap();
+        fs::write(
+            twin.join("manifest.yaml"),
+            text.replace("status: done", "status: pending"),
+        )
+        .unwrap();
+        let held = ws.cleanup(None).unwrap();
+        assert_eq!((&held["count"], &held["held"]), (&json!(0), &json!(2)));
+        fs::remove_dir_all(&twin).unwrap();
+        // A changed original proves nothing about the copy in the drop folder.
+        let original = done.join("raw/attachments/filed.txt");
+        fs::write(&original, "changed").unwrap();
+        let changed = ws.cleanup(None).unwrap();
+        assert_eq!(
+            (&changed["count"], &changed["copies"]),
+            (&json!(0), &json!([]))
+        );
+        fs::write(&original, "filed.txt").unwrap();
+        let manifest = done.join("manifest.yaml");
+        let text = fs::read_to_string(&manifest).unwrap();
+        for path in [
+            "raw/a/b/filed.txt",
+            "raw/../filed.txt",
+            "../filed.txt",
+            "raw/attachments//filed.txt",
+            "raw/attachments/./filed.txt",
+            #[cfg(windows)]
+            "raw/attachments\\.\\filed.txt",
+            "raw",
+        ] {
+            fs::write(&manifest, text.replace("raw/attachments/filed.txt", path)).unwrap();
+            assert!(ws.cleanup(None).is_err(), "{path}");
+        }
     }
 
     #[test]

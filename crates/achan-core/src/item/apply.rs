@@ -1,7 +1,7 @@
 use super::*;
 use crate::import::{create_dir, sync_dir};
 use std::io::Write;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, tempdir_in};
 
 // Walk each component from an open parent. A directory that is swapped
 // for a link between a safety check and rename cannot redirect a write.
@@ -49,8 +49,10 @@ pub(crate) fn publish(from: &Path, to: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        // Under the common writer lock. Directories cannot replace a
-        // directory on Windows, and hard_link exclusively creates its name.
+        // hard_link exclusively creates its name.
+        // ponytail: only the common writer lock covers the gap between this
+        // check and a folder rename, which may replace an empty folder. Use
+        // MoveFileExW without the replace flag if other programs write here.
         if to.try_exists()? {
             return Err(Error::Conflict);
         }
@@ -78,6 +80,75 @@ impl Workspace {
     /// rehearses the local filesystem transaction in a marked copy.
     pub fn item_apply(&self, id: &str, fingerprint: &str) -> Result<Value> {
         self.apply_checked(id, fingerprint, &|_| Ok(()))
+    }
+
+    /// The answer once a route receipt exists: None before, then whether the
+    /// receipt, the item and the published copies still agree.
+    pub(super) fn recorded(
+        &self,
+        id: &str,
+        receipts: &Ledger,
+        fingerprint: &str,
+        saved: Option<&Value>,
+    ) -> Option<std::result::Result<(), &'static str>> {
+        let row = receipts
+            .rows()
+            .iter()
+            .find(|row| row["item_id"] == id && row["event"] == "route")?;
+        let (pending, done) = (self.pending.join(id), self.terminal[0].join(id));
+        if check_path(&pending).is_err() || check_path(&done).is_err() {
+            return Some(Err("unsafe_item"));
+        }
+        if row["run_id"] != format!("route:{fingerprint}")
+            || row["status"] != "done"
+            || !done.is_dir()
+            || pending.try_exists().unwrap_or(true)
+        {
+            return Some(Err("terminal_conflict"));
+        }
+        // The receipt proves the filing, not that its copies stayed as
+        // approved.
+        if saved.is_some_and(|saved| self.published(saved).is_err()) {
+            return Some(Err("unfinished_filing_changed"));
+        }
+        Some(Ok(()))
+    }
+
+    /// The copies of a recorded filing are there and unchanged. The receipt
+    /// names this commitment, so its paths are final: a name that became free
+    /// or another file at the destination must not change the answer.
+    fn published(&self, saved: &Value) -> Result<()> {
+        let text = |value: &Value| value.as_str().map(str::to_owned).ok_or(Error::Conflict);
+        let destination = text(&saved["destination"])?;
+        let target = self.base.join(&destination);
+        if !destination.split('/').all(safe_leaf) || overlaps(&self.root, &target) {
+            return Err(Error::Conflict);
+        }
+        let mut folders = BTreeMap::<String, Vec<(String, String)>>::new();
+        for file in saved["files"].as_array().ok_or(Error::Conflict)? {
+            let (to, hash) = (text(&file["to"])?, text(&file["sha256"])?);
+            if !to.split('/').all(safe_leaf) {
+                return Err(Error::Conflict);
+            }
+            if let Some((folder, name)) = to.split_once('/') {
+                let files = folders.entry(folder.to_owned()).or_default();
+                files.push((name.to_owned(), hash));
+                continue;
+            }
+            check_path(&target.join(&to))?;
+            if file_hash(&target.join(&to))? != hash {
+                return Err(Error::Conflict);
+            }
+        }
+        for (folder, files) in &folders {
+            let files: Vec<_> = files
+                .iter()
+                .map(|(n, h)| (n.as_str(), h.as_str()))
+                .collect();
+            check_path(&target.join(folder))?;
+            exact(&target.join(folder), &files)?;
+        }
+        Ok(())
     }
 
     pub(super) fn apply_checked(
@@ -119,17 +190,9 @@ impl Workspace {
         let done = self.terminal[0].join(id);
         check_path(&pending)?;
         check_path(&done)?;
-        if let Some(row) = receipts
-            .rows()
-            .iter()
-            .find(|row| row["item_id"] == id && row["event"] == "route")
-        {
-            if row["run_id"] != run
-                || row["status"] != "done"
-                || !done.is_dir()
-                || pending.try_exists()?
-            {
-                return Ok(hold(&["terminal_conflict"]));
+        if let Some(answer) = self.recorded(id, &receipts, fingerprint, saved.as_ref()) {
+            if let Err(problem) = answer {
+                return Ok(hold(&[problem]));
             }
             if saved.is_some() {
                 self.finish_filing(&journal)?;
@@ -148,7 +211,13 @@ impl Workspace {
         };
         let bytes = plan.commitment.to_string();
         if digest(&bytes) != fingerprint {
-            return Ok(hold(&["plan_changed"]));
+            // The approval matched the saved plan, so the files have changed.
+            let resumed = saved.is_some() && destination::nested(&plan.files);
+            return Ok(hold(&[if resumed {
+                "unfinished_filing_changed"
+            } else {
+                "plan_changed"
+            }]));
         }
         if saved.is_none() {
             let record = stage(&self.state, bytes.as_bytes())?;
@@ -178,6 +247,15 @@ impl Workspace {
             Ok(())
         };
         verify(false)?;
+        // Nothing publishes a copy again after the item has moved. The preview
+        // gives the same answer.
+        if plan.moved {
+            for file in &plan.files {
+                if !target.join(&file.to).try_exists()? {
+                    return Ok(hold(&["unfinished_filing_changed"]));
+                }
+            }
+        }
         if saved.is_none()
             && plan.commitment["directory"]["leaf"].is_null()
             && target.try_exists()?
@@ -190,7 +268,66 @@ impl Workspace {
             step("destination")?;
         }
         let expected_dir = directory(&target)?;
+        let raw = source.join(&self.raw);
+        let copy_original = |file: &Copy| -> Result<NamedTempFile> {
+            let path = raw.join(&file.from);
+            check_path(&path)?;
+            let input = regular(&path, RequestError::Io).map_err(|_| Error::Input)?;
+            let mut copy = NamedTempFile::new_in(&self.state)?;
+            if stream_digest(input, &mut copy, || Ok(()))? != file.sha256 {
+                return Err(Error::SourceChanged);
+            }
+            copy.as_file().sync_all()?;
+            Ok(copy)
+        };
+        let ready = || -> Result<()> {
+            self.require_synthetic()?;
+            if expected_dir != directory(&target)? {
+                return Err(Error::Conflict);
+            }
+            Ok(())
+        };
+        let mut folders = BTreeMap::<&str, Vec<(&str, &Copy)>>::new();
         for file in &plan.files {
+            if let Some((folder, name)) = file.to.split_once('/') {
+                folders.entry(folder).or_default().push((name, file));
+            }
+        }
+        // A folder is built out of sight and appears complete or not at all.
+        for (folder, files) in &folders {
+            let output = target.join(folder);
+            check_path(&output)?;
+            let approved: Vec<_> = files
+                .iter()
+                .map(|(name, file)| (*name, file.sha256.as_str()))
+                .collect();
+            if output.try_exists()? {
+                if saved.is_none() || exact(&output, &approved).is_err() {
+                    return Err(Error::Conflict);
+                }
+                continue;
+            }
+            if plan.moved {
+                return Err(Error::Conflict);
+            }
+            let scratch = tempdir_in(&self.state)?;
+            let build = scratch.path().join(destination::STAGING.1);
+            fs::create_dir(&build)?;
+            for (name, file) in files {
+                copy_original(file)?
+                    .persist_noclobber(build.join(name))
+                    .map_err(|_| Error::Io)?;
+                step("folder copy")?;
+            }
+            sync_dir(&build)?;
+            exact(&build, &approved)?;
+            step("staged folder")?;
+            ready()?;
+            publish(&build, &output)?;
+            step("published folder")?;
+            exact(&output, &approved)?;
+        }
+        for file in plan.files.iter().filter(|file| !file.to.contains('/')) {
             let output = target.join(&file.to);
             check_path(&output)?;
             if output.try_exists()? {
@@ -202,18 +339,9 @@ impl Workspace {
             if plan.moved {
                 return Err(Error::Conflict);
             }
-            let input = regular(&source.join(&self.raw).join(&file.from), RequestError::Io)
-                .map_err(|_| Error::Input)?;
-            let mut copy = NamedTempFile::new_in(&self.state)?;
-            if stream_digest(input, &mut copy, || Ok(()))? != file.sha256 {
-                return Err(Error::SourceChanged);
-            }
-            copy.as_file().sync_all()?;
+            let copy = copy_original(file)?;
             step("staged copy")?;
-            self.require_synthetic()?;
-            if expected_dir != directory(&target)? {
-                return Err(Error::Conflict);
-            }
+            ready()?;
             publish(copy.path(), &output)?;
             step("published copy")?;
             if file_hash(&output)? != file.sha256 {

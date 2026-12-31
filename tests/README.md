@@ -76,7 +76,9 @@ bytes `synthetic-v1` and a single LF. Never add this marker to an existing
 inbox. Preview needs no marker. The tests keep the original file and
 simulate interruption by exiting a child process at successive publication
 steps. They test refusal of changed inputs and stale fingerprints, the
-new name preview and recovery of a partially published group.
+new name preview and recovery of a partially published group. The nested
+cases build a folder of originals by moving imported files, because intake
+itself creates only flat items.
 
 The delivery fixture suite checks zero program starts without approval
 and one attempt for an unknown outcome. A refused bound read has a direct

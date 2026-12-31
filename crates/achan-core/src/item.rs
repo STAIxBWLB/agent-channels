@@ -18,12 +18,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
 use unicode_normalization::UnicodeNormalization;
 
+// Both names are relative to their directory: one name, or a folder and a name.
 #[derive(Serialize)]
 struct Copy {
     from: String,
@@ -62,28 +63,51 @@ pub(crate) fn file_hash(path: &Path) -> Result<String> {
     stream_digest(&mut input, io::sink(), || Ok(()))
 }
 
-fn originals(dir: &Path, files: &[Copy]) -> Result<()> {
+/// The directory holds exactly these files, at most one folder deep. The
+/// listing comes first, so a name that is not on disk is never opened.
+fn exact(dir: &Path, files: &[(&str, &str)]) -> Result<()> {
+    fn list(dir: &Path, folder: Option<&str>, names: &mut BTreeSet<String>) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = entry.file_name().into_string().map_err(|_| Error::Input)?;
+            if kind.is_dir() && folder.is_none() {
+                let before = names.len();
+                list(&entry.path(), Some(&name), names)?;
+                if names.len() == before {
+                    return Err(Error::SourceChanged);
+                }
+                continue;
+            }
+            if !kind.is_file() {
+                return Err(Error::Input);
+            }
+            let path = folder.map_or_else(|| name.clone(), |folder| format!("{folder}/{name}"));
+            // Finder adds this file when a person opens the folder.
+            if name != ".DS_Store" && !names.remove(&path.nfc().collect::<String>()) {
+                return Err(Error::SourceChanged);
+            }
+        }
+        Ok(())
+    }
     check_path(dir)?;
-    let mut names = BTreeSet::new();
-    for file in files {
-        if !names.insert(file.from.nfc().collect::<String>())
-            || file_hash(&dir.join(&file.from))? != file.sha256
-        {
-            return Err(Error::SourceChanged);
-        }
+    let mut names: BTreeSet<_> = files
+        .iter()
+        .map(|(name, _)| name.nfc().collect::<String>())
+        .collect();
+    if names.len() != files.len() {
+        return Err(Error::SourceChanged);
     }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            return Err(Error::Input);
-        }
-        let name = entry.file_name().into_string().map_err(|_| Error::Input)?;
-        if name != ".DS_Store" && !names.remove(&name.nfc().collect::<String>()) {
-            return Err(Error::SourceChanged);
-        }
-    }
+    list(dir, None, &mut names)?;
     if !names.is_empty() {
         return Err(Error::SourceChanged);
+    }
+    for (name, hash) in files {
+        let path = dir.join(name);
+        check_path(&path)?;
+        if file_hash(&path)? != *hash {
+            return Err(Error::SourceChanged);
+        }
     }
     Ok(())
 }
@@ -127,6 +151,9 @@ fn hold(problems: &[&str]) -> Value {
         "invalid_summary" => "Check the summary frontmatter and three required headings.",
         "invalid_manifest" | "invalid_files" | "missing_receipt" | "invalid_received_at" => {
             "Check the item manifest and its intake receipt with achan doctor."
+        }
+        "nested_too_deep" => {
+            "Filing accepts one folder level below the originals. Leave this item for the owner."
         }
         "low_confidence" | "noise" | "handoff" | "confirmation_required" => {
             "Leave this item pending for the person who reviews the inbox."
@@ -210,12 +237,16 @@ impl Workspace {
         }
         let mut files = match route.copies(&item, &self.raw, &mut problems) {
             Ok(files) => files,
-            Err(_) => {
-                problems.push("invalid_files");
+            Err(problem) => {
+                problems.push(problem);
                 return Err(hold(&problems));
             }
         };
-        if originals(&dir.join(&self.raw), &files).is_err() {
+        let recorded: Vec<_> = files
+            .iter()
+            .map(|file| (file.from.as_str(), file.sha256.as_str()))
+            .collect();
+        if exact(&dir.join(&self.raw), &recorded).is_err() {
             problems.push("original_changed");
         }
         if !problems.is_empty() {
@@ -231,6 +262,18 @@ impl Workspace {
                 Error::Conflict => hold(&["destination_conflict"]),
                 _ => hold(&["unsafe_destination"]),
             })?;
+        let kept = self.terminal[0].join(id);
+        let raw = kept.join(&self.raw);
+        let kept = [&self.manifest, &self.summary, &self.route]
+            .map(|name| kept.join(name))
+            .into_iter()
+            .chain(files.iter().map(|file| raw.join(&file.from)))
+            // The receipt log is replaced through a file next to it.
+            .chain([self.receipts.with_file_name(destination::STAGING.0)])
+            .collect();
+        if !destination::later_paths_fit(&self.state, kept, &files) {
+            return Err(hold(&["unsafe_destination"]));
+        }
         let source = self.receipt_dest(id).map_err(|_| hold(&["invalid_id"]))?;
         let mut data = item.data().clone();
         data["status"] = "done".into();
@@ -307,7 +350,25 @@ impl Workspace {
             .as_ref()
             .map(|bytes| serde_json::from_slice::<Value>(bytes).map_err(|_| Error::Conflict))
             .transpose()?;
-        let plan = match self.inspect_item(id, &self.filing_receipts()?, previous.as_ref()) {
+        let receipts = self.filing_receipts()?;
+        // After the receipt the approved paths are final, as for the retry.
+        let recorded = saved
+            .as_ref()
+            .zip(previous.as_ref())
+            .and_then(|(bytes, pin)| {
+                Some((
+                    self.recorded(id, &receipts, &digest(bytes), Some(pin))?,
+                    pin,
+                ))
+            });
+        let plan = match recorded {
+            Some((Ok(()), pin)) => Ok((pin.clone(), true)),
+            Some((Err(problem), _)) => Err(hold(&[problem])),
+            None => self
+                .inspect_item(id, &receipts, previous.as_ref())
+                .map(|plan| (plan.commitment, plan.moved)),
+        };
+        let (plan, moved) = match plan {
             Ok(plan) => plan,
             Err(mut status) => {
                 if saved.is_some() {
@@ -316,7 +377,7 @@ impl Workspace {
                 return Ok(status);
             }
         };
-        let commitment = plan.commitment.to_string();
+        let commitment = plan.to_string();
         if saved
             .as_ref()
             .is_some_and(|old| old != commitment.as_bytes())
@@ -330,7 +391,7 @@ impl Workspace {
                 "A previous apply did not finish. Keep all published copies.",
                 "Review this plan and resume only with the original approved fingerprint.",
             )
-        } else if plan.commitment["conflicts"]
+        } else if plan["conflicts"]
             .as_array()
             .is_some_and(|names| !names.is_empty())
         {
@@ -348,32 +409,38 @@ impl Workspace {
                 "Ask the owner to approve these exact copies before applying in a synthetic workspace.",
             )
         };
+        let files = plan["files"].as_array().ok_or(Error::Conflict)?;
         if saved.is_some() {
-            let target = self.base.join(&plan.route.destination);
-            let published: Vec<_> = plan
-                .files
+            let target = self
+                .base
+                .join(plan["destination"].as_str().ok_or(Error::Conflict)?);
+            let published: Vec<_> = files
                 .iter()
-                .filter(|copy| target.join(&copy.to).is_file())
-                .map(|copy| &copy.to)
+                .filter_map(|copy| copy["to"].as_str())
+                .filter(|to| target.join(to).is_file())
                 .collect();
-            status["unfinished_step"] = json!(if plan.moved {
+            // Nothing publishes a copy again after the item has moved.
+            if moved && published.len() != files.len() {
+                return Ok(hold(&["unfinished_filing_changed"]));
+            }
+            status["unfinished_step"] = json!(if moved {
                 "settle_item"
-            } else if published.len() == plan.files.len() {
+            } else if published.len() == files.len() {
                 "move_item"
             } else {
                 "copy_originals"
             });
             status["published"] = json!(published);
         }
-        status["source"] = plan.commitment["source"].clone();
-        status["destination"] = json!(plan.route.destination);
+        status["source"] = plan["source"].clone();
+        status["destination"] = plan["destination"].clone();
         status["renames"] = json!(
-            plan.files
+            files
                 .iter()
-                .map(|copy| json!({"from":copy.from,"to":copy.to}))
+                .map(|copy| json!({"from":copy["from"],"to":copy["to"]}))
                 .collect::<Vec<_>>()
         );
-        status["conflicts"] = plan.commitment["conflicts"].clone();
+        status["conflicts"] = plan["conflicts"].clone();
         status["truncated"] = json!(false);
         status["fingerprint"] = json!(digest(commitment));
         Ok(status)
