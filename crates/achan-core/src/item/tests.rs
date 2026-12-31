@@ -143,6 +143,9 @@ fn tree(dir: &Path) -> Vec<(String, Option<String>)> {
             for (inner, text) in tree(&path) {
                 rows.push((format!("{name}/{inner}"), text));
             }
+        } else if name == "achan.lock" {
+            // Always empty. Windows refuses to read it while a filing holds it.
+            rows.push((name, Some(String::new())));
         } else {
             rows.push((name, Some(fs::read_to_string(&path).unwrap())));
         }
@@ -1250,10 +1253,24 @@ fn an_item_claimed_by_another_tool_is_refused_before_any_write() {
             "claimed"
         );
         fs::remove_file(&claim).unwrap();
+        // So does a claim on a filing that only has its journal left to remove.
+        let stopped = ws.apply_checked(&id, &fingerprint, &|step| {
+            if step == "publish receipt" {
+                return Err(Error::Io);
+            }
+            Ok(())
+        });
+        assert_eq!(stopped, Err(Error::Io));
+        assert_eq!(ws.filing_receipts().unwrap().rows().len(), 2);
+        fs::write(&claim, &mine).unwrap();
+        refused("claimed");
+        assert_eq!(ws.filing_report().unfinished, Some(1));
+        fs::remove_file(&claim).unwrap();
         assert_eq!(
             ws.item_apply(&id, &fingerprint).unwrap()["reason"],
-            "applied"
+            "already_applied"
         );
+        assert_eq!(ws.filing_report().unfinished, Some(0));
     }
 }
 

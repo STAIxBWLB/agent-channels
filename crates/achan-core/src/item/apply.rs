@@ -104,6 +104,9 @@ impl Workspace {
             .rows()
             .iter()
             .find(|row| row["item_id"] == id && row["event"] == "route")?;
+        if let Some(problem) = self.claim_problem(id) {
+            return Some(Err(problem));
+        }
         let (pending, done) = (self.pending.join(id), self.terminal[0].join(id));
         if check_path(&pending).is_err() || check_path(&done).is_err() {
             return Some(Err("unsafe_item"));
