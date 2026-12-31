@@ -19,7 +19,7 @@ fn key(name: &str, nested: bool) -> String {
     }
 }
 
-fn nested(files: &[Copy]) -> bool {
+pub(super) fn nested(files: &[Copy]) -> bool {
     files.iter().any(|file| file.to.contains('/'))
 }
 
@@ -141,6 +141,22 @@ fn fits(dir: &Path, files: &[Copy]) -> Result<()> {
     Ok(())
 }
 
+/// Asks the file system whether a path can exist. Below a missing directory it
+/// says only that nothing is there, so each missing name is asked about in the
+/// nearest directory that exists.
+fn can_hold(path: &Path) -> bool {
+    let possible = |path: &Path| match path.symlink_metadata() {
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+        Ok(_) => true,
+    };
+    let near = path.ancestors().find(|path| path.exists());
+    possible(path)
+        && near.is_some_and(|near| {
+            path.strip_prefix(near)
+                .is_ok_and(|rest| rest.iter().all(|name| possible(&near.join(name))))
+        })
+}
+
 /// Where apply builds a folder: a temporary directory in the state directory,
 /// spelled with a name of the length that `tempfile` gives it, then this one.
 pub(super) const STAGING: (&str, &str) = (".tmpXXXXXX", "files");
@@ -157,10 +173,7 @@ pub(super) fn later_paths_fit(state: &Path, later: Vec<PathBuf>, files: &[Copy])
         .iter()
         .filter_map(|file| Some(build.join(file.to.split_once('/')?.1)))
         .chain(later)
-        .all(|path| match path.symlink_metadata() {
-            Err(error) => error.kind() == io::ErrorKind::NotFound,
-            Ok(_) => true,
-        })
+        .all(|path| can_hold(&path))
 }
 
 pub(super) fn preview(

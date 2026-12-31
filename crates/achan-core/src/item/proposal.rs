@@ -236,6 +236,7 @@ impl Route {
         {
             return Err(INVALID);
         }
+        let earlier = problems.len();
         let mut files = Vec::new();
         // Each folder keeps one spelling and gets one name at the destination.
         let mut folders = BTreeMap::new();
@@ -297,8 +298,10 @@ impl Route {
             });
         }
         // A rename row could mean either of two names that differ only in
-        // Unicode form. Flat items keep the behaviour of release 0.1.6.
+        // Unicode form, so no rename row can solve the problems found above.
+        // Flat items keep the behaviour of release 0.1.6.
         if !folders.is_empty() && (twins || folders.keys().any(|name| sources.contains(name))) {
+            problems.truncate(earlier);
             return Err(INVALID);
         }
         if !self.names.is_empty() {

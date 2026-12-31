@@ -757,7 +757,16 @@ fn another_file_at_the_destination_does_not_hold_a_recorded_filing() {
 
 #[test]
 fn a_folder_lost_after_the_move_is_a_change_in_the_preview_too() {
+    for existing in [false, true] {
+        folder_lost_after_the_move(existing);
+    }
+}
+
+fn folder_lost_after_the_move(existing: bool) {
     let (tmp, ws, id) = setup_nested("attachments", "");
+    if existing {
+        fs::create_dir_all(tmp.path().join("projects/docs")).unwrap();
+    }
     let approved = fingerprint(&ws, &id);
     stop_at(tmp.path(), "terminal move");
     let folder = tmp.path().join("projects/docs/attachments");
@@ -772,7 +781,7 @@ fn a_folder_lost_after_the_move_is_a_change_in_the_preview_too() {
     };
     refused();
     assert!(!folder.exists());
-    // The filing created the whole destination. The retry does not do it again.
+    // The retry does not create a lost destination again.
     let target = tmp.path().join("projects/docs");
     fs::remove_dir_all(&target).unwrap();
     refused();
@@ -937,6 +946,13 @@ fn a_later_path_that_is_too_long_is_refused_before_any_write() {
         assert_eq!(ws.item_check(&id).unwrap()["reason"], expected, "done");
         ws.terminal[0] = done.clone();
     }
+    // A name below a missing directory is checked as well.
+    for (length, expected) in [(255, "valid"), (256, "unsafe_destination")] {
+        ws.terminal[0] = tmp.path().join("archive").join("d".repeat(length));
+        assert_eq!(ws.item_check(&id).unwrap()["reason"], expected, "name");
+        assert!(!tmp.path().join("archive").exists());
+    }
+    ws.terminal[0] = done.clone();
     // The receipt log is written through a temporary file next to it.
     let receipts = ws.receipts.clone();
     for (missing, expected) in [(0, "valid"), (1, "unsafe_destination")] {
@@ -980,9 +996,12 @@ fn originals_that_differ_only_in_unicode_form_are_refused_next_to_a_folder() {
         // A file next to the folder of the same name, then two files in it.
         ["첨부/one.txt".to_owned(), split.clone()],
         ["첨부/첨부".to_owned(), format!("첨부/{split}")],
+        // The row reaches one of these. The other still has no ASCII name.
+        ["첨부/첨부.txt".to_owned(), format!("첨부/{split}.txt")],
     ];
+    let row = "- filed_as: 첨부 -> files\n- filed_as: 첨부/첨부.txt -> one.txt\n";
     for layout in layouts {
-        let (_tmp, ws, id) = setup_nested("첨부", "- filed_as: 첨부 -> files\n");
+        let (_tmp, ws, id) = setup_nested("첨부", row);
         let dir = ws.pending.join(&id);
         let mut manifest = fs::read_to_string(dir.join(&ws.manifest)).unwrap();
         for (old, new) in ["첨부/one.txt", "첨부/two.pdf"].iter().zip(&layout) {

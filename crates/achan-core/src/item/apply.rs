@@ -211,7 +211,13 @@ impl Workspace {
         };
         let bytes = plan.commitment.to_string();
         if digest(&bytes) != fingerprint {
-            return Ok(hold(&["plan_changed"]));
+            // The approval matched the saved plan, so the files have changed.
+            let resumed = saved.is_some() && destination::nested(&plan.files);
+            return Ok(hold(&[if resumed {
+                "unfinished_filing_changed"
+            } else {
+                "plan_changed"
+            }]));
         }
         if saved.is_none() {
             let record = stage(&self.state, bytes.as_bytes())?;
