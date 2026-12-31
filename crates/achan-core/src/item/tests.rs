@@ -724,9 +724,14 @@ fn a_changed_published_folder_stops_the_retry_and_stays_as_it_is() {
 #[test]
 fn another_file_at_the_destination_does_not_hold_a_recorded_filing() {
     let (tmp, ws, id) = setup_nested("attachments", "");
+    let target = tmp.path().join("projects/docs");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("attachments"), "theirs").unwrap();
     let approved = fingerprint(&ws, &id);
     stop_at(tmp.path(), "publish receipt");
-    fs::write(tmp.path().join("projects/docs/other.txt"), "other").unwrap();
+    fs::write(target.join("other.txt"), "other").unwrap();
+    // The requested name is free again. The approved one stays.
+    fs::remove_file(target.join("attachments")).unwrap();
     let result = ws.item_apply(&id, &approved).unwrap();
     assert_eq!(result["reason"], "already_applied", "{result}");
     assert!(!ws.filing_pin(&id).exists());

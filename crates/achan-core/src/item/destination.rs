@@ -42,9 +42,6 @@ impl Level {
                 format!("{stem}-copy-{index}{ext}")
             };
             *index += 1;
-            if proposed.len() > 255 {
-                return Err(Error::Conflict);
-            }
             let candidate = key(&proposed);
             if !self.reserved.contains(&candidate) && self.occupied.insert(candidate) {
                 return Ok(proposed);
@@ -94,6 +91,18 @@ fn propose(files: &mut [Copy], occupied: BTreeSet<String>) -> Result<Vec<String>
         files[i].to = format!("{target}/{free}");
     }
     Ok(conflicts)
+}
+
+/// Asks the file system whether it can hold every name. Limits differ: some
+/// count bytes, others UTF-16 units. A missing parent would hide the answer.
+fn fits(dir: &Path, files: &[Copy]) -> Result<()> {
+    for name in files.iter().flat_map(|file| file.to.split('/')) {
+        match dir.join(name).symlink_metadata() {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => (),
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn preview(
@@ -160,7 +169,9 @@ pub(super) fn preview(
             stamp = Value::Null;
         }
     }
+    fits(nearest, files)?;
     let conflicts = propose(files, occupied)?;
+    fits(nearest, files).map_err(|_| Error::Conflict)?;
     for file in files {
         check_path(&dir.join(&file.to))?;
         let top = file.to.split('/').next().unwrap_or(&file.to);
@@ -168,13 +179,6 @@ pub(super) fn preview(
         // path. Writing that path would publish it a second time.
         if published.contains(&top.nfc().collect::<String>()) && !dir.join(top).try_exists()? {
             return Err(Error::Conflict);
-        }
-        // A missing parent hides a name that the file system cannot hold.
-        for name in file.to.split('/') {
-            match nearest.join(name).symlink_metadata() {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-                _ => (),
-            }
         }
     }
     Ok((
@@ -210,6 +214,34 @@ fn a_folder_is_one_name_and_its_files_have_their_own_level() {
             "x.txt"
         ]
     );
+}
+
+#[cfg(test)]
+#[test]
+fn a_suffix_may_be_as_long_as_the_file_system_allows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap().join("docs");
+    // 252 bytes, 84 UTF-16 units: the suffix passes only a limit in bytes.
+    let folder = "한".repeat(28).nfd().collect::<String>();
+    for (folder, fits) in [
+        (folder, !cfg!(target_os = "linux")),
+        ("a".repeat(252), false),
+    ] {
+        fs::create_dir_all(dir.join(&folder)).unwrap();
+        let mut files = [Copy {
+            from: "a/x.pdf".into(),
+            to: format!("{folder}/x.pdf"),
+            sha256: String::new(),
+        }];
+        match preview(&dir, &mut files, None) {
+            Ok((_, conflicts)) => {
+                assert!(fits);
+                assert_eq!(conflicts, std::slice::from_ref(&folder));
+                assert_eq!(files[0].to, format!("{folder}-copy/x.pdf"));
+            }
+            Err(error) => assert!(!fits && matches!(error, Error::Conflict)),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -750,9 +750,10 @@ mod tests {
         // A changed original proves nothing about the copy in the drop folder.
         let original = done.join("raw/attachments/filed.txt");
         fs::write(&original, "changed").unwrap();
-        assert_ne!(
-            ws.cleanup(None).ok().map(|v| v["count"].clone()),
-            Some(json!(1))
+        let changed = ws.cleanup(None).unwrap();
+        assert_eq!(
+            (&changed["count"], &changed["copies"]),
+            (&json!(0), &json!([]))
         );
         fs::write(&original, "filed.txt").unwrap();
         let manifest = done.join("manifest.yaml");

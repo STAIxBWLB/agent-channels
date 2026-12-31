@@ -80,6 +80,43 @@ impl Workspace {
         self.apply_checked(id, fingerprint, &|_| Ok(()))
     }
 
+    /// The copies of a recorded filing are there and unchanged. The receipt
+    /// names this commitment, so its paths are final: a name that became free
+    /// or another file at the destination must not change the answer.
+    fn published(&self, saved: &Value) -> Result<()> {
+        let text = |value: &Value| value.as_str().map(str::to_owned).ok_or(Error::Conflict);
+        let destination = text(&saved["destination"])?;
+        let target = self.base.join(&destination);
+        if !destination.split('/').all(safe_leaf) || overlaps(&self.root, &target) {
+            return Err(Error::Conflict);
+        }
+        let mut folders = BTreeMap::<String, Vec<(String, String)>>::new();
+        for file in saved["files"].as_array().ok_or(Error::Conflict)? {
+            let (to, hash) = (text(&file["to"])?, text(&file["sha256"])?);
+            if !to.split('/').all(safe_leaf) {
+                return Err(Error::Conflict);
+            }
+            if let Some((folder, name)) = to.split_once('/') {
+                let files = folders.entry(folder.to_owned()).or_default();
+                files.push((name.to_owned(), hash));
+                continue;
+            }
+            check_path(&target.join(&to))?;
+            if file_hash(&target.join(&to))? != hash {
+                return Err(Error::Conflict);
+            }
+        }
+        for (folder, files) in &folders {
+            let files: Vec<_> = files
+                .iter()
+                .map(|(n, h)| (n.as_str(), h.as_str()))
+                .collect();
+            check_path(&target.join(folder))?;
+            exact(&target.join(folder), &files)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_checked(
         &self,
         id: &str,
@@ -133,18 +170,8 @@ impl Workspace {
             }
             if let Some(saved) = &saved {
                 // The receipt proves the filing, not that its copies stayed
-                // as approved. Other files at the destination do not matter.
-                let plan = match self.inspect_item(id, &receipts, Some(saved)) {
-                    Ok(plan) => plan,
-                    Err(status) => return Ok(status),
-                };
-                if ["destination", "files"]
-                    .iter()
-                    .any(|key| plan.commitment[*key] != saved[*key])
-                    || plan
-                        .complete(&self.base.join(&plan.route.destination))
-                        .is_err()
-                {
+                // as approved.
+                if self.published(saved).is_err() {
                     return Ok(hold(&["unfinished_filing_changed"]));
                 }
                 self.finish_filing(&journal)?;
@@ -184,7 +211,11 @@ impl Workspace {
                 return Err(Error::SourceChanged);
             }
             if complete {
-                plan.complete(&target)?;
+                for file in &plan.files {
+                    if !target.join(&file.to).try_exists()? {
+                        return Err(Error::Conflict);
+                    }
+                }
             }
             Ok(())
         };

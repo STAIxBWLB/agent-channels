@@ -43,18 +43,6 @@ struct Plan {
     moved: bool,
 }
 
-impl Plan {
-    /// Every copy is there. The preview already compared those it found.
-    fn complete(&self, target: &Path) -> Result<()> {
-        for file in &self.files {
-            if !target.join(&file.to).try_exists()? {
-                return Err(Error::Conflict);
-            }
-        }
-        Ok(())
-    }
-}
-
 fn digest(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes.as_ref()))
 }
