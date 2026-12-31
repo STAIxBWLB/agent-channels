@@ -141,6 +141,24 @@ fn fits(dir: &Path, files: &[Copy]) -> Result<()> {
     Ok(())
 }
 
+/// Where apply builds a folder: a temporary directory in the state directory,
+/// spelled with a name of the length that `tempfile` gives it, then this one.
+pub(super) const STAGING: (&str, &str) = (".tmpXXXXXX", "files");
+
+/// Every later path of a nested item must fit as well. A filing that starts
+/// and then meets a path that is too long could never finish.
+pub(super) fn later_paths_fit(state: &Path, done_raw: &Path, files: &[Copy]) -> bool {
+    let build = state.join(STAGING.0).join(STAGING.1);
+    files
+        .iter()
+        .filter_map(|file| Some((file, file.to.split_once('/')?.1)))
+        .flat_map(|(file, name)| [build.join(name), done_raw.join(&file.from)])
+        .all(|path| match path.symlink_metadata() {
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+            Ok(_) => true,
+        })
+}
+
 pub(super) fn preview(
     dir: &Path,
     files: &mut [Copy],

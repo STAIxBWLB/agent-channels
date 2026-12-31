@@ -296,7 +296,7 @@ impl Workspace {
                 return Err(Error::Conflict);
             }
             let scratch = tempdir_in(&self.state)?;
-            let build = scratch.path().join(folder);
+            let build = scratch.path().join(destination::STAGING.1);
             fs::create_dir(&build)?;
             for (name, file) in files {
                 copy_original(file)?

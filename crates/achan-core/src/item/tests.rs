@@ -817,16 +817,21 @@ fn a_name_that_the_file_system_cannot_hold_is_refused_before_any_write() {
 
 #[test]
 fn unsafe_nested_originals_are_refused_before_any_write() {
-    let refuse = |ws: &Workspace, id: &str, reason: &str, case: &str| {
+    let refuse = |ws: &Workspace, id: &str, approved: &str, reason: &str, case: &str| {
+        let receipts = fs::read(&ws.receipts).unwrap();
         let result = ws.item_plan(id).unwrap();
         assert_eq!(result["ok"], false, "{case}");
         assert_eq!(result["problems"], json!([reason]), "{case}");
+        // An approval from before the change does not open the item either.
+        let applied = ws.item_apply(id, approved);
+        assert!(!applied.is_ok_and(|result| result["ok"] == true), "{case}");
+        assert_eq!(fs::read(&ws.receipts).unwrap(), receipts, "{case}");
         assert!(!ws.base.join("projects/docs").exists());
         assert!(!ws.filing_pin(id).exists());
         assert_eq!(ws.pending_ids().unwrap(), [id]);
     };
     let (_tmp, ws, id) = setup_nested("attachments/second", "");
-    refuse(&ws, &id, "nested_too_deep", "second level");
+    refuse(&ws, &id, &"0".repeat(64), "nested_too_deep", "second level");
     for case in [
         "unrecorded",
         "empty folder",
@@ -842,6 +847,7 @@ fn unsafe_nested_originals_are_refused_before_any_write() {
         let (tmp, ws, id) = setup_nested("attachments", "");
         let raw = ws.pending.join(&id).join(&ws.raw);
         let folder = raw.join("attachments");
+        let approved = fingerprint(&ws, &id);
         match case {
             "unrecorded" => fs::write(folder.join("new.txt"), "new").unwrap(),
             "empty folder" => fs::create_dir(raw.join("empty")).unwrap(),
@@ -867,7 +873,7 @@ fn unsafe_nested_originals_are_refused_before_any_write() {
             }
             _ => unreachable!(),
         }
-        refuse(&ws, &id, "original_changed", case);
+        refuse(&ws, &id, &approved, "original_changed", case);
         drop(tmp);
     }
     for path in [
@@ -879,10 +885,73 @@ fn unsafe_nested_originals_are_refused_before_any_write() {
         "raw/attachments/.hidden.txt",
     ] {
         let (_tmp, ws, id) = setup_nested("attachments", "");
+        let approved = fingerprint(&ws, &id);
         let manifest = ws.pending.join(&id).join(&ws.manifest);
         let text = fs::read_to_string(&manifest).unwrap();
         fs::write(&manifest, text.replace("raw/attachments/one.txt", path)).unwrap();
-        refuse(&ws, &id, "invalid_files", path);
+        refuse(&ws, &id, &approved, "invalid_files", path);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_later_path_that_is_too_long_is_refused_before_any_write() {
+    let limit = if cfg!(target_os = "linux") {
+        4096
+    } else {
+        1024
+    };
+    // A directory path that leaves room for `room` more bytes and the end mark.
+    let deep = |root: &Path, room: usize| {
+        let mut path = root.to_path_buf();
+        loop {
+            let left = limit - 1 - room - path.as_os_str().len();
+            if left <= 200 {
+                return path.join("d".repeat(left - 1));
+            }
+            path.push("d".repeat(100));
+        }
+    };
+    let long = format!("{}.txt", "a".repeat(247));
+    let row = format!("- filed_as: attachments/one.txt -> {long}\n");
+    let (tmp, mut ws, id) = setup_nested("attachments", &row);
+    assert_eq!(ws.item_check(&id).unwrap()["reason"], "valid");
+    let build = "/.tmpXXXXXX/files/".len() + long.len();
+    let kept = format!("/{id}/{}/attachments/one.txt", ws.raw).len();
+    let (state, done) = (ws.state.clone(), ws.terminal[0].clone());
+    for (missing, expected) in [(0, "valid"), (1, "unsafe_destination")] {
+        ws.state = deep(tmp.path(), build - missing);
+        assert_eq!(ws.item_check(&id).unwrap()["reason"], expected, "state");
+        assert!(!ws.state.exists());
+        ws.state = state.clone();
+        ws.terminal[0] = deep(tmp.path(), kept - missing);
+        assert_eq!(ws.item_check(&id).unwrap()["reason"], expected, "done");
+        ws.terminal[0] = done.clone();
+    }
+}
+
+// Only a file system that keeps both Unicode forms apart can hold these.
+#[cfg(target_os = "linux")]
+#[test]
+fn originals_that_differ_only_in_unicode_form_are_refused_next_to_a_folder() {
+    let split = "첨부".nfd().collect::<String>();
+    let layouts = [
+        // A file next to the folder of the same name, then two files in it.
+        ["첨부/one.txt".to_owned(), split.clone()],
+        ["첨부/첨부".to_owned(), format!("첨부/{split}")],
+    ];
+    for layout in layouts {
+        let (_tmp, ws, id) = setup_nested("첨부", "- filed_as: 첨부 -> files\n");
+        let dir = ws.pending.join(&id);
+        let mut manifest = fs::read_to_string(dir.join(&ws.manifest)).unwrap();
+        for (old, new) in ["첨부/one.txt", "첨부/two.pdf"].iter().zip(&layout) {
+            let raw = dir.join(&ws.raw);
+            fs::rename(raw.join(old), raw.join(new)).unwrap();
+            manifest = manifest.replace(&format!("raw/{old}"), &format!("raw/{new}"));
+        }
+        fs::write(dir.join(&ws.manifest), manifest).unwrap();
+        let shown = ws.item_plan(&id).unwrap();
+        assert_eq!(shown["problems"], json!(["invalid_files"]), "{shown}");
     }
 }
 

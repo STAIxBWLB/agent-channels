@@ -239,6 +239,8 @@ impl Route {
         let mut files = Vec::new();
         // Each folder keeps one spelling and gets one name at the destination.
         let mut folders = BTreeMap::new();
+        let mut sources = BTreeSet::new();
+        let mut twins = false;
         for row in rows {
             let from = row["path"]
                 .as_str()
@@ -258,10 +260,12 @@ impl Route {
             if name.contains('/') {
                 return Err("nested_too_deep");
             }
+            let source = from.nfc().collect::<String>();
             let mut to = self
                 .names
-                .remove(&from.nfc().collect::<String>())
+                .remove(&source)
                 .unwrap_or_else(|| name.to_owned());
+            twins |= !sources.insert(source);
             let ext = name
                 .rsplit_once('.')
                 .map(|(_, ext)| ext.to_ascii_lowercase());
@@ -291,6 +295,11 @@ impl Route {
                 to,
                 sha256: hash.into(),
             });
+        }
+        // A rename row could mean either of two names that differ only in
+        // Unicode form. Flat items keep the behaviour of release 0.1.6.
+        if !folders.is_empty() && (twins || folders.keys().any(|name| sources.contains(name))) {
+            return Err(INVALID);
         }
         if !self.names.is_empty() {
             problems.push("unknown_rename_source");

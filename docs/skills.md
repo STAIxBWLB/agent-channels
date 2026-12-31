@@ -127,7 +127,10 @@ new leaf directory is allowed. A linked path, a hidden path component, a
 protected tree, unknown rename source or more than 8,192 pre-existing
 destination entries blocks the plan. The folder of originals follows the same
 rule for protected names. A name that the file system cannot hold is refused
-in the preview.
+in the preview. With a folder, so is a path that is too long for a later step
+(`unsafe_destination`), and two original names that differ only in Unicode form
+(`invalid_files`). Short names that Windows adds to long ones and programs that
+write without the common lock are not supported.
 
 A retry after the receipt compares the published copies with the approved
 plan before it removes the recovery record. A changed, added or missing copy

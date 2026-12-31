@@ -262,6 +262,10 @@ impl Workspace {
                 Error::Conflict => hold(&["destination_conflict"]),
                 _ => hold(&["unsafe_destination"]),
             })?;
+        let done_raw = self.terminal[0].join(id).join(&self.raw);
+        if !destination::later_paths_fit(&self.state, &done_raw, &files) {
+            return Err(hold(&["unsafe_destination"]));
+        }
         let source = self.receipt_dest(id).map_err(|_| hold(&["invalid_id"]))?;
         let mut data = item.data().clone();
         data["status"] = "done".into();
