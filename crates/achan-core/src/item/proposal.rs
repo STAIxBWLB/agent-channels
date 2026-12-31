@@ -251,9 +251,7 @@ impl Route {
                 .rsplit_once('.')
                 .map(|(_, ext)| ext.to_ascii_lowercase());
             let tracked = matches!(ext.as_deref(), Some("md" | "txt" | "svg"));
-            if to != from
-                && (!tracked || to.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()) != ext)
-            {
+            if to != from && to.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()) != ext {
                 problems.push("invalid_rename");
             }
             if tracked && !to.is_ascii() {

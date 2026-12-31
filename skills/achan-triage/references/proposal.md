@@ -93,4 +93,5 @@ or handoff. For any unresolved condition use low confidence and a null
 destination. Explain the condition in the rationale.
 Never repeat scalar keys. Repeat `filed_as` once per non-ASCII MD, TXT or SVG
 name needing an English slug of the form `YYMMDD-type-description[-vX].ext`.
-Keep binary names. Omit unused rename rows. Never overwrite a destination.
+Keep other names by default. A row may rename any type when there is a reason,
+with the same extension. Omit unused rename rows. Never overwrite a destination.
