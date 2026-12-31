@@ -1122,18 +1122,25 @@ fn only_the_live_value_files_in_an_unmarked_workspace() {
 
 #[test]
 fn turning_the_key_off_stops_before_the_next_publish_and_can_resume() {
-    for stop in [
-        "intent",
-        "destination",
-        "staged copy",
-        "published copy",
-        "terminal move",
-        "terminal status",
-        "receipt directory",
-        "receipt temp",
-        "receipt prefix",
-        "receipt row",
-        "sync receipt",
+    // Each name with how often the filing reaches it before the key is off.
+    for (stop, nth) in [
+        ("staged intent", 1),
+        ("intent", 1),
+        ("verified", 1),
+        ("destination", 1),
+        ("staged copy", 1),
+        ("published copy", 1),
+        ("verified", 2),
+        ("done directory", 1),
+        ("terminal move", 1),
+        ("verified", 3),
+        ("terminal status", 1),
+        ("verified", 4),
+        ("receipt directory", 1),
+        ("receipt temp", 1),
+        ("receipt prefix", 1),
+        ("receipt row", 1),
+        ("sync receipt", 1),
     ] {
         let (tmp, _, id) = setup();
         let root = tmp.path();
@@ -1146,8 +1153,10 @@ fn turning_the_key_off_stops_before_the_next_publish_and_can_resume() {
             rows
         };
         let seen = std::cell::RefCell::new(None);
+        let count = std::cell::Cell::new(0);
         let stopped = ws.apply_checked(&id, &fingerprint, &|step| {
-            if step == stop && seen.borrow().is_none() {
+            count.set(count.get() + usize::from(step == stop));
+            if count.get() == nth && seen.borrow().is_none() {
                 fs::write(root.join("workspace.config.yaml"), settings("filing: off")).unwrap();
                 *seen.borrow_mut() = Some(published());
             }
@@ -1160,7 +1169,8 @@ fn turning_the_key_off_stops_before_the_next_publish_and_can_resume() {
             "settings_changed"
         );
         let off = Workspace::load(root).unwrap();
-        assert_eq!(off.filing_report().unfinished, Some(1), "{stop}");
+        let started = usize::from(stop != "staged intent");
+        assert_eq!(off.filing_report().unfinished, Some(started), "{stop}");
         assert_eq!(
             off.item_apply(&id, &fingerprint).unwrap()["reason"],
             "synthetic_required"
@@ -1191,6 +1201,11 @@ fn an_item_claimed_by_another_tool_is_refused_before_any_write() {
         fs::write(root.join("workspace.config.yaml"), config).unwrap();
         let ws = Workspace::load(root).unwrap();
         let fingerprint = preview(&ws, &id);
+        // The first filing in an inbox finds no lock file, and a refusal leaves none.
+        fs::remove_file(ws.state.join("achan.lock")).unwrap();
+        let stale = ws.item_apply(&id, &"0".repeat(64)).unwrap();
+        assert_eq!(stale["reason"], "plan_changed");
+        assert!(!ws.state.join("achan.lock").exists());
         let dir = root.join(dir);
         fs::create_dir_all(&dir).unwrap();
         let claim = dir.join("0a1b.json");
