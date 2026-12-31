@@ -132,6 +132,7 @@ in the preview.
 A retry after the receipt compares the published copies with the approved
 plan before it removes the recovery record. A changed, added or missing copy
 holds with `unfinished_filing_changed`. Other files at the destination do not.
+The preview gives the same answer as the retry.
 
 The route parser accepts a case-insensitive Destination heading prefix
 through the next level-two heading. It unwraps one pair of backticks,

@@ -49,8 +49,10 @@ pub(crate) fn publish(from: &Path, to: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        // Under the common writer lock. Directories cannot replace a
-        // directory on Windows, and hard_link exclusively creates its name.
+        // hard_link exclusively creates its name.
+        // ponytail: only the common writer lock covers the gap between this
+        // check and a folder rename, which may replace an empty folder. Use
+        // MoveFileExW without the replace flag if other programs write here.
         if to.try_exists()? {
             return Err(Error::Conflict);
         }
@@ -78,6 +80,34 @@ impl Workspace {
     /// rehearses the local filesystem transaction in a marked copy.
     pub fn item_apply(&self, id: &str, fingerprint: &str) -> Result<Value> {
         self.apply_checked(id, fingerprint, &|_| Ok(()))
+    }
+
+    /// The answer once a route receipt exists: None before, then whether the
+    /// receipt, the item and the published copies still agree.
+    pub(super) fn recorded(
+        &self,
+        id: &str,
+        receipts: &Ledger,
+        fingerprint: &str,
+        saved: Option<&Value>,
+    ) -> Option<std::result::Result<(), &'static str>> {
+        let row = receipts
+            .rows()
+            .iter()
+            .find(|row| row["item_id"] == id && row["event"] == "route")?;
+        if row["run_id"] != format!("route:{fingerprint}")
+            || row["status"] != "done"
+            || !self.terminal[0].join(id).is_dir()
+            || self.pending.join(id).try_exists().unwrap_or(true)
+        {
+            return Some(Err("terminal_conflict"));
+        }
+        // The receipt proves the filing, not that its copies stayed as
+        // approved.
+        if saved.is_some_and(|saved| self.published(saved).is_err()) {
+            return Some(Err("unfinished_filing_changed"));
+        }
+        Some(Ok(()))
     }
 
     /// The copies of a recorded filing are there and unchanged. The receipt
@@ -156,24 +186,11 @@ impl Workspace {
         let done = self.terminal[0].join(id);
         check_path(&pending)?;
         check_path(&done)?;
-        if let Some(row) = receipts
-            .rows()
-            .iter()
-            .find(|row| row["item_id"] == id && row["event"] == "route")
-        {
-            if row["run_id"] != run
-                || row["status"] != "done"
-                || !done.is_dir()
-                || pending.try_exists()?
-            {
-                return Ok(hold(&["terminal_conflict"]));
+        if let Some(answer) = self.recorded(id, &receipts, fingerprint, saved.as_ref()) {
+            if let Err(problem) = answer {
+                return Ok(hold(&[problem]));
             }
-            if let Some(saved) = &saved {
-                // The receipt proves the filing, not that its copies stayed
-                // as approved.
-                if self.published(saved).is_err() {
-                    return Ok(hold(&["unfinished_filing_changed"]));
-                }
+            if saved.is_some() {
                 self.finish_filing(&journal)?;
             }
             return Ok(report(

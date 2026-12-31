@@ -119,7 +119,12 @@ impl Workspace {
                         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                         .ok_or(Error::Manifest)?
                         .to_ascii_lowercase();
-                    let rel = Path::new(file["path"].as_str().ok_or(Error::Manifest)?);
+                    let path = file["path"].as_str().ok_or(Error::Manifest)?;
+                    // Path would drop an empty or `.` part that filing refuses.
+                    if path.split('/').any(|part| matches!(part, "" | ".")) {
+                        return Err(Error::Manifest);
+                    }
+                    let rel = Path::new(path);
                     // The same depth as filing: a name, or a folder and a name.
                     let depth = rel.strip_prefix(&self.raw).map(|p| p.components().count());
                     if !matches!(depth, Ok(1 | 2)) || !relative(rel) {
@@ -762,6 +767,8 @@ mod tests {
             "raw/a/b/filed.txt",
             "raw/../filed.txt",
             "../filed.txt",
+            "raw/attachments//filed.txt",
+            "raw/attachments/./filed.txt",
             "raw",
         ] {
             fs::write(&manifest, text.replace("raw/attachments/filed.txt", path)).unwrap();

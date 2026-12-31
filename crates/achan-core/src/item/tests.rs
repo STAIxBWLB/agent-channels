@@ -704,6 +704,18 @@ fn a_changed_published_folder_stops_the_retry_and_stays_as_it_is() {
             _ => fs::write(folder.join(".DS_Store"), "finder").unwrap(),
         }
         let before = tree(&target);
+        // The preview and the retry must give the same answer.
+        let shown = ws.item_plan(&id).unwrap();
+        assert_eq!(shown["ok"], false);
+        assert_eq!(
+            shown["reason"],
+            if change == "finder" {
+                "unfinished_filing"
+            } else {
+                "unfinished_filing_changed"
+            },
+            "{stop}: {change}: {shown}"
+        );
         let result = ws.item_apply(&id, &approved).unwrap();
         // Finder writes its own file when a person looks. That is no edit.
         if change == "finder" {
@@ -732,6 +744,12 @@ fn another_file_at_the_destination_does_not_hold_a_recorded_filing() {
     fs::write(target.join("other.txt"), "other").unwrap();
     // The requested name is free again. The approved one stays.
     fs::remove_file(target.join("attachments")).unwrap();
+    let shown = ws.item_plan(&id).unwrap();
+    assert_eq!(shown["reason"], "unfinished_filing", "{shown}");
+    assert_eq!(shown["unfinished_step"], "settle_item");
+    assert_eq!(shown["fingerprint"], approved);
+    let names = |list: &Value| list.as_array().unwrap().len();
+    assert_eq!(names(&shown["published"]), names(&shown["renames"]));
     let result = ws.item_apply(&id, &approved).unwrap();
     assert_eq!(result["reason"], "already_applied", "{result}");
     assert!(!ws.filing_pin(&id).exists());

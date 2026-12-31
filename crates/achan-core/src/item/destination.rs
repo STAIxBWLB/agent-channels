@@ -2,8 +2,11 @@
 //! A retry recomputes the same preview, excluding only verified publications.
 use super::*;
 
+/// Names that macOS or Windows may open as one entry share a key. Lower case
+/// alone keeps the long s apart from s, and the final sigma from sigma.
 fn key(name: &str) -> String {
-    name.to_lowercase().nfc().collect()
+    let name = name.nfd().collect::<String>().to_lowercase();
+    name.to_uppercase().to_lowercase().nfc().collect()
 }
 
 /// The names of one directory level: those the item asks for and those taken.
@@ -241,6 +244,24 @@ fn a_suffix_may_be_as_long_as_the_file_system_allows() {
             }
             Err(error) => assert!(!fits && matches!(error, Error::Conflict)),
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_name_that_opens_an_existing_folder_gets_an_alternative() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap().join("docs");
+    for (taken, folder) in [("docs", "docſ"), ("ΣΑΣ", "σας"), ("strasse", "STRAẞE")] {
+        fs::create_dir_all(dir.join(taken)).unwrap();
+        let mut files = [Copy {
+            from: "a/x.pdf".into(),
+            to: format!("{folder}/x.pdf"),
+            sha256: String::new(),
+        }];
+        let (_, conflicts) = preview(&dir, &mut files, None).unwrap();
+        assert_eq!(conflicts, [folder]);
+        assert_eq!(files[0].to, format!("{folder}-copy/x.pdf"));
     }
 }
 

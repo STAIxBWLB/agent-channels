@@ -338,7 +338,25 @@ impl Workspace {
             .as_ref()
             .map(|bytes| serde_json::from_slice::<Value>(bytes).map_err(|_| Error::Conflict))
             .transpose()?;
-        let plan = match self.inspect_item(id, &self.filing_receipts()?, previous.as_ref()) {
+        let receipts = self.filing_receipts()?;
+        // After the receipt the approved paths are final, as for the retry.
+        let recorded = saved
+            .as_ref()
+            .zip(previous.as_ref())
+            .and_then(|(bytes, pin)| {
+                Some((
+                    self.recorded(id, &receipts, &digest(bytes), Some(pin))?,
+                    pin,
+                ))
+            });
+        let plan = match recorded {
+            Some((Ok(()), pin)) => Ok((pin.clone(), true)),
+            Some((Err(problem), _)) => Err(hold(&[problem])),
+            None => self
+                .inspect_item(id, &receipts, previous.as_ref())
+                .map(|plan| (plan.commitment, plan.moved)),
+        };
+        let (plan, moved) = match plan {
             Ok(plan) => plan,
             Err(mut status) => {
                 if saved.is_some() {
@@ -347,7 +365,7 @@ impl Workspace {
                 return Ok(status);
             }
         };
-        let commitment = plan.commitment.to_string();
+        let commitment = plan.to_string();
         if saved
             .as_ref()
             .is_some_and(|old| old != commitment.as_bytes())
@@ -361,7 +379,7 @@ impl Workspace {
                 "A previous apply did not finish. Keep all published copies.",
                 "Review this plan and resume only with the original approved fingerprint.",
             )
-        } else if plan.commitment["conflicts"]
+        } else if plan["conflicts"]
             .as_array()
             .is_some_and(|names| !names.is_empty())
         {
@@ -379,32 +397,34 @@ impl Workspace {
                 "Ask the owner to approve these exact copies before applying in a synthetic workspace.",
             )
         };
+        let files = plan["files"].as_array().ok_or(Error::Conflict)?;
         if saved.is_some() {
-            let target = self.base.join(&plan.route.destination);
-            let published: Vec<_> = plan
-                .files
+            let target = self
+                .base
+                .join(plan["destination"].as_str().ok_or(Error::Conflict)?);
+            let published: Vec<_> = files
                 .iter()
-                .filter(|copy| target.join(&copy.to).is_file())
-                .map(|copy| &copy.to)
+                .filter_map(|copy| copy["to"].as_str())
+                .filter(|to| target.join(to).is_file())
                 .collect();
-            status["unfinished_step"] = json!(if plan.moved {
+            status["unfinished_step"] = json!(if moved {
                 "settle_item"
-            } else if published.len() == plan.files.len() {
+            } else if published.len() == files.len() {
                 "move_item"
             } else {
                 "copy_originals"
             });
             status["published"] = json!(published);
         }
-        status["source"] = plan.commitment["source"].clone();
-        status["destination"] = json!(plan.route.destination);
+        status["source"] = plan["source"].clone();
+        status["destination"] = plan["destination"].clone();
         status["renames"] = json!(
-            plan.files
+            files
                 .iter()
-                .map(|copy| json!({"from":copy.from,"to":copy.to}))
+                .map(|copy| json!({"from":copy["from"],"to":copy["to"]}))
                 .collect::<Vec<_>>()
         );
-        status["conflicts"] = plan.commitment["conflicts"].clone();
+        status["conflicts"] = plan["conflicts"].clone();
         status["truncated"] = json!(false);
         status["fingerprint"] = json!(digest(commitment));
         Ok(status)
