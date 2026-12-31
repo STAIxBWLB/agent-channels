@@ -729,10 +729,11 @@ mod tests {
         assert_eq!(ws.cleanup(None).unwrap()["count"], 0);
         let done = mark_done(&ws, &filed);
         let preview = ws.cleanup(None).unwrap();
+        assert_eq!(preview["count"], 1, "{preview}");
+        // Compared as a path, because the separator differs by platform.
         assert_eq!(
-            preview["copies"],
-            json!(["inbox/drop/stream/files/filed.txt"]),
-            "{preview}"
+            Path::new(preview["copies"][0].as_str().unwrap()),
+            dir.strip_prefix(&ws.base).unwrap().join("files/filed.txt")
         );
         // A changed original proves nothing about the copy in the drop folder.
         let original = done.join("raw/attachments/filed.txt");
