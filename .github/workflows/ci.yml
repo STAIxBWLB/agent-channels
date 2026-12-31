@@ -16,6 +16,7 @@ jobs:
       - run: cargo +1.93.0 clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +1.93.0 clippy --locked -p achan-relay-kakao --lib --features live -- -D warnings
       - run: cargo +1.93.0 test --locked --offline --workspace -- --test-threads=2
+      - run: python3 -IB tests/filing_lock.py
       - name: Exercise provider requests against offline clients
         run: |
           python3 -IB tests/provider_send.py

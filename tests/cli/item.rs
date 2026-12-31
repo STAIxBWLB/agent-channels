@@ -110,6 +110,38 @@ fn bundle_to_filing_and_cleanup_requires_two_distinct_previews() {
 }
 
 #[test]
+fn only_apply_conflicts_explain_how_to_resume() {
+    use sha2::{Digest, Sha256};
+
+    let temp = fixture();
+    let root = temp.path();
+    let id = staged(root);
+    fs::write(root.join(".achan-filing"), "synthetic-v1\n").unwrap();
+    // A truncated journal with a matching digest reliably raises Error::Conflict
+    // through both commands without timing a second writer.
+    let key = format!("{:x}", Sha256::digest(id.as_bytes()));
+    let journal = root.join(format!("inbox/_state/filing-{key}.json"));
+    fs::write(&journal, b"{").unwrap();
+    let fp = format!("{:x}", Sha256::digest(b"{"));
+    let apply = invoke(root, &["item", "apply", &id, "--fingerprint", &fp], 1);
+    assert_eq!(apply["reason"], "conflict");
+    let next = apply["next"].as_str().unwrap();
+    for phrase in [
+        "achan item plan",
+        "unfinished_filing",
+        "stop the other writer",
+        "same approved fingerprint",
+        "compare the recorded state",
+    ] {
+        assert!(next.contains(phrase), "{next}");
+    }
+    let plan = invoke(root, &["item", "plan", &id], 1);
+    assert_eq!(plan["reason"], "conflict");
+    assert!(!plan["next"].as_str().unwrap().contains("unfinished_filing"));
+    assert_eq!(fs::read(&journal).unwrap(), b"{");
+}
+
+#[test]
 fn live_key_files_without_a_marker_and_doctor_reports_only_counts() {
     let temp = fixture();
     let root = temp.path();
