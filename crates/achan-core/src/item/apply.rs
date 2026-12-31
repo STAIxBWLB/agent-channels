@@ -1,7 +1,7 @@
 use super::*;
 use crate::import::{create_dir, sync_dir};
 use std::io::Write;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, tempdir_in};
 
 // Walk each component from an open parent. A directory that is swapped
 // for a link between a safety check and rename cannot redirect a write.
@@ -190,7 +190,66 @@ impl Workspace {
             step("destination")?;
         }
         let expected_dir = directory(&target)?;
+        let raw = source.join(&self.raw);
+        let copy_original = |file: &Copy| -> Result<NamedTempFile> {
+            let path = raw.join(&file.from);
+            check_path(&path)?;
+            let input = regular(&path, RequestError::Io).map_err(|_| Error::Input)?;
+            let mut copy = NamedTempFile::new_in(&self.state)?;
+            if stream_digest(input, &mut copy, || Ok(()))? != file.sha256 {
+                return Err(Error::SourceChanged);
+            }
+            copy.as_file().sync_all()?;
+            Ok(copy)
+        };
+        let ready = || -> Result<()> {
+            self.require_synthetic()?;
+            if expected_dir != directory(&target)? {
+                return Err(Error::Conflict);
+            }
+            Ok(())
+        };
+        let mut folders = BTreeMap::<&str, Vec<(&str, &Copy)>>::new();
         for file in &plan.files {
+            if let Some((folder, name)) = file.to.split_once('/') {
+                folders.entry(folder).or_default().push((name, file));
+            }
+        }
+        // A folder is built out of sight and appears complete or not at all.
+        for (folder, files) in &folders {
+            let output = target.join(folder);
+            check_path(&output)?;
+            let approved: Vec<_> = files
+                .iter()
+                .map(|(name, file)| (*name, file.sha256.as_str()))
+                .collect();
+            if output.try_exists()? {
+                if saved.is_none() || exact(&output, &approved).is_err() {
+                    return Err(Error::Conflict);
+                }
+                continue;
+            }
+            if plan.moved {
+                return Err(Error::Conflict);
+            }
+            let scratch = tempdir_in(&self.state)?;
+            let build = scratch.path().join(folder);
+            fs::create_dir(&build)?;
+            for (name, file) in files {
+                copy_original(file)?
+                    .persist_noclobber(build.join(name))
+                    .map_err(|_| Error::Io)?;
+                step("folder copy")?;
+            }
+            sync_dir(&build)?;
+            exact(&build, &approved)?;
+            step("staged folder")?;
+            ready()?;
+            publish(&build, &output)?;
+            step("published folder")?;
+            exact(&output, &approved)?;
+        }
+        for file in plan.files.iter().filter(|file| !file.to.contains('/')) {
             let output = target.join(&file.to);
             check_path(&output)?;
             if output.try_exists()? {
@@ -202,18 +261,9 @@ impl Workspace {
             if plan.moved {
                 return Err(Error::Conflict);
             }
-            let input = regular(&source.join(&self.raw).join(&file.from), RequestError::Io)
-                .map_err(|_| Error::Input)?;
-            let mut copy = NamedTempFile::new_in(&self.state)?;
-            if stream_digest(input, &mut copy, || Ok(()))? != file.sha256 {
-                return Err(Error::SourceChanged);
-            }
-            copy.as_file().sync_all()?;
+            let copy = copy_original(file)?;
             step("staged copy")?;
-            self.require_synthetic()?;
-            if expected_dir != directory(&target)? {
-                return Err(Error::Conflict);
-            }
+            ready()?;
             publish(copy.path(), &output)?;
             step("published copy")?;
             if file_hash(&output)? != file.sha256 {

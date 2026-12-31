@@ -18,12 +18,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
 use unicode_normalization::UnicodeNormalization;
 
+// Both names are relative to their directory: one name, or a folder and a name.
 #[derive(Serialize)]
 struct Copy {
     from: String,
@@ -62,28 +63,51 @@ pub(crate) fn file_hash(path: &Path) -> Result<String> {
     stream_digest(&mut input, io::sink(), || Ok(()))
 }
 
-fn originals(dir: &Path, files: &[Copy]) -> Result<()> {
+/// The directory holds exactly these files, at most one folder deep. The
+/// listing comes first, so a name that is not on disk is never opened.
+fn exact(dir: &Path, files: &[(&str, &str)]) -> Result<()> {
+    fn list(dir: &Path, folder: Option<&str>, names: &mut BTreeSet<String>) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = entry.file_name().into_string().map_err(|_| Error::Input)?;
+            if kind.is_dir() && folder.is_none() {
+                let before = names.len();
+                list(&entry.path(), Some(&name), names)?;
+                if names.len() == before {
+                    return Err(Error::SourceChanged);
+                }
+                continue;
+            }
+            if !kind.is_file() {
+                return Err(Error::Input);
+            }
+            let path = folder.map_or_else(|| name.clone(), |folder| format!("{folder}/{name}"));
+            // Finder adds this file when a person opens the folder.
+            if name != ".DS_Store" && !names.remove(&path.nfc().collect::<String>()) {
+                return Err(Error::SourceChanged);
+            }
+        }
+        Ok(())
+    }
     check_path(dir)?;
-    let mut names = BTreeSet::new();
-    for file in files {
-        if !names.insert(file.from.nfc().collect::<String>())
-            || file_hash(&dir.join(&file.from))? != file.sha256
-        {
-            return Err(Error::SourceChanged);
-        }
+    let mut names: BTreeSet<_> = files
+        .iter()
+        .map(|(name, _)| name.nfc().collect::<String>())
+        .collect();
+    if names.len() != files.len() {
+        return Err(Error::SourceChanged);
     }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            return Err(Error::Input);
-        }
-        let name = entry.file_name().into_string().map_err(|_| Error::Input)?;
-        if name != ".DS_Store" && !names.remove(&name.nfc().collect::<String>()) {
-            return Err(Error::SourceChanged);
-        }
-    }
+    list(dir, None, &mut names)?;
     if !names.is_empty() {
         return Err(Error::SourceChanged);
+    }
+    for (name, hash) in files {
+        let path = dir.join(name);
+        check_path(&path)?;
+        if file_hash(&path)? != *hash {
+            return Err(Error::SourceChanged);
+        }
     }
     Ok(())
 }
@@ -127,6 +151,9 @@ fn hold(problems: &[&str]) -> Value {
         "invalid_summary" => "Check the summary frontmatter and three required headings.",
         "invalid_manifest" | "invalid_files" | "missing_receipt" | "invalid_received_at" => {
             "Check the item manifest and its intake receipt with achan doctor."
+        }
+        "nested_too_deep" => {
+            "Filing accepts one folder level below the originals. Leave this item for the owner."
         }
         "low_confidence" | "noise" | "handoff" | "confirmation_required" => {
             "Leave this item pending for the person who reviews the inbox."
@@ -210,12 +237,16 @@ impl Workspace {
         }
         let mut files = match route.copies(&item, &self.raw, &mut problems) {
             Ok(files) => files,
-            Err(_) => {
-                problems.push("invalid_files");
+            Err(problem) => {
+                problems.push(problem);
                 return Err(hold(&problems));
             }
         };
-        if originals(&dir.join(&self.raw), &files).is_err() {
+        let recorded: Vec<_> = files
+            .iter()
+            .map(|file| (file.from.as_str(), file.sha256.as_str()))
+            .collect();
+        if exact(&dir.join(&self.raw), &recorded).is_err() {
             problems.push("original_changed");
         }
         if !problems.is_empty() {

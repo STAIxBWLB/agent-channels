@@ -95,3 +95,8 @@ Never repeat scalar keys. Repeat `filed_as` once per non-ASCII MD, TXT or SVG
 name needing an English slug of the form `YYMMDD-type-description[-vX].ext`.
 Keep other names by default. A row may rename any type when there is a reason,
 with the same extension. Omit unused rename rows. Never overwrite a destination.
+Originals in one folder below the raw directory keep that folder. Name such a
+file by its path, `filed_as: attachments/<original> -> <slug>`, and the folder
+itself without an extension, `filed_as: attachments -> <slug>`. The slug is
+always one name. A non-ASCII folder that holds MD, TXT or SVG needs a row too.
+Hold an item with a second folder level (`nested_too_deep`).

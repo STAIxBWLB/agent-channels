@@ -146,7 +146,9 @@ impl Route {
                 };
                 let from = bare(from).nfc().collect::<String>();
                 let to = bare(to);
-                if !safe_leaf(&from)
+                let mut parts = from.split('/');
+                if !parts.by_ref().take(2).all(safe_leaf)
+                    || parts.next().is_some()
                     || !safe_leaf(to)
                     || !to.is_ascii()
                     || to.contains(' ')
@@ -217,8 +219,9 @@ impl Route {
         item: &Manifest,
         raw: &str,
         problems: &mut Vec<&'static str>,
-    ) -> Result<Vec<Copy>> {
-        let rows = item.data()["files"].as_sequence().ok_or(Error::Manifest)?;
+    ) -> std::result::Result<Vec<Copy>, &'static str> {
+        const INVALID: &str = "invalid_files";
+        let rows = item.data()["files"].as_sequence().ok_or(INVALID)?;
         if rows.is_empty()
             || rows.len() > 256
             || rows
@@ -227,32 +230,51 @@ impl Route {
                 .count()
                 != 1
         {
-            return Err(Error::Manifest);
+            return Err(INVALID);
         }
         let mut files = Vec::new();
+        // Each folder keeps one spelling and gets one name at the destination.
+        let mut folders = BTreeMap::new();
         for row in rows {
             let from = row["path"]
                 .as_str()
                 .and_then(|s| s.strip_prefix(raw)?.strip_prefix('/'))
-                .filter(|s| safe_leaf(s))
-                .ok_or(Error::Manifest)?;
-            let hash = row["sha256"].as_str().ok_or(Error::Manifest)?;
+                .filter(|s| s.split('/').all(safe_leaf))
+                .ok_or(INVALID)?;
+            let hash = row["sha256"].as_str().ok_or(INVALID)?;
             if !matches!(
                 row["role"].as_str(),
                 Some("primary" | "attachment" | "sidecar" | "metadata" | "preview" | "transcript")
             ) {
-                return Err(Error::Manifest);
+                return Err(INVALID);
             }
-            let to = self
+            let (folder, name) = from
+                .split_once('/')
+                .map_or((None, from), |(folder, name)| (Some(folder), name));
+            if name.contains('/') {
+                return Err("nested_too_deep");
+            }
+            let mut to = self
                 .names
                 .remove(&from.nfc().collect::<String>())
-                .unwrap_or_else(|| from.to_owned());
-            let ext = from
+                .unwrap_or_else(|| name.to_owned());
+            let ext = name
                 .rsplit_once('.')
                 .map(|(_, ext)| ext.to_ascii_lowercase());
             let tracked = matches!(ext.as_deref(), Some("md" | "txt" | "svg"));
-            if to != from && to.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()) != ext {
+            if to != name && to.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()) != ext {
                 problems.push("invalid_rename");
+            }
+            if let Some(folder) = folder {
+                let source = folder.nfc().collect::<String>();
+                let (spelling, target) = folders.entry(source.clone()).or_insert_with(|| {
+                    let target = self.names.remove(&source);
+                    (folder, target.unwrap_or_else(|| folder.to_owned()))
+                });
+                if *spelling != folder {
+                    return Err(INVALID);
+                }
+                to = format!("{target}/{to}");
             }
             if tracked && !to.is_ascii() {
                 problems.push("missing_rename");

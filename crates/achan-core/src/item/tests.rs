@@ -82,6 +82,81 @@ fn setup_one(name: &str, bytes: &[u8], renames: &str) -> (tempfile::TempDir, Wor
     (tmp, ws, id)
 }
 
+// An older intake tool kept attachments in a folder. Import cannot build that
+// tree, so move two recorded files there and rewrite their manifest rows.
+fn setup_nested(folder: &str, renames: &str) -> (tempfile::TempDir, Workspace, String) {
+    let tmp = linkless_tempdir();
+    let root = tmp.path();
+    fs::write(root.join("workspace.config.yaml"), CONFIG).unwrap();
+    fs::write(root.join(".achan-filing"), b"synthetic-v1\n").unwrap();
+    fs::create_dir(root.join("projects")).unwrap();
+    let ws = Workspace::load(root).unwrap();
+    let file = root.join("message.md");
+    fs::write(&file, RAW).unwrap();
+    let extra = ["one.txt", "two.pdf"].map(|name| {
+        fs::write(root.join(name), name).unwrap();
+        ("attachment".to_owned(), root.join(name))
+    });
+    let source = Drop {
+        file: &file,
+        channel: "incoming",
+        provider_id: None,
+    };
+    ws.import_files(source, &extra).unwrap();
+    let id = ws.pending_ids().unwrap().remove(0);
+    let dir = ws.pending.join(&id);
+    let raw = dir.join(&ws.raw);
+    fs::create_dir_all(raw.join(folder)).unwrap();
+    let mut manifest = fs::read_to_string(dir.join(&ws.manifest)).unwrap();
+    for name in ["one.txt", "two.pdf"] {
+        fs::rename(raw.join(name), raw.join(folder).join(name)).unwrap();
+        let row = format!("raw/{name}");
+        assert_eq!(manifest.matches(&row).count(), 1);
+        manifest = manifest.replace(&row, &format!("raw/{folder}/{name}"));
+    }
+    fs::write(dir.join(&ws.manifest), manifest).unwrap();
+    fs::write(dir.join(&ws.summary), SUMMARY).unwrap();
+    let route = ROUTE.split("- filed_as").next().unwrap();
+    fs::write(dir.join(&ws.route), format!("{route}{renames}")).unwrap();
+    (tmp, ws, id)
+}
+
+// Every path below a directory, folders included, with the file contents.
+fn tree(dir: &Path) -> Vec<(String, Option<String>)> {
+    let mut rows = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if path.is_dir() {
+            rows.push((name.clone(), None));
+            for (inner, text) in tree(&path) {
+                rows.push((format!("{name}/{inner}"), text));
+            }
+        } else {
+            rows.push((name, Some(fs::read_to_string(&path).unwrap())));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+fn nested_tree(folder: &str) -> Vec<(String, Option<String>)> {
+    let mut rows = vec![
+        (folder.to_owned(), None),
+        (format!("{folder}/one.txt"), Some("one.txt".into())),
+        (format!("{folder}/two.pdf"), Some("two.pdf".into())),
+        ("message.md".to_owned(), Some(RAW.into())),
+    ];
+    rows.sort();
+    rows
+}
+
+fn fingerprint(ws: &Workspace, id: &str) -> String {
+    let status = ws.item_plan(id).unwrap();
+    assert_eq!(status["ok"], true, "{status}");
+    status["fingerprint"].as_str().unwrap().to_owned()
+}
+
 fn preview(ws: &Workspace, id: &str) -> String {
     let status = ws.item_plan(id).unwrap();
     assert_eq!(status["ok"], true, "{status}");
@@ -352,7 +427,7 @@ fn interrupted_writer() {
     };
     let ws = Workspace::load(Path::new(".")).unwrap();
     let id = ws.pending_ids().unwrap().remove(0);
-    let fingerprint = preview(&ws, &id);
+    let fingerprint = fingerprint(&ws, &id);
     ws.apply_checked(&id, &fingerprint, &|step| {
         // Leave open handles and scratch files for the real retry.
         if step == stop {
@@ -362,6 +437,26 @@ fn interrupted_writer() {
     })
     .unwrap();
     panic!("step was not reached");
+}
+
+// Run a real process that exits at one step and leaves its scratch files.
+fn stop_at(root: &Path, stop: &str) {
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(root)
+        .env("TEST_ACHAN_ITEM_STOP", stop)
+        .args([
+            "--exact",
+            "item::tests::interrupted_writer",
+            "--test-threads=1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(42),
+        "{stop}: {}",
+        String::from_utf8_lossy(&child.stdout)
+    );
 }
 
 #[test]
@@ -387,22 +482,7 @@ fn restart_at_each_write_boundary_keeps_one_copy_and_one_route_receipt() {
         let (tmp, ws, id) = setup();
         let fingerprint = preview(&ws, &id);
         let before = fs::read(&ws.receipts).unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .current_dir(tmp.path())
-            .env("TEST_ACHAN_ITEM_STOP", stop)
-            .args([
-                "--exact",
-                "item::tests::interrupted_writer",
-                "--test-threads=1",
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(
-            child.status.code(),
-            Some(42),
-            "{stop}: {}",
-            String::from_utf8_lossy(&child.stdout)
-        );
+        stop_at(tmp.path(), stop);
         let retry = ws.item_apply(&id, &fingerprint).unwrap();
         assert_eq!(retry["ok"], true, "{stop}: {retry}");
         assert_eq!(
@@ -500,4 +580,239 @@ fn changed_names_require_a_new_plan_and_resume_exactly_as_approved() {
         ledger.rows()[1]["destinations"][0],
         format!("projects/docs/{final_name}")
     );
+}
+
+#[test]
+fn a_nested_item_is_planned_and_filed_as_the_same_tree() {
+    let (tmp, ws, id) = setup_nested("attachments", "");
+    assert_eq!(ws.item_check(&id).unwrap()["reason"], "valid");
+    let plan = ws.item_plan(&id).unwrap();
+    let names = ["message.md", "attachments/one.txt", "attachments/two.pdf"];
+    assert_eq!(
+        plan["renames"],
+        json!(names.map(|name| json!({"from":name,"to":name})))
+    );
+    assert_eq!(plan["conflicts"], json!([]));
+    let approved = plan["fingerprint"].as_str().unwrap();
+    let result = ws.item_apply(&id, approved).unwrap();
+    assert_eq!(result["reason"], "applied", "{result}");
+    assert_eq!(result["published"], json!(names));
+    assert_eq!(
+        tree(&tmp.path().join("projects/docs")),
+        nested_tree("attachments")
+    );
+    assert!(ws.pending_ids().unwrap().is_empty());
+    let done = ws.terminal[0].join(&id).join(&ws.raw);
+    assert_eq!(tree(&done), nested_tree("attachments"));
+    let ledger = ws.filing_receipts().unwrap();
+    assert_eq!(ledger.rows().len(), 2);
+    assert_eq!(
+        ledger.rows()[1]["destinations"],
+        json!(names.map(|name| format!("projects/docs/{name}")))
+    );
+    assert_eq!(
+        ws.item_apply(&id, approved).unwrap()["reason"],
+        "already_applied"
+    );
+}
+
+#[test]
+fn an_occupied_folder_name_needs_a_new_approval() {
+    let (tmp, ws, id) = setup_nested("attachments", "");
+    let target = tmp.path().join("projects/docs");
+    fs::create_dir(&target).unwrap();
+    let old = fingerprint(&ws, &id);
+    // A folder on a file system that ignores case has the same name.
+    let theirs = target.join("Attachments");
+    fs::create_dir(&theirs).unwrap();
+    fs::write(theirs.join("one.txt"), "unrelated").unwrap();
+    let plan = ws.item_plan(&id).unwrap();
+    assert_eq!(plan["reason"], "rename_proposed");
+    assert_eq!(plan["conflicts"], json!(["attachments"]));
+    assert_eq!(plan["renames"][1]["to"], "attachments-copy/one.txt");
+    assert_eq!(plan["renames"][2]["to"], "attachments-copy/two.pdf");
+    let new = plan["fingerprint"].as_str().unwrap();
+    assert_ne!(old, new);
+    assert_eq!(ws.item_apply(&id, &old).unwrap()["reason"], "plan_changed");
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+    assert_eq!(ws.item_apply(&id, new).unwrap()["reason"], "applied");
+    assert_eq!(
+        tree(&theirs),
+        [("one.txt".to_owned(), Some("unrelated".into()))]
+    );
+    fs::remove_dir_all(&theirs).unwrap();
+    assert_eq!(tree(&target), nested_tree("attachments-copy"));
+}
+
+#[test]
+fn a_nested_restart_keeps_one_folder_one_move_and_one_receipt() {
+    for stop in [
+        "intent",
+        "destination",
+        "folder copy",
+        "staged folder",
+        "published folder",
+        "staged copy",
+        "published copy",
+        "terminal move",
+        "terminal status",
+        "receipt row",
+        "publish receipt",
+        "finished",
+    ] {
+        let (tmp, ws, id) = setup_nested("attachments", "");
+        let approved = fingerprint(&ws, &id);
+        stop_at(tmp.path(), stop);
+        let target = tmp.path().join("projects/docs");
+        // The folder is absent or complete. A reader never sees half of it.
+        let folder = target.join("attachments");
+        assert!(!folder.exists() || tree(&folder).len() == 2, "{stop}");
+        let retry = ws.item_apply(&id, &approved).unwrap();
+        assert_eq!(retry["ok"], true, "{stop}: {retry}");
+        assert_eq!(tree(&target), nested_tree("attachments"), "{stop}");
+        assert!(ws.pending_ids().unwrap().is_empty());
+        assert_eq!(fs::read_dir(&ws.terminal[0]).unwrap().count(), 1);
+        assert_eq!(ws.filing_receipts().unwrap().rows().len(), 2, "{stop}");
+    }
+}
+
+#[test]
+fn a_changed_published_folder_stops_the_retry_and_stays_as_it_is() {
+    for change in ["edited", "added", "removed", "folder", "finder"] {
+        let (tmp, ws, id) = setup_nested("attachments", "");
+        let approved = fingerprint(&ws, &id);
+        stop_at(tmp.path(), "published folder");
+        let target = tmp.path().join("projects/docs");
+        let folder = target.join("attachments");
+        match change {
+            "edited" => fs::write(folder.join("one.txt"), "edited").unwrap(),
+            "added" => fs::write(folder.join("new.txt"), "added").unwrap(),
+            "removed" => fs::remove_file(folder.join("one.txt")).unwrap(),
+            "folder" => fs::create_dir(folder.join("empty")).unwrap(),
+            _ => fs::write(folder.join(".DS_Store"), "finder").unwrap(),
+        }
+        let before = tree(&target);
+        let result = ws.item_apply(&id, &approved).unwrap();
+        // Finder writes its own file when a person looks. That is no edit.
+        if change == "finder" {
+            assert_eq!(result["ok"], true, "{result}");
+            continue;
+        }
+        assert_eq!(result["ok"], false, "{change}");
+        assert_eq!(tree(&target), before, "{change}");
+        assert_eq!(ws.pending_ids().unwrap(), std::slice::from_ref(&id));
+        assert_eq!(ws.filing_receipts().unwrap().rows().len(), 1);
+    }
+}
+
+#[test]
+fn unsafe_nested_originals_are_refused_before_any_write() {
+    let refuse = |ws: &Workspace, id: &str, reason: &str, case: &str| {
+        let result = ws.item_plan(id).unwrap();
+        assert_eq!(result["ok"], false, "{case}");
+        assert_eq!(result["problems"], json!([reason]), "{case}");
+        assert!(!ws.base.join("projects/docs").exists());
+        assert!(!ws.filing_pin(id).exists());
+        assert_eq!(ws.pending_ids().unwrap(), [id]);
+    };
+    let (_tmp, ws, id) = setup_nested("attachments/second", "");
+    refuse(&ws, &id, "nested_too_deep", "second level");
+    for case in [
+        "unrecorded",
+        "empty folder",
+        "inner folder",
+        "recorded link",
+        "linked folder",
+        "special file",
+    ] {
+        #[cfg(not(unix))]
+        if ["recorded link", "linked folder", "special file"].contains(&case) {
+            continue;
+        }
+        let (tmp, ws, id) = setup_nested("attachments", "");
+        let raw = ws.pending.join(&id).join(&ws.raw);
+        let folder = raw.join("attachments");
+        match case {
+            "unrecorded" => fs::write(folder.join("new.txt"), "new").unwrap(),
+            "empty folder" => fs::create_dir(raw.join("empty")).unwrap(),
+            "inner folder" => fs::create_dir(folder.join("empty")).unwrap(),
+            #[cfg(unix)]
+            "recorded link" => {
+                let outside = tmp.path().join("one.txt");
+                fs::remove_file(folder.join("one.txt")).unwrap();
+                std::os::unix::fs::symlink(outside, folder.join("one.txt")).unwrap();
+            }
+            #[cfg(unix)]
+            "linked folder" => {
+                let outside = tmp.path().join("outside");
+                fs::rename(&folder, &outside).unwrap();
+                std::os::unix::fs::symlink(outside, &folder).unwrap();
+            }
+            #[cfg(unix)]
+            "special file" => {
+                let fifo = std::process::Command::new("mkfifo")
+                    .arg(folder.join("pipe"))
+                    .status();
+                assert!(fifo.unwrap().success());
+            }
+            _ => unreachable!(),
+        }
+        refuse(&ws, &id, "original_changed", case);
+        drop(tmp);
+    }
+    for path in [
+        "raw/../one.txt",
+        "raw/attachments/..",
+        "raw/attachments//one.txt",
+        "raw/./one.txt",
+        "raw//one.txt",
+        "raw/attachments/.hidden.txt",
+    ] {
+        let (_tmp, ws, id) = setup_nested("attachments", "");
+        let manifest = ws.pending.join(&id).join(&ws.manifest);
+        let text = fs::read_to_string(&manifest).unwrap();
+        fs::write(&manifest, text.replace("raw/attachments/one.txt", path)).unwrap();
+        refuse(&ws, &id, "invalid_files", path);
+    }
+}
+
+#[test]
+fn nested_files_and_their_folder_can_be_renamed() {
+    let renames = "- filed_as: `첨부/one.txt` -> 261226-note-one.txt\n- filed_as: 첨부 -> files\n";
+    // The manifest may hold the other Unicode form of the folder name.
+    for folder in ["첨부".to_owned(), "첨부".nfd().collect()] {
+        let (tmp, ws, id) = setup_nested(&folder, renames);
+        let plan = ws.item_plan(&id).unwrap();
+        assert_eq!(plan["reason"], "planned", "{plan}");
+        assert_eq!(plan["renames"][1]["to"], "files/261226-note-one.txt");
+        assert_eq!(plan["renames"][2]["to"], "files/two.pdf");
+        let approved = plan["fingerprint"].as_str().unwrap();
+        assert_eq!(ws.item_apply(&id, approved).unwrap()["reason"], "applied");
+        let target = tmp.path().join("projects/docs/files");
+        assert_eq!(
+            tree(&target),
+            [
+                ("261226-note-one.txt".to_owned(), Some("one.txt".into())),
+                ("two.pdf".to_owned(), Some("two.pdf".into())),
+            ]
+        );
+    }
+    for (rename, reason) in [
+        ("other/one.txt -> a.txt", "unknown_rename_source"),
+        ("attachments/three.txt -> a.txt", "unknown_rename_source"),
+        ("one.txt -> a.txt", "unknown_rename_source"),
+        ("attachments/one.txt -> a.md", "invalid_rename"),
+        ("attachments/one.txt -> files/a.txt", "invalid_rename"),
+        ("attachments/../one.txt -> a.txt", "invalid_rename"),
+        ("attachments/one.txt/x -> a.txt", "invalid_rename"),
+        ("attachments/ -> files", "invalid_rename"),
+        ("attachments -> ../files", "invalid_rename"),
+    ] {
+        let row = format!("- filed_as: {rename}\n");
+        let (_tmp, ws, id) = setup_nested("attachments", &row);
+        assert_eq!(ws.item_check(&id).unwrap()["reason"], reason, "{rename}");
+    }
+    // Tracked text needs an ASCII path, so its folder needs a name too.
+    let (_tmp, ws, id) = setup_nested("첨부", "");
+    assert_eq!(ws.item_check(&id).unwrap()["reason"], "missing_rename");
 }

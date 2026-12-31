@@ -120,7 +120,9 @@ impl Workspace {
                         .ok_or(Error::Manifest)?
                         .to_ascii_lowercase();
                     let rel = Path::new(file["path"].as_str().ok_or(Error::Manifest)?);
-                    if rel.parent() != Some(Path::new(&self.raw)) || !relative(rel) {
+                    // The same depth as filing: a name, or a folder and a name.
+                    let depth = rel.strip_prefix(&self.raw).map(|p| p.components().count());
+                    if !matches!(depth, Ok(1 | 2)) || !relative(rel) {
                         return Err(Error::Manifest);
                     }
                     let raw = entry.path().join(rel);
@@ -694,6 +696,63 @@ mod tests {
             ws.cleanup(next["fingerprint"].as_str()).unwrap()["moved"],
             1
         );
+    }
+
+    #[test]
+    fn nested_originals_hold_or_release_a_drop_copy_like_flat_ones() {
+        let (_root, ws, dir) = fixture();
+        let nest = |name: &str| {
+            let copy = dir.join("files").join(name);
+            fs::write(&copy, name).unwrap();
+            ws.import(request(&copy)).unwrap();
+            let (_, _, items) = ws.read(true).unwrap();
+            let row = format!("raw/{name}");
+            let item = items
+                .iter()
+                .find(|item| item.data()["files"][0]["path"].as_str() == Some(&row))
+                .unwrap();
+            let id = item.field("id").to_owned();
+            let item = ws.pending.join(&id);
+            fs::create_dir(item.join("raw/attachments")).unwrap();
+            fs::rename(item.join(&row), item.join("raw/attachments").join(name)).unwrap();
+            let path = item.join("manifest.yaml");
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(
+                &path,
+                text.replace(&row, &format!("raw/attachments/{name}")),
+            )
+            .unwrap();
+            id
+        };
+        let filed = nest("filed.txt");
+        nest("pending.txt");
+        assert_eq!(ws.cleanup(None).unwrap()["count"], 0);
+        let done = mark_done(&ws, &filed);
+        let preview = ws.cleanup(None).unwrap();
+        assert_eq!(
+            preview["copies"],
+            json!(["inbox/drop/stream/files/filed.txt"]),
+            "{preview}"
+        );
+        // A changed original proves nothing about the copy in the drop folder.
+        let original = done.join("raw/attachments/filed.txt");
+        fs::write(&original, "changed").unwrap();
+        assert_ne!(
+            ws.cleanup(None).ok().map(|v| v["count"].clone()),
+            Some(json!(1))
+        );
+        fs::write(&original, "filed.txt").unwrap();
+        let manifest = done.join("manifest.yaml");
+        let text = fs::read_to_string(&manifest).unwrap();
+        for path in [
+            "raw/a/b/filed.txt",
+            "raw/../filed.txt",
+            "../filed.txt",
+            "raw",
+        ] {
+            fs::write(&manifest, text.replace("raw/attachments/filed.txt", path)).unwrap();
+            assert!(ws.cleanup(None).is_err(), "{path}");
+        }
     }
 
     #[test]

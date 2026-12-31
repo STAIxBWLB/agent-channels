@@ -264,6 +264,11 @@ the first available alternatives, for example `note-copy.txt` or
 `note-copy-2.txt`. Get fresh approval on the new preview. A fingerprint
 proves that inputs match a preview. It cannot prove consent.
 
+Originals in one folder below the raw directory keep that folder at the
+destination. The folder appears complete or not at all. It is never merged
+into an existing one. An occupied name gives a proposal such as
+`attachments-copy`. A second folder level is refused with `nested_too_deep`.
+
 Only after a person approves that exact preview in a marked synthetic copy
 can `achan item apply "$id" --fingerprint "$fingerprint" --json` publish
 verified copies, move the item to done and append one route receipt.

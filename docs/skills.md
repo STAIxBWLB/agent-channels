@@ -90,7 +90,7 @@ of permissions in each mode.
 | Summary frontmatter and three Korean sections | Kept in the proposal guide. Description, domain and existing MOC topics require evidence. Ambiguity gets ranked choices. Missing dates remain unknown. |
 | Classify as action, schedule, info, ideation or noise | Kept as a proposal only. Shadow classification cannot authorize routing. Transcripts go to meeting review. Ideation proposes the memos collection and individual seeds from configured scratchpad keys, without a dependency on a parent-directory adapter. |
 | Rank by registry and resolve weak scores below 3 | Kept. Optional enrichment supplies evidence and related meetings. The kind, tree map, existing numbered directories and standard categories guide the subfolder. Ambiguity means low confidence, an incoming suggestion or a hold. New unit trees remain with their owner. |
-| Write a route block, preserve names and propose tracked-text renames | Kept in the proposal format. One Destination section holds scalar values and repeated filed_as mappings. Non-ASCII Markdown, text and SVG names need English slugs. Other names stay as they are unless a mapping gives a new one. Any type can have a mapping, and the extension must stay the same. A caveat, null destination, low confidence, noise, handoff or missing required rename blocks filing. |
+| Write a route block, preserve names and propose tracked-text renames | Kept in the proposal format. One Destination section holds scalar values and repeated filed_as mappings. Non-ASCII Markdown, text and SVG names need English slugs. Other names stay as they are unless a mapping gives a new one. Any type can have a mapping, and the extension must stay the same. A mapping can also name one folder of originals. A caveat, null destination, low confidence, noise, handoff or missing required rename blocks filing. |
 | Desktop progress and one review object per batch | Kept in the [review contract](../skills/achan-triage/references/review.md). Every selected item has a decision. Residuals belong in progress or the summary. The desktop owns confirmation. |
 | Unattended explicit-ID proposals | Kept with the same write limit as interactive review. Only the selected pending items' extraction, summary and route files can change. No receipt, move, automatic apply or follow-up invocation. |
 | Read-only extract-tasks | Kept in the [task contract](../skills/achan-triage/references/tasks.md). Pending summaries or extracts, recent meetings and the latest digest inform deduplicated Korean candidates with all origins. Feedback affects style only. The desktop registers drafts. |
@@ -115,8 +115,12 @@ and refuses an ambiguous destination. When a name is occupied it previews
 the first available `-copy`, `-copy-2` or later suffix before the extension.
 Only a fresh decision on the new fingerprint can authorize those names.
 It never improvises a suffix during apply or removes a published copy. The plan
-covers a pending item with an intake receipt, a checked summary and route, and a flat directory of up to
-256 manifest-listed originals with matching hashes. Each proposal document
+covers a pending item with an intake receipt, a checked summary and route, and up to
+256 manifest-listed originals with matching hashes. An original sits in the
+raw directory or in one folder below it. The folder stays one name at the
+destination. An occupied folder name gets a proposed `-copy` name like a file,
+because a merge would mix two items. Deeper trees, links, special files, empty
+folders and unlisted files hold the item. A `.DS_Store` file is ignored. Each proposal document
 and the manifest are bounded at 2 MiB. Only action, schedule or info at high
 or medium confidence can qualify. A transcript is a handoff. At most one
 new leaf directory is allowed. A linked path, a hidden path component, a
