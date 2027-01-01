@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline check of the folder in which the Kakao queue helper writes its request."""
+"""Offline checks for the Kakao queue helper's configuration and output folder."""
 from pathlib import Path
 import runpy
 import subprocess
@@ -8,17 +8,150 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills/achan-send/scripts/kakao_send.py"
+PREFIX = "io:\n  providers:\n    kakao:\n      relay_root:"
+CONFIG = PREFIX + " relay\n"
 
 
-def queue(base, config):
+def queue(base, config, *args):
     """Run the script on this configuration. Return its result and the folders that got a request."""
-    (base / "workspace.config.yaml").write_text(config, encoding="utf-8")
-    result = subprocess.run([sys.executable, "-IB", SCRIPT, "--work", base, "--chat", "room", "--text", "hi"],
+    if config is not None:
+        data = config.encode("utf-8") if isinstance(config, str) else config
+        (base / "workspace.config.yaml").write_bytes(data)
+    result = subprocess.run([sys.executable, "-IB", SCRIPT, "--work", base, "--chat", "room", "--text", "hi", *args],
                             cwd=base, capture_output=True, text=True, timeout=20)
     return result, [path.parent.relative_to(base).as_posix() for path in base.rglob("*.json")]
 
 
 class RelayRoot(unittest.TestCase):
+    def assert_refused(self, config, line=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            attachment = base / "sample.txt"
+            attachment.write_text("test", encoding="utf-8")
+            result, queued = queue(base, config, "--attachment", str(attachment))
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(queued, [])
+            self.assertFalse(any(p.is_dir() for p in base.iterdir()))
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("PRIVATE", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertIn("--relay-root", result.stderr)
+            if line is None:
+                self.assertIn("relay_root_not_configured", result.stderr)
+            else:
+                self.assertRegex(result.stderr, rf"\bline {line}\b")
+
+    def test_document_and_blocks_outside_the_chain(self):
+        config = """# header\tcomment
+
+--- # only document
+0.a/b-c_d:
+- one
+- - two
+  - three
+- key: value
+  other:
+    - nested: [a, {b: 'c # d'}] # comment
+- io:
+    providers:
+      kakao:
+        relay_root: PRIVATE
+_map: {a: b, c: [one, two]}
+""" + CONFIG + "after:\n  ignored: plain#text # comment\n"
+        for text in (config, config.replace("\n", "\r\n")):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                result, queued = queue(Path(tmp).resolve(), text)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(queued, ["relay/outbox/pending"])
+
+    def test_text_is_preserved(self):
+        for value, folder in [
+            ('"12"', "12"), ("'null'", "null"), ("Project 'A'", "Project 'A'"),
+            ("자료/중계", "자료/중계"), ("'  relay  '", "  relay  "),
+            ("2026-reports", "2026-reports"), ("2026-12-31 reports", "2026-12-31 reports"),
+        ]:
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                result, queued = queue(Path(tmp).resolve(), PREFIX + " " + value)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(queued, [f"{folder}/outbox/pending"])
+
+    def test_missing_or_empty(self):
+        for config in [None, "", "# only\n", "other: relay\n", PREFIX, PREFIX + " # PRIVATE",
+                       PREFIX + " ''", "io:\n  providers:\n    other:\n      relay_root: PRIVATE\n"]:
+            with self.subTest(config=config):
+                self.assert_refused(config)
+
+    def test_non_text_and_unsupported_root_values(self):
+        for value in [
+            "null", "NuLL", "yes", "OFF", "True", "false", "12", "-3", "0xA", "+1.5",
+            ".inf", ".NaN", "1:23", "1:02:03.5", "2026-12-31", "2026-12-31T11:00:00Z",
+            "2026-1-2  9:10:00 -05:00", "0b101", "0o755", "1.3e-4", "1_000",
+            "[]", "{root: PRIVATE}", "[a, b]", "&r PRIVATE", "*r", "!!str PRIVATE",
+            "|", ">-", r'"PRIVATE\nroot"', "'it''s PRIVATE'", r"'PRIVATE\root'",
+            '"PRIVATE" extra', "PRIVATE: value", "PRIVATE:", "%PRIVATE",
+            "'PRIVATE\n        folder'", '"PRIVATE\n        folder"',
+        ]:
+            with self.subTest(value=value):
+                self.assert_refused(PREFIX + " " + value + "\n", 4)
+
+    def test_null_tilde_never_expands_to_a_home(self):
+        # Check the resolver directly so a regression cannot write to a home folder.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "workspace.config.yaml").write_text(PREFIX + " ~\n", encoding="utf-8")
+            resolve = runpy.run_path(str(SCRIPT))["resolve_relay_root"]
+            with self.assertRaisesRegex(SystemExit, r"line 4.*--relay-root"):
+                resolve(base, None)
+
+    def test_validate_the_whole_file(self):
+        for extra in [
+            "bad: |", "bad: &name PRIVATE", "bad: *name", "bad: !tag PRIVATE",
+            "bad: 'PRIVATE", 'bad: "PRIVATE', "bad: [PRIVATE", "bad: {PRIVATE",
+            "bad: [PRIVATE}", "bad: [PRIVATE] tail", "bad: [PRIVATE # ]",
+            "bad: [:PRIVATE]", "bad: {key: :PRIVATE}", "bad: [PRIVATE?key]",
+            "bad: [!!str PRIVATE]", 'bad: {"quoted": PRIVATE}', "bad: [a, 'it''s']",
+            "bad : PRIVATE", "기타: PRIVATE", "'key': PRIVATE", "bad:\tPRIVATE",
+            "bad: PRIVATE\rhidden", "bad: PRIVATE\vhidden", "...", "--- # PRIVATE",
+        ]:
+            with self.subTest(extra=extra):
+                self.assert_refused(CONFIG + extra + "\n", 5)
+        self.assert_refused(CONFIG.encode() + b"# PRIVATE" + "한".encode()[:1], 5)
+
+    def test_hidden_keys_and_wrong_columns(self):
+        for prefix in ["|", ">", "'PRIVATE", '"PRIVATE', "[PRIVATE,", "{key: PRIVATE,"]:
+            with self.subTest(prefix=prefix):
+                self.assert_refused("io:\n  providers:\n    kakao:\n      text: " + prefix
+                                    + "\n        relay_root: PRIVATE\n      relay_root: relay\n", 4)
+        for config, line in [
+            ("'io':\n", 1), ('io:\n  "providers":\n', 2), (PREFIX.replace("relay_root", "'relay_root'"), 4),
+            ("io: {providers: {kakao: {relay_root: PRIVATE}}}", 1),
+            ("io:\n  providers: []", 2), ("io:\n  providers:\n    kakao: PRIVATE", 3),
+            ("io:\n- providers: PRIVATE", 2), (PREFIX + "\n      - PRIVATE", 5),
+            (PREFIX + "\n        folder: PRIVATE", 5), (PREFIX + "\n        PRIVATE", 5),
+            (CONFIG + "        PRIVATE\n", 5), (CONFIG + "   bad: PRIVATE\n", 5),
+            (PREFIX.replace("kakao:", "kakao:\n    기타:") + " PRIVATE", 4),
+            (PREFIX.replace("kakao:", "kakao:\n    sandbox :") + " PRIVATE", 4),
+            ("---\n---\n" + CONFIG, 2), ("- item\n" + CONFIG, 2),
+        ]:
+            with self.subTest(config=config):
+                self.assert_refused(config, line)
+
+    def test_duplicate_keys_only_on_the_chain(self):
+        for depth, key in enumerate(("io", "providers", "kakao", "relay_root")):
+            with self.subTest(key=key):
+                self.assert_refused(CONFIG + "  " * depth + key + ": # PRIVATE\n", 5)
+        with tempfile.TemporaryDirectory() as tmp:
+            text = "other:\n  io:\n    relay_root: PRIVATE\n" + CONFIG
+            result, queued = queue(Path(tmp).resolve(), text)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(queued, ["relay/outbox/pending"])
+
+    def test_override_bypasses_even_an_undecodable_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, queued = queue(Path(tmp).resolve(), "한".encode()[:1], "--relay-root", "manual")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(queued, ["manual/outbox/pending"])
+
     def test_postponed_annotations(self):
         resolve = runpy.run_path(str(SCRIPT))["resolve_relay_root"]
         self.assertEqual(resolve.__annotations__["override"], "str | None")

@@ -37,6 +37,50 @@ be bypassed by changing routes.
 | [io-kakao](../skills/shared/kakao.md) | Fetch reads status, rooms, message envelopes, exports and attachment references. The relay owns status, rooms, messages, media and completed requests. Consumers own pending requests and their attachments. | Local notification remains delegated. Existing text queueing stays with io-kakao until cutover. The packaged script alone provides no permission. The older attachment option conflicts with the receiver and is unsupported. The original request ID remains the key for checking results. |
 | All providers | Exact capabilities, local credentials, account choice, source-native IDs and resource access remain local. The shared [error guide](../skills/shared/errors.md) distinguishes granted scopes, inferred scopes, access denial, expired sessions, rate limits and partial results. | Repeated boot steps merge into discovery and doctor. Positive scope hints cannot prove consent. Even a provider draft needs approval. Final targets, CC, files, text and policy must match the decision. An uncertain attempt is held to prevent duplicates. |
 
+### Kakao queue helper configuration
+
+The bundled [queue helper](../skills/achan-send/scripts/kakao_send.py)
+reads only `workspace.config.yaml` under `--work`. If the file uses other
+YAML features anywhere, supply the intended folder with `--relay-root` to
+skip the file entirely. This setting selects the queue and grants no
+permission to send.
+
+```yaml
+io:
+  providers:
+    kakao: # relay settings
+      relay_root: "Project #1/relay"
+```
+
+Use a single UTF-8 document with space indentation. The helper checks the
+whole file, including lines after the folder, before writing anything.
+
+- Blank lines, comment lines and one optional `---` before the first entry
+  are allowed. Start a trailing comment with a space and `#`. A hash in
+  quotes or in `relay#1` belongs to the value.
+- Use `key:` or `key: value`. Keys start with an ASCII letter, digit or
+  underscore and can also contain `.`, `/` and `-` after the first character.
+  Indent children of an empty entry and align siblings. Lists accept
+  `- item`, `- - item` and `- key: value`. A list can also start in the
+  same column as its parent key.
+- Keep each value on one line. Plain text cannot start with a YAML indicator,
+  contain a colon followed by a space or end with a colon. Single and double
+  quotes preserve the enclosed text. Escapes, backslashes in quotes and
+  doubled quotes are unsupported. Elsewhere in the file, lists and maps
+  such as `[one, {key: two}]` must close on the same line. Quote text with
+  a `?` or leading `:` inside these collections.
+- Write `io`, `providers` and `kakao` as nested block mappings. Each key on
+  this path, including `relay_root`, may occur only once under its parent.
+  The folder must be nonempty text. Quote names that look like nulls,
+  booleans, numbers or dates, for example `"12"` or `"2026-12-31"`.
+
+Other forms, including block text, anchors, aliases, tags, quoted keys,
+tabs outside comment lines and control characters, stop the helper with
+exit 1. The error gives the line number and `--relay-root` without showing
+the line. A missing file, absent key, empty string or comment-only value
+gives `relay_root_not_configured` with the same override. Neither error
+queues a request or copies an attachment.
+
 ## Outgoing files and results
 
 The outbound amendment to #123 moves seven message and mail operations
@@ -209,7 +253,8 @@ verified archive. Python, Bash and Telethon remain external dependencies.
 The interpreter launcher is carried over from the catalog without modifying
 its bytes. The legacy Kakao queue helper was too. Since then #138 and #140
 corrected its description and help, and #155 and #160 changed how it reads
-`relay_root`. The tests run the bundled copy. The Telegram login
+[`relay_root`](#kakao-queue-helper-configuration). The tests run the bundled
+copy. The Telegram login
 and scan helpers were carried over as well, until #126 changed them. They now
 refuse a total limit below 1 before any access and report a failure as an error class, a cause and
 a next step, without names, chat IDs, paths or provider text. The output of a

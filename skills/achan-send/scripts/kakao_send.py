@@ -26,65 +26,202 @@ import re
 import shutil
 import sys
 import tempfile
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA = "kakao-send/v1"
 
+_CHAIN = ("io", "providers", "kakao", "relay_root")
+_NAME = r"[A-Za-z0-9_][A-Za-z0-9_./-]*"
+_KEY = re.compile(f"({_NAME}):(?= |$)")
+_FLOW_KEY = re.compile(_NAME + r":(?= |,|]|})")
+_QUOTED = re.compile(r"""(?:"[^"\\]*"|'[^'\\]*')""")
+# A path that looks like a YAML boolean, number, null or timestamp needs quotes.
+_NON_TEXT = re.compile(
+    r"~|null|true|false|yes|no|on|off|y|n|"
+    r"[-+]?(?:\.(?:inf|nan)|0b[01_]+|0o[0-7_]+|0x[0-9a-f_]+|"
+    r"(?:[0-9][0-9_]*(?::[0-9]+)*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)(?:e[-+]?[0-9]+)?)|"
+    r"[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}"
+    r"(?:(?:t| +)[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]*)?(?: *(?:z|[-+][0-9]{1,2}(?::[0-9]{2})?))?)?",
+    re.IGNORECASE | re.ASCII,
+)
 
-def _section_chain_value(text: str, chain: list[str], key: str) -> str | None:
-    """Indentation-aware scan for a nested YAML value (e.g. io.providers.kakao.relay_root).
 
-    Tracks the section path by indent depth; ignores comments and quoted
-    values are unwrapped. No cross-section leaks.
-    """
+def _refuse(line: int) -> None:
+    raise SystemExit(f"unsupported_workspace_config: line {line}. Specify --relay-root.")
 
-    def indent_of(line: str) -> int:
-        return len(line) - len(line.lstrip(" "))
 
-    path: list[tuple[int, str]] = []  # (indent, section) stack
-    for raw in text.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
+def _plain(value: str, line: int) -> None:
+    if (not value or value[0] in ",[]{}#&*!|>'\"%@`" or value in ("=", "<<")
+            or re.match(r"[-?:]( |$)", value) or ": " in value or value.endswith(":")):
+        _refuse(line)
+
+
+def _flow(value: str, line: int) -> None:
+    """Validate a one-line collection outside the lookup path, without decoding it."""
+    def spaces(pos):
+        while pos < len(value) and value[pos] == " ":
+            pos += 1
+        return pos
+
+    def collection(pos):
+        end = "]" if value[pos] == "[" else "}"
+        pos = spaces(pos + 1)
+        while pos < len(value) and value[pos] != end:
+            key = _FLOW_KEY.match(value, pos)
+            if key:
+                pos = spaces(key.end())
+            elif end == "}":
+                _refuse(line)
+            if pos == len(value):
+                _refuse(line)
+            if value[pos] in "[{":
+                pos = collection(pos)
+            elif value[pos] in "\"'":
+                quoted = _QUOTED.match(value, pos)
+                if not quoted:
+                    _refuse(line)
+                pos = quoted.end()
+            elif not key or value[pos] not in (",", end):
+                start = pos
+                while pos < len(value) and value[pos] not in "[]{},":
+                    pos += 1
+                word = value[start:pos].rstrip(" ")
+                # Flow syntax also treats '?' and a leading ':' as indicators.
+                if " #" in word or "?" in word or word.startswith(":"):
+                    _refuse(line)
+                _plain(word, line)
+            pos = spaces(pos)
+            if pos < len(value) and value[pos] == ",":
+                pos = spaces(pos + 1)
+            else:
+                break
+        if pos == len(value) or value[pos] != end:
+            _refuse(line)
+        return pos + 1
+
+    try:
+        tail = value[collection(0):]
+    except RecursionError:
+        _refuse(line)
+    if not re.fullmatch(r" *| +#.*", tail):
+        _refuse(line)
+
+
+def _scalar(value: str, line: int, *, root: bool = False) -> str | None:
+    if value[0] in "\"'":
+        quoted = _QUOTED.match(value)
+        if not quoted or not re.fullmatch(r" *| +#.*", value[quoted.end():]):
+            _refuse(line)
+        return quoted.group()[1:-1]
+    if value[0] in "[{":
+        if root:
+            _refuse(line)
+        _flow(value, line)
+        return None
+    word = value.partition(" #")[0].rstrip(" ")
+    _plain(word, line)
+    if root and _NON_TEXT.fullmatch(word):
+        _refuse(line)
+    return word
+
+
+def _relay_root(text: str) -> str | None:
+    """Validate the entire document. A later line can still change an earlier value."""
+    # Each block remembers its column and current key. None marks a sequence.
+    blocks: list[tuple[int, str | None]] = []
+    can_nest = True
+    started = False
+    seen = set()
+    found = None
+    for number, raw in enumerate(text.replace("\r\n", "\n").split("\n"), 1):
+        line = raw.strip(" ")
+        if any(c != "\t" and unicodedata.category(c) in ("Cc", "Zl", "Zp", "Cf") for c in raw):
+            _refuse(number)
+        if not line or line.startswith("#"):
             continue
-        m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", stripped)
-        if not m:
+        if "\t" in line:
+            _refuse(number)
+        if not started and re.fullmatch(r"---(?: +#.*| *)", raw):
+            started = True
             continue
-        name, value = m.group(1), m.group(2)
-        depth = indent_of(raw)
-        while path and path[-1][0] >= depth:
-            path.pop()
-        current = [section for _, section in path]
-        if not value or value.startswith("#"):
-            # No value on this line, at most a comment: a section header, or an unset key.
-            path.append((depth, name))
-            continue
-        # Leaf value. A " #" inside quotes is part of the value, not a comment.
-        # ponytail: no YAML escapes inside quotes; use a YAML parser if a path needs one.
-        quoted = re.match(r"""(["'])(.*?)\1(?:\s+#.*)?$""", value)
-        if quoted:
-            value = quoted.group(2).strip()
-        else:
-            value = value.split(" #", 1)[0].strip().strip("\"'").strip()
-        if current == chain and name == key and value:
-            return value
-        # A leaf at this level still counts as a node on the stack path only
-        # when it is itself one of the chain parents handled above; leaves
-        # are never pushed.
-    return None
+        started = True
+        column = len(raw) - len(raw.lstrip(" "))
+        while blocks and blocks[-1][0] > column:
+            blocks.pop()
+            can_nest = False
+
+        # A compact list can open several blocks on one line, as in "- - key: value".
+        after_dash = False
+        while True:
+            match = _KEY.match(line)
+            dash = line == "-" or line.startswith("- ")
+            if not match and not dash:
+                if not after_dash:
+                    _refuse(number)
+                _scalar(line, number)
+                can_nest = False
+                break
+
+            # An indentless sequence ends when its parent's next key appears.
+            if match and blocks and blocks[-1] == (column, None):
+                blocks.pop()
+                can_nest = False
+            if blocks and blocks[-1][0] == column and (blocks[-1][1] is None) == dash:
+                blocks.pop()
+            elif not can_nest:
+                _refuse(number)
+
+            key = match.group(1) if match else None
+            depth = len(blocks)
+            on_path = depth <= len(_CHAIN) and all(k == _CHAIN[i] for i, (_, k) in enumerate(blocks))
+            if on_path and (depth == len(_CHAIN) or (depth and dash)):
+                _refuse(number)
+            on_path = on_path and key == _CHAIN[depth]
+            if on_path:
+                if key in seen:
+                    _refuse(number)
+                seen.add(key)
+            blocks.append((column, key))
+            value = line[1 if dash else match.end():].lstrip(" ")
+            can_nest = not value or value.startswith("#")
+            if can_nest:
+                break
+            if dash:
+                column += len(line) - len(value)
+                line = value
+                after_dash = True
+                can_nest = True
+                continue
+            if on_path and key != "relay_root":
+                _refuse(number)
+            result = _scalar(value, number, root=on_path)
+            if on_path:
+                found = result
+            break
+    return found
 
 
 def resolve_relay_root(work: Path, override: str | None) -> Path:
-    if override:
-        return Path(os.path.expanduser(override))
-    config = work / "workspace.config.yaml"
-    if not config.is_file():
-        raise SystemExit(f"relay_root_not_configured: {config} not found")
-    text = config.read_text(encoding="utf-8")
-    value = _section_chain_value(text, ["io", "providers", "kakao"], "relay_root")
+    missing = "relay_root_not_configured: set io.providers.kakao.relay_root or use --relay-root."
+    if override is not None:
+        value = override
+    else:
+        try:
+            data = (work / "workspace.config.yaml").read_bytes()
+        except FileNotFoundError:
+            raise SystemExit(missing) from None
+        except OSError:
+            raise SystemExit("Cannot read workspace.config.yaml. Specify --relay-root.") from None
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as error:
+            _refuse(data.count(b"\n", 0, error.start) + 1)
+        value = _relay_root(text)
     if not value:
-        raise SystemExit("relay_root_not_configured: io.providers.kakao.relay_root missing")
+        raise SystemExit(missing)
     return Path(os.path.expanduser(value))
 
 

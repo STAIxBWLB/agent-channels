@@ -950,10 +950,13 @@ for v2 requests. The examples below describe v1 requests and simulations.
 
 ## Kakao queue helper
 
-Run `python3 -IB tests/kakao_send.py`. It runs the packaged script on
-synthetic workspaces and checks the folder that receives the request for
-quoted and unquoted `relay_root` values, with and without a comment. A comment
-right after a key counts as no value.
+Run `python3 -IB tests/kakao_send.py` with Python 3.9 or later. The offline
+fixtures check the [configuration subset](../docs/skills.md#kakao-queue-helper-configuration)
+in temporary workspaces. They cover block keys, lists, one-line collections
+outside the lookup path, plain and quoted `relay_root` text, and comments
+after keys or values. They check the exact queue folder, refusal of
+unsupported lines anywhere in the file without writing or printing the
+line, missing settings and the `--relay-root` override on invalid UTF-8.
 
 ## Signed approval and simulated delivery
 
