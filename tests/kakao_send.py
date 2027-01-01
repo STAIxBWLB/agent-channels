@@ -71,6 +71,7 @@ _map: {a: b, c: [one, two]}
         for value, folder in [
             ('"12"', "12"), ("'null'", "null"), ("Project 'A'", "Project 'A'"),
             ("자료/중계", "자료/중계"), ("'  relay  '", "  relay  "),
+            ('" relay "', " relay "),
             ("2026-reports", "2026-reports"), ("2026-12-31 reports", "2026-12-31 reports"),
         ]:
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
@@ -83,8 +84,10 @@ _map: {a: b, c: [one, two]}
         self.assertIn("workspace.config.yaml was not found under --work", error)
 
     def test_empty_override(self):
-        error = self.assert_refused(CONFIG, args=("--relay-root", ""))
-        self.assertIn("--relay-root is empty", error)
+        for value in ("", " ", " \t "):
+            with self.subTest(value=value):
+                error = self.assert_refused(CONFIG, args=("--relay-root", value))
+                self.assertIn("--relay-root is empty", error)
 
     def test_format_characters(self):
         self.assert_refused(BOM_UTF8 + CONFIG.encode(), 1)
@@ -94,9 +97,11 @@ _map: {a: b, c: [one, two]}
 
     def test_missing_or_empty(self):
         for config in ["", "# only\n", "other: relay\n", PREFIX, PREFIX + " # PRIVATE",
-                       PREFIX + " ''", "io:\n  providers:\n    other:\n      relay_root: PRIVATE\n"]:
+                       PREFIX + " ''", PREFIX + " ' '", PREFIX + ' " "',
+                       "io:\n  providers:\n    other:\n      relay_root: PRIVATE\n"]:
             with self.subTest(config=config):
-                self.assert_refused(config)
+                error = self.assert_refused(config)
+                self.assertIn("set io.providers.kakao.relay_root or use --relay-root", error)
 
     def test_non_text_and_unsupported_root_values(self):
         for value in [
@@ -165,9 +170,9 @@ _map: {a: b, c: [one, two]}
 
     def test_override_bypasses_even_an_undecodable_file(self):
         with tempfile.TemporaryDirectory() as tmp:
-            result, queued = queue(Path(tmp).resolve(), "한".encode()[:1], "--relay-root", "manual")
+            result, queued = queue(Path(tmp).resolve(), "한".encode()[:1], "--relay-root", " manual ")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(queued, ["manual/outbox/pending"])
+            self.assertEqual(queued, [" manual /outbox/pending"])
 
     def test_postponed_annotations(self):
         resolve = runpy.run_path(str(SCRIPT))["resolve_relay_root"]
