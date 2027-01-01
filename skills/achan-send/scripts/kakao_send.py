@@ -205,14 +205,18 @@ def _relay_root(text: str) -> str | None:
 
 
 def resolve_relay_root(work: Path, override: str | None) -> Path:
-    missing = "relay_root_not_configured: set io.providers.kakao.relay_root or use --relay-root."
     if override is not None:
+        if not override:
+            raise SystemExit("relay_root_not_configured: --relay-root is empty. Specify a folder path.")
         value = override
     else:
         try:
             data = (work / "workspace.config.yaml").read_bytes()
         except FileNotFoundError:
-            raise SystemExit(missing) from None
+            raise SystemExit(
+                "relay_root_not_configured: workspace.config.yaml was not found under --work. "
+                "Check --work or use --relay-root."
+            ) from None
         except OSError:
             raise SystemExit("Cannot read workspace.config.yaml. Specify --relay-root.") from None
         try:
@@ -220,8 +224,8 @@ def resolve_relay_root(work: Path, override: str | None) -> Path:
         except UnicodeDecodeError as error:
             _refuse(data.count(b"\n", 0, error.start) + 1)
         value = _relay_root(text)
-    if not value:
-        raise SystemExit(missing)
+        if not value:
+            raise SystemExit("relay_root_not_configured: set io.providers.kakao.relay_root or use --relay-root.")
     return Path(os.path.expanduser(value))
 
 
