@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     Outcome,
-    import::{Bundle, Mail, Primary, create_dir},
+    import::{Bundle, Mail, Origin, Primary, create_dir},
 };
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, rc::Rc, time::SystemTime};
@@ -992,6 +992,7 @@ pub fn stage(root: &Path, handle: &str) -> Result<Report> {
     let session = Session::open(root)?;
     let choice = selected(&session, handle)?;
     let input = Bundle {
+        origin: Origin::Download,
         primary: Primary::File(&choice.message),
         channel: &choice.channel,
         provider_id: Some(&choice.identity),
@@ -1051,6 +1052,22 @@ mod history_tests {
     use super::super::tests::{Replay, change_task_status, fixture_for, tasks};
     use super::*;
     use std::fs;
+
+    #[test]
+    fn download_origin_is_recorded_on_stage() {
+        let tmp = fixture_for("drive.download");
+        let root = tmp.path();
+        let result = collect(root, "all", &Replay(root)).unwrap();
+        let handle = &result.sources[0].handles[0];
+        assert_eq!(stage(root, handle).unwrap().outcome, Some("staged"));
+        assert_eq!(stage(root, handle).unwrap().outcome, Some("replayed"));
+        let ws = Workspace::load(root).unwrap();
+        let (ledger, _, items) = ws.read(true).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].data()["metadata"]["origin"], "download");
+        assert_eq!(ledger.rows().len(), 1);
+        assert_eq!(ledger.rows()[0]["source"], "drop");
+    }
 
     #[test]
     fn read_cleanup_rechecks_cached_descendants_and_rejects_invalid_links() {
