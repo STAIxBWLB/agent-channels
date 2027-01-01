@@ -48,7 +48,7 @@ export default {
   manifest: {
     api: 1,
     tool: "achan",
-    version: "0.1.6",
+    version: "0.1.7",
     title: "Channels",
     panels: [{ id: "status", title: "Status" }],
   },
