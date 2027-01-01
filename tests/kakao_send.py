@@ -13,12 +13,14 @@ PREFIX = "io:\n  providers:\n    kakao:\n      relay_root:"
 CONFIG = PREFIX + " relay\n"
 
 
-def queue(base, config, *args):
+def queue(base, config, *args, work=None):
     """Run the script on this configuration. Return its result and the folders that got a request."""
+    if work is None:
+        work = base
     if config is not None:
         data = config.encode("utf-8") if isinstance(config, str) else config
-        (base / "workspace.config.yaml").write_bytes(data)
-    result = subprocess.run([sys.executable, "-IB", SCRIPT, "--work", base, "--chat", "room", "--text", "hi", *args],
+        (work / "workspace.config.yaml").write_bytes(data)
+    result = subprocess.run([sys.executable, "-IB", SCRIPT, "--work", work, "--chat", "room", "--text", "hi", *args],
                             cwd=base, capture_output=True, text=True, timeout=20)
     return result, [path.parent.relative_to(base).as_posix() for path in base.rglob("*.json")]
 
@@ -82,6 +84,35 @@ _map: {a: b, c: [one, two]}
     def test_missing_file(self):
         error = self.assert_refused(None)
         self.assertIn("workspace.config.yaml was not found under --work", error)
+
+    def assert_read_error(self, base, work):
+        # Use the platform's own wording without the filename.
+        with self.assertRaises(OSError) as failure:
+            (work / "workspace.config.yaml").read_bytes()
+        cause = failure.exception.strerror
+        self.assertTrue(cause)
+        result, queued = queue(base, None, work=work)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(queued, [])
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn(str(base), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(
+            result.stderr, f"Cannot read workspace.config.yaml: {cause}. Check --work or use --relay-root.\n"
+        )
+
+    def test_file_as_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            work = base / "file.txt"
+            work.touch()
+            self.assert_read_error(base, work)
+
+    def test_config_is_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            (base / "workspace.config.yaml").mkdir()
+            self.assert_read_error(base, base)
 
     def test_empty_override(self):
         for value in ("", " ", " \t "):

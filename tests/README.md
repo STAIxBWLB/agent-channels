@@ -956,7 +956,8 @@ in temporary workspaces. They cover block keys, lists, one-line collections
 outside the lookup path, plain and quoted `relay_root` text, and comments
 after keys or values. They check the exact queue folder, refusal of
 unsupported lines anywhere in the file without writing or printing the
-line, missing settings and the `--relay-root` override on invalid UTF-8.
+line, missing settings, an unreadable configuration file and the
+`--relay-root` override on invalid UTF-8.
 
 ## Signed approval and simulated delivery
 
