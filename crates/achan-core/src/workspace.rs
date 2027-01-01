@@ -165,8 +165,19 @@ pub(crate) fn item_id_matches(dir: &Path, id: &str) -> bool {
         .is_some_and(|name| names_item(name, id, || same_dir(dir, &dir.with_file_name(id))))
 }
 
-pub(crate) fn terminal_name_matches(name: &str, id: &str) -> bool {
-    let suffix = name.strip_prefix(id);
+pub(crate) fn terminal_name_matches(name: &str, id: &str, maru: bool) -> bool {
+    let suffix = name.strip_prefix(id).or_else(|| {
+        if !maru {
+            return None;
+        }
+        // Maru treats the part after the last dot as a file extension.
+        let (stem, ext) = id.rsplit_once('.')?;
+        let (copy, copy_ext) = name.rsplit_once('.')?;
+        if stem.is_empty() || ext != copy_ext {
+            return None;
+        }
+        copy.strip_prefix(stem)
+    });
     matches!(suffix, Some("" | "-copy"))
         || suffix
             .and_then(|s| s.strip_prefix("-copy-"))
@@ -486,10 +497,11 @@ impl Workspace {
         matches: impl Fn(&serde_norway::Value) -> Result<bool>,
     ) -> Result<bool> {
         self.any_terminal(|name, item| {
-            let named = name.is_some_and(|name| terminal_name_matches(name, id));
+            let maru = !item.starts_with(&self.root);
+            let named = name.is_some_and(|name| terminal_name_matches(name, id, maru));
             // Inside the inbox a directory name alone can prove settlement.
             // Beside it, unrelated directories need not be items at all.
-            if named && item.starts_with(&self.root) {
+            if named && !maru {
                 return Ok(true);
             }
             match self.terminal_doc(item)? {
@@ -572,9 +584,20 @@ impl Workspace {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             _ => {}
         }
-        serde_norway::from_slice(&fs::read(file)?)
-            .map(Some)
+        self.terminal_yaml(item, &fs::read(file)?)
             .map_err(|_| self.blocked(item, "make its manifest one valid YAML document"))
+    }
+
+    // Outside the inbox, a readable document may belong to another tool.
+    // Parse first so malformed YAML still blocks both scan and import.
+    pub(crate) fn terminal_yaml(
+        &self,
+        item: &Path,
+        bytes: &[u8],
+    ) -> Result<Option<serde_norway::Value>> {
+        let doc: serde_norway::Value =
+            serde_norway::from_slice(bytes).map_err(|_| Error::Manifest)?;
+        Ok((item.starts_with(&self.root) || doc["schema"] == "inbox-item/v1").then_some(doc))
     }
 
     fn blocked(&self, item: &Path, rule: &'static str) -> Error {

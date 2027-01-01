@@ -100,6 +100,63 @@ fn copy_names_follow_the_terminal_lookup_rule_only_beside_the_inbox() {
 }
 
 #[test]
+fn dotted_copy_names_only_match_at_the_last_dot_beside_the_inbox() {
+    let (root, mut ws, drop) = fixture();
+    ws.template = "group.mail.work-42".into();
+    let item = stage(&ws, &drop);
+    for (parent, name, valid) in [
+        ("rejected", "group.mail-copy.work-42", true),
+        ("rejected/stream", "group.mail-copy-2.work-42", true),
+        ("rejected", "group.mail.work-42-copy", true),
+        ("rejected", "group-copy.mail.work-42", false),
+        ("rejected", "group.mail-copy-x.work-42", false),
+        ("rejected", "group.mail-copy.other-42", false),
+        ("inbox/items/rejected", "group.mail-copy.work-42", false),
+    ] {
+        let dir = root.path().join(parent);
+        fs::create_dir_all(&dir).unwrap();
+        let moved = dir.join(name);
+        fs::rename(&item, &moved).unwrap();
+        let count = &ws.scan_drops(None).unwrap()["channels"][0]["count"];
+        if valid {
+            assert_eq!(count, 0, "{name}");
+            assert_eq!(import_pair(&ws, &drop), Ok(Outcome::Duplicate));
+        } else {
+            assert!(count.is_null(), "{name}");
+        }
+        fs::rename(moved, &item).unwrap();
+    }
+}
+
+#[test]
+fn foreign_sibling_manifests_are_not_inbox_evidence() {
+    let (root, ws, drop) = fixture();
+    let file = drop.join("new.txt");
+    fs::write(&file, "new").unwrap();
+    let baseline = ws.scan_drops(None).unwrap();
+    let dir = root.path().join("rejected/stream/other");
+    fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join(&ws.manifest);
+    let hash = file_hash(&file).unwrap();
+    let foreign = format!("schema: other/v1\nid: other\nfiles: [{{sha256: {hash}}}]\n");
+    for text in [foreign.as_str(), "note: unrelated", "[one, two]", "  "] {
+        fs::write(&manifest, text).unwrap();
+        assert_eq!(ws.scan_drops(None).unwrap(), baseline);
+        assert!(!ws.settled("other", |_| Ok(true)).unwrap());
+    }
+    fs::write(&manifest, "schema: inbox-item/v1\nid: other").unwrap();
+    assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+    fs::write(&manifest, "[").unwrap();
+    assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+    assert!(matches!(ws.check_terminal(), Err(Error::Terminal { .. })));
+    fs::write(&manifest, foreign).unwrap();
+    assert_eq!(ws.import(request(&file)), Ok(Outcome::Imported));
+    fs::create_dir_all(&ws.terminal[3]).unwrap();
+    fs::rename(dir, ws.terminal[3].join("other")).unwrap();
+    assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+}
+
+#[test]
 fn missing_location_loose_files_and_unrelated_folders_add_no_evidence() {
     let (root, ws, drop) = fixture();
     let rejected = root.path().join("rejected");

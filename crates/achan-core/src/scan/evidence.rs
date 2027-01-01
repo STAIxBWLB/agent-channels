@@ -33,7 +33,9 @@ impl Evidence {
         let bytes =
             read_bounded(&path, DOCUMENT_LIMIT, RequestError::Io).map_err(|_| Error::Input)?;
         if terminal && bytes.iter().all(u8::is_ascii_whitespace) {
-            self.empty_manifests += 1;
+            if !maru {
+                self.empty_manifests += 1;
+            }
             return Ok(());
         }
 
@@ -42,7 +44,11 @@ impl Evidence {
         let data = match &manifest {
             Ok(item) => item.data(),
             Err(_) if terminal => {
-                old = historical(&bytes)?;
+                let Some(doc) = ws.terminal_yaml(dir, &bytes)? else {
+                    return Ok(());
+                };
+                historical(&doc)?;
+                old = doc;
                 self.partial_manifests += 1;
                 &old
             }
@@ -54,7 +60,7 @@ impl Evidence {
                 && dir
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|name| terminal_name_matches(name, id));
+                    .is_some_and(|name| terminal_name_matches(name, id, maru));
             if !copy && !item_id_matches(dir, id) {
                 return Err(Error::Manifest);
             }
@@ -134,8 +140,7 @@ impl Evidence {
 
 // Only the two pre-dedupe terminal layouts may omit required fields.
 // An explicitly empty field on a modern item is still a broken record.
-fn historical(bytes: &[u8]) -> Result<Value> {
-    let data: Value = serde_norway::from_slice(bytes).map_err(|_| Error::Manifest)?;
+fn historical(data: &Value) -> Result<()> {
     let present = |key: &str| data[key].as_str().is_some_and(|s| !s.trim().is_empty());
     let identified = ["id", "status", "provider", "received_at"];
     if data["schema"] != "inbox-item/v1"
@@ -147,5 +152,5 @@ fn historical(bytes: &[u8]) -> Result<Value> {
     {
         return Err(Error::Manifest);
     }
-    Ok(data)
+    Ok(())
 }
