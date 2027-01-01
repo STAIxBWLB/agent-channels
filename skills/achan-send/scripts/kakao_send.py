@@ -54,8 +54,8 @@ def _section_chain_value(text: str, chain: list[str], key: str) -> str | None:
         while path and path[-1][0] >= depth:
             path.pop()
         current = [section for _, section in path]
-        if not value:
-            # Section header — push and continue.
+        if not value or value.startswith("#"):
+            # No value on this line, at most a comment: a section header, or an unset key.
             path.append((depth, name))
             continue
         # Leaf value. A " #" inside quotes is part of the value, not a comment.

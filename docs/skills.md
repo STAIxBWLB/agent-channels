@@ -206,10 +206,12 @@ The release builder and compiler read the same sorted [allowlist](../skills/bund
 The listing digest covers each skill-relative path, NUL, its file bytes and
 NUL in that order. The native smoke step compares a fresh export to the
 verified archive. Python, Bash and Telethon remain external dependencies.
-The interpreter launcher and legacy Kakao queue helper are carried over from
-the catalog without modifying their bytes. The Telegram login and scan
-helpers were too, until #126 changed them. They now refuse a total limit
-below 1 before any access and report a failure as an error class, a cause and
+The interpreter launcher is carried over from the catalog without modifying
+its bytes. The legacy Kakao queue helper was too. Since then #138 and #140
+corrected its description and help, and #155 and #160 changed how it reads
+`relay_root`. The tests run the bundled copy. The Telegram login
+and scan helpers were carried over as well, until #126 changed them. They now
+refuse a total limit below 1 before any access and report a failure as an error class, a cause and
 a next step, without names, chat IDs, paths or provider text. The output of a
 successful scan gains `peerId`, which tells a user, a group and a channel with
 the same number apart. Deduplicate by it and the message. `--chat` takes only
