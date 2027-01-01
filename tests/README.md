@@ -1558,6 +1558,33 @@ Other eligible files can still yield handles.
 `captures.unmatched`. Do not add them again. `io kakao exports` counts
 skipped exports in `exports_held`. Text output shows nonzero hold counts.
 
+`io kakao collect --json` lists one entry per unmatched row in
+`captures.unlinked`, in manifest order, up to 100 entries.
+`captures.unlinked_truncated` is `true` above 100 unmatched rows and
+`false` otherwise. `captures.unmatched` counts them all. Ambiguous, inferred and
+malformed rows contribute only to their own counts.
+
+`line` is the 1-based line in `bus/media/captured.jsonl`, including
+malformed lines. The message `handle` is absent only for `no_message_id`
+and `message_not_found`. The first failed check determines `reason`.
+
+| `reason` in check order | Meaning |
+| --- | --- |
+| `no_message_id` | Missing or blank message ID |
+| `message_not_found` | No scanned or retained message matches the room and ID |
+| `message_not_in_scan` | Only a retained message matches |
+| `name_not_accepted` | File name fails the replay rules |
+| `no_file_attachment` | No attachment of type `file` |
+| `name_mismatch` | Attachment name differs from the row |
+| `no_digest` | Neither the row nor `verified.json` supplies a digest |
+| `no_size` | Row lacks a file size |
+| `digest_conflict` | Row and `verified.json` digests disagree |
+| `file_missing` | File missing from `intake/` |
+| `oversized` | Declared or actual size exceeds 8 MiB |
+| `over_budget` | File exceeds the remaining scan budget |
+| `size_mismatch` | File size differs from the row |
+| `digest_mismatch` | File digest differs from the expected digest |
+
 If staging cannot find an export digest and any export was held, it returns
 `export_scan_incomplete`. The scan cannot tell whether a held file matches.
 A miss with no holds returns `unavailable`. Run `io kakao exports` and
