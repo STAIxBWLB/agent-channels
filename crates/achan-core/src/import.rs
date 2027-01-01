@@ -60,7 +60,16 @@ impl<'a> Primary<'a> {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Origin {
+    Drop,
+    Replay,
+    Download,
+}
+
 pub(crate) struct Bundle<'a> {
+    pub origin: Origin,
     pub primary: Primary<'a>,
     pub channel: &'a str,
     pub provider_id: Option<&'a str>,
@@ -125,6 +134,7 @@ fn message_id(raw: &str) -> String {
 impl<'a> From<Drop<'a>> for Bundle<'a> {
     fn from(input: Drop<'a>) -> Self {
         Self {
+            origin: Origin::Drop,
             primary: Primary::File(input.file),
             channel: input.channel,
             provider_id: input.provider_id,
@@ -667,7 +677,7 @@ impl Workspace {
                 "received_at": candidate.received_at, "dedupe_key": candidate.key,
                 "source": {"uri": "", "original_name": name, "message_id": input.provider_id.unwrap_or_default(), "thread_id": ""},
                 "files": files,
-                "metadata": {"source_kind": source_kind, "processing_hints": {}}
+                "metadata": {"origin": input.origin, "source_kind": source_kind, "processing_hints": {}}
             });
             let yaml = serde_norway::to_string(&data).map_err(|_| Error::Manifest)?;
             staged = Manifest::parse(yaml.as_bytes())?;
@@ -812,6 +822,115 @@ impl Workspace {
 #[path = "../../../tests/interrupt.rs"]
 mod interrupt;
 
+#[cfg(test)]
+fn origin_workspace() -> (tempfile::TempDir, Workspace) {
+    let tmp = crate::linkless_tempdir();
+    fs::write(
+        tmp.path().join("workspace.config.yaml"),
+        include_bytes!("../../../tests/fixtures/workspace.config.yaml"),
+    )
+    .unwrap();
+    let ws = Workspace::load(tmp.path()).unwrap();
+    (tmp, ws)
+}
+
+#[test]
+fn drop_origin_preserves_source_kind_and_receipt() {
+    let (_tmp, ws) = origin_workspace();
+    let dir = ws.root.join("drop/cloud/drive");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("note.txt");
+    fs::write(&file, "synthetic note").unwrap();
+    let extra = dir.join("extra.txt");
+    fs::write(&extra, "synthetic attachment").unwrap();
+    let input = Drop {
+        file: &file,
+        channel: "cloud",
+        provider_id: Some("fixture"),
+    };
+    assert_eq!(
+        ws.import_files(input, &[("attachment".into(), extra)]),
+        Ok(Outcome::Imported)
+    );
+    let (ledger, _, items) = ws.read(true).unwrap();
+    let metadata = &items[0].data()["metadata"];
+    assert_eq!(metadata["origin"], "drop");
+    assert_eq!(metadata["source_kind"], "drive");
+    assert_eq!(items[0].field("kind"), "document");
+    assert_eq!(ledger.rows()[0]["source"], "drop");
+}
+
+#[test]
+fn legacy_origin_stays_unknown_through_recovery_and_filing() {
+    let (tmp, ws) = origin_workspace();
+    let root = tmp.path();
+    let dir = ws.root.join("drop/incoming");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("note.txt");
+    fs::write(&file, "synthetic note").unwrap();
+    let input = || Drop {
+        file: &file,
+        channel: "incoming",
+        provider_id: None,
+    };
+    assert_eq!(ws.import(input()), Ok(Outcome::Imported));
+    let id = ws.pending_ids().unwrap().remove(0);
+    let pending = ws.pending.join(&id);
+    let path = pending.join(&ws.manifest);
+    let mut old: serde_json::Value = serde_norway::from_slice(&fs::read(&path).unwrap()).unwrap();
+    old["metadata"].as_object_mut().unwrap().remove("origin");
+    let original = serde_norway::to_string(&old).unwrap();
+    fs::write(&path, &original).unwrap();
+    fs::remove_file(&ws.receipts).unwrap();
+    assert_eq!(ws.import(input()), Ok(Outcome::Recovered));
+    assert_eq!(ws.import(input()), Ok(Outcome::Duplicate));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let (ledger, _, items) = ws.read(true).unwrap();
+    assert!(items[0].data()["metadata"].get("origin").is_none());
+    assert_eq!(ledger.rows()[0]["source"], "drop");
+
+    fs::write(root.join(".achan-filing"), "synthetic-v1\n").unwrap();
+    fs::create_dir(root.join("projects")).unwrap();
+    fs::write(
+        pending.join(&ws.summary),
+        r#"---
+title: Note
+description: A synthetic legacy item.
+source: synthetic
+received: "2026-12-31"
+type: memo
+project: demo
+domain: projects
+topics: ["[[projects]]"]
+keywords: []
+entities: []
+---
+## 요약
+검증용 자료
+## 핵심
+원본 한 건
+## 실행
+보관
+"#,
+    )
+    .unwrap();
+    fs::write(
+        pending.join(&ws.route),
+        "## Destination (schema)\n- destination: projects/docs/\n- project: demo\n\
+         - classification: info\n- confidence: high\n- rationale: synthetic\n",
+    )
+    .unwrap();
+    let plan = ws.item_plan(&id).unwrap();
+    let approved = plan["fingerprint"].as_str().unwrap();
+    assert_eq!(ws.item_apply(&id, approved).unwrap()["reason"], "applied");
+    let filed = ws.terminal[0].join(&id).join(&ws.manifest);
+    let item = Manifest::parse(&fs::read(filed).unwrap()).unwrap();
+    assert!(item.data()["metadata"].get("origin").is_none());
+    let scan = ws.scan_drops(Some("incoming")).unwrap();
+    assert_eq!(scan["channels"][0]["count"], 0);
+    assert_eq!(ws.import(input()), Ok(Outcome::Duplicate));
+}
+
 #[test]
 fn ledger_conflict_checks_bytes_and_propagates_read_errors() {
     let tmp = crate::linkless_tempdir();
@@ -904,6 +1023,7 @@ fn kakao_recorded_bytes_stay_under_the_lock_and_are_removed_on_refusal() {
         let ws = Workspace::load(dir.path()).unwrap();
         let bytes = b"SYNTHETIC_BODY";
         let input = Bundle {
+            origin: Origin::Replay,
             primary: Primary::Recorded { name, bytes },
             channel: "incoming",
             provider_id: (name == "message.json").then_some("fixture"),

@@ -6,7 +6,7 @@ mod health;
 use super::{State, compare};
 use crate::{
     Outcome, Workspace,
-    import::{Bundle, Primary, create_dir},
+    import::{Bundle, Origin, Primary, create_dir},
     workspace::check_path,
 };
 use captures::Captures;
@@ -747,6 +747,7 @@ fn stage_checked(root: &Path, selection: &str, on_locked: impl FnOnce()) -> Resu
     let ws = bus.workspace()?;
     let original = selected(&bus, &ws, selection)?;
     let input = Bundle {
+        origin: Origin::Replay,
         primary: Primary::Recorded {
             name: original.name,
             bytes: &original.bytes,
@@ -847,24 +848,67 @@ mod tests {
         }
     }
 
-    #[test]
-    fn kakao_stage_rechecks_both_selections_under_lock_without_plaintext_scratch() {
+    const RELAY_MESSAGE: &str = "bus/messages/alpha/2026-01-10/114000-7e9b4bcb.json";
+
+    fn replay_fixture() -> (tempfile::TempDir, PathBuf) {
         let copy = crate::linkless_tempdir();
         let root = copy.path();
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/io/kakao");
-        let record = "bus/messages/alpha/2026-01-10/114000-7e9b4bcb.json";
         fs::write(root.join(".achan-kakao"), "achan-kakao/v1\n").unwrap();
         for file in [
             "workspace.config.yaml",
             "kakao.json",
             "bus/rooms/rooms.json",
-            record,
+            RELAY_MESSAGE,
             "exports/manual.txt",
         ] {
             let dest = root.join(file);
             fs::create_dir_all(dest.parent().unwrap()).unwrap();
             fs::copy(fixtures.join(file), dest).unwrap();
         }
+        (copy, fixtures)
+    }
+
+    #[test]
+    fn replay_origin_covers_relay_and_export() {
+        let (copy, _) = replay_fixture();
+        let root = copy.path();
+        let export = exports(root).unwrap().selections.remove(0);
+        assert_eq!(stage(root, &export).unwrap().outcome, Some("staged"));
+        let ws = Workspace::load(root).unwrap();
+        let (receipts, _, staged) = ws.read(true).unwrap();
+        assert_eq!(receipts.rows()[0]["source"], "drop");
+        assert_eq!(staged[0].data()["metadata"]["origin"], "replay");
+        // Re-import the same bytes as a drop, then simulate a lost receipt.
+        let path = ws.pending.join(staged[0].field("id")).join(&ws.manifest);
+        let before = staged[0].as_bytes();
+        let file = root.join("exports/manual.txt");
+        let drop = || crate::Drop {
+            file: &file,
+            channel: "incoming",
+            provider_id: None,
+        };
+        assert_eq!(ws.import(drop()), Ok(Outcome::Duplicate));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_file(&ws.receipts).unwrap();
+        assert_eq!(ws.import(drop()), Ok(Outcome::Recovered));
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let message = collect(root, false).unwrap().selections.remove(0);
+        assert_eq!(stage(root, &message).unwrap().outcome, Some("staged"));
+        let (ledger, _, items) = ws.read(true).unwrap();
+        assert_eq!(items.len(), 2);
+        for item in items {
+            assert_eq!(item.data()["metadata"]["origin"], "replay");
+        }
+        assert_eq!(ledger.rows().len(), 2);
+        assert!(ledger.rows().iter().all(|row| row["source"] == "drop"));
+    }
+
+    #[test]
+    fn kakao_stage_rechecks_both_selections_under_lock_without_plaintext_scratch() {
+        let (copy, fixtures) = replay_fixture();
+        let root = copy.path();
         let message = collect(root, false).unwrap().selections.remove(0);
         let export = exports(root).unwrap().selections.remove(0);
         let state = root.join("inbox/_state");
@@ -886,7 +930,7 @@ mod tests {
         }
         let checkpoint = fs::read(state.join("kakao.json")).unwrap();
         let result = stage_checked(root, &message, || {
-            let file = root.join(record);
+            let file = root.join(RELAY_MESSAGE);
             let mut row: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
             row["message"]["text"] = json!("changed while waiting");
             fs::write(file, row.to_string()).unwrap();
