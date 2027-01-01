@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline checks for the Kakao queue helper's configuration and output folder."""
+from codecs import BOM_UTF8
 from pathlib import Path
 import runpy
 import subprocess
@@ -23,16 +24,17 @@ def queue(base, config, *args):
 
 
 class RelayRoot(unittest.TestCase):
-    def assert_refused(self, config, line=None):
+    def assert_refused(self, config, line=None, *, args=()):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
             attachment = base / "sample.txt"
             attachment.write_text("test", encoding="utf-8")
-            result, queued = queue(base, config, "--attachment", str(attachment))
+            result, queued = queue(base, config, "--attachment", str(attachment), *args)
             self.assertEqual(result.returncode, 1)
             self.assertEqual(queued, [])
             self.assertFalse(any(p.is_dir() for p in base.iterdir()))
             self.assertEqual(result.stdout, "")
+            self.assertNotIn(str(base), result.stderr)
             self.assertNotIn("PRIVATE", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             self.assertIn("--relay-root", result.stderr)
@@ -40,6 +42,7 @@ class RelayRoot(unittest.TestCase):
                 self.assertIn("relay_root_not_configured", result.stderr)
             else:
                 self.assertRegex(result.stderr, rf"\bline {line}\b")
+            return result.stderr
 
     def test_document_and_blocks_outside_the_chain(self):
         config = """# header\tcomment
@@ -75,8 +78,22 @@ _map: {a: b, c: [one, two]}
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(queued, [f"{folder}/outbox/pending"])
 
+    def test_missing_file(self):
+        error = self.assert_refused(None)
+        self.assertIn("workspace.config.yaml was not found under --work", error)
+
+    def test_empty_override(self):
+        error = self.assert_refused(CONFIG, args=("--relay-root", ""))
+        self.assertIn("--relay-root is empty", error)
+
+    def test_format_characters(self):
+        self.assert_refused(BOM_UTF8 + CONFIG.encode(), 1)
+        self.assert_refused(CONFIG.encode() + b"# PRIVATE" + BOM_UTF8, 5)
+        # The emoji contains a zero-width joiner.
+        self.assert_refused(CONFIG + "# PRIVATE 👩‍💻\n", 5)
+
     def test_missing_or_empty(self):
-        for config in [None, "", "# only\n", "other: relay\n", PREFIX, PREFIX + " # PRIVATE",
+        for config in ["", "# only\n", "other: relay\n", PREFIX, PREFIX + " # PRIVATE",
                        PREFIX + " ''", "io:\n  providers:\n    other:\n      relay_root: PRIVATE\n"]:
             with self.subTest(config=config):
                 self.assert_refused(config)

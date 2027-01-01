@@ -74,12 +74,18 @@ whole file, including lines after the folder, before writing anything.
   The folder must be nonempty text. Quote names that look like nulls,
   booleans, numbers or dates, for example `"12"` or `"2026-12-31"`.
 
-Other forms, including block text, anchors, aliases, tags, quoted keys,
-tabs outside comment lines and control characters, stop the helper with
-exit 1. The error gives the line number and `--relay-root` without showing
-the line. A missing file, absent key, empty string or comment-only value
-gives `relay_root_not_configured` with the same override. Neither error
-queues a request or copies an attachment.
+Block text, anchors, aliases, tags, quoted keys and tabs outside comment
+lines are unsupported. The helper also refuses control characters and
+invisible format characters such as a byte order mark or a zero-width
+joiner, even in comments. The error gives the line number and
+`--relay-root` without showing the line.
+
+A missing key, empty string or comment-only value gives
+`relay_root_not_configured`. A missing file gives the same code and says
+that `workspace.config.yaml` was not found under `--work` without printing
+the path. An empty `--relay-root` reports that the option is empty and
+skips the file. All these errors exit 1 before the helper queues a request
+or copies an attachment.
 
 ## Outgoing files and results
 
