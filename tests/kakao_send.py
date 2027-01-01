@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline check of the folder in which the Kakao queue helper writes its request."""
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,10 @@ def queue(base, config):
 
 
 class RelayRoot(unittest.TestCase):
+    def test_postponed_annotations(self):
+        resolve = runpy.run_path(str(SCRIPT))["resolve_relay_root"]
+        self.assertEqual(resolve.__annotations__["override"], "str | None")
+
     def test_hash_is_a_comment_only_outside_quotes(self):
         # Relative roots keep the temporary path, which may itself contain " #", out of the YAML.
         for value, folder in [
