@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "achan-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "achan-core",
  "achan-meeting",
@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "achan-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "chrono",
  "glob",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "achan-meeting"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "achan-core",
  "chrono",
@@ -58,7 +58,7 @@ dependencies = [
 
 [[package]]
 name = "achan-ocr"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "achan-relay-kakao"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "achan-core",
  "chrono",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "achan-sanitize"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "flate2",
  "fluent-uri 0.4.1",
