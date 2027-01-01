@@ -6,7 +6,7 @@
 
 ### Standalone from a release
 
-This example uses GitHub CLI to download [achan v0.1.8](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.8),
+This example uses GitHub CLI to download [achan v0.1.9](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.9),
 verify the checksum and build provenance, and install `achan` in
 `$HOME/.local/bin`. Use macOS 13 or later or Linux with glibc 2.17 or later.
 Alternatively, [build from source](#standalone-from-source).
@@ -18,7 +18,7 @@ For the [Channels panel](#channel-status), uncomment the line that extracts
 (
   set -eu
   repo=STAIxBWLB/agent-channels
-  tag=v0.1.8
+  tag=v0.1.9
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target=aarch64-apple-darwin ;;
     Darwin-x86_64) target=x86_64-apple-darwin ;;
