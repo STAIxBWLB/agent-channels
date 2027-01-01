@@ -17,6 +17,8 @@ Exit codes: 0 queued, 1 configuration, missing attachment file or queue
 write error, 2 invalid arguments.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
