@@ -2,6 +2,7 @@
 use super::{DOCUMENT_LIMIT, check_path, item_id_matches, relative};
 use crate::{
     Error, Manifest, RequestError, Result, Workspace, item::file_hash, signature::read_bounded,
+    workspace::terminal_name_matches,
 };
 use serde::Serialize;
 use serde_norway::Value;
@@ -22,8 +23,11 @@ impl Evidence {
     pub(super) fn record(&mut self, ws: &Workspace, dir: &Path, terminal: bool) -> Result<()> {
         let path = dir.join(&ws.manifest);
         check_path(&path)?;
+        let maru = !dir.starts_with(&ws.root);
         if terminal && !path.try_exists()? {
-            self.missing_manifests += 1;
+            if !maru {
+                self.missing_manifests += 1;
+            }
             return Ok(());
         }
         let bytes =
@@ -44,10 +48,16 @@ impl Evidence {
             }
             Err(_) => return Err(Error::Manifest),
         };
-        if let Some(id) = data.get("id")
-            && !item_id_matches(dir, id.as_str().ok_or(Error::Manifest)?)
-        {
-            return Err(Error::Manifest);
+        if let Some(id) = data.get("id") {
+            let id = id.as_str().ok_or(Error::Manifest)?;
+            let copy = maru
+                && dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|name| terminal_name_matches(name, id));
+            if !copy && !item_id_matches(dir, id) {
+                return Err(Error::Manifest);
+            }
         }
         let raw = Path::new(&ws.raw);
         for file in data["files"].as_sequence().ok_or(Error::Manifest)? {
