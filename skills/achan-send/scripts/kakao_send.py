@@ -217,8 +217,10 @@ def resolve_relay_root(work: Path, override: str | None) -> Path:
                 "relay_root_not_configured: workspace.config.yaml was not found under --work. "
                 "Check --work or use --relay-root."
             ) from None
-        except OSError:
-            raise SystemExit("Cannot read workspace.config.yaml. Specify --relay-root.") from None
+        except OSError as error:
+            raise SystemExit(
+                f"Cannot read workspace.config.yaml: {error.strerror}. Check --work or use --relay-root."
+            ) from None
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError as error:
