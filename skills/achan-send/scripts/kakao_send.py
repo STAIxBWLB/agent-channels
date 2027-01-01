@@ -206,7 +206,7 @@ def _relay_root(text: str) -> str | None:
 
 def resolve_relay_root(work: Path, override: str | None) -> Path:
     if override is not None:
-        if not override:
+        if not override.strip():
             raise SystemExit("relay_root_not_configured: --relay-root is empty. Specify a folder path.")
         value = override
     else:
@@ -224,7 +224,7 @@ def resolve_relay_root(work: Path, override: str | None) -> Path:
         except UnicodeDecodeError as error:
             _refuse(data.count(b"\n", 0, error.start) + 1)
         value = _relay_root(text)
-        if not value:
+        if value is None or not value.strip():
             raise SystemExit("relay_root_not_configured: set io.providers.kakao.relay_root or use --relay-root.")
     return Path(os.path.expanduser(value))
 

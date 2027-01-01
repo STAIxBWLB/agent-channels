@@ -71,8 +71,10 @@ whole file, including lines after the folder, before writing anything.
   a `?` or leading `:` inside these collections.
 - Write `io`, `providers` and `kakao` as nested block mappings. Each key on
   this path, including `relay_root`, may occur only once under its parent.
-  The folder must be nonempty text. Quote names that look like nulls,
-  booleans, numbers or dates, for example `"12"` or `"2026-12-31"`.
+  The folder must contain at least one non-whitespace character.
+  Quoted names such as `" relay "` keep their spaces. Quote names that
+  look like nulls, booleans, numbers or dates, for example `"12"` or
+  `"2026-12-31"`.
 
 Block text, anchors, aliases, tags, quoted keys and tabs outside comment
 lines are unsupported. The helper also refuses control characters and
@@ -80,12 +82,12 @@ invisible format characters such as a byte order mark or a zero-width
 joiner, even in comments. The error gives the line number and
 `--relay-root` without showing the line.
 
-A missing key, empty string or comment-only value gives
+A missing key, empty string, whitespace-only string or comment-only value gives
 `relay_root_not_configured`. A missing file gives the same code and says
 that `workspace.config.yaml` was not found under `--work` without printing
-the path. An empty `--relay-root` reports that the option is empty and
-skips the file. All these errors exit 1 before the helper queues a request
-or copies an attachment.
+the path. An empty or whitespace-only `--relay-root` reports that the
+option is empty and skips the file. All these errors exit 1 before the
+helper queues a request or copies an attachment.
 
 ## Outgoing files and results
 
