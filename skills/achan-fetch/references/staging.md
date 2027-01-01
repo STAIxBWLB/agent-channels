@@ -5,8 +5,9 @@
    identifies `metadata.source_kind`. Its `source_kinds` mapping determines
    kind, falling back to the channel kind. To check how an item first
    entered the inbox, read the manifest's optional `metadata.origin`.
-   Local imports record `drop`, Kakao relay messages and export replays
-   record `replay`, and staged provider downloads record `download`.
+   Local imports record `drop`. Kakao relay messages and export replays
+   record `replay`. The `achan stage` command records `download` for every
+   item it stages, including mail, chat messages and file downloads.
    Treat a missing origin as unknown. The intake receipt's `source`
    is `drop` for all three.
 2. Run `achan drop scan --channel <channel> --json`. Omit the channel for
