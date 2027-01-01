@@ -541,7 +541,8 @@ impl Workspace {
                 Error::Config => self.blocked(&dir, LINKED),
                 other => other,
             })?;
-            if !dir.try_exists()? {
+            // Only the optional sibling can be an unrelated regular file.
+            if !dir.try_exists()? || (dir == rejected && dir.symlink_metadata()?.is_file()) {
                 continue;
             }
             // Sorted, so every command names the same item first.

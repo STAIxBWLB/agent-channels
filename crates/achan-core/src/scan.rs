@@ -82,10 +82,6 @@ impl Workspace {
         } else {
             // Configured terminals can also be among the states under items/.
             states.retain(|dir| !self.terminal.contains(dir));
-            self.any_terminal(|_, item| {
-                index.evidence.record(self, item, true)?;
-                Ok(false)
-            })?;
         }
         for dir in states {
             check_path(&dir)?;
@@ -152,6 +148,14 @@ impl Workspace {
                     }
                 }
             }
+        }
+        if !cleanup {
+            // Scan without a lock. Read destinations last so a move out of
+            // an active state between the two reads cannot hide the item.
+            self.any_terminal(|_, item| {
+                index.evidence.record(self, item, true)?;
+                Ok(false)
+            })?;
         }
         Ok(index)
     }
@@ -423,6 +427,79 @@ mod tests {
             file,
             channel: "stream",
             provider_id: None,
+        }
+    }
+
+    #[test]
+    fn scan_ignores_regular_sibling_rejected() {
+        let (root, ws, drop) = fixture();
+        fs::write(drop.join("new.txt"), "new").unwrap();
+        let baseline = ws.scan_drops(None).unwrap();
+        assert_eq!(baseline["channels"][0]["count"], 1);
+        let cleanup = ws.cleanup(None).unwrap();
+        fs::write(root.path().join("rejected"), "unrelated").unwrap();
+        assert_eq!(ws.scan_drops(None).unwrap(), baseline);
+        assert_eq!(ws.cleanup(None).unwrap(), cleanup);
+    }
+
+    #[test]
+    fn import_ignores_regular_sibling_rejected() {
+        let (root, ws, drop) = fixture();
+        let file = drop.join("new.txt");
+        fs::write(&file, "new").unwrap();
+        let rejected = root.path().join("rejected");
+        fs::write(&rejected, "unrelated").unwrap();
+        assert_eq!(ws.import(request(&file)), Ok(Outcome::Imported));
+        assert_eq!(ws.import(request(&file)), Ok(Outcome::Duplicate));
+        assert_eq!(ws.scan_drops(None).unwrap()["channels"][0]["count"], 0);
+        assert_eq!(fs::read_to_string(rejected).unwrap(), "unrelated");
+    }
+
+    #[test]
+    fn configured_rejected_file_still_blocks_scan_and_import() {
+        let (_root, ws, drop) = fixture();
+        let file = drop.join("new.txt");
+        fs::write(&file, "new").unwrap();
+        fs::create_dir_all(ws.terminal[3].parent().unwrap()).unwrap();
+        fs::write(&ws.terminal[3], "misconfigured").unwrap();
+        assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+        assert_eq!(ws.import(request(&file)), Err(Error::Io));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sibling_rejected_link_to_a_regular_file_is_still_refused() {
+        let (root, ws, drop) = fixture();
+        let file = drop.join("new.txt");
+        fs::write(&file, "new").unwrap();
+        std::os::unix::fs::symlink(&file, root.path().join("rejected")).unwrap();
+        assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+        assert!(matches!(
+            ws.import(request(&file)),
+            Err(Error::Terminal { path, .. }) if path == "../rejected"
+        ));
+    }
+
+    #[test]
+    fn scan_reads_active_states_before_terminal_folders() {
+        let (root, ws, _) = fixture();
+        let sibling = root.path().join("rejected");
+        let working = ws.root.join(&ws.items).join("working");
+        // The first error tells us which folder was read first. A missing
+        // active manifest gives Input, a malformed terminal one gives Manifest.
+        for terminal in ws.terminal.iter().chain([&sibling]) {
+            let item = terminal.join("broken");
+            fs::create_dir_all(&item).unwrap();
+            fs::write(item.join(&ws.manifest), "[").unwrap();
+            assert_eq!(ws.inventory(false).err(), Some(Error::Manifest));
+            for active in [&ws.pending, &working] {
+                let missing = active.join("incomplete");
+                fs::create_dir_all(&missing).unwrap();
+                assert_eq!(ws.inventory(false).err(), Some(Error::Input));
+                fs::remove_dir(missing).unwrap();
+            }
+            fs::remove_file(item.join(&ws.manifest)).unwrap();
+            fs::remove_dir(item).unwrap();
         }
     }
 
