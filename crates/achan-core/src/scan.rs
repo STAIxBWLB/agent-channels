@@ -61,7 +61,6 @@ impl Workspace {
     fn inventory(&self, cleanup: bool) -> Result<Inventory> {
         let mut index = Inventory::default();
         let mut states = BTreeSet::from([self.pending.clone()]);
-        states.extend(self.terminal.iter().cloned());
         if !relative(&self.items) {
             return Err(Error::Config);
         }
@@ -77,6 +76,16 @@ impl Workspace {
                     states.insert(state.path());
                 }
             }
+        }
+        if cleanup {
+            states.extend(self.terminal.iter().cloned());
+        } else {
+            // Configured terminals can also be among the states under items/.
+            states.retain(|dir| !self.terminal.contains(dir));
+            self.any_terminal(|_, item| {
+                index.evidence.record(self, item, true)?;
+                Ok(false)
+            })?;
         }
         for dir in states {
             check_path(&dir)?;
@@ -94,9 +103,7 @@ impl Workspace {
                     continue;
                 }
                 if !cleanup {
-                    index
-                        .evidence
-                        .record(self, &entry.path(), self.terminal.contains(&dir))?;
+                    index.evidence.record(self, &entry.path(), false)?;
                     continue;
                 }
                 let item = Manifest::parse(&document(&entry.path().join(&self.manifest))?)?;
@@ -387,6 +394,7 @@ mod tests {
     use crate::{Drop, Outcome};
 
     mod history;
+    mod rejected;
 
     fn fixture() -> (tempfile::TempDir, Workspace, PathBuf) {
         let root = crate::linkless_tempdir();

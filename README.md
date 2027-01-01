@@ -263,6 +263,14 @@ without a dedupe key (identified entries or entries with a received stamp).
 Other unsupported layouts, invalid active records, malformed YAML, mismatched
 IDs and unsafe paths keep the shared count unavailable. Scan writes nothing.
 
+`drop scan` and `drop import` also read Maru's `rejected/` beside the inbox
+root. They check items directly there and one level down in configured
+channel folders. They recognize `-copy` and `-copy-N` at the end of an ID
+or before its last dot. Folders there without a manifest do not add to
+`missing_manifests`. Readable manifests with another schema are ignored.
+A link or broken manifest there makes scan counts unavailable and can
+block an import. Cleanup never reads this location.
+
 `plan` writes nothing. Show its source, destination and exact names to the
 person. If a target exists, `rename_proposed` lists the occupied names and
 the first available alternatives, for example `note-copy.txt` or

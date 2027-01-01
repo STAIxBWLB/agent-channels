@@ -3,7 +3,7 @@ use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
@@ -163,6 +163,25 @@ pub(crate) fn item_id_matches(dir: &Path, id: &str) -> bool {
     dir.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| names_item(name, id, || same_dir(dir, &dir.with_file_name(id))))
+}
+
+pub(crate) fn terminal_name_matches(name: &str, id: &str, maru: bool) -> bool {
+    let suffix = name.strip_prefix(id).or_else(|| {
+        if !maru {
+            return None;
+        }
+        // Maru treats the part after the last dot as a file extension.
+        let (stem, ext) = id.rsplit_once('.')?;
+        let (copy, copy_ext) = name.rsplit_once('.')?;
+        if stem.is_empty() || ext != copy_ext {
+            return None;
+        }
+        copy.strip_prefix(stem)
+    });
+    matches!(suffix, Some("" | "-copy"))
+        || suffix
+            .and_then(|s| s.strip_prefix("-copy-"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 // Normalized names that more than one directory carries.
@@ -478,16 +497,15 @@ impl Workspace {
         matches: impl Fn(&serde_norway::Value) -> Result<bool>,
     ) -> Result<bool> {
         self.any_terminal(|name, item| {
-            let suffix = name.and_then(|s| s.strip_prefix(id));
-            if matches!(suffix, Some("" | "-copy"))
-                || suffix
-                    .and_then(|s| s.strip_prefix("-copy-"))
-                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            {
+            let maru = !item.starts_with(&self.root);
+            let named = name.is_some_and(|name| terminal_name_matches(name, id, maru));
+            // Inside the inbox a directory name alone can prove settlement.
+            // Beside it, unrelated directories need not be items at all.
+            if named && !maru {
                 return Ok(true);
             }
             match self.terminal_doc(item)? {
-                Some(doc) => Ok(doc["id"].as_str() == Some(id) || matches(&doc)?),
+                Some(doc) => Ok(named || doc["id"].as_str() == Some(id) || matches(&doc)?),
                 None => Ok(false),
             }
         })
@@ -500,24 +518,51 @@ impl Workspace {
             .map(drop)
     }
 
-    // Visit terminal item directories until one matches.
+    // Scan and intake share this read-only traversal. Filing and cleanup
+    // use only the four configured terminal directories.
     pub(crate) fn any_terminal(
         &self,
         mut visit: impl FnMut(Option<&str>, &Path) -> Result<bool>,
     ) -> Result<bool> {
+        let rejected = self.root.with_file_name("rejected");
+        // Multiple terminal states may share a folder. Keep lookup order
+        // without counting its evidence twice.
+        let mut dirs = VecDeque::new();
         for dir in &self.terminal {
+            if !dirs.contains(dir) {
+                dirs.push_back(dir.clone());
+            }
+        }
+        if rejected != self.root && !same_dir(&rejected, &self.root) {
+            dirs.push_back(rejected.clone());
+        }
+        while let Some(dir) = dirs.pop_front() {
+            check_path(&dir).map_err(|error| match error {
+                Error::Config => self.blocked(&dir, LINKED),
+                other => other,
+            })?;
             if !dir.try_exists()? {
                 continue;
             }
             // Sorted, so every command names the same item first.
-            let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+            let mut entries = fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
             entries.sort_by_key(fs::DirEntry::file_name);
             for entry in entries {
                 let ty = entry.file_type()?;
                 if ty.is_symlink() {
                     return Err(self.blocked(&entry.path(), LINKED));
                 }
-                if ty.is_dir() && visit(entry.file_name().to_str(), &entry.path())? {
+                if !ty.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name();
+                // Only a configured channel immediately below the sibling
+                // rejected folder opens a second level. Never walk item trees.
+                if dir == rejected && name.to_str().is_some_and(|s| self.channels.contains_key(s)) {
+                    dirs.push_back(entry.path());
+                    continue;
+                }
+                if visit(name.to_str(), &entry.path())? {
                     return Ok(true);
                 }
             }
@@ -539,13 +584,30 @@ impl Workspace {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             _ => {}
         }
-        serde_norway::from_slice(&fs::read(file)?)
-            .map(Some)
+        self.terminal_yaml(item, &fs::read(file)?)
             .map_err(|_| self.blocked(item, "make its manifest one valid YAML document"))
     }
 
+    // Outside the inbox, a readable document may belong to another tool.
+    // Parse first so malformed YAML still blocks both scan and import.
+    pub(crate) fn terminal_yaml(
+        &self,
+        item: &Path,
+        bytes: &[u8],
+    ) -> Result<Option<serde_norway::Value>> {
+        let doc: serde_norway::Value =
+            serde_norway::from_slice(bytes).map_err(|_| Error::Manifest)?;
+        Ok((item.starts_with(&self.root) || doc["schema"] == "inbox-item/v1").then_some(doc))
+    }
+
     fn blocked(&self, item: &Path, rule: &'static str) -> Error {
-        let path = item.strip_prefix(&self.root).unwrap_or(item);
+        let path = match item.strip_prefix(&self.root) {
+            Ok(path) => path.to_owned(),
+            Err(_) => Path::new("../rejected").join(
+                item.strip_prefix(self.root.with_file_name("rejected"))
+                    .unwrap_or(Path::new("")),
+            ),
+        };
         // Escape a name that is not UTF-8. A backslash is doubled everywhere,
         // so an escaped name cannot equal the name of another item.
         let parts: Vec<_> = path
