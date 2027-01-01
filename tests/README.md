@@ -851,7 +851,7 @@ dictionaries point directly to their targets.
 
 ## Release checks
 
-Run `scripts/test-release.sh v0.1.6-rc.1` from the repository root. The
+Run `scripts/test-release.sh v0.1.7-rc.1` from the repository root. The
 test uses synthetic archives and a fake GitHub CLI. It checks mismatched
 versions, changed skill or console plugin bytes, missing signing values, checksum
 and smoke evidence failures, draft differences, moved tags and the stable
