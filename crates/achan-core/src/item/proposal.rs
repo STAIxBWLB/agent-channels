@@ -314,6 +314,7 @@ impl Route {
                     (folder, target.unwrap_or_else(|| folder.to_owned()))
                 });
                 if *spelling != folder {
+                    problems.truncate(earlier);
                     return Err(INVALID);
                 }
                 if protected(target) {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::import::{create_dir, sync_dir};
 use std::io::Write;
-use tempfile::{NamedTempFile, tempdir_in};
+use tempfile::NamedTempFile;
 
 /// What an approval names. Without a plan the receipt is already recorded.
 struct Approved {
@@ -80,6 +80,16 @@ fn stage(state: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
     Ok(file)
+}
+
+/// Holds only copies that the next try makes again. `approved` has checked that
+/// the folder belongs to this filing.
+fn clear_scratch(path: &Path) -> Result<()> {
+    check_path(path)?;
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 impl Workspace {
@@ -172,10 +182,13 @@ impl Workspace {
     ) -> Result<std::result::Result<Approved, Value>> {
         let receipts = self.filing_receipts()?;
         let journal = self.filing_pin(id);
-        if overlaps(&journal, &self.receipts) || overlaps(&journal, &self.cursors) {
-            return Err(Error::Config);
+        let scratch = self.filing_scratch(id);
+        for path in [&journal, &scratch] {
+            if overlaps(path, &self.receipts) || overlaps(path, &self.cursors) {
+                return Err(Error::Config);
+            }
+            check_path(path)?;
         }
-        check_path(&journal)?;
         let saved = if journal.try_exists()? {
             let bytes = read(&journal)?;
             if digest(&bytes) != fingerprint {
@@ -185,8 +198,6 @@ impl Workspace {
         } else {
             None
         };
-        check_path(&self.pending.join(id))?;
-        check_path(&self.terminal[0].join(id))?;
         let plan = match self.recorded(id, &receipts, fingerprint, saved.as_ref()) {
             Some(Ok(())) => None,
             Some(Err(problem)) => return Ok(Err(hold(&[problem]))),
@@ -206,6 +217,11 @@ impl Workspace {
                 "plan_changed"
             }])));
         }
+        // The journal comes before the scratch folder and goes after it. So
+        // without a journal, whatever has that name is not ours to remove.
+        if plan.is_some() && saved.is_none() && scratch.try_exists()? {
+            return Err(Error::Conflict);
+        }
         Ok(Ok(Approved {
             receipts,
             saved,
@@ -224,6 +240,9 @@ impl Workspace {
         }
         if let Some(refusal) = self.filing_refusal() {
             return Ok(refusal);
+        }
+        if too_long(&self.filing_pin(id)) {
+            return Ok(hold(&["unsafe_destination"]));
         }
         // Without a writer lock yet, a refusal must not create one. Everything
         // is checked again under the lock.
@@ -245,7 +264,7 @@ impl Workspace {
         let journal = self.filing_pin(id);
         let Some(plan) = plan else {
             if saved.is_some() {
-                self.finish_filing(&journal)?;
+                self.finish_filing(id)?;
             }
             return Ok(report(
                 true,
@@ -311,11 +330,19 @@ impl Workspace {
         }
         let expected_dir = directory(&target)?;
         let raw = source.join(&self.raw);
+        // One fixed name for each item, so that a retry finds what a hard stop
+        // left behind.
+        let scratch = self.filing_scratch(id);
+        clear_scratch(&scratch)?;
+        let scratch = tempfile::Builder::new()
+            .prefix(scratch.file_name().ok_or(Error::Config)?)
+            .rand_bytes(0)
+            .tempdir_in(&self.state)?;
         let copy_original = |file: &Copy| -> Result<NamedTempFile> {
             let path = raw.join(&file.from);
             check_path(&path)?;
             let input = regular(&path, RequestError::Io).map_err(|_| Error::Input)?;
-            let mut copy = NamedTempFile::new_in(&self.state)?;
+            let mut copy = NamedTempFile::new_in(&scratch)?;
             if stream_digest(input, &mut copy, || Ok(()))? != file.sha256 {
                 return Err(Error::SourceChanged);
             }
@@ -352,7 +379,6 @@ impl Workspace {
             if plan.moved {
                 return Err(Error::Conflict);
             }
-            let scratch = tempdir_in(&self.state)?;
             let build = scratch.path().join(destination::STAGING.1);
             fs::create_dir(&build)?;
             for (name, file) in files {
@@ -425,7 +451,7 @@ impl Workspace {
             }
             Ok(())
         })?;
-        self.finish_filing(&journal)?;
+        self.finish_filing(id)?;
         step("finished")?;
         let mut status = report(
             true,
@@ -439,8 +465,10 @@ impl Workspace {
         Ok(status)
     }
 
-    fn finish_filing(&self, journal: &Path) -> Result<()> {
-        fs::remove_file(journal)?;
+    /// The journal goes last: while it is there, a retry cleans up again.
+    fn finish_filing(&self, id: &str) -> Result<()> {
+        clear_scratch(&self.filing_scratch(id))?;
+        fs::remove_file(self.filing_pin(id))?;
         sync_dir(&self.state)
     }
 }

@@ -181,15 +181,25 @@ new leaf directory is allowed. A linked path, a hidden path component, a
 protected tree, unknown rename source or more than 8,192 pre-existing
 destination entries blocks the plan. The folder of originals follows the same
 rule for protected names. A name that the file system cannot hold is refused
-in the preview. With a folder, so is a path that is too long for a later step
-(`unsafe_destination`), and two original names that differ only in Unicode form
-(`invalid_files`). Short names that Windows adds to long ones and programs that
+in the preview (`unsafe_destination`). So is a state directory whose path leaves
+no room for the recovery record, unless the workspace already fails to load with
+such a path. With a folder, so is a path that is too long
+for a later step (`unsafe_destination`), and two original names that differ only
+in Unicode form (`invalid_files`). Short names that Windows adds to long ones and programs that
 write without the common lock are not supported.
 
 A retry after the receipt compares the published copies with the approved
 plan before it removes the recovery record. A changed, added or missing copy
 holds with `unfinished_filing_changed`. Other files at the destination do not.
 The preview gives the same answer as the retry.
+
+Unfinished copies of the originals of one item are in one folder of the state
+directory, named `.f` and eight hexadecimal digits. A filing that was stopped
+hard leaves it there. The next `achan item apply` of that item replaces it, and
+removes it before it removes the recovery record. Without a recovery record the
+folder is not achan's: the filing stops with `conflict` before any write and
+keeps it. Temporary copies of the receipt log and of item records are not in
+that folder and can stay after a hard stop.
 
 The route parser accepts a case-insensitive Destination heading prefix
 through the next level-two heading. It unwraps one pair of backticks,
