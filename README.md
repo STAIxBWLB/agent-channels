@@ -489,7 +489,10 @@ Then name the workspace that the panel reads and restart the console:
 - With Agent Console 0.4.5 or later and an achan release after v0.1.11, create
   `$AGENTHUB_HOME/console/workspaces/achan.json` with
   `{ "api": 1, "workspace": "/absolute/path/to/workspace" }`. Use mode `0700`
-  for the `workspaces` directory. This file goes before `ACHAN_WORKSPACE`.
+  for the `workspaces` directory. A valid file goes before `ACHAN_WORKSPACE`.
+  If the file is invalid or its directory is missing when the console starts,
+  the panel uses `ACHAN_WORKSPACE` if it is set. `acon plugins` names the
+  problem. Unset the variable when you switch to the file.
 - With an older version of either, export `ACHAN_WORKSPACE` as the absolute path
   of the workspace before starting Agent Console.
 

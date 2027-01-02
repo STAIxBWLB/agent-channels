@@ -16,13 +16,15 @@ interface Channel {
   last_run_at: string | null;
 }
 
+const unmoved = async (root: string) => await realpath(root) === root && (await lstat(root)).isDirectory();
+
 // Keep the browser module self-contained. The host supplies snapshots and
 // renders table cells as text. No timer or action port is needed.
 function panel({ mount, ui, onSnapshot }: ConsoleHost) {
   onSnapshot(({ channels, error }) => {
     if (!Array.isArray(channels)) {
       const hint = error === "workspace"
-        ? "Set the workspace of achan in Agent Suite ([tools.achan] workspace), preview with asuite sync --tools achan and repeat it with --apply. Without Suite, set ACHAN_WORKSPACE to an absolute workspace directory. Then restart the console."
+        ? "Name an absolute workspace directory in console/workspaces/achan.json or in ACHAN_WORKSPACE. If your Agent Suite version registers this panel, set [tools.achan] workspace instead, preview with asuite sync --tools achan and repeat it with --apply. Then restart the console."
         : "Check the installed package and run achan doctor in the configured workspace.";
       mount.replaceChildren(ui.empty("Channel status unavailable", hint));
       return;
@@ -65,8 +67,7 @@ export default {
         if (panel !== "status") return {};
         if (!root) return { error: "workspace" };
         try {
-          // A directory that is gone needs the same hint as one that moved.
-          if (await realpath(root).catch(() => undefined) !== root) return { error: "workspace" };
+          if (!await unmoved(root).catch(() => false)) return { error: "workspace" };
           if (!(await lstat(binary)).isFile()) return { error: "status" };
           const { stdout } = await run(binary, ["--workspace", root, "status", "--channels", "--json"], {
             timeout: 4000, maxBuffer: 1024 * 1024, encoding: "utf8",

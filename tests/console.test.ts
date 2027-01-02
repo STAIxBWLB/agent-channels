@@ -74,6 +74,9 @@ test("the packaged status panel renders safe snapshots from the launch workspace
     writeFileSync(log, "SYNTHETIC_SECRET");
     const failed = await provider.snapshot(request);
     expect(failed).toEqual({ error: "status" });
+    publish({ error: "workspace" });
+    for (const step of ["console/workspaces/achan.json", "ACHAN_WORKSPACE", "[tools.achan] workspace",
+      "asuite sync --tools achan", "restart the console"]) expect(view.hint).toContain(step);
     publish(failed);
     expect(view.hint).toContain("achan doctor");
     expect(view.rows).toBeUndefined();
@@ -116,28 +119,37 @@ test("the panel reads the workspace that the console passes", async () => {
       return shown.channels?.[1].pending ?? shown;
     };
 
+    // A binary that leaves a mark shows whether it ran.
+    const mark = join(dir, "ran");
+    const watched = async (check: () => Promise<void>) => {
+      rmSync(binary);
+      writeFileSync(binary, `#!/bin/sh\n: > '${mark}'\n`, { mode: 0o755 });
+      await check();
+      expect(existsSync(mark)).toBe(false);
+      rmSync(binary);
+      copyFileSync(shipped.binary, binary);
+    };
+
     delete process.env.ACHAN_WORKSPACE;
-    expect(await pending(await open())).toEqual({ error: "workspace" });
+    await watched(async () => expect(await pending(await open())).toEqual({ error: "workspace" }));
     expect(await pending(await open(passed))).toBe(1);
     process.env.ACHAN_WORKSPACE = exported;
     expect(await pending(await open(passed))).toBe(1);
     expect(await pending(await open())).toBe(0);
 
-    // Neither may read a directory that is gone or leads elsewhere now. A
-    // binary that leaves a mark shows that it did not run.
-    const mark = join(dir, "ran");
+    // Neither may read a directory that is gone or is something else now.
     for (const provider of [await open(passed), await open()]) {
       const root = await pending(provider) === 1 ? passed : exported;
       const away = `${root}-away`;
-      rmSync(binary);
-      writeFileSync(binary, `#!/bin/sh\n: > '${mark}'\n`, { mode: 0o755 });
-      renameSync(root, away);
-      expect(await pending(provider)).toEqual({ error: "workspace" });
-      symlinkSync(away, root);
-      expect(await pending(provider)).toEqual({ error: "workspace" });
-      expect(existsSync(mark)).toBe(false);
-      rmSync(binary);
-      copyFileSync(shipped.binary, binary);
+      await watched(async () => {
+        renameSync(root, away);
+        expect(await pending(provider)).toEqual({ error: "workspace" });
+        writeFileSync(root, "");
+        expect(await pending(provider)).toEqual({ error: "workspace" });
+        rmSync(root);
+        symlinkSync(away, root);
+        expect(await pending(provider)).toEqual({ error: "workspace" });
+      });
     }
     // A passed directory that is gone does not bring the other one back.
     process.env.ACHAN_WORKSPACE = `${exported}-away`;
