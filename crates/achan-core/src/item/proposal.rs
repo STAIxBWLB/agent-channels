@@ -5,61 +5,80 @@ use serde_norway::Value as Yaml;
 use std::collections::BTreeMap;
 use unicode_normalization::UnicodeNormalization;
 
-pub(super) fn valid_summary(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let text = text.replace("\r\n", "\n");
-    let Some((fields, body)) = text
-        .strip_prefix("---\n")
-        .and_then(|s| s.split_once("\n---\n"))
-    else {
-        return false;
-    };
-    let Ok(doc) = serde_norway::from_str::<Yaml>(fields) else {
-        return false;
+/// The names of the failed rules, sorted. Names only: a report must never
+/// repeat text from the summary.
+pub(super) fn summary_problems(bytes: &[u8]) -> Vec<&'static str> {
+    let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+    let parts = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|_| text.strip_prefix("---\n")?.split_once("\n---\n"))
+        .and_then(|(fields, body)| Some((serde_norway::from_str::<Yaml>(fields).ok()?, body)))
+        .filter(|(doc, _)| doc.is_mapping());
+    let Some((doc, body)) = parts else {
+        return vec!["frontmatter"];
     };
     let value = |k: &str| doc[k].as_str().unwrap_or("").trim();
     let description = value("description");
-    if ["title", "source", "project"]
-        .iter()
-        .any(|key| value(key).is_empty())
-        || !(10..=200).contains(&description.chars().count())
-        || description == value("title")
-        || !chrono::NaiveDate::parse_from_str(value("received"), "%Y-%m-%d")
-            .is_ok_and(|d| d.to_string() == value("received"))
-        || !matches!(
-            value("type"),
-            "regulation"
-                | "report"
-                | "plan"
-                | "proposal"
-                | "memo"
-                | "guide"
-                | "form"
-                | "presentation"
-                | "letter"
-                | "data"
-                | "transcript"
-                | "message"
-        )
-        || !matches!(
-            value("domain"),
-            "research" | "projects" | "teaching" | "operations" | "people" | "ai-practice"
-        )
-        || !doc["topics"].as_sequence().is_some_and(|list| {
-            !list.is_empty()
-                && list.iter().all(|v| {
-                    v.as_str()
-                        .and_then(|s| s.strip_prefix("[[")?.strip_suffix("]]"))
-                        .is_some_and(|s| !s.trim().is_empty())
-                })
-        })
-        || !doc["keywords"].is_sequence()
-        || !doc["entities"].is_sequence()
-    {
-        return false;
-    }
+    let received = value("received");
+    [
+        (
+            "description",
+            (10..=200).contains(&description.chars().count()) && description != value("title"),
+        ),
+        (
+            "domain",
+            matches!(
+                value("domain"),
+                "research" | "projects" | "teaching" | "operations" | "people" | "ai-practice"
+            ),
+        ),
+        ("entities", doc["entities"].is_sequence()),
+        ("keywords", doc["keywords"].is_sequence()),
+        ("project", !value("project").is_empty()),
+        (
+            "received",
+            chrono::NaiveDate::parse_from_str(received, "%Y-%m-%d")
+                .is_ok_and(|d| d.to_string() == received),
+        ),
+        ("sections", valid_sections(body)),
+        ("source", !value("source").is_empty()),
+        ("title", !value("title").is_empty()),
+        (
+            "topics",
+            doc["topics"].as_sequence().is_some_and(|list| {
+                !list.is_empty()
+                    && list.iter().all(|v| {
+                        v.as_str()
+                            .and_then(|s| s.strip_prefix("[[")?.strip_suffix("]]"))
+                            .is_some_and(|s| !s.trim().is_empty())
+                    })
+            }),
+        ),
+        (
+            "type",
+            matches!(
+                value("type"),
+                "regulation"
+                    | "report"
+                    | "plan"
+                    | "proposal"
+                    | "memo"
+                    | "guide"
+                    | "form"
+                    | "presentation"
+                    | "letter"
+                    | "data"
+                    | "transcript"
+                    | "message"
+            ),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, ok)| (!ok).then_some(name))
+    .collect()
+}
+
+fn valid_sections(body: &str) -> bool {
     let mut section = 0;
     let mut nonempty = false;
     for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {

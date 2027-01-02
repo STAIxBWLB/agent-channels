@@ -370,6 +370,31 @@ fn inbox_tools_are_strict_and_cannot_publish_or_apply() {
 }
 
 #[test]
+fn proposal_tools_name_the_failed_summary_rules() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let id = super::item::staged(root);
+    let summary = root.join(format!("inbox/items/pending/{id}/summary.md"));
+    let text = fs::read_to_string(&summary).unwrap();
+    let broken = text.replacen("\ntype: ", "\ntype: PRIVATE-", 1);
+    assert_ne!(text, broken);
+    fs::write(&summary, broken).unwrap();
+    let responses = session(
+        root,
+        &[
+            call(1, "achan_item_check", json!({"id":id})),
+            call(2, "achan_item_plan", json!({"id":id})),
+        ],
+    );
+    for response in responses {
+        let result = &response["result"]["structuredContent"];
+        assert_eq!(result["problems"], json!(["invalid_summary"]));
+        assert_eq!(result["summary_problems"], json!(["type"]));
+        assert!(!response.to_string().contains("PRIVATE"));
+    }
+}
+
+#[test]
 fn proposal_tools_return_no_private_text_or_action_material() {
     let tmp = fixture();
     let root = tmp.path();

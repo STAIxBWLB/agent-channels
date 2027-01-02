@@ -19,7 +19,7 @@ use crate::{
     signature::{read_once, regular},
     workspace::{check_path, log, overlaps, single},
 };
-use proposal::{Route, valid_summary};
+use proposal::{Route, summary_problems};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -154,7 +154,7 @@ fn hold(problems: &[&str]) -> Value {
         .filter(|s| seen.insert(*s))
         .collect();
     let next = match problems[0] {
-        "invalid_summary" => "Check the summary frontmatter and three required headings.",
+        "invalid_summary" => "Correct the summary parts named in summary_problems.",
         "invalid_manifest" | "invalid_files" | "missing_receipt" | "invalid_received_at" => {
             "Check the item manifest and its intake receipt with achan doctor."
         }
@@ -215,15 +215,23 @@ impl Workspace {
         let dir = if moved { &done } else { &pending };
         let mut problems = Vec::new();
         let summary = read(&dir.join(&self.summary)).unwrap_or_default();
-        if !valid_summary(&summary) {
+        let failed = summary_problems(&summary);
+        if !failed.is_empty() {
             problems.push("invalid_summary");
         }
+        let held = |problems: &[&str]| {
+            let mut status = hold(problems);
+            if !failed.is_empty() {
+                status["summary_problems"] = json!(failed);
+            }
+            status
+        };
         let route_bytes = read(&dir.join(&self.route)).unwrap_or_default();
         let mut route = Route::parse(&route_bytes, &mut problems);
         let Ok(item) = read(&dir.join(&self.manifest)).and_then(|bytes| Manifest::parse(&bytes))
         else {
             problems.insert(0, "invalid_manifest");
-            return Err(hold(&problems));
+            return Err(held(&problems));
         };
         let completed = moved && item.field("status") == "done";
         if item.field("id") != id
@@ -252,7 +260,7 @@ impl Workspace {
             Ok(files) => files,
             Err(problem) => {
                 problems.push(problem);
-                return Err(hold(&problems));
+                return Err(held(&problems));
             }
         };
         let recorded: Vec<_> = files
@@ -263,7 +271,7 @@ impl Workspace {
             problems.push("original_changed");
         }
         if !problems.is_empty() {
-            return Err(hold(&problems));
+            return Err(held(&problems));
         }
         let target = self.base.join(&route.destination);
         if overlaps(&self.root, &target) {
@@ -461,6 +469,10 @@ impl Workspace {
 }
 
 fn hold_from_plan(result: &Value) -> Value {
-    json!({"ok":false,"reason":result["reason"],"message":result["message"],"next":result["next"],
-        "problems":result.get("problems").cloned().unwrap_or_else(||json!([result["reason"]]))})
+    let mut status = json!({"ok":false,"reason":result["reason"],"message":result["message"],"next":result["next"],
+        "problems":result.get("problems").cloned().unwrap_or_else(||json!([result["reason"]]))});
+    if let Some(failed) = result.get("summary_problems") {
+        status["summary_problems"] = failed.clone();
+    }
+    status
 }

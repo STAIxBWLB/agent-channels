@@ -57,6 +57,11 @@ presentation, letter, data, transcript or message. Reserve transcript for a
 transcript entering through the inbox. Choose domain from research, projects,
 teaching, operations, people or ai-practice. Keep uncertain actions in prose.
 
+When `achan item check` reports `invalid_summary`, read `summary_problems`. It
+names every failed part: a field of the frontmatter, `sections` for the three
+headings and their text, or `frontmatter` alone when the block is missing or
+cannot be read. Correct all named parts, then run the check again.
+
 ## Propose a route
 
 Use `ssot.project_registry` and `ssot.registry_scoring`. For a top score below
