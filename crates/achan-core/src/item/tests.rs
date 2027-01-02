@@ -286,6 +286,79 @@ fn refusal_reasons_do_not_contain_user_text() {
     assert!(errors["problems"].as_array().unwrap().len() >= 2);
 }
 
+#[test]
+fn a_refused_summary_names_every_failed_rule_and_no_value() {
+    let (_tmp, ws, id) = setup();
+    let dir = ws.pending.join(&id);
+    let summary = dir.join(&ws.summary);
+    let long = format!("description: {}", "PRIVATE".repeat(29));
+    for (old, new, names) in [
+        ("---\ntitle", "title", &["frontmatter"][..]),
+        ("keywords: [one]", "keywords: [PRIVATE", &["frontmatter"]),
+        ("title: Synthetic", "title: [PRIVATE]", &["title"]),
+        ("source: synthetic", "source: ' '", &["source"]),
+        ("project: demo", "project: [PRIVATE]", &["project"]),
+        (
+            "description: This is a synthetic example.",
+            &long,
+            &["description"],
+        ),
+        (
+            "title: Synthetic",
+            "title: This is a synthetic example.",
+            &["description"],
+        ),
+        ("2026-12-26", "2026-12-26 PRIVATE", &["received"]),
+        ("2026-12-26", "2026-2-6", &["received"]),
+        ("type: memo", "type: PRIVATE", &["type"]),
+        ("domain: projects", "domain: PRIVATE", &["domain"]),
+        ("\"[[projects]]\"", "PRIVATE", &["topics"]),
+        ("[\"[[projects]]\"]", "[]", &["topics"]),
+        ("keywords: [one]", "keywords: PRIVATE", &["keywords"]),
+        ("entities: []", "entities: PRIVATE", &["entities"]),
+        ("## 실행", "## PRIVATE", &["sections"]),
+        (
+            "domain: projects\ntopics: [\"[[projects]]\"]",
+            "domain: PRIVATE\ntopics: [PRIVATE]",
+            &["domain", "topics"],
+        ),
+    ] {
+        assert!(SUMMARY.contains(old), "{old}");
+        fs::write(&summary, SUMMARY.replacen(old, new, 1)).unwrap();
+        for result in [ws.item_check(&id).unwrap(), ws.item_plan(&id).unwrap()] {
+            assert_eq!(result["reason"], "invalid_summary", "{new}");
+            assert_eq!(result["problems"], json!(["invalid_summary"]), "{new}");
+            assert_eq!(result["summary_problems"], json!(names), "{new}");
+            assert!(!result.to_string().contains("PRIVATE"), "{new}");
+        }
+    }
+    // The names stay when another problem comes first or the summary is absent.
+    fs::write(&summary, SUMMARY.replace("type: memo", "type: PRIVATE")).unwrap();
+    fs::write(dir.join(&ws.manifest), "broken").unwrap();
+    let result = ws.item_check(&id).unwrap();
+    assert_eq!(result["reason"], "invalid_manifest");
+    assert_eq!(result["summary_problems"], json!(["type"]));
+    fs::remove_file(&summary).unwrap();
+    let result = ws.item_check(&id).unwrap();
+    assert_eq!(result["summary_problems"], json!(["frontmatter"]));
+}
+
+#[test]
+fn a_valid_summary_has_no_summary_problems() {
+    let (_tmp, ws, id) = setup();
+    assert!(
+        ws.item_check(&id)
+            .unwrap()
+            .get("summary_problems")
+            .is_none()
+    );
+    let route = ws.pending.join(&id).join(&ws.route);
+    fs::write(&route, ROUTE.replace("medium", "low")).unwrap();
+    let result = ws.item_check(&id).unwrap();
+    assert_eq!(result["reason"], "low_confidence");
+    assert!(result.get("summary_problems").is_none());
+}
+
 // The fingerprint is a hash of these bytes. A filing that an older release
 // left unfinished can resume only while a flat item still gives the same ones.
 #[test]

@@ -133,8 +133,10 @@ fn call(root: &Path, params: &Value) -> Result<Value, RpcError> {
                     let mut result = json!({
                         "ok":v["ok"], "reason":v["reason"], "message":v["message"], "next":v["next"]
                     });
-                    if let Some(codes) = v["problems"].as_array() {
-                        result["problems"] = json!(codes);
+                    for key in ["problems", "summary_problems"] {
+                        if let Some(codes) = v[key].as_array() {
+                            result[key] = json!(codes);
+                        }
                     }
                     for key in ["renames", "conflicts"] {
                         if let Some(rows) = v[key].as_array() {
