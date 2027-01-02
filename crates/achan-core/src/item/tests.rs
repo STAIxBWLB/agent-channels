@@ -601,8 +601,11 @@ fn restart_at_each_write_boundary_keeps_one_copy_and_one_route_receipt() {
         let fingerprint = preview(&ws, &id);
         let before = fs::read(&ws.receipts).unwrap();
         stop_at(tmp.path(), stop);
+        let scratch = ws.filing_scratch(&id);
+        assert!(stop != "staged copy" || tree(&scratch).len() == 1);
         let retry = ws.item_apply(&id, &fingerprint).unwrap();
         assert_eq!(retry["ok"], true, "{stop}: {retry}");
+        assert!(!scratch.exists(), "{stop}");
         assert_eq!(
             ws.item_apply(&id, &fingerprint).unwrap()["reason"],
             "already_applied"
@@ -780,7 +783,12 @@ fn a_nested_restart_keeps_one_folder_one_move_and_one_receipt() {
     ] {
         let (tmp, ws, id) = setup_nested("attachments", "");
         let approved = fingerprint(&ws, &id);
+        let other = ws.state.join(".tmpOTHER0");
+        fs::create_dir(&other).unwrap();
         stop_at(tmp.path(), stop);
+        let scratch = ws.filing_scratch(&id);
+        let left = ["folder copy", "staged folder", "staged copy"].contains(&stop);
+        assert!(!left || !tree(&scratch).is_empty(), "{stop}");
         let target = tmp.path().join("projects/docs");
         // The folder is absent or complete. A reader never sees half of it.
         let folder = target.join("attachments");
@@ -791,7 +799,23 @@ fn a_nested_restart_keeps_one_folder_one_move_and_one_receipt() {
         assert!(ws.pending_ids().unwrap().is_empty());
         assert_eq!(fs::read_dir(&ws.terminal[0]).unwrap().count(), 1);
         assert_eq!(ws.filing_receipts().unwrap().rows().len(), 2, "{stop}");
+        // Only the folder of this filing goes away.
+        assert!(!scratch.exists() && other.exists(), "{stop}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_the_scratch_folder_is_not_followed() {
+    let (tmp, ws, id) = setup_nested("attachments", "");
+    let approved = fingerprint(&ws, &id);
+    let away = tmp.path().join("away");
+    fs::create_dir(&away).unwrap();
+    fs::write(away.join("kept.txt"), "kept").unwrap();
+    std::os::unix::fs::symlink(&away, ws.filing_scratch(&id)).unwrap();
+    assert_eq!(ws.item_apply(&id, &approved), Err(Error::Config));
+    assert_eq!(tree(&away), [("kept.txt".into(), Some("kept".into()))]);
+    assert_eq!(ws.pending_ids().unwrap(), [id]);
 }
 
 #[test]
@@ -915,9 +939,9 @@ fn a_recorded_item_behind_a_link_is_refused_by_preview_and_retry() {
     let (done, away) = (ws.terminal[0].join(&id), tmp.path().join("away"));
     fs::rename(&done, &away).unwrap();
     std::os::unix::fs::symlink(&away, &done).unwrap();
-    assert_eq!(ws.item_plan(&id).unwrap()["reason"], "unsafe_item");
-    let result = ws.item_apply(&id, &approved);
-    assert!(!result.is_ok_and(|result| result["ok"] == true));
+    for result in [ws.item_plan(&id), ws.item_apply(&id, &approved)] {
+        assert_eq!(result.unwrap()["problems"], json!(["unsafe_item"]));
+    }
     assert!(ws.filing_pin(&id).exists());
 }
 
@@ -1029,25 +1053,46 @@ fn unsafe_nested_originals_are_refused_before_any_write() {
     }
 }
 
+// A directory path that leaves room for `room` more bytes and the end mark.
 #[cfg(unix)]
-#[test]
-fn a_later_path_that_is_too_long_is_refused_before_any_write() {
+fn deep(root: &Path, room: usize) -> PathBuf {
     let limit = if cfg!(target_os = "linux") {
         4096
     } else {
         1024
     };
-    // A directory path that leaves room for `room` more bytes and the end mark.
-    let deep = |root: &Path, room: usize| {
-        let mut path = root.to_path_buf();
-        loop {
-            let left = limit - 1 - room - path.as_os_str().len();
-            if left <= 200 {
-                return path.join("d".repeat(left - 1));
-            }
-            path.push("d".repeat(100));
+    let mut path = root.to_path_buf();
+    loop {
+        let left = limit - 1 - room - path.as_os_str().len();
+        if left <= 200 {
+            return path.join("d".repeat(left - 1));
         }
-    };
+        path.push("d".repeat(100));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_journal_path_that_is_too_long_is_an_unsafe_destination() {
+    let (tmp, mut ws, id) = setup();
+    let approved = fingerprint(&ws, &id);
+    let journal = ws.filing_pin(&id);
+    let name = journal.file_name().unwrap().len() + 1;
+    ws.state = deep(tmp.path(), name);
+    assert_eq!(ws.item_plan(&id).unwrap()["reason"], "planned");
+    // The second path has no room for the lock file either.
+    for room in [name - 1, 1] {
+        ws.state = deep(tmp.path(), room);
+        for result in [ws.item_plan(&id), ws.item_apply(&id, &approved)] {
+            assert_eq!(result.unwrap()["problems"], json!(["unsafe_destination"]));
+        }
+        assert!(!ws.state.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_later_path_that_is_too_long_is_refused_before_any_write() {
     let long = format!("{}.txt", "a".repeat(247));
     let row = format!("- filed_as: attachments/one.txt -> {long}\n");
     let (tmp, mut ws, id) = setup_nested("attachments", &row);
@@ -1130,6 +1175,23 @@ fn originals_that_differ_only_in_unicode_form_are_refused_next_to_a_folder() {
         fs::write(dir.join(&ws.manifest), manifest).unwrap();
         let shown = ws.item_plan(&id).unwrap();
         assert_eq!(shown["problems"], json!(["invalid_files"]), "{shown}");
+    }
+}
+
+#[test]
+fn two_spellings_of_one_folder_have_one_reason_in_either_order() {
+    for names in [["one.txt", "two.pdf"], ["two.pdf", "one.txt"]] {
+        let (_tmp, ws, id) = setup_nested("첨부", "");
+        let path = ws.pending.join(&id).join(&ws.manifest);
+        let split = "첨부".nfd().collect::<String>();
+        let manifest = fs::read_to_string(&path)
+            .unwrap()
+            .replace("raw/첨부/one.txt", "raw/FIRST")
+            .replace("raw/첨부/two.pdf", &format!("raw/{split}/{}", names[1]))
+            .replace("raw/FIRST", &format!("raw/첨부/{}", names[0]));
+        fs::write(&path, manifest).unwrap();
+        let shown = ws.item_plan(&id).unwrap();
+        assert_eq!(shown["problems"], json!(["invalid_files"]), "{names:?}");
     }
 }
 

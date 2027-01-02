@@ -118,6 +118,12 @@ fn exact(dir: &Path, files: &[(&str, &str)]) -> Result<()> {
     Ok(())
 }
 
+/// Other errors, such as a missing permission, keep their own answer.
+fn too_long(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::InvalidFilename)
+}
+
 fn identity(meta: &fs::Metadata) -> Value {
     #[cfg(unix)]
     {
@@ -189,6 +195,12 @@ fn hold(problems: &[&str]) -> Value {
 impl Workspace {
     fn filing_pin(&self, id: &str) -> PathBuf {
         self.state.join(format!("filing-{}.json", digest(id)))
+    }
+
+    /// Where apply keeps the unfinished copies of one item. The name is as long
+    /// as `destination::STAGING`, which decides whether a path still fits.
+    fn filing_scratch(&self, id: &str) -> PathBuf {
+        self.state.join(format!(".f{}", &digest(id)[..8]))
     }
 
     fn inspect_item(
@@ -361,6 +373,9 @@ impl Workspace {
 
     pub fn item_plan(&self, id: &str) -> Result<Value> {
         let pin = self.filing_pin(id);
+        if too_long(&pin) {
+            return Ok(hold(&["unsafe_destination"]));
+        }
         check_path(&pin)?;
         let saved = if pin.try_exists()? {
             Some(read(&pin)?)

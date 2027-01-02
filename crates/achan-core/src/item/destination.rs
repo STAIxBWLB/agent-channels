@@ -157,8 +157,9 @@ fn can_hold(path: &Path) -> bool {
         })
 }
 
-/// Where apply builds a folder: a temporary directory in the state directory,
-/// spelled with a name of the length that `tempfile` gives it, then this one.
+/// Where apply builds a folder: a directory in the state directory, whose name
+/// has the length that `tempfile` gives one, then this one. An approved plan
+/// depends on that length, see `filing_scratch`.
 pub(super) const STAGING: (&str, &str) = (".tmpXXXXXX", "files");
 
 /// Every later path of an item with a folder must fit as well. A filing that
