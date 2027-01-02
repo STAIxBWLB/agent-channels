@@ -319,6 +319,104 @@ fn occupied_name_requires_approval_of_the_new_fingerprint() {
 }
 
 #[test]
+fn drop_scan_lists_workspace_paths_only_on_request() {
+    let root = fixture();
+    let dir = root.path();
+    let incoming = dir.join("inbox/drop/incoming");
+    fs::create_dir_all(incoming.join("sub")).unwrap();
+    fs::write(incoming.join("plain.txt"), BODY).unwrap();
+    fs::write(incoming.join("sub/note.txt"), "note").unwrap();
+    let before = snapshot(dir);
+    let help = check(
+        achan(dir).args(["help", "drop", "scan"]).output().unwrap(),
+        0,
+    );
+    assert!(help.contains("--list") && help.contains("200"));
+    let scan = ["drop", "scan", "--channel", "incoming"];
+    let report = invoke(dir, &scan, 0);
+    let row = &report["channels"][0];
+    assert_eq!(row["blocked"], 0);
+    assert!(row.get("files").is_none());
+    assert!(row.get("files_truncated").is_none());
+    let text = check(achan(dir).args(scan).output().unwrap(), 0);
+    let with_paths = check(achan(dir).args(scan).arg("--list").output().unwrap(), 0);
+    for name in ["plain.txt", "note.txt"] {
+        assert!(!report.to_string().contains(name));
+        assert!(!text.contains(name));
+        assert!(with_paths.contains(name));
+    }
+    let listed = invoke(dir, &["drop", "scan", "--list", "--channel", "incoming"], 0);
+    let row = &listed["channels"][0];
+    assert_eq!(row["files_truncated"], false);
+    assert_eq!(
+        row["files"],
+        serde_json::json!([
+            {"path":"inbox/drop/incoming/plain.txt","state":"waiting"},
+            {"path":"inbox/drop/incoming/sub/note.txt","state":"waiting"}
+        ])
+    );
+    assert_eq!(before, snapshot(dir));
+}
+
+#[cfg(unix)]
+#[test]
+fn blocked_drop_names_get_rename_guidance_without_writes() {
+    let root = fixture();
+    let dir = root.path();
+    let blocked = "inbox/drop/incoming/a:b.txt";
+    fs::create_dir_all(dir.join("inbox/drop/incoming")).unwrap();
+    fs::write(dir.join(blocked), BODY).unwrap();
+    let before = snapshot(dir);
+    let report = invoke(dir, &["drop", "scan", "--channel", "incoming"], 0);
+    assert_eq!(report["channels"][0]["blocked"], 1);
+    assert!(!report.to_string().contains("a:b.txt"));
+    for key in ["message", "next"] {
+        assert!(
+            report[key]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains("rename")
+        );
+    }
+    // A different, missing channel still makes a full scan incomplete.
+    let partial = invoke(dir, &["drop", "scan", "--list"], 1);
+    assert_eq!(partial["reason"], "scan_incomplete");
+    assert!(
+        partial["next"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("rename")
+    );
+    assert_eq!(
+        partial["channels"][1]["files"],
+        serde_json::json!([
+            {"path":blocked, "state":"blocked"}
+        ])
+    );
+    for args in [
+        vec!["drop", "import", blocked, "--channel", "incoming"],
+        vec![
+            "drop",
+            "import",
+            "workspace.config.yaml",
+            "--channel",
+            "incoming",
+            "--file",
+            "attachment=inbox/drop/incoming/a:b.txt",
+        ],
+    ] {
+        let refusal = invoke(dir, &args, 1);
+        let message = refusal["message"].as_str().unwrap();
+        assert!(message.contains("name") && message.contains("not supported"));
+        assert!(refusal["next"].as_str().unwrap().starts_with("Rename"));
+        assert!(!refusal.to_string().contains("a:b.txt"));
+    }
+    assert_eq!(before, snapshot(dir));
+}
+
+#[test]
 fn scan_reports_terminal_gaps_without_writing_or_suppressing_new_drops() {
     let root = fixture();
     let dir = root.path();

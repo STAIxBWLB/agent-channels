@@ -19,6 +19,7 @@ use unicode_normalization::UnicodeNormalization;
 mod evidence;
 
 const LIMIT: usize = 100;
+const FILE_LIMIT: usize = 200;
 const DOCUMENT_LIMIT: u64 = 8 * 1024 * 1024;
 
 fn document(file: &Path) -> Result<Vec<u8>> {
@@ -160,7 +161,11 @@ impl Workspace {
         Ok(index)
     }
 
-    fn drop_files(&self, channel: &Channel) -> Result<BTreeMap<PathBuf, String>> {
+    fn drop_files(
+        &self,
+        channel: &Channel,
+        cleanup: bool,
+    ) -> Result<BTreeMap<PathBuf, (String, bool)>> {
         let patterns = channel
             .drop_ignore
             .iter()
@@ -208,12 +213,13 @@ impl Workspace {
                     let entry = entry?;
                     let path = entry.path();
                     let filename = entry.file_name();
-                    let name = filename
-                        .to_str()
-                        .filter(|s| single(s))
-                        .ok_or(Error::Input)?
-                        .nfc()
-                        .collect::<String>();
+                    let name = filename.to_str().ok_or(Error::Input)?;
+                    let blocked = !single(name);
+                    // Cleanup must refuse even an ignored unsupported name.
+                    if blocked && (cleanup || !entry.file_type()?.is_file()) {
+                        return Err(Error::Input);
+                    }
+                    let name = name.nfc().collect::<String>();
                     let relative_path = path
                         .strip_prefix(&root)
                         .map_err(|_| Error::Input)?
@@ -243,7 +249,7 @@ impl Workspace {
                         return Err(Error::Input);
                     } else if dir != root || !root_message(&path, channel)? {
                         let hash = file_hash(&path)?;
-                        files.insert(path, hash);
+                        files.insert(path, (hash, blocked));
                     }
                 }
             }
@@ -252,7 +258,7 @@ impl Workspace {
     }
 
     /// A failed source yields a null count. A failed shared index affects every channel.
-    pub fn scan_drops(&self, channel: Option<&str>) -> Result<Value> {
+    pub fn scan_drops(&self, channel: Option<&str>, list: bool) -> Result<Value> {
         if channel.is_some_and(|name| !self.channels.contains_key(name)) {
             return Err(Error::Channel);
         }
@@ -266,19 +272,43 @@ impl Workspace {
         let mut unavailable = 0;
         let mut rows = Vec::new();
         for (name, settings) in channels.iter().take(LIMIT) {
-            let count = index.as_ref().ok().and_then(|index| {
-                let files = self.drop_files(settings).ok()?;
-                Some(
-                    files
-                        .values()
-                        .filter(|hash| !index.evidence.carried.contains(*hash))
-                        .count(),
-                )
+            let files = index.as_ref().ok().and_then(|index| {
+                let mut files = self.drop_files(settings, false).ok()?;
+                files.retain(|_, (hash, _)| !index.evidence.carried.contains(hash));
+                Some(files)
             });
-            if count.is_none() {
+            let count = files.as_ref().map(BTreeMap::len);
+            let blocked = files
+                .as_ref()
+                .map(|files| files.values().filter(|(_, blocked)| *blocked).count());
+            if files.is_none() {
                 unavailable += 1;
             }
-            rows.push(json!({"channel":name, "count":count, "available":count.is_some()}));
+            let mut row = json!({"channel":name, "count":count, "blocked":blocked, "available":files.is_some()});
+            if list {
+                // Sort the displayed paths, including separators, before limiting the list.
+                let mut paths = BTreeMap::new();
+                for (path, (_, blocked)) in files.unwrap_or_default() {
+                    let relative = path
+                        .strip_prefix(&self.base)
+                        .map_err(|_| Error::Config)?
+                        .to_str()
+                        .ok_or(Error::Input)?
+                        .replace(std::path::MAIN_SEPARATOR, "/");
+                    paths.insert(relative, if blocked { "blocked" } else { "waiting" });
+                    if paths.len() > FILE_LIMIT {
+                        paths.pop_last();
+                    }
+                }
+                row["files"] = Value::Array(
+                    paths
+                        .into_iter()
+                        .map(|(path, state)| json!({"path":path, "state":state}))
+                        .collect(),
+                );
+                row["files_truncated"] = json!(count.is_some_and(|n| n > FILE_LIMIT));
+            }
+            rows.push(row);
         }
         Ok(json!({
             "channels": rows,
@@ -313,10 +343,10 @@ impl Workspace {
         let mut held = 0;
         let mut skipped = 0;
         for channel in self.channels.values() {
-            candidates.extend(self.drop_files(channel)?);
+            candidates.extend(self.drop_files(channel, true)?);
         }
         let mut copies = BTreeMap::new();
-        for (file, hash) in candidates {
+        for (file, (hash, _)) in candidates {
             if index.held.contains(&hash) {
                 held += 1;
             } else if index.retained.contains_key(&hash) {
@@ -434,11 +464,11 @@ mod tests {
     fn scan_ignores_regular_sibling_rejected() {
         let (root, ws, drop) = fixture();
         fs::write(drop.join("new.txt"), "new").unwrap();
-        let baseline = ws.scan_drops(None).unwrap();
+        let baseline = ws.scan_drops(None, false).unwrap();
         assert_eq!(baseline["channels"][0]["count"], 1);
         let cleanup = ws.cleanup(None).unwrap();
         fs::write(root.path().join("rejected"), "unrelated").unwrap();
-        assert_eq!(ws.scan_drops(None).unwrap(), baseline);
+        assert_eq!(ws.scan_drops(None, false).unwrap(), baseline);
         assert_eq!(ws.cleanup(None).unwrap(), cleanup);
     }
 
@@ -451,7 +481,10 @@ mod tests {
         fs::write(&rejected, "unrelated").unwrap();
         assert_eq!(ws.import(request(&file)), Ok(Outcome::Imported));
         assert_eq!(ws.import(request(&file)), Ok(Outcome::Duplicate));
-        assert_eq!(ws.scan_drops(None).unwrap()["channels"][0]["count"], 0);
+        assert_eq!(
+            ws.scan_drops(None, false).unwrap()["channels"][0]["count"],
+            0
+        );
         assert_eq!(fs::read_to_string(rejected).unwrap(), "unrelated");
     }
 
@@ -462,7 +495,7 @@ mod tests {
         fs::write(&file, "new").unwrap();
         fs::create_dir_all(ws.terminal[3].parent().unwrap()).unwrap();
         fs::write(&ws.terminal[3], "misconfigured").unwrap();
-        assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+        assert_eq!(ws.scan_drops(None, false).unwrap()["unavailable"], 1);
         assert_eq!(ws.import(request(&file)), Err(Error::Io));
     }
 
@@ -473,7 +506,7 @@ mod tests {
         let file = drop.join("new.txt");
         fs::write(&file, "new").unwrap();
         std::os::unix::fs::symlink(&file, root.path().join("rejected")).unwrap();
-        assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+        assert_eq!(ws.scan_drops(None, false).unwrap()["unavailable"], 1);
         assert!(matches!(
             ws.import(request(&file)),
             Err(Error::Terminal { path, .. }) if path == "../rejected"
@@ -585,7 +618,7 @@ mod tests {
             fs::write(parent.join(name), "residual").unwrap();
             fs::write(parent.join("무시.txt".nfd().collect::<String>()), "ignored").unwrap();
         }
-        let count = || ws.scan_drops(None).unwrap()["channels"][0]["count"].clone();
+        let count = || ws.scan_drops(None, false).unwrap()["channels"][0]["count"].clone();
         assert_eq!(count(), 2);
         let archive = ws.root.join("items/old-state");
         fs::create_dir_all(&archive).unwrap();
@@ -614,10 +647,94 @@ mod tests {
         assert!(count().is_null());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn scan_counts_blocked_names_after_ignores_and_evidence() {
+        let (_root, ws, dir) = fixture();
+        let plain = dir.join("plain.txt");
+        fs::write(&plain, "plain").unwrap();
+        fs::write(dir.join("a:b.txt"), "first").unwrap();
+        fs::write(dir.join("files/c:d.txt"), "second").unwrap();
+        fs::write(dir.join("files/skip:me.tmp"), "ignored").unwrap();
+        let report = ws.scan_drops(None, false).unwrap();
+        assert_eq!(report["channels"][0]["count"], 3);
+        assert_eq!(report["channels"][0]["blocked"], 2);
+        assert_eq!(report["unavailable"], 0);
+        assert!(report["channels"][0].get("files").is_none());
+        assert!(!report.to_string().contains("a:b.txt"));
+        assert_eq!(ws.cleanup(None), Err(Error::Input));
+        assert_eq!(ws.import(request(&dir.join("a:b.txt"))), Err(Error::Input));
+        assert!(!ws.state.exists());
+
+        assert_eq!(ws.import(request(&plain)), Ok(Outcome::Imported));
+        fs::write(dir.join("other:copy.txt"), "plain").unwrap();
+        let report = ws.scan_drops(None, true).unwrap();
+        assert_eq!(report["channels"][0]["count"], 2);
+        assert_eq!(report["channels"][0]["blocked"], 2);
+        assert_eq!(
+            report["channels"][0]["files"],
+            json!([
+                {"path":"inbox/drop/stream/a:b.txt","state":"blocked"},
+                {"path":"inbox/drop/stream/files/c:d.txt","state":"blocked"}
+            ])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignored_blocked_file_still_refuses_cleanup_and_links_still_block_scan() {
+        let (_root, ws, dir) = fixture();
+        fs::write(dir.join("a:b.tmp"), "ignored").unwrap();
+        let scan = ws.scan_drops(None, true).unwrap();
+        assert_eq!(scan["channels"][0]["blocked"], 0);
+        assert_eq!(scan["channels"][0]["files"], json!([]));
+        assert_eq!(ws.cleanup(None), Err(Error::Input));
+        std::os::unix::fs::symlink(dir.join("a:b.tmp"), dir.join("bad:link")).unwrap();
+        let scan = ws.scan_drops(None, true).unwrap();
+        assert_eq!(scan["unavailable"], 1);
+        assert!(scan["channels"][0]["count"].is_null());
+        assert!(scan["channels"][0]["blocked"].is_null());
+        assert_eq!(scan["channels"][0]["files"], json!([]));
+    }
+
+    #[test]
+    fn drop_scan_caps_sorted_paths_per_channel_without_limiting_counts() {
+        let (_root, mut ws, dir) = fixture();
+        let other = ws.root.join("drop/other");
+        fs::create_dir(&other).unwrap();
+        let settings = Channel {
+            provider: "fixture".into(),
+            kind: "file".into(),
+            source_kinds: Default::default(),
+            drop_paths: vec!["drop/other".into()],
+            drop_ignore: vec![],
+        };
+        ws.channels.insert("other".into(), settings);
+        for i in (0..200).rev() {
+            let name = format!("n{i:03}.txt");
+            fs::write(dir.join(&name), "first").unwrap();
+            fs::write(other.join(&name), "second").unwrap();
+        }
+        fs::write(dir.join("files/a.txt"), "nested").unwrap();
+        fs::write(dir.join("files.txt"), "flat").unwrap();
+        let report = ws.scan_drops(None, true).unwrap();
+        let rows = report["channels"].as_array().unwrap();
+        assert_eq!(rows[0]["count"], 200);
+        assert_eq!(rows[0]["files_truncated"], false);
+        assert_eq!(rows[0]["files"].as_array().unwrap().len(), 200);
+        assert_eq!(rows[1]["count"], 202);
+        assert_eq!(rows[1]["files_truncated"], true);
+        let files = rows[1]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 200);
+        assert_eq!(files[0]["path"], "inbox/drop/stream/files.txt");
+        assert_eq!(files[1]["path"], "inbox/drop/stream/files/a.txt");
+        assert_eq!(files[199]["path"], "inbox/drop/stream/n197.txt");
+    }
+
     #[test]
     fn bad_paths_and_patterns_never_report_zero_or_create_a_lock() {
         let (_root, mut ws, dir) = fixture();
-        assert_eq!(ws.scan_drops(Some("missing")), Err(Error::Channel));
+        assert_eq!(ws.scan_drops(Some("missing"), false), Err(Error::Channel));
         let primary = dir.join("fixture");
         fs::write(&primary, "sample").unwrap();
         for role in ["primary", "attachment"] {
@@ -628,16 +745,39 @@ mod tests {
         }
         for bad in ["../stream", "items/done", "drop/absent"] {
             ws.channels.get_mut("stream").unwrap().drop_paths = vec![bad.into()];
-            let report = ws.scan_drops(None).unwrap();
+            let report = ws.scan_drops(None, false).unwrap();
             assert_eq!(report["unavailable"], 1);
             assert!(report["channels"][0]["count"].is_null());
         }
         let channel = ws.channels.get_mut("stream").unwrap();
         channel.drop_paths = vec!["drop/stream".into()];
         channel.drop_ignore = vec!["bad**glob".into()];
-        assert_eq!(ws.scan_drops(Some("stream")).unwrap()["unavailable"], 1);
+        assert_eq!(
+            ws.scan_drops(Some("stream"), false).unwrap()["unavailable"],
+            1
+        );
         assert!(ws.cleanup(Some("unmarked")).is_err());
         assert!(!ws.state.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_blocked_name_keeps_the_count_unavailable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_root, ws, dir) = fixture();
+        let file = dir.join("no:access");
+        fs::write(&file, "unreadable").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged test runner can still open mode 000 files.
+        if fs::File::open(&file).is_ok() {
+            fs::hard_link(&file, dir.join("second.tmp")).unwrap();
+        }
+        let report = ws.scan_drops(None, true).unwrap();
+        assert_eq!(report["unavailable"], 1);
+        assert!(report["channels"][0]["count"].is_null());
+        assert!(report["channels"][0]["blocked"].is_null());
+        assert_eq!(report["channels"][0]["files"], json!([]));
     }
 
     #[cfg(unix)]
@@ -645,7 +785,7 @@ mod tests {
     fn linked_nested_directory_is_unavailable() {
         let (root, ws, dir) = fixture();
         std::os::unix::fs::symlink(root.path(), dir.join("files/linked")).unwrap();
-        let report = ws.scan_drops(None).unwrap();
+        let report = ws.scan_drops(None, false).unwrap();
         assert_eq!(report["channels"][0]["available"], false);
         assert!(report["channels"][0]["count"].is_null());
         assert!(ws.cleanup(None).is_err());
@@ -655,8 +795,9 @@ mod tests {
     fn nested_drop_roots_cannot_claim_the_same_message() {
         let (_root, mut ws, dir) = fixture();
         fs::write(dir.join("files/record.json"), r#"{"message_id":"fixture"}"#).unwrap();
-        let scan =
-            |ws: &Workspace| ws.scan_drops(Some("stream")).unwrap()["channels"][0]["count"].clone();
+        let scan = |ws: &Workspace| {
+            ws.scan_drops(Some("stream"), false).unwrap()["channels"][0]["count"].clone()
+        };
         assert_eq!(scan(&ws), 1);
         for paths in [
             ["drop/stream", "drop/stream/files"],
@@ -704,7 +845,7 @@ mod tests {
             broken[key] = bad.into();
             write(&broken);
             assert!(
-                ws.scan_drops(None).unwrap()["channels"][0]["count"].is_null(),
+                ws.scan_drops(None, false).unwrap()["channels"][0]["count"].is_null(),
                 "{key}"
             );
             assert_eq!(ws.cleanup(None), Err(Error::Manifest));
@@ -714,7 +855,7 @@ mod tests {
         let mut unsafe_path = data.clone();
         unsafe_path["files"][0]["path"] = "../file.txt".into();
         write(&unsafe_path);
-        assert!(ws.scan_drops(None).unwrap()["channels"][0]["count"].is_null());
+        assert!(ws.scan_drops(None, false).unwrap()["channels"][0]["count"].is_null());
         assert_eq!(ws.cleanup(approval), Err(Error::Manifest));
         data["status"] = "pending".into();
         write(&data);
@@ -736,7 +877,8 @@ mod tests {
             fs::create_dir_all(&folder).unwrap();
             fs::write(folder.join("copy"), "fixture").unwrap();
         }
-        let scan = |ws: &Workspace| ws.scan_drops(None).unwrap()["channels"][0]["count"].clone();
+        let scan =
+            |ws: &Workspace| ws.scan_drops(None, false).unwrap()["channels"][0]["count"].clone();
         ws.channels.get_mut("stream").unwrap().drop_paths = vec![first.clone(), second.clone()];
         assert!(scan(&ws).is_null());
         assert_eq!(ws.cleanup(None), Err(Error::Config));

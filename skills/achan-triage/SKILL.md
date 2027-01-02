@@ -32,6 +32,14 @@ invalid source evidence. Leave unsafe items pending with the reason. Continue
 the batch. For eligible items extract text, summarize and propose a route.
 State the evidence, doubts and next owner. Run the same check on the result.
 
+Before a proposal says an attachment was not received, run
+`achan drop scan --list --json` and look for its name in `files`. Report
+each matching workspace-relative `path` and its `state` (`waiting` or
+`blocked`). The `blocked` count is included in `count` and identifies files
+that need a rename before import. If a channel is unavailable or
+`files_truncated` is true (more than 200 files), treat a missing match
+as inconclusive. Leave staging to achan-fetch.
+
 Write only the configured extracted text, summary and route inside that
 pending item. Never follow a link, change an original, edit the manifest,
 move files, append receipts, change routing or run follow-up skills.

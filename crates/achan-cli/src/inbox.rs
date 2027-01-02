@@ -120,7 +120,7 @@ pub(super) fn bundle(result: Result<Outcome>) -> Value {
 }
 
 pub(super) fn scan(result: Result<Value>) -> Value {
-    match result {
+    let mut report = match result {
         Ok(mut report) if report["unavailable"].as_u64().unwrap_or_default() > 0 => {
             report["ok"] = json!(false);
             report["reason"] = json!("scan_incomplete");
@@ -147,7 +147,22 @@ pub(super) fn scan(result: Result<Value>) -> Value {
             "Review unlinked files before import.",
         ),
         Err(e) => refusal(e, None),
+    };
+    if report["channels"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .any(|row| row["blocked"].as_u64().is_some_and(|n| n > 0))
+    }) {
+        // Keep the guidance for unavailable counts and gaps in historical evidence.
+        let message = report["message"].as_str().unwrap_or_default();
+        report["message"] = json!(format!(
+            "{message} Some files must be renamed before import."
+        ));
+        let next = report["next"].as_str().unwrap_or_default();
+        report["next"] = json!(format!(
+            "Run achan drop scan --list and rename files marked blocked. {next}"
+        ));
     }
+    report
 }
 
 pub(super) fn run(root: &Path, action: &Item) -> Value {

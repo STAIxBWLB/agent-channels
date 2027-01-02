@@ -26,7 +26,7 @@ fn replay(parent: &str, suffix: &str) {
     fs::rename(&item, &moved).unwrap();
     let before = fs::read(&ws.receipts).unwrap();
     let manifest = fs::read(moved.join(&ws.manifest)).unwrap();
-    let report = ws.scan_drops(None).unwrap();
+    let report = ws.scan_drops(None, false).unwrap();
     assert_eq!(
         (
             &report["channels"][0]["count"],
@@ -72,7 +72,7 @@ fn nested_inbox_reads_its_sibling_and_counts_shared_terminal_folders_once() {
     fs::create_dir_all(&rejected).unwrap();
     fs::rename(&item, rejected.join(item.file_name().unwrap())).unwrap();
     fs::create_dir_all(ws.terminal[0].join("missing")).unwrap();
-    let report = ws.scan_drops(None).unwrap();
+    let report = ws.scan_drops(None, false).unwrap();
     assert_eq!(report["channels"][0]["count"], 0);
     assert_eq!(report["evidence"]["missing_manifests"], 1);
     assert_eq!(import_pair(&ws, &drop), Ok(Outcome::Duplicate));
@@ -94,7 +94,7 @@ fn copy_names_follow_the_terminal_lookup_rule_only_beside_the_inbox() {
         fs::create_dir_all(&dir).unwrap();
         let moved = dir.join(format!("{id}{suffix}"));
         fs::rename(&item, &moved).unwrap();
-        assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+        assert_eq!(ws.scan_drops(None, false).unwrap()["unavailable"], 1);
         fs::rename(moved, &item).unwrap();
     }
 }
@@ -117,7 +117,7 @@ fn dotted_copy_names_only_match_at_the_last_dot_beside_the_inbox() {
         fs::create_dir_all(&dir).unwrap();
         let moved = dir.join(name);
         fs::rename(&item, &moved).unwrap();
-        let count = &ws.scan_drops(None).unwrap()["channels"][0]["count"];
+        let count = &ws.scan_drops(None, false).unwrap()["channels"][0]["count"];
         if valid {
             assert_eq!(count, 0, "{name}");
             assert_eq!(import_pair(&ws, &drop), Ok(Outcome::Duplicate));
@@ -133,7 +133,7 @@ fn foreign_sibling_manifests_are_not_inbox_evidence() {
     let (root, ws, drop) = fixture();
     let file = drop.join("new.txt");
     fs::write(&file, "new").unwrap();
-    let baseline = ws.scan_drops(None).unwrap();
+    let baseline = ws.scan_drops(None, false).unwrap();
     let dir = root.path().join("rejected/stream/other");
     fs::create_dir_all(&dir).unwrap();
     let manifest = dir.join(&ws.manifest);
@@ -141,19 +141,19 @@ fn foreign_sibling_manifests_are_not_inbox_evidence() {
     let foreign = format!("schema: other/v1\nid: other\nfiles: [{{sha256: {hash}}}]\n");
     for text in [foreign.as_str(), "note: unrelated", "[one, two]", "  "] {
         fs::write(&manifest, text).unwrap();
-        assert_eq!(ws.scan_drops(None).unwrap(), baseline);
+        assert_eq!(ws.scan_drops(None, false).unwrap(), baseline);
         assert!(!ws.settled("other", |_| Ok(true)).unwrap());
     }
     fs::write(&manifest, "schema: inbox-item/v1\nid: other").unwrap();
-    assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+    assert_eq!(ws.scan_drops(None, false).unwrap()["unavailable"], 1);
     fs::write(&manifest, "[").unwrap();
-    assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+    assert_eq!(ws.scan_drops(None, false).unwrap()["unavailable"], 1);
     assert!(matches!(ws.check_terminal(), Err(Error::Terminal { .. })));
     fs::write(&manifest, foreign).unwrap();
     assert_eq!(ws.import(request(&file)), Ok(Outcome::Imported));
     fs::create_dir_all(&ws.terminal[3]).unwrap();
     fs::rename(dir, ws.terminal[3].join("other")).unwrap();
-    assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+    assert_eq!(ws.scan_drops(None, false).unwrap()["unavailable"], 1);
 }
 
 #[test]
@@ -164,7 +164,7 @@ fn missing_location_loose_files_and_unrelated_folders_add_no_evidence() {
     let id = item.file_name().unwrap().to_str().unwrap();
     let aside = root.path().join("aside");
     fs::rename(&item, &aside).unwrap();
-    let baseline = ws.scan_drops(None).unwrap();
+    let baseline = ws.scan_drops(None, false).unwrap();
     assert_eq!(baseline["channels"][0]["count"], 2);
     ws.check_terminal().unwrap();
     assert!(!rejected.exists());
@@ -183,9 +183,9 @@ fn missing_location_loose_files_and_unrelated_folders_add_no_evidence() {
     fs::create_dir(&deep).unwrap();
     fs::write(deep.join(&ws.manifest), "[").unwrap();
     ws.check_terminal().unwrap();
-    assert_eq!(ws.scan_drops(None).unwrap(), baseline);
+    assert_eq!(ws.scan_drops(None, false).unwrap(), baseline);
     fs::rename(aside, rejected.join(id)).unwrap();
-    let report = ws.scan_drops(None).unwrap();
+    let report = ws.scan_drops(None, false).unwrap();
     assert_eq!(report["channels"][0]["count"], 0);
     assert_eq!(report["evidence"], baseline["evidence"]);
 }
@@ -209,11 +209,14 @@ fn cleanup_ignores_rejections_even_when_their_manifests_are_unreadable() {
     doc["status"] = "rejected".into();
     fs::write(&manifest, serde_norway::to_string(&doc).unwrap()).unwrap();
     assert_eq!(ws.cleanup(None).unwrap(), preview);
-    assert_eq!(ws.scan_drops(None).unwrap()["channels"][0]["count"], 0);
+    assert_eq!(
+        ws.scan_drops(None, false).unwrap()["channels"][0]["count"],
+        0
+    );
     fs::remove_file(&manifest).unwrap();
     fs::create_dir(&manifest).unwrap();
     assert_eq!(ws.cleanup(None).unwrap(), preview);
-    assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+    assert_eq!(ws.scan_drops(None, false).unwrap()["unavailable"], 1);
     assert!(matches!(ws.check_terminal(), Err(Error::Terminal { .. })));
 }
 
@@ -236,7 +239,7 @@ fn links_block_scan_and_import_with_inbox_relative_paths() {
         assert!(
             matches!(ws.import(request(&file)), Err(Error::Terminal { path, .. }) if path == expected)
         );
-        assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+        assert_eq!(ws.scan_drops(None, false).unwrap()["unavailable"], 1);
         assert!(ws.cleanup(None).is_ok());
     }
 }

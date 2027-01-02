@@ -10,8 +10,13 @@
    item it stages, including mail, chat messages and file downloads.
    Treat a missing origin as unknown. The intake receipt's `source`
    is `drop` for all three.
-2. Run `achan drop scan --channel <channel> --json`. Omit the channel for
-   all channels. Report nonzero counts and unavailable channels separately.
+2. Run `achan drop scan --channel <channel> --list --json`. Omit the channel
+   for all channels. Report nonzero counts and unavailable channels separately.
+   Each channel's `count` includes the `blocked` files. Read `files` in
+   workspace-relative `path` order. Consider `waiting` files for staging.
+   For state `blocked`, ask for a rename before import and scan again.
+   If `files_truncated` is true, only the first 200 files are shown for that
+   channel. Both counts still cover all residual files.
    The collector owns message records. Avoid staging linked files on their own.
 3. Group one topic, its attachments, format variants and sidecars together.
    Choose one primary, retain original names including Korean, and use the
