@@ -389,7 +389,17 @@ compare all workspace bytes before and after each read. The panel test
 stages the debug binary beside the declared module in a temporary package,
 imports a synthetic file, and renders the browser module with a test host.
 It checks the launch workspace, counts, UTC time, action refusal and error
-display. Only the console requests snapshots.
+display. Only the console requests snapshots. A second test passes the
+workspace as Agent Console 0.4.5 does, with and without `ACHAN_WORKSPACE`. It
+also checks that a directory that is gone or moved starts no program and that
+no path is shown.
+
+To test the two files of a release archive instead, unpack it and name the
+directory:
+
+```sh
+ACHAN_PACKAGE=/path/to/unpacked bun test tests/console.test.ts
+```
 
 To check desktop refresh separately, create a temporary workspace with
 `tests/fixtures/workspace.config.yaml`, an empty `inbox/items/pending`

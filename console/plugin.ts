@@ -16,13 +16,15 @@ interface Channel {
   last_run_at: string | null;
 }
 
+const unmoved = async (root: string) => await realpath(root) === root && (await lstat(root)).isDirectory();
+
 // Keep the browser module self-contained. The host supplies snapshots and
 // renders table cells as text. No timer or action port is needed.
 function panel({ mount, ui, onSnapshot }: ConsoleHost) {
   onSnapshot(({ channels, error }) => {
     if (!Array.isArray(channels)) {
       const hint = error === "workspace"
-        ? "Set ACHAN_WORKSPACE to an absolute workspace directory and restart the console."
+        ? "Name an absolute workspace directory in console/workspaces/achan.json or in ACHAN_WORKSPACE. If your Agent Suite version registers this panel, set [tools.achan] workspace instead, preview with asuite sync --tools achan and repeat it with --apply. Then restart the console."
         : "Check the installed package and run achan doctor in the configured workspace.";
       mount.replaceChildren(ui.empty("Channel status unavailable", hint));
       return;
@@ -53,18 +55,19 @@ export default {
     panels: [{ id: "status", title: "Status" }],
   },
 
-  async open(): Promise<ConsoleProvider> {
+  async open({ workspace }): Promise<ConsoleProvider> {
+    // Consoles older than 0.4.5 pass no workspace.
     const configured = process.env.ACHAN_WORKSPACE;
-    const root = configured && isAbsolute(configured)
+    const root = workspace ?? (configured && isAbsolute(configured)
       ? await realpath(configured).catch(() => undefined)
-      : undefined;
+      : undefined);
     return {
       assets: { js: `export default ${panel.toString()};` },
       async snapshot({ panel }) {
         if (panel !== "status") return {};
         if (!root) return { error: "workspace" };
         try {
-          if (await realpath(root) !== root) return { error: "workspace" };
+          if (!await unmoved(root).catch(() => false)) return { error: "workspace" };
           if (!(await lstat(binary)).isFile()) return { error: "status" };
           const { stdout } = await run(binary, ["--workspace", root, "status", "--channels", "--json"], {
             timeout: 4000, maxBuffer: 1024 * 1024, encoding: "utf8",

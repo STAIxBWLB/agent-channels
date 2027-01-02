@@ -1,8 +1,15 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+
+// Set ACHAN_PACKAGE to an unpacked release archive to test its two files.
+const packaged = process.env.ACHAN_PACKAGE;
+const shipped = {
+  binary: packaged ? join(packaged, "achan") : resolve(process.env.CARGO_TARGET_DIR ?? "target", "debug/achan"),
+  plugin: packaged ? join(packaged, "console/plugin.ts") : "console/plugin.ts",
+};
 
 test("the packaged status panel renders safe snapshots from the launch workspace only", async () => {
   const dir = mkdtempSync(join(tmpdir(), "achan-panel-"));
@@ -12,13 +19,13 @@ test("the packaged status panel renders safe snapshots from the launch workspace
     const root = join(dir, "synthetic workspace");
     mkdirSync(root);
     copyFileSync("tests/fixtures/workspace.config.yaml", join(root, "workspace.config.yaml"));
-    copyFileSync(resolve(process.env.CARGO_TARGET_DIR ?? "target", "debug/achan"), binary);
+    copyFileSync(shipped.binary, binary);
     const run = (...args: string[]) =>
       JSON.parse(execFileSync(binary, [...args, "--json"], { cwd: root, encoding: "utf8" }));
     const manifest = run("manifest");
     const module = join(dir, manifest.consolePlugin.path);
     mkdirSync(join(dir, "console"));
-    copyFileSync("console/plugin.ts", module);
+    copyFileSync(shipped.plugin, module);
     const plugin = (await import(module)).default;
     expect(plugin.manifest).toEqual({
       api: manifest.consolePlugin.api, tool: manifest.name, version: manifest.version,
@@ -67,6 +74,9 @@ test("the packaged status panel renders safe snapshots from the launch workspace
     writeFileSync(log, "SYNTHETIC_SECRET");
     const failed = await provider.snapshot(request);
     expect(failed).toEqual({ error: "status" });
+    publish({ error: "workspace" });
+    for (const step of ["console/workspaces/achan.json", "ACHAN_WORKSPACE", "[tools.achan] workspace",
+      "asuite sync --tools achan", "restart the console"]) expect(view.hint).toContain(step);
     publish(failed);
     expect(view.hint).toContain("achan doctor");
     expect(view.rows).toBeUndefined();
@@ -75,6 +85,75 @@ test("the packaged status panel renders safe snapshots from the launch workspace
     expect(view).toBeUndefined();
     rmSync(binary);
     expect(await provider.snapshot(request)).toEqual({ error: "status" });
+  } finally {
+    if (original === undefined) delete process.env.ACHAN_WORKSPACE;
+    else process.env.ACHAN_WORKSPACE = original;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the panel reads the workspace that the console passes", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "achan-panel-")));
+  const original = process.env.ACHAN_WORKSPACE;
+  try {
+    const binary = join(dir, "achan");
+    mkdirSync(join(dir, "console"));
+    copyFileSync(shipped.binary, binary);
+    copyFileSync(shipped.plugin, join(dir, "console/plugin.ts"));
+    const plugin = (await import(join(dir, "console/plugin.ts"))).default;
+    // The two workspaces differ in the number of pending items.
+    const [passed, exported] = ["passed", "exported"].map((name) => {
+      const root = join(dir, name);
+      mkdirSync(root);
+      copyFileSync("tests/fixtures/workspace.config.yaml", join(root, "workspace.config.yaml"));
+      return root;
+    });
+    writeFileSync(join(passed, "private.txt"), "SYNTHETIC_BODY");
+    execFileSync(binary, ["drop", "import", "private.txt", "--channel", "incoming"], { cwd: passed });
+    const open = (workspace?: string) =>
+      plugin.open({ home: dir, log() { throw new Error("unexpected log"); }, ...(workspace && { workspace }) });
+    const request = { panel: "status", after: 0 };
+    const pending = async (provider: any) => {
+      const shown = await provider.snapshot(request);
+      expect(JSON.stringify(shown) + provider.assets.js).not.toContain(dir);
+      return shown.channels?.[1].pending ?? shown;
+    };
+
+    // A binary that leaves a mark shows whether it ran.
+    const mark = join(dir, "ran");
+    const watched = async (check: () => Promise<void>) => {
+      rmSync(binary);
+      writeFileSync(binary, `#!/bin/sh\n: > '${mark}'\n`, { mode: 0o755 });
+      await check();
+      expect(existsSync(mark)).toBe(false);
+      rmSync(binary);
+      copyFileSync(shipped.binary, binary);
+    };
+
+    delete process.env.ACHAN_WORKSPACE;
+    await watched(async () => expect(await pending(await open())).toEqual({ error: "workspace" }));
+    expect(await pending(await open(passed))).toBe(1);
+    process.env.ACHAN_WORKSPACE = exported;
+    expect(await pending(await open(passed))).toBe(1);
+    expect(await pending(await open())).toBe(0);
+
+    // Neither may read a directory that is gone or is something else now.
+    for (const provider of [await open(passed), await open()]) {
+      const root = await pending(provider) === 1 ? passed : exported;
+      const away = `${root}-away`;
+      await watched(async () => {
+        renameSync(root, away);
+        expect(await pending(provider)).toEqual({ error: "workspace" });
+        writeFileSync(root, "");
+        expect(await pending(provider)).toEqual({ error: "workspace" });
+        rmSync(root);
+        symlinkSync(away, root);
+        expect(await pending(provider)).toEqual({ error: "workspace" });
+      });
+    }
+    // A passed directory that is gone does not bring the other one back.
+    process.env.ACHAN_WORKSPACE = `${exported}-away`;
+    expect(await pending(await open(join(dir, "none")))).toEqual({ error: "workspace" });
   } finally {
     if (original === undefined) delete process.env.ACHAN_WORKSPACE;
     else process.env.ACHAN_WORKSPACE = original;
