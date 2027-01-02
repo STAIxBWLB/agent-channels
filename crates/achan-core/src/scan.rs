@@ -700,6 +700,39 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_left_out_of_a_full_scan_can_be_scanned_by_name() {
+        let (_root, mut ws, dir) = fixture();
+        fs::write(dir.join("waiting.txt"), "waiting").unwrap();
+        // The other names sort before `stream`, so it is the one left out.
+        for total in [100, 101] {
+            while ws.channels.len() < total {
+                let empty = Channel {
+                    provider: "fixture".into(),
+                    kind: "file".into(),
+                    source_kinds: Default::default(),
+                    drop_paths: vec![],
+                    drop_ignore: vec![],
+                };
+                ws.channels
+                    .insert(format!("n{:03}", ws.channels.len()), empty);
+            }
+            let report = ws.scan_drops(None, false).unwrap();
+            let rows = report["channels"].as_array().unwrap();
+            assert_eq!(report["total"], total);
+            assert_eq!(report["truncated"], total == 101);
+            assert_eq!(rows.len(), 100);
+            let listed = rows.iter().any(|row| row["channel"] == "stream");
+            assert_eq!(listed, total == 100);
+        }
+        for list in [false, true] {
+            let report = ws.scan_drops(Some("stream"), list).unwrap();
+            assert_eq!(report["truncated"], false);
+            assert_eq!(report["channels"][0]["count"], 1);
+            assert_eq!(report["channels"][0].get("files").is_some(), list);
+        }
+    }
+
+    #[test]
     fn drop_scan_caps_sorted_paths_per_channel_without_limiting_counts() {
         let (_root, mut ws, dir) = fixture();
         let other = ws.root.join("drop/other");
