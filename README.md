@@ -248,8 +248,19 @@ achan item plan "$id" --json
 Use the pending ID returned by the list. A missing summary or route holds
 the item until a proposal is available. See the [proposal format](skills/achan-triage/references/proposal.md).
 Each supporting file uses a separate `--file ROLE=PATH`. The maximum is 63.
-A scan reports unavailable counts as null and exits unsuccessfully. A list
-returns `truncated` and `next_offset` for the next page with `--offset`.
+`item list` returns `truncated` and `next_offset` for the next page with `--offset`.
+
+`drop scan` reports each channel's waiting file count without file names.
+`blocked` is the part of `count` that needs a rename before import, for
+example a file with a colon in its name. These files keep the channel
+available. A failed scan reports null counts for the affected channels
+and exits unsuccessfully.
+
+Use `achan drop scan --list --json` to see `files` sorted by workspace-relative
+`path`. Each file has a `state` of `waiting` or `blocked`. The list shows up to
+200 files per channel. `files_truncated` indicates more files, and both counts
+cover the full channel. Rename blocked files before import and scan again.
+Cleanup still refuses unsupported names.
 
 A residual is a candidate without a matching full SHA-256. Check duplicates
 before import. The scan uses recorded hashes, including nested attachments.

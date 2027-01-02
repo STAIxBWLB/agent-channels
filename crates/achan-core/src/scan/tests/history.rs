@@ -36,7 +36,7 @@ fn mixed_history_counts_only_unlinked_files_and_cannot_authorize_cleanup() {
     fs::write(done.join("partial/manifest.yaml"), record("partial", &format!(
         "[raw/gone, {{filed: elsewhere, sha256: '{}'}}, {{path: raw/missing, sha256: '-'}}]", &new[..16]
     )).replace("dedupe_key: fixture\n", "")).unwrap();
-    let report = ws.scan_drops(None).unwrap();
+    let report = ws.scan_drops(None, false).unwrap();
     assert_eq!(report["channels"][0]["count"], 1);
     assert_eq!(
         report["evidence"],
@@ -59,7 +59,7 @@ fn unsupported_or_unreadable_active_records_keep_counts_unknown() {
     fs::create_dir_all(&item).unwrap();
     let path = item.join(&ws.manifest);
     let check = || {
-        let report = ws.scan_drops(None).unwrap();
+        let report = ws.scan_drops(None, false).unwrap();
         assert!(report["channels"][0]["count"].is_null());
         assert!(report["evidence"].is_null());
     };
@@ -97,10 +97,10 @@ fn history_cannot_follow_a_link_or_supply_a_hash_for_an_unsafe_path() {
         "{path: obsolete, sha256: bogus}".to_owned(),
     ] {
         fs::write(&path, record("old", &format!("[{entry}]"))).unwrap();
-        assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+        assert_eq!(ws.scan_drops(None, false).unwrap()["unavailable"], 1);
     }
     fs::write(&path, "[").unwrap();
-    assert_eq!(ws.scan_drops(None).unwrap()["unavailable"], 1);
+    assert_eq!(ws.scan_drops(None, false).unwrap()["unavailable"], 1);
 }
 
 #[test]
@@ -128,7 +128,7 @@ fn large_legacy_raw_files_are_streamed_past_the_document_limit() {
         )
         .unwrap();
     }
-    let result = ws.scan_drops(None).unwrap();
+    let result = ws.scan_drops(None, false).unwrap();
     assert_eq!(result["evidence"]["hashed_raw_files"], 2);
     assert_eq!(result["channels"][0]["count"], 0);
 }
@@ -151,7 +151,7 @@ fn terminal_strings_are_raw_paths_but_directories_and_labels_are_gaps() {
         ),
     )
     .unwrap();
-    let report = ws.scan_drops(None).unwrap();
+    let report = ws.scan_drops(None, false).unwrap();
     assert_eq!(report["channels"][0]["count"], 1);
     assert_eq!(report["evidence"]["unverified_files"], 5);
     assert_eq!(report["evidence"]["hashed_raw_files"], 1);

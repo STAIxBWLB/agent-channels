@@ -194,6 +194,8 @@ enum Action {
     Scan {
         #[arg(long)]
         channel: Option<String>,
+        #[arg(long)]
+        list: bool,
     },
     Import {
         file: Option<PathBuf>,
@@ -399,7 +401,7 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
                 " list --json",
             )
         } else if topic == "drop scan" {
-            (" [--channel <name>]", " --json")
+            (" [--channel <name>] [--list]", " --json")
         } else if topic == "drop import" {
             (
                 " <file> --channel <name> [--provider-id <id>]",
@@ -509,6 +511,12 @@ fn help(args: &Args, mut report: Report, topic: &str) -> ExitCode {
         if topic == "skills" {
             flags.push(
                 "  export DIR                  Copy skill directories without replacing edits",
+            );
+        }
+        if topic == "drop scan" {
+            flags.push("  --channel <name>            Scan one configured inbox channel");
+            flags.push(
+                "  --list                      Show up to 200 waiting or blocked paths per channel",
             );
         }
         if topic == "drop import" {
@@ -960,9 +968,9 @@ fn main() -> ExitCode {
             action: Some(action),
         }) => inbox::render("Item", inbox::run(&args.workspace, action), &mut report),
         Some(Command::Drop {
-            action: Some(Action::Scan { channel }),
+            action: Some(Action::Scan { channel, list }),
         }) => {
-            let result = workspace().and_then(|ws| ws.scan_drops(channel.as_deref()));
+            let result = workspace().and_then(|ws| ws.scan_drops(channel.as_deref(), *list));
             inbox::render("Drop scan", inbox::scan(result), &mut report)
         }
         Some(Command::Manifest) => {
@@ -1115,7 +1123,19 @@ fn main() -> ExitCode {
                 channel,
                 provider_id: provider_id.as_deref(),
             };
-            if !extra.is_empty() {
+            if !Drop::supported_name(file)
+                || extra.iter().any(|(_, path)| !Drop::supported_name(path))
+            {
+                inbox::render(
+                    "Drop import",
+                    json!({
+                        "ok":false, "reason":"invalid_input",
+                        "message":"A file name is not supported for import.",
+                        "next":"Rename the file before importing it.",
+                    }),
+                    &mut report,
+                )
+            } else if !extra.is_empty() {
                 let result = workspace().and_then(|ws| ws.import_files(input, extra));
                 inbox::render("Drop import", inbox::bundle(result), &mut report)
             } else {

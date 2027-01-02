@@ -22,6 +22,15 @@ pub struct Drop<'a> {
     pub provider_id: Option<&'a str>,
 }
 
+impl Drop<'_> {
+    /// Check only the leaf name. Import still verifies the source and its contents.
+    pub fn supported_name(file: &Path) -> bool {
+        file.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(single)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Primary<'a> {
     File(&'a Path),
@@ -926,7 +935,7 @@ entities: []
     let filed = ws.terminal[0].join(&id).join(&ws.manifest);
     let item = Manifest::parse(&fs::read(filed).unwrap()).unwrap();
     assert!(item.data()["metadata"].get("origin").is_none());
-    let scan = ws.scan_drops(Some("incoming")).unwrap();
+    let scan = ws.scan_drops(Some("incoming"), false).unwrap();
     assert_eq!(scan["channels"][0]["count"], 0);
     assert_eq!(ws.import(input()), Ok(Outcome::Duplicate));
 }
