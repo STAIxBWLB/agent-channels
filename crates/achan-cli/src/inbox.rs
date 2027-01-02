@@ -75,9 +75,9 @@ fn refusal(error: Error, action: Option<&Item>) -> Value {
             "The filing conflicts with the saved state. Another writer may have changed the ledger.",
             "Run achan item plan for this item. If it reports unfinished_filing, stop the other writer, \
              keep the journal and copies, and retry with the same approved fingerprint. \
-             If it still shows the approved fingerprint, look in the state directory for a folder \
-             named .f and eight hexadecimal digits. This filing did not make it and keeps it. \
-             Ask its owner before you move it, then retry. \
+             If it reports planned with the approved fingerprint, look in the state directory for a \
+             folder named .f and the first eight hexadecimal digits of the SHA-256 of the item ID. \
+             This filing did not make it and keeps it. Ask its owner before you move it, then retry. \
              Otherwise compare the recorded state and get a fresh preview and a new human decision.",
         ),
         Error::Conflict | Error::AmbiguousIdentity => (
