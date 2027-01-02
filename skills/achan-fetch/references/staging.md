@@ -12,9 +12,12 @@
    is `drop` for all three.
 2. Run `achan drop scan --channel <channel> --list --json`. Omit the channel
    for all channels. Report nonzero counts and unavailable channels separately.
-   Each channel's `count` includes the `blocked` files. Read `files` in
-   workspace-relative `path` order. Consider `waiting` files for staging.
+   Each channel's `count` includes the `blocked` files. Blocked files
+   come first in `files`, and each group is sorted by workspace-relative
+   `path`. Consider `waiting` files for staging.
    For state `blocked`, ask for a rename before import and scan again.
+   A folder name with an unsupported character makes its channel unavailable.
+   Ask for that rename too.
    If `files_truncated` is true, only the first 200 files are shown for that
    channel. Both counts still cover all residual files.
    The collector owns message records. Avoid staging linked files on their own.

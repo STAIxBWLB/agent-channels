@@ -254,11 +254,12 @@ Each supporting file uses a separate `--file ROLE=PATH`. The maximum is 63.
 `blocked` is the part of `count` that needs a rename before import, for
 example a file with a colon in its name. These files keep the channel
 available. A failed scan reports null counts for the affected channels
-and exits unsuccessfully.
+and exits unsuccessfully. A folder with such a name also makes its channel
+unavailable, so rename the folder and scan again.
 
-Use `achan drop scan --list --json` to see `files` sorted by workspace-relative
-`path`. Each file has a `state` of `waiting` or `blocked`. The list shows up to
-200 files per channel. `files_truncated` indicates more files, and both counts
+Use `achan drop scan --list --json` to see `files` with a workspace-relative
+`path` and a `state` of `waiting` or `blocked`. Blocked files come first, and
+each group is sorted by path. The list shows up to 200 files per channel. `files_truncated` indicates more files, and both counts
 cover the full channel. Rename blocked files before import and scan again.
 Cleanup still refuses unsupported names.
 

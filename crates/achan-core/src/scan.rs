@@ -286,8 +286,8 @@ impl Workspace {
             }
             let mut row = json!({"channel":name, "count":count, "blocked":blocked, "available":files.is_some()});
             if list {
-                // Sort the displayed paths, including separators, before limiting the list.
-                let mut paths = BTreeMap::new();
+                // Blocked files come first, so the limit cannot hide them behind waiting ones.
+                let mut paths = BTreeSet::new();
                 for (path, (_, blocked)) in files.unwrap_or_default() {
                     let relative = path
                         .strip_prefix(&self.base)
@@ -295,7 +295,7 @@ impl Workspace {
                         .to_str()
                         .ok_or(Error::Input)?
                         .replace(std::path::MAIN_SEPARATOR, "/");
-                    paths.insert(relative, if blocked { "blocked" } else { "waiting" });
+                    paths.insert((!blocked, relative));
                     if paths.len() > FILE_LIMIT {
                         paths.pop_last();
                     }
@@ -303,7 +303,9 @@ impl Workspace {
                 row["files"] = Value::Array(
                     paths
                         .into_iter()
-                        .map(|(path, state)| json!({"path":path, "state":state}))
+                        .map(|(waiting, path)| {
+                            json!({"path":path, "state":if waiting { "waiting" } else { "blocked" }})
+                        })
                         .collect(),
                 );
                 row["files_truncated"] = json!(count.is_some_and(|n| n > FILE_LIMIT));
@@ -729,6 +731,33 @@ mod tests {
         assert_eq!(files[0]["path"], "inbox/drop/stream/files.txt");
         assert_eq!(files[1]["path"], "inbox/drop/stream/files/a.txt");
         assert_eq!(files[199]["path"], "inbox/drop/stream/n197.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_list_keeps_blocked_files_that_sort_last() {
+        let (_root, ws, dir) = fixture();
+        for i in 0..200 {
+            fs::write(dir.join(format!("n{i:03}.txt")), "waiting").unwrap();
+        }
+        for name in ["z:2.txt", "z:1.txt"] {
+            fs::write(dir.join(name), "blocked").unwrap();
+        }
+        let report = ws.scan_drops(None, true).unwrap();
+        let row = &report["channels"][0];
+        assert_eq!(row["count"], 202);
+        assert_eq!(row["files_truncated"], true);
+        let files = row["files"].as_array().unwrap();
+        assert_eq!(files.len(), 200);
+        for (file, path, state) in [
+            (&files[0], "z:1.txt", "blocked"),
+            (&files[1], "z:2.txt", "blocked"),
+            (&files[2], "n000.txt", "waiting"),
+            (&files[199], "n197.txt", "waiting"),
+        ] {
+            let path = format!("inbox/drop/stream/{path}");
+            assert_eq!(*file, json!({"path":path, "state":state}));
+        }
     }
 
     #[test]

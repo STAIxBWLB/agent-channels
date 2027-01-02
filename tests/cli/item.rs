@@ -360,6 +360,21 @@ fn drop_scan_lists_workspace_paths_only_on_request() {
 
 #[cfg(unix)]
 #[test]
+fn an_unsupported_folder_name_is_named_as_a_cause() {
+    let root = fixture();
+    let dir = root.path();
+    fs::create_dir_all(dir.join("inbox/drop/incoming/PRIVATE:dir")).unwrap();
+    fs::write(dir.join("inbox/drop/incoming/PRIVATE:dir/a.txt"), BODY).unwrap();
+    let args = ["drop", "scan", "--list", "--channel", "incoming"];
+    let report = invoke(dir, &args, 1);
+    assert_eq!(report["reason"], "scan_incomplete");
+    assert!(report["channels"][0]["count"].is_null());
+    assert!(report["next"].as_str().unwrap().contains("folder names"));
+    assert!(!report.to_string().contains("PRIVATE"));
+}
+
+#[cfg(unix)]
+#[test]
 fn blocked_drop_names_get_rename_guidance_without_writes() {
     let root = fixture();
     let dir = root.path();

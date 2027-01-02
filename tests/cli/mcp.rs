@@ -20,13 +20,13 @@ fn exchange(root: &Path, wire: &str) -> Vec<Value> {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(wire.as_bytes())
-        .unwrap();
-    let text = check(child.wait_with_output().unwrap(), 0);
+    // Write while the answers are read. A full pipe would block both sides.
+    let mut stdin = child.stdin.take().unwrap();
+    let output = std::thread::scope(|scope| {
+        scope.spawn(move || stdin.write_all(wire.as_bytes()).unwrap());
+        child.wait_with_output().unwrap()
+    });
+    let text = check(output, 0);
     for secret in [
         "PRIVATE_MARKER",
         "legacy-key",
@@ -367,6 +367,19 @@ fn inbox_tools_are_strict_and_cannot_publish_or_apply() {
         assert_eq!(r["error"]["code"], -32602);
     }
     assert_eq!(before, snapshot(root));
+}
+
+#[test]
+fn a_session_larger_than_the_pipes_completes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pings = 4000;
+    let wire: String = (0..pings)
+        .map(|id| format!("{}\n", request(id, "ping", json!({}))))
+        .collect();
+    assert!(wire.len() > 2 * 64 * 1024);
+    let replies = exchange(tmp.path(), &wire);
+    assert_eq!(replies.len() as u64, pings);
+    assert_eq!(replies.last().unwrap()["id"], pings - 1);
 }
 
 #[test]
