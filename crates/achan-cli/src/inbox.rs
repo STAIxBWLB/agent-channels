@@ -126,7 +126,7 @@ pub(super) fn scan(result: Result<Value>) -> Value {
             report["reason"] = json!("scan_incomplete");
             report["message"] = json!("Some drop counts are unavailable.");
             report["next"] = json!(
-                "Check for overlapping drop paths, unreadable files and invalid item manifests."
+                "Check for overlapping drop paths, folder names with unsupported characters such as a colon, unreadable files and invalid item manifests."
             );
             report
         }
@@ -159,7 +159,7 @@ pub(super) fn scan(result: Result<Value>) -> Value {
         ));
         let next = report["next"].as_str().unwrap_or_default();
         report["next"] = json!(format!(
-            "Run achan drop scan --list and rename files marked blocked. {next}"
+            "Repeat this scan with --list and rename files marked blocked. {next}"
         ));
     }
     report

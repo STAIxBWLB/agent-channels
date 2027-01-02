@@ -332,6 +332,30 @@ fn a_refused_summary_names_every_failed_rule_and_no_value() {
             assert!(!result.to_string().contains("PRIVATE"), "{new}");
         }
     }
+    // Each part is judged on its own bytes.
+    let block = SUMMARY.split_once("## ").unwrap().0;
+    let fence = block.trim_end();
+    let wrong = fence.replace("type: memo", "type: PRIVATE");
+    for (bytes, names) in [
+        (fence.as_bytes().to_vec(), &["sections"][..]),
+        (fence.replace('\n', "\r\n").into_bytes(), &["sections"]),
+        (wrong.clone().into_bytes(), &["sections", "type"]),
+        ([SUMMARY.as_bytes(), b"\xff"].concat(), &["sections"]),
+        (
+            [wrong.as_bytes(), b"\n## \xff"].concat(),
+            &["sections", "type"],
+        ),
+        ([fence.as_bytes(), b"\xff"].concat(), &["frontmatter"]),
+        (b"---\ntitle: \xff\n---\n".to_vec(), &["frontmatter"]),
+        (b"---\n- title: PRIVATE\n---\n".to_vec(), &["frontmatter"]),
+        (b"---\n---\ntitle: PRIVATE\n---".to_vec(), &["frontmatter"]),
+    ] {
+        fs::write(&summary, &bytes).unwrap();
+        let result = ws.item_check(&id).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(result["summary_problems"], json!(names), "{text}");
+        assert!(!result.to_string().contains("PRIVATE"));
+    }
     // The names stay when another problem comes first or the summary is absent.
     fs::write(&summary, SUMMARY.replace("type: memo", "type: PRIVATE")).unwrap();
     fs::write(dir.join(&ws.manifest), "broken").unwrap();

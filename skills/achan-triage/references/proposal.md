@@ -59,8 +59,10 @@ teaching, operations, people or ai-practice. Keep uncertain actions in prose.
 
 When `achan item check` reports `invalid_summary`, read `summary_problems`. It
 names every failed part: a field of the frontmatter, `sections` for the three
-headings and their text, or `frontmatter` alone when the block is missing or
-cannot be read. Correct all named parts, then run the check again.
+headings and their text, or `frontmatter` alone when the block is missing,
+cannot be read or is not a YAML mapping at the top level, such as a sequence.
+Correct all named parts, then run the check again. Other names can appear
+after `frontmatter` is corrected.
 
 ## Propose a route
 

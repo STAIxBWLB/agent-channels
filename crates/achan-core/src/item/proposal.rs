@@ -8,10 +8,24 @@ use unicode_normalization::UnicodeNormalization;
 /// The names of the failed rules, sorted. Names only: a report must never
 /// repeat text from the summary.
 pub(super) fn summary_problems(bytes: &[u8]) -> Vec<&'static str> {
-    let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
-    let parts = std::str::from_utf8(bytes)
-        .ok()
-        .and_then(|_| text.strip_prefix("---\n")?.split_once("\n---\n"))
+    // A byte that is not UTF-8 spoils only the part that holds it.
+    let (text, whole) = match std::str::from_utf8(bytes) {
+        Ok(text) => (text, true),
+        Err(e) => {
+            let start = std::str::from_utf8(&bytes[..e.valid_up_to()]);
+            (start.unwrap_or_default(), false)
+        }
+    };
+    let text = text.replace("\r\n", "\n");
+    let parts = text
+        .strip_prefix("---\n")
+        .and_then(|rest| {
+            // A file can end right after the closing fence. Its body is empty.
+            // A fence right after the first one closes an empty block instead.
+            let closed = whole && !rest.starts_with("---\n");
+            let end = || Some((rest.strip_suffix("\n---").filter(|_| closed)?, ""));
+            rest.split_once("\n---\n").or_else(end)
+        })
         .and_then(|(fields, body)| Some((serde_norway::from_str::<Yaml>(fields).ok()?, body)))
         .filter(|(doc, _)| doc.is_mapping());
     let Some((doc, body)) = parts else {
@@ -40,7 +54,7 @@ pub(super) fn summary_problems(bytes: &[u8]) -> Vec<&'static str> {
             chrono::NaiveDate::parse_from_str(received, "%Y-%m-%d")
                 .is_ok_and(|d| d.to_string() == received),
         ),
-        ("sections", valid_sections(body)),
+        ("sections", whole && valid_sections(body)),
         ("source", !value("source").is_empty()),
         ("title", !value("title").is_empty()),
         (
