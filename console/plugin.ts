@@ -22,7 +22,7 @@ function panel({ mount, ui, onSnapshot }: ConsoleHost) {
   onSnapshot(({ channels, error }) => {
     if (!Array.isArray(channels)) {
       const hint = error === "workspace"
-        ? "Set ACHAN_WORKSPACE to an absolute workspace directory and restart the console."
+        ? "Set the workspace of achan in Agent Suite ([tools.achan] workspace), preview with asuite sync --tools achan and repeat it with --apply. Without Suite, set ACHAN_WORKSPACE to an absolute workspace directory. Then restart the console."
         : "Check the installed package and run achan doctor in the configured workspace.";
       mount.replaceChildren(ui.empty("Channel status unavailable", hint));
       return;
@@ -53,18 +53,20 @@ export default {
     panels: [{ id: "status", title: "Status" }],
   },
 
-  async open(): Promise<ConsoleProvider> {
+  async open({ workspace }): Promise<ConsoleProvider> {
+    // Consoles older than 0.4.5 pass no workspace.
     const configured = process.env.ACHAN_WORKSPACE;
-    const root = configured && isAbsolute(configured)
+    const root = workspace ?? (configured && isAbsolute(configured)
       ? await realpath(configured).catch(() => undefined)
-      : undefined;
+      : undefined);
     return {
       assets: { js: `export default ${panel.toString()};` },
       async snapshot({ panel }) {
         if (panel !== "status") return {};
         if (!root) return { error: "workspace" };
         try {
-          if (await realpath(root) !== root) return { error: "workspace" };
+          // A directory that is gone needs the same hint as one that moved.
+          if (await realpath(root).catch(() => undefined) !== root) return { error: "workspace" };
           if (!(await lstat(binary)).isFile()) return { error: "status" };
           const { stdout } = await run(binary, ["--workspace", root, "status", "--channels", "--json"], {
             timeout: 4000, maxBuffer: 1024 * 1024, encoding: "utf8",

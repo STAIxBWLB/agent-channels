@@ -79,9 +79,8 @@ For workspace and sync details, see the README for your
 installed Suite version, for example
 [Install achan on request in Suite 0.1.29](https://github.com/STAIxBWLB/agent-suite/blob/v0.1.29/README.md#install-achan-on-request).
 
-Suite leaves the Channels panel unregistered because console registration
-cannot pass `ACHAN_WORKSPACE` to an individual plugin. Follow the manual
-steps in [Channel status](#channel-status).
+Suite does not register the Channels panel yet. Follow the manual steps in
+[Channel status](#channel-status).
 
 From v0.1.1, `achan manifest --json` prints the tool name, package version,
 read-only MCP tools and console plugin declaration without a workspace.
@@ -484,8 +483,15 @@ manually, create `$AGENTHUB_HOME/console/plugins/achan.json` (default home
 `~/.agenthub`). Use mode `0700` for the `plugins` directory. Set `api` to `1`,
 `tool` to `achan`, `module` to the absolute path of `plugin.ts` and `sha256`
 to the digest of that file.
-Export `ACHAN_WORKSPACE` as the absolute path of a workspace you control before
-starting Agent Console.
+
+Then name the workspace that the panel reads and restart the console:
+
+- With Agent Console 0.4.5 or later and an achan release after v0.1.11, create
+  `$AGENTHUB_HOME/console/workspaces/achan.json` with
+  `{ "api": 1, "workspace": "/absolute/path/to/workspace" }`. Use mode `0700`
+  for the `workspaces` directory. This file goes before `ACHAN_WORKSPACE`.
+- With an older version of either, export `ACHAN_WORKSPACE` as the absolute path
+  of the workspace before starting Agent Console.
 
 Rerunning the standalone example with the plugin line uncommented overwrites
 `plugin.ts`. After each upgrade, recompute its SHA-256 and update `sha256`
@@ -494,7 +500,8 @@ If the console already loaded the previous plugin, restart `acon` after the
 update. It cannot load a changed module from the same path twice.
 
 The read-only **Channels** panel runs the packaged CLI on each console
-snapshot. It accepts no workspace override from the browser. Keep the
+snapshot. It accepts no workspace override from the browser and does not show
+the path of the workspace. Keep the
 workspace and its links stable during reads. The panel has no import or
 delivery actions.
 
