@@ -82,7 +82,8 @@ fn stage(state: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
     Ok(file)
 }
 
-/// Holds only copies that the next try makes again.
+/// Holds only copies that the next try makes again. `approved` has checked that
+/// the folder belongs to this filing.
 fn clear_scratch(path: &Path) -> Result<()> {
     check_path(path)?;
     match fs::remove_dir_all(path) {
@@ -181,10 +182,13 @@ impl Workspace {
     ) -> Result<std::result::Result<Approved, Value>> {
         let receipts = self.filing_receipts()?;
         let journal = self.filing_pin(id);
-        if overlaps(&journal, &self.receipts) || overlaps(&journal, &self.cursors) {
-            return Err(Error::Config);
+        let scratch = self.filing_scratch(id);
+        for path in [&journal, &scratch] {
+            if overlaps(path, &self.receipts) || overlaps(path, &self.cursors) {
+                return Err(Error::Config);
+            }
+            check_path(path)?;
         }
-        check_path(&journal)?;
         let saved = if journal.try_exists()? {
             let bytes = read(&journal)?;
             if digest(&bytes) != fingerprint {
@@ -212,6 +216,11 @@ impl Workspace {
             } else {
                 "plan_changed"
             }])));
+        }
+        // The journal comes before the scratch folder and goes after it. So
+        // without a journal, whatever has that name is not ours to remove.
+        if plan.is_some() && saved.is_none() && scratch.try_exists()? {
+            return Err(Error::Conflict);
         }
         Ok(Ok(Approved {
             receipts,

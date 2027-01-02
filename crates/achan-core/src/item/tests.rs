@@ -165,6 +165,12 @@ fn nested_tree(folder: &str) -> Vec<(String, Option<String>)> {
     rows
 }
 
+fn refused_only_for(result: &Value, reason: &str) {
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["reason"], reason, "{result}");
+    assert_eq!(result["problems"], json!([reason]), "{result}");
+}
+
 fn fingerprint(ws: &Workspace, id: &str) -> String {
     let status = ws.item_plan(id).unwrap();
     assert_eq!(status["ok"], true, "{status}");
@@ -804,18 +810,32 @@ fn a_nested_restart_keeps_one_folder_one_move_and_one_receipt() {
     }
 }
 
-#[cfg(unix)]
 #[test]
-fn a_link_in_place_of_the_scratch_folder_is_not_followed() {
-    let (tmp, ws, id) = setup_nested("attachments", "");
+fn a_scratch_folder_of_someone_else_is_kept_and_stops_the_first_write() {
+    let (tmp, mut ws, id) = setup_nested("attachments", "");
     let approved = fingerprint(&ws, &id);
-    let away = tmp.path().join("away");
-    fs::create_dir(&away).unwrap();
-    fs::write(away.join("kept.txt"), "kept").unwrap();
-    std::os::unix::fs::symlink(&away, ws.filing_scratch(&id)).unwrap();
-    assert_eq!(ws.item_apply(&id, &approved), Err(Error::Config));
-    assert_eq!(tree(&away), [("kept.txt".into(), Some("kept".into()))]);
-    assert_eq!(ws.pending_ids().unwrap(), [id]);
+    let scratch = ws.filing_scratch(&id);
+    let refused = |ws: &Workspace, kept: &Path, error: Error| {
+        assert_eq!(ws.item_apply(&id, &approved), Err(error));
+        assert_eq!(tree(kept), [("kept.txt".into(), Some("kept".into()))]);
+        assert!(!ws.filing_pin(&id).exists());
+        assert!(!tmp.path().join("projects/docs").exists());
+        assert!(ws.pending_ids().unwrap().contains(&id));
+    };
+    fs::create_dir(&scratch).unwrap();
+    fs::write(scratch.join("kept.txt"), "kept").unwrap();
+    refused(&ws, &scratch, Error::Conflict);
+    // So is a configured path in there, whether or not it exists yet.
+    let cursors = std::mem::replace(&mut ws.cursors, scratch.join("runs.jsonl"));
+    refused(&ws, &scratch, Error::Config);
+    ws.cursors = cursors;
+    #[cfg(unix)]
+    {
+        let away = tmp.path().join("away");
+        fs::rename(&scratch, &away).unwrap();
+        std::os::unix::fs::symlink(&away, &scratch).unwrap();
+        refused(&ws, &away, Error::Config);
+    }
 }
 
 #[test]
@@ -940,7 +960,7 @@ fn a_recorded_item_behind_a_link_is_refused_by_preview_and_retry() {
     fs::rename(&done, &away).unwrap();
     std::os::unix::fs::symlink(&away, &done).unwrap();
     for result in [ws.item_plan(&id), ws.item_apply(&id, &approved)] {
-        assert_eq!(result.unwrap()["problems"], json!(["unsafe_item"]));
+        refused_only_for(&result.unwrap(), "unsafe_item");
     }
     assert!(ws.filing_pin(&id).exists());
 }
@@ -1084,7 +1104,7 @@ fn a_journal_path_that_is_too_long_is_an_unsafe_destination() {
     for room in [name - 1, 1] {
         ws.state = deep(tmp.path(), room);
         for result in [ws.item_plan(&id), ws.item_apply(&id, &approved)] {
-            assert_eq!(result.unwrap()["problems"], json!(["unsafe_destination"]));
+            refused_only_for(&result.unwrap(), "unsafe_destination");
         }
         assert!(!ws.state.exists());
     }
@@ -1190,8 +1210,7 @@ fn two_spellings_of_one_folder_have_one_reason_in_either_order() {
             .replace("raw/첨부/two.pdf", &format!("raw/{split}/{}", names[1]))
             .replace("raw/FIRST", &format!("raw/첨부/{}", names[0]));
         fs::write(&path, manifest).unwrap();
-        let shown = ws.item_plan(&id).unwrap();
-        assert_eq!(shown["problems"], json!(["invalid_files"]), "{names:?}");
+        refused_only_for(&ws.item_plan(&id).unwrap(), "invalid_files");
     }
 }
 
