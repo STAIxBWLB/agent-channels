@@ -21,7 +21,9 @@ pub(super) fn summary_problems(bytes: &[u8]) -> Vec<&'static str> {
         .strip_prefix("---\n")
         .and_then(|rest| {
             // A file can end right after the closing fence. Its body is empty.
-            let end = || Some((rest.strip_suffix("\n---").filter(|_| whole)?, ""));
+            // A fence right after the first one closes an empty block instead.
+            let closed = whole && !rest.starts_with("---\n");
+            let end = || Some((rest.strip_suffix("\n---").filter(|_| closed)?, ""));
             rest.split_once("\n---\n").or_else(end)
         })
         .and_then(|(fields, body)| Some((serde_norway::from_str::<Yaml>(fields).ok()?, body)))

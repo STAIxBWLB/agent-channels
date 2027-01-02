@@ -12,6 +12,8 @@
    is `drop` for all three.
 2. Run `achan drop scan --channel <channel> --list --json`. Omit the channel
    for all channels. Report nonzero counts and unavailable channels separately.
+   If the top-level `truncated` is true, only the first 100 channels were
+   scanned. Scan each remaining configured channel with `--channel`.
    Each channel's `count` includes the `blocked` files. Blocked files
    come first in `files`, and each group is sorted by workspace-relative
    `path`. Consider `waiting` files for staging.

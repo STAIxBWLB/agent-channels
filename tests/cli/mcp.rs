@@ -379,7 +379,10 @@ fn a_session_larger_than_the_pipes_completes() {
     assert!(wire.len() > 2 * 64 * 1024);
     let replies = exchange(tmp.path(), &wire);
     assert_eq!(replies.len() as u64, pings);
-    assert_eq!(replies.last().unwrap()["id"], pings - 1);
+    for (id, reply) in replies.iter().enumerate() {
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"], json!({}));
+    }
 }
 
 #[test]

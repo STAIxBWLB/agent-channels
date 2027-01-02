@@ -159,7 +159,7 @@ pub(super) fn scan(result: Result<Value>) -> Value {
         ));
         let next = report["next"].as_str().unwrap_or_default();
         report["next"] = json!(format!(
-            "Run achan drop scan --list and rename files marked blocked. {next}"
+            "Repeat this scan with --list and rename files marked blocked. {next}"
         ));
     }
     report

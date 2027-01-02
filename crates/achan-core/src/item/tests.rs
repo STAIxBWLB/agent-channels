@@ -348,6 +348,7 @@ fn a_refused_summary_names_every_failed_rule_and_no_value() {
         ([fence.as_bytes(), b"\xff"].concat(), &["frontmatter"]),
         (b"---\ntitle: \xff\n---\n".to_vec(), &["frontmatter"]),
         (b"---\n- title: PRIVATE\n---\n".to_vec(), &["frontmatter"]),
+        (b"---\n---\ntitle: PRIVATE\n---".to_vec(), &["frontmatter"]),
     ] {
         fs::write(&summary, &bytes).unwrap();
         let result = ws.item_check(&id).unwrap();
