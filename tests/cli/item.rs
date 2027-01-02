@@ -131,6 +131,7 @@ fn only_apply_conflicts_explain_how_to_resume() {
         "unfinished_filing",
         "stop the other writer",
         "same approved fingerprint",
+        "a folder named .f and eight hexadecimal digits",
         "compare the recorded state",
     ] {
         assert!(next.contains(phrase), "{next}");

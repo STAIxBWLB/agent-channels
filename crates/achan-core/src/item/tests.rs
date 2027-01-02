@@ -1200,16 +1200,20 @@ fn originals_that_differ_only_in_unicode_form_are_refused_next_to_a_folder() {
 
 #[test]
 fn two_spellings_of_one_folder_have_one_reason_in_either_order() {
-    for names in [["one.txt", "two.pdf"], ["two.pdf", "one.txt"]] {
+    for swapped in [false, true] {
         let (_tmp, ws, id) = setup_nested("첨부", "");
         let path = ws.pending.join(&id).join(&ws.manifest);
         let split = "첨부".nfd().collect::<String>();
-        let manifest = fs::read_to_string(&path)
-            .unwrap()
-            .replace("raw/첨부/one.txt", "raw/FIRST")
-            .replace("raw/첨부/two.pdf", &format!("raw/{split}/{}", names[1]))
-            .replace("raw/FIRST", &format!("raw/첨부/{}", names[0]));
-        fs::write(&path, manifest).unwrap();
+        let mut manifest: serde_norway::Value =
+            serde_norway::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let rows = manifest["files"].as_sequence_mut().unwrap();
+        let last = rows.len() - 1;
+        assert_eq!(rows[last]["path"], "raw/첨부/two.pdf");
+        rows[last]["path"] = format!("raw/{split}/two.pdf").into();
+        if swapped {
+            rows.swap(last - 1, last);
+        }
+        fs::write(&path, serde_norway::to_string(&manifest).unwrap()).unwrap();
         refused_only_for(&ws.item_plan(&id).unwrap(), "invalid_files");
     }
 }

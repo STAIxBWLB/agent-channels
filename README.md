@@ -6,7 +6,7 @@
 
 ### Standalone from a release
 
-This example uses GitHub CLI to download [achan v0.1.11](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.11),
+This example uses GitHub CLI to download [achan v0.1.12](https://github.com/STAIxBWLB/agent-channels/releases/tag/v0.1.12),
 verify the checksum and build provenance, and install `achan` in
 `$HOME/.local/bin`. Use macOS 13 or later or Linux with glibc 2.17 or later.
 Alternatively, [build from source](#standalone-from-source).
@@ -18,7 +18,7 @@ For the [Channels panel](#channel-status), uncomment the line that extracts
 (
   set -eu
   repo=STAIxBWLB/agent-channels
-  tag=v0.1.11
+  tag=v0.1.12
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target=aarch64-apple-darwin ;;
     Darwin-x86_64) target=x86_64-apple-darwin ;;
@@ -250,6 +250,8 @@ Each supporting file uses a separate `--file ROLE=PATH`. The maximum is 63.
 `item list` returns `truncated` and `next_offset` for the next page with `--offset`.
 
 `drop scan` reports each channel's waiting file count without file names.
+Without `--channel` it lists at most 100 channels and sets `truncated` when it
+leaves some out. Read one of those with `--channel`.
 `blocked` is the part of `count` that needs a rename before import, for
 example a file with a colon in its name. These files keep the channel
 available. A failed scan reports null counts for the affected channels
@@ -486,13 +488,14 @@ to the digest of that file.
 
 Then name the workspace that the panel reads and restart the console:
 
-- With Agent Console 0.4.5 or later and an achan release after v0.1.11, create
+- With Agent Console 0.4.5 or later and achan 0.1.12 or later, create
   `$AGENTHUB_HOME/console/workspaces/achan.json` with
   `{ "api": 1, "workspace": "/absolute/path/to/workspace" }`. Use mode `0700`
   for the `workspaces` directory. A valid file goes before `ACHAN_WORKSPACE`.
   If the file is invalid or its directory is missing when the console starts,
-  the panel uses `ACHAN_WORKSPACE` if it is set. `acon plugins` names the
-  problem. Unset the variable when you switch to the file.
+  the panel uses `ACHAN_WORKSPACE` if it is set, and `acon plugins` names the
+  problem. It reports nothing when the file itself is missing. Unset the
+  variable when you switch to the file.
 - With an older version of either, export `ACHAN_WORKSPACE` as the absolute path
   of the workspace before starting Agent Console.
 

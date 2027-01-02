@@ -24,7 +24,7 @@ function panel({ mount, ui, onSnapshot }: ConsoleHost) {
   onSnapshot(({ channels, error }) => {
     if (!Array.isArray(channels)) {
       const hint = error === "workspace"
-        ? "Name an absolute workspace directory in console/workspaces/achan.json or in ACHAN_WORKSPACE. If your Agent Suite version registers this panel, set [tools.achan] workspace instead, preview with asuite sync --tools achan and repeat it with --apply. Then restart the console."
+        ? "Name an absolute workspace directory in console/workspaces/achan.json (Agent Console 0.4.5 or later) or in ACHAN_WORKSPACE. If your Agent Suite version registers this panel, set [tools.achan] workspace instead, preview with asuite sync --tools achan and repeat it with --apply. Then restart the console."
         : "Check the installed package and run achan doctor in the configured workspace.";
       mount.replaceChildren(ui.empty("Channel status unavailable", hint));
       return;
@@ -50,7 +50,7 @@ export default {
   manifest: {
     api: 1,
     tool: "achan",
-    version: "0.1.11",
+    version: "0.1.12",
     title: "Channels",
     panels: [{ id: "status", title: "Status" }],
   },

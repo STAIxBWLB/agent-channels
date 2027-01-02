@@ -75,7 +75,7 @@ test("the packaged status panel renders safe snapshots from the launch workspace
     const failed = await provider.snapshot(request);
     expect(failed).toEqual({ error: "status" });
     publish({ error: "workspace" });
-    for (const step of ["console/workspaces/achan.json", "ACHAN_WORKSPACE", "[tools.achan] workspace",
+    for (const step of ["console/workspaces/achan.json (Agent Console 0.4.5 or later)", "ACHAN_WORKSPACE", "[tools.achan] workspace",
       "asuite sync --tools achan", "restart the console"]) expect(view.hint).toContain(step);
     publish(failed);
     expect(view.hint).toContain("achan doctor");
@@ -120,10 +120,10 @@ test("the panel reads the workspace that the console passes", async () => {
     };
 
     // A binary that leaves a mark shows whether it ran.
-    const mark = join(dir, "ran");
+    const mark = `${binary}.ran`;
     const watched = async (check: () => Promise<void>) => {
       rmSync(binary);
-      writeFileSync(binary, `#!/bin/sh\n: > '${mark}'\n`, { mode: 0o755 });
+      writeFileSync(binary, '#!/bin/sh\n: > "$0.ran"\n', { mode: 0o755 });
       await check();
       expect(existsSync(mark)).toBe(false);
       rmSync(binary);
